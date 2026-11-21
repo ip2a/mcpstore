@@ -3195,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "mcpstore-tauri"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",

@@ -6,27 +6,12 @@ import { MarkIcon } from "@/components/shared/mark-icon"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 
-/** Matches desktop default window: 3-col card grid + full sidebar. */
-const LAYOUT_FULL_PX = 1048
-/** Below this → icon rail (frees space on laptop widths). */
-const LAYOUT_RAIL_PX = 880
-const SIDEBAR_FULL_PX = 192
-/** Narrowest width that still shows truncated labels. */
-const SIDEBAR_COMPRESS_MIN_PX = 128
-const SIDEBAR_RAIL_PX = 56
+import { SIDEBAR_MIN_PX, useElasticSidebarWidth } from "./use-elastic-sidebar-width"
 
-type SidebarMode = "full" | "compact" | "rail"
+type SidebarMode = "full" | "rail"
 
-function resolveSidebar(layoutWidth: number): { mode: SidebarMode; width: number } {
-  if (layoutWidth >= LAYOUT_FULL_PX) {
-    return { mode: "full", width: SIDEBAR_FULL_PX }
-  }
-  if (layoutWidth <= LAYOUT_RAIL_PX) {
-    return { mode: "rail", width: SIDEBAR_RAIL_PX }
-  }
-  const t = (LAYOUT_FULL_PX - layoutWidth) / (LAYOUT_FULL_PX - LAYOUT_RAIL_PX)
-  const width = Math.round(SIDEBAR_FULL_PX + t * (SIDEBAR_COMPRESS_MIN_PX - SIDEBAR_FULL_PX))
-  return { mode: "compact", width }
+function modeForWidth(width: number): SidebarMode {
+  return width <= SIDEBAR_MIN_PX + 0.5 ? "rail" : "full"
 }
 
 function SidebarItem({
@@ -141,6 +126,24 @@ function FluidTooltip({ tip, visible }: { tip: FluidTip | null; visible: boolean
   )
 }
 
+function ElasticResizeHandle({
+  handleProps,
+}: {
+  handleProps: ReturnType<typeof useElasticSidebarWidth>["handleProps"]
+}) {
+  return (
+    <div
+      {...handleProps}
+      aria-label="Resize sidebar"
+      className="absolute inset-y-0 right-0 z-20 w-3 translate-x-1/2 cursor-ew-resize touch-none outline-none [-webkit-tap-highlight-color:transparent]"
+    >
+      <span className="sr-only" aria-live="polite">
+        {Math.round(handleProps["aria-valuenow"])}px
+      </span>
+    </div>
+  )
+}
+
 export function AppSidebar({
   onViewChange,
   view,
@@ -150,26 +153,14 @@ export function AppSidebar({
 }) {
   const { t } = useI18n()
   const sections = useNavSections()
-  const asideRef = useRef<HTMLElement>(null)
   const itemRefs = useRef(new Map<string, HTMLButtonElement>())
-  const [layoutWidth, setLayoutWidth] = useState(
-    () => (typeof window === "undefined" ? LAYOUT_FULL_PX : window.innerWidth),
-  )
   const [fluidTip, setFluidTip] = useState<FluidTip | null>(null)
   const [tipVisible, setTipVisible] = useState(false)
 
-  const { mode, width } = resolveSidebar(layoutWidth)
+  const { displayWidth, interacting, asideRef, handleProps } = useElasticSidebarWidth()
+  const width = displayWidth
+  const mode = modeForWidth(width)
   const rail = mode === "rail"
-
-  useEffect(() => {
-    const parent = asideRef.current?.parentElement
-    if (!parent) return
-    const update = () => setLayoutWidth(parent.getBoundingClientRect().width)
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(parent)
-    return () => observer.disconnect()
-  }, [])
 
   useEffect(() => {
     if (!rail) {
@@ -200,7 +191,10 @@ export function AppSidebar({
   return (
     <aside
       ref={asideRef}
-      className="relative flex shrink-0 flex-col border-r bg-card/40 transition-[width] duration-200 ease-out"
+      className={cn(
+        "relative flex shrink-0 flex-col border-r bg-card/40",
+        !interacting && "transition-[width] duration-200 ease-out",
+      )}
       style={{ width }}
     >
       {rail ? (
@@ -248,6 +242,7 @@ export function AppSidebar({
         ))}
       </nav>
       {rail ? <FluidTooltip tip={fluidTip} visible={tipVisible} /> : null}
+      <ElasticResizeHandle handleProps={handleProps} />
     </aside>
   )
 }
