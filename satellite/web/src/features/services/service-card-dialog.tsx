@@ -388,7 +388,7 @@ function ServiceCardDialogBody({
                     {t("gateway")}
                   </TabsTrigger>
                   <TabsTrigger value="sessions" className="flex-none">
-                    {t("gatewayFramesTabSessions")}
+                    Sessions
                   </TabsTrigger>
                 </TabsList>
 

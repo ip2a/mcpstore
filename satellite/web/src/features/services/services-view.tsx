@@ -11,6 +11,7 @@ import {
 import { WorkspaceTabsList } from "@/components/shared/workspace-tabs-list"
 import { breadcrumbUppercase, WorkspaceBreadcrumb } from "@/components/shared/workspace-page-header"
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { UiverseSearchInput } from "@/components/shared/uiverse-search-input"
 import { ServiceListCard } from "@/components/shared/service-list-card"
@@ -29,7 +30,6 @@ import { useServicesList } from "@/features/services/use-services-list"
 import { usePagination, getPaginationInfo } from "@/hooks/use-pagination"
 import type { AgentItem, ScopeSummary, ScopeView, ServiceInstance } from "@/lib/api"
 import { useI18n } from "@/lib/i18n-context"
-import { cn } from "@/lib/utils"
 
 type ScopeCardId = "store" | string
 
@@ -332,24 +332,20 @@ function ServicesScopeContent({
 
   return (
     <>
-      <ScrollPane
-        className="min-h-0 flex-1"
-        innerClassName={cn(
-          WORKSPACE_LIST_INSET_CLASSNAME,
-          "grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4",
-        )}
-      >
-        {paginatedServices.map((service) => (
-          <ServiceListCard
-            key={service.instance_id}
-            service={service}
-            onSelect={() => {
-              setCardTab("preview")
-              setCardServiceId(service.instance_id)
-            }}
-          />
-        ))}
-        <AddServiceCard onSelect={onAdd} />
+      <ScrollPane className="min-h-0 flex-1" innerClassName={WORKSPACE_LIST_INSET_CLASSNAME}>
+        <FluidCardGrid>
+          {paginatedServices.map((service) => (
+            <ServiceListCard
+              key={service.instance_id}
+              service={service}
+              onSelect={() => {
+                setCardTab("preview")
+                setCardServiceId(service.instance_id)
+              }}
+            />
+          ))}
+          <AddServiceCard onSelect={onAdd} />
+        </FluidCardGrid>
       </ScrollPane>
       <PaginationControls
         from={from}

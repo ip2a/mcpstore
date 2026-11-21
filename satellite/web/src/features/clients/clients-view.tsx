@@ -24,6 +24,7 @@ import {
 } from "@/components/shared/workspace-toolbar"
 import { WorkspaceTabsList } from "@/components/shared/workspace-tabs-list"
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import { Button } from "@/components/ui/button"
@@ -286,18 +287,17 @@ export function ClientsView() {
                 </div>
               ) : (
                 <>
-                  <ScrollPane
-                    className="min-h-0 flex-1"
-                    innerClassName="px-4 py-2 grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4"
-                  >
-                    {visibleClients.map((client) => (
-                      <ClientListCard
-                        key={client.id}
-                        client={client}
-                        onSelect={() => setCardClientId(client.id)}
-                      />
-                    ))}
-                    <AddAgentCard onSelect={() => setAddOpen(true)} />
+                  <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
+                    <FluidCardGrid>
+                      {visibleClients.map((client) => (
+                        <ClientListCard
+                          key={client.id}
+                          client={client}
+                          onSelect={() => setCardClientId(client.id)}
+                        />
+                      ))}
+                      <AddAgentCard onSelect={() => setAddOpen(true)} />
+                    </FluidCardGrid>
                   </ScrollPane>
                   {cardClient ? (
                     <ClientDetailDialog

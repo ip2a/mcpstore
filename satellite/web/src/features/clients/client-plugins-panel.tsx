@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { PluginListCard } from "@/components/shared/plugin-list-card"
 import { Button } from "@/components/ui/button"
@@ -188,29 +189,28 @@ export function ClientPluginMarketPanel({
   }
 
   return (
-    <ScrollPane
-      className="min-h-0 flex-1"
-      innerClassName="px-4 py-2 grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4"
-    >
-      {marketPlugins.map((entry) => (
-        <PluginListCard
-          key={entry.id}
-          busy={busy}
-          plugin={{
-            id: entry.id,
-            name: entry.id,
-            title: entry.label,
-            description: entry.description?.trim() || "",
-            version: entry.plugin_version,
-            author: "mcpstore",
-            installed: Boolean(entry.installed),
-            kind: "agent",
-            updateAvailable: entry.update_available,
-          }}
-          onInstall={onInstall}
-          onUpdate={onUpdate}
-        />
-      ))}
+    <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
+      <FluidCardGrid>
+        {marketPlugins.map((entry) => (
+          <PluginListCard
+            key={entry.id}
+            busy={busy}
+            plugin={{
+              id: entry.id,
+              name: entry.id,
+              title: entry.label,
+              description: entry.description?.trim() || "",
+              version: entry.plugin_version,
+              author: "mcpstore",
+              installed: Boolean(entry.installed),
+              kind: "agent",
+              updateAvailable: entry.update_available,
+            }}
+            onInstall={onInstall}
+            onUpdate={onUpdate}
+          />
+        ))}
+      </FluidCardGrid>
     </ScrollPane>
   )
 }
