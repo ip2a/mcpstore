@@ -1,0 +1,8 @@
+# Local metadata & detection policy for omp. Upstream facts live in agents.toml.
+[plugin]
+label = "Oh My Pi"
+description = "Oh My Pi coding agent (@oh-my-pi/pi-coding-agent)"
+plugin_version = "1.0.0"
+
+[discover]
+cli_commands = ["omp"]

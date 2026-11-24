@@ -1,0 +1,8 @@
+# Local metadata & detection policy for pi. Upstream facts live in agents.toml.
+[plugin]
+label = "Pi"
+description = "Pi coding agent with native MCP support (0.99+)"
+plugin_version = "1.0.0"
+
+[discover]
+cli_commands = ["pi"]

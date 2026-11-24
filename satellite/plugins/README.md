@@ -2,6 +2,27 @@
 
 This directory defines MCP client adapters as declarative plugins. Each plugin is a self-contained folder describing how to detect, configure, and integrate one coding client with MCPStore's gateway.
 
+## Generated manifests — do not hand-edit
+
+Every `<client-id>/plugin.toml` in this directory is **generated output**. Two inputs drive it, with mutually exclusive ownership (a field present in both is a generator error):
+
+| Input | Owns | Change when |
+|---|---|---|
+| `agents.toml` | Upstream facts: `format`, `servers_key`, `supported_fields`, `command_shape`, `env_key`, `reject_disabled`, `type_map`, `[gateway_entry]`, `[discover]` config paths/dirs (incl. per-OS variants) | The upstream agent CLI changes its config layout. Transcribed from the maintained magpie / mcporter references; per-client source citations live in the file. |
+| `overlays/<id>.toml` | Local metadata & policy: `plugin.label/description/plugin_version/icon`, `discover.cli_commands` | Local naming, version bumps, PATH detection. |
+
+Regenerate and verify:
+
+```sh
+cargo run --manifest-path satellite/plugins-gen/Cargo.toml -- --root .          # write manifests
+cargo run --manifest-path satellite/plugins-gen/Cargo.toml -- --root . --check # byte-exact drift lock (CI)
+cargo test  --manifest-path satellite/plugins-gen/Cargo.toml                   # emitter golden tests
+```
+
+CI runs `--check` in the `rust` job. The mirror repo (`mcpstore-plugin/clients/`) receives the same bytes via `--also <mirror-clients-dir>`; its `index.json` and `dist/` remain governed by that repo's own release scripts.
+
+Everything below describes the manifest format the generator emits.
+
 ## Plugin Structure
 
 Each plugin is a folder containing:
@@ -88,8 +109,8 @@ Both use identical manifest format and validation logic.
 
 Before submitting:
 
-1. Run `mcpstore plugin validate <plugin-folder>` to check manifest correctness.
-2. Ensure the manifest matches `plugin.schema.json` (TODO: schema file).
+1. Run `plugins-gen --check` — CI does the same, byte-exact against `agents.toml` + overlays.
+2. Run `mcpstore plugin validate <plugin-folder>` to check manifest correctness against the runtime.
 3. Test that `icon` (if present) resolves and is valid SVG.
 
 ## Examples
@@ -98,7 +119,7 @@ See the built-in client folders (`claude/`, `codex/`, `opencode/`, `cursor/`, `p
 
 ## Future Work
 
-- `plugin.schema.json` for machine validation
 - Multi-language labels (`label_zh`, `label_ja`)
 - Plugin distribution channels (git, zip)
 - User plugin directory scanning
+- Enrich `agents.toml` from upstream references: per-OS config paths for cursor (mcporter has macOS/Windows/Linux variants), windsurf/vscode as clients 7 and 8

@@ -1,0 +1,7 @@
+# Local metadata & detection policy for codex. Upstream facts live in agents.toml.
+[plugin]
+label = "Codex"
+plugin_version = "1.0.0"
+
+[discover]
+cli_commands = ["codex"]
