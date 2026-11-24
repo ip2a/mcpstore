@@ -1,7 +1,7 @@
 # Local metadata & detection policy for claude. Upstream facts live in agents.toml.
 [plugin]
 label = "Claude Code"
-plugin_version = "1.0.0"
+plugin_version = "1.0.1"
 
 [discover]
 cli_commands = ["claude"]
