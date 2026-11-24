@@ -46,10 +46,6 @@ pub struct DetectedClient {
 /// `config.toml`, never here.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectionTrace {
-    /// The bundled plugin set was consumed on first launch; the bundle is
-    /// never read again.
-    #[serde(default)]
-    pub bundle_consumed: bool,
     #[serde(default)]
     pub last_detect: Option<String>,
     #[serde(default)]
@@ -181,89 +177,6 @@ pub(crate) fn set_enabled(enabled: &[String]) -> Result<()> {
             format!("failed to write config: {error}"),
         )
     })
-}
-
-/// Desktop first launch: copy detected agents' plugin folders from the bundled
-/// directory into the plugin dir, then mark the bundle consumed — it is never
-/// read again. A missing bundle means zero detections, never an error.
-/// Returns how many plugins were materialized.
-pub fn materialize_bundle(bundle_dir: &Path) -> Result<usize> {
-    let mut trace = load_trace();
-    if trace.bundle_consumed {
-        return Ok(0);
-    }
-    let mut enabled = current_enabled();
-    let count = materialize_into(bundle_dir, &plugins_dir(), &mut enabled, &mut trace)?;
-    trace.bundle_consumed = true;
-    save_trace(&trace)?;
-    set_enabled(&enabled)?;
-    reload();
-    Ok(count)
-}
-
-/// The disk half of [`materialize_bundle`], parameterized for tests: detect
-/// each bundled manifest on this machine, copy the hits into the plugin dir,
-/// enable them, and record them in the trace.
-fn materialize_into(
-    bundle_dir: &Path,
-    plugins: &Path,
-    enabled: &mut Vec<String>,
-    trace: &mut DetectionTrace,
-) -> Result<usize> {
-    let mut materialized = 0;
-    trace.last_detect = Some(now_rfc3339());
-    for path in sorted_subdirs(bundle_dir) {
-        let Some(source) = read_manifest(&path) else {
-            continue;
-        };
-        // A bundled manifest that fails to parse is a packaging bug; skipping
-        // it must not fail the user's first launch.
-        let Ok(setup) = ManifestSetup::from_toml(&source) else {
-            continue;
-        };
-        let Some(detection) = super::detect(&setup) else {
-            continue;
-        };
-        let id = setup.id().to_string();
-        let target = plugins.join(&id);
-        if !target.exists() {
-            copy_dir(&path, &target).map_err(|error| {
-                Error::new(
-                    FailureCode::Internal,
-                    format!(
-                        "failed to copy plugin {id} into {}: {error}",
-                        target.display()
-                    ),
-                )
-            })?;
-            materialized += 1;
-        }
-        trace
-            .clients
-            .entry(id.clone())
-            .or_insert_with(|| DetectedClient {
-                first_detected: now_rfc3339(),
-                config_path: Some(detection.path.display().to_string()),
-                installed_version: Some(setup.plugin_version().to_string()),
-            });
-        if !enabled.iter().any(|enabled_id| *enabled_id == id) {
-            enabled.push(id);
-        }
-    }
-    Ok(materialized)
-}
-
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)?.flatten() {
-        let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
 }
 
 /// Classify every plugin folder under `dir`. Directories without a
@@ -510,7 +423,6 @@ config_paths = ["~/.{id}.json"]
     fn trace_roundtrips_through_disk() {
         let path = std::env::temp_dir().join(format!("mcpstore-trace-{}.json", std::process::id()));
         let mut trace = DetectionTrace::default();
-        trace.bundle_consumed = true;
         trace.clients.insert(
             "claude".into(),
             DetectedClient {
@@ -529,75 +441,5 @@ config_paths = ["~/.{id}.json"]
         let now = now_rfc3339();
         assert_eq!(now.len(), 20, "{now}");
         assert!(now.ends_with('Z'), "{now}");
-    }
-
-    #[test]
-    fn materialize_copies_detected_plugins_and_enables_them() {
-        let root = std::env::temp_dir().join(format!("mcpstore-mat-{}", std::process::id()));
-        let bundle = root.join("bundle");
-        let plugins = root.join("plugins");
-        std::fs::create_dir_all(bundle.join("fake-agent")).unwrap();
-        // An absolute config path (no `~`) so detect hits a file we control.
-        let config = root.join("fake-agent.json");
-        std::fs::write(&config, "{}").unwrap();
-        let source = format!(
-            r#"
-[plugin]
-id = "fake-agent"
-label = "Fake Agent"
-spec_version = 1
-plugin_version = "1.0.0"
-
-[config]
-format = "json"
-servers_key = "mcpServers"
-supported_fields = ["command"]
-
-[discover]
-config_paths = ["{}"]
-"#,
-            config.display()
-        );
-        std::fs::write(bundle.join("fake-agent").join("plugin.toml"), source).unwrap();
-        // A bundled plugin nothing on this machine matches must not copy.
-        std::fs::create_dir_all(bundle.join("absent-agent")).unwrap();
-        std::fs::write(
-            bundle.join("absent-agent").join("plugin.toml"),
-            manifest("absent-agent"),
-        )
-        .unwrap();
-
-        let mut enabled = Vec::new();
-        let mut trace = DetectionTrace::default();
-        let count = materialize_into(&bundle, &plugins, &mut enabled, &mut trace).unwrap();
-        assert_eq!(count, 1);
-        assert!(plugins.join("fake-agent").join("plugin.toml").is_file());
-        assert!(!plugins.join("absent-agent").exists());
-        assert_eq!(enabled, ["fake-agent"]);
-        assert_eq!(
-            trace.clients["fake-agent"].installed_version.as_deref(),
-            Some("1.0.0")
-        );
-
-        // Existing install wins over a re-copy; detection is recorded once.
-        let count = materialize_into(&bundle, &plugins, &mut enabled, &mut trace).unwrap();
-        assert_eq!(count, 0);
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn materialize_into_with_missing_bundle_is_zero() {
-        let mut enabled = Vec::new();
-        let mut trace = DetectionTrace::default();
-        let count = materialize_into(
-            Path::new("/nonexistent-mcpstore-bundle"),
-            Path::new("/nonexistent-mcpstore-plugins"),
-            &mut enabled,
-            &mut trace,
-        )
-        .unwrap();
-        assert_eq!(count, 0);
-        assert!(enabled.is_empty());
     }
 }

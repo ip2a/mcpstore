@@ -60,6 +60,21 @@ pub async fn start_daemon(args: StoreSourceArgs) -> Result<(), Box<dyn std::erro
     crate::daemon::ensure::persist_start_args(&args)?;
     crate::daemon::protocol::cleanup_stale_files();
 
+    // Plugin bootstrap: the app bundles no plugins. The market's discovery
+    // rules find agent CLIs on this machine and every hit missing on disk is
+    // installed from the market and enabled; an unreachable market or a
+    // failed install logs loudly and retries on the next start.
+    let market_urls = app_config.plugins.market_urls.clone();
+    tokio::spawn(async move {
+        let report = mcpstore::agents::market::bootstrap_detected(&market_urls).await;
+        for id in &report.enabled {
+            tracing::info!("[PLUGINS] Detected client installed from market: {id}");
+        }
+        for (id, error) in &report.failed {
+            tracing::warn!("[PLUGINS] {id}: bootstrap deferred (retries next start): {error}");
+        }
+    });
+
     let pid_path = default_pid_path();
     let pid = std::process::id();
     std::fs::write(&pid_path, pid.to_string())?;

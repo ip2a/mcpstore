@@ -1589,7 +1589,7 @@ impl TestDaemon {
         let core_url = format!("http://127.0.0.1:{core_port}");
         let client = reqwest::Client::new();
         // Deadline, not iteration count: a fully parallel suite boots ~10
-        // daemons + fixtures at once and daemon startup (plugin materialize,
+        // daemons + fixtures at once and daemon startup (plugin bootstrap,
         // KV, core bind) legitimately exceeds 5s under that load.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while tokio::time::Instant::now() < deadline {

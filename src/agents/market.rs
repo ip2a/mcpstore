@@ -192,6 +192,48 @@ pub async fn detect_from_market(urls: &[String]) -> Result<Vec<DetectHit>> {
     Ok(hits)
 }
 
+/// What [`bootstrap_detected`] did on one daemon start.
+#[derive(Debug, Default)]
+pub struct BootstrapReport {
+    /// Ids installed from the market and enabled this start.
+    pub enabled: Vec<String>,
+    /// Ids deferred, with the reason: a hit whose install or enable failed,
+    /// or the market itself being unreachable. The next start retries.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Daemon startup bootstrap, replacing the retired bundled-plugin copy: the
+/// market's discovery rules (carried in `index.json`) find the agent CLIs on
+/// this machine, and every hit whose plugin is not on disk is installed from
+/// the market and enabled. The app bundles no plugins; the market is their
+/// only source. Detection is skipped for ids already installed, so once the
+/// disk registry is populated bootstrap is a no-op beyond the index fetch.
+pub async fn bootstrap_detected(urls: &[String]) -> BootstrapReport {
+    let mut report = BootstrapReport::default();
+    let hits = match detect_from_market(urls).await {
+        Ok(hits) => hits,
+        Err(error) => {
+            report
+                .failed
+                .push(("<market>".to_string(), error.to_string()));
+            return report;
+        }
+    };
+    for hit in hits {
+        match install(&hit.id, urls).await {
+            Ok(()) => match super::registry::enable(&hit.id) {
+                Ok(()) => report.enabled.push(hit.id.clone()),
+                // Installed but not enabled: a manual `plugin enable` fixes it.
+                Err(error) => report
+                    .failed
+                    .push((hit.id.clone(), format!("enable failed: {error}"))),
+            },
+            Err(error) => report.failed.push((hit.id.clone(), error.to_string())),
+        }
+    }
+    report
+}
+
 /// Install one plugin from the market: download, verify, stage, validate the
 /// manifest (id and spec), then swap into place. The plugin lands disabled —
 /// enablement is a separate act.

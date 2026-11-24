@@ -98,12 +98,11 @@ At least one of `config_paths`, `config_dirs`, or `cli_commands` must be non-emp
    - If `reject_disabled=true`, entries with `enabled: false` are skipped with clear message.
 6. **Fail loud**: Malformed manifests, missing icon files, duplicate IDs, and incompatible `spec_version` all produce named errors. Plugins never silently fail.
 
-## Built-in vs Third-party
+## Source manifests vs installed plugins
 
-- **Built-in plugins** (this directory): Embedded in the MCPStore binary via `include_str!()`.
-- **Third-party plugins**: Future support will load from user directories like `~/.mcpstore/plugins/` using the same `ManifestSetup` code path.
-
-Both use identical manifest format and validation logic.
+- **This directory is the source, not the runtime.** The app bundles no plugins: these folders are generated here, published to the plugin market repo (`index.json` + `dist/<id>.zip`), and that market is the only distribution channel. The remaining `include_str!` references to these files in `src/` are test fixtures only.
+- **Runtime registry**: `~/.mcpstore/plugins/<id>/`. On daemon start the market's discovery rules detect agent CLIs on the machine, and every hit missing on disk is installed from the market and enabled (see `agents::market::bootstrap_detected`). Unmatched clients are simply not installed; the user can install any market plugin manually later.
+- **Third-party plugins** land in the same runtime registry and go through the identical `ManifestSetup` validation — one format, one code path.
 
 ## Validation
 
@@ -120,6 +119,4 @@ See the built-in client folders (`claude/`, `codex/`, `opencode/`, `cursor/`, `p
 ## Future Work
 
 - Multi-language labels (`label_zh`, `label_ja`)
-- Plugin distribution channels (git, zip)
-- User plugin directory scanning
 - Enrich `agents.toml` from upstream references: per-OS config paths for cursor (mcporter has macOS/Windows/Linux variants), windsurf/vscode as clients 7 and 8
