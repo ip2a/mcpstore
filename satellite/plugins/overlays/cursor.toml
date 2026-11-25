@@ -1,7 +1,0 @@
-# Local metadata & detection policy for cursor. Upstream facts live in agents.toml.
-[plugin]
-label = "Cursor"
-plugin_version = "1.0.0"
-
-[discover]
-cli_commands = ["cursor"]

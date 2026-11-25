@@ -21,6 +21,7 @@ import {
   useClientPluginMarketQuery,
   useClientPluginsQuery,
   usePluginAction,
+  usePluginCatalogRefresh,
   usePluginUpdate,
 } from "@/features/clients/client-plugins-panel"
 import { ServicesMarketTab } from "@/features/plugins/services-market-tab"
@@ -37,6 +38,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
   const [query, setQuery] = useState("")
   const pluginAction = usePluginAction()
   const pluginUpdate = usePluginUpdate()
+  const catalogRefresh = usePluginCatalogRefresh()
   const pagination = usePagination(20)
 
   useEffect(() => {
@@ -50,6 +52,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
   const marketQuery = useClientPluginMarketQuery()
   const pluginsQuery = useClientPluginsQuery()
   const pluginBusy = pluginAction.isPending || pluginUpdate.isPending
+  const refreshing = catalogRefresh.isPending || marketQuery.isFetching || pluginsQuery.isFetching
 
   const tabs = useMemo(
     () => [
@@ -76,6 +79,8 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
         installed: Boolean(entry.installed || installed),
         kind: "agent" as const,
         updateAvailable: entry.update_available,
+        detect: entry.detect,
+        icon: entry.icon,
       }
     })
   }, [marketQuery.data, pluginsQuery.data])
@@ -110,13 +115,15 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
   const agentsLoading =
     (marketQuery.isPending && !marketQuery.data) || (pluginsQuery.isPending && !pluginsQuery.data)
   const agentsErrored = marketQuery.isError || pluginsQuery.isError
-  const refreshing = marketQuery.isFetching || pluginsQuery.isFetching
 
+  // The agents tab refreshes the catalog itself (the only fetcher); the
+  // services tab just refetches. The featured key is a prefix of every
+  // registry page key: one invalidation covers both.
   const refresh = () => {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.clientPluginMarket })
-    void queryClient.invalidateQueries({ queryKey: queryKeys.clientPlugins })
-    // The featured key is a prefix of every registry page key: one invalidation
-    // covers both.
+    if (tab === "installed" || tab === "agents") {
+      catalogRefresh.mutate()
+      return
+    }
     void queryClient.invalidateQueries({ queryKey: queryKeys.servicesMarketFeatured })
     void queryClient.invalidateQueries({ queryKey: queryKeys.scopeServices({ type: "store" }) })
   }

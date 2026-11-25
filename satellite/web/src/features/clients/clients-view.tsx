@@ -12,8 +12,7 @@ import { useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { toast } from "sonner"
 
-import { clientIconUrls } from "@/assets/icons/clients"
-import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
+import { BasicCard } from "@/components/shared/basic-card"
 import { PathBrowser } from "@/components/shared/path-browser"
 import { UiverseSearchInput } from "@/components/shared/uiverse-search-input"
 import { PageError, PageSkeleton } from "@/components/shared/page-states"
@@ -623,14 +622,6 @@ function ClientListCard({ client, onSelect }: { client: ClientInventory; onSelec
   return (
     <BasicCard
       onClick={onSelect}
-      icon={
-        <ClientLogo
-          clientId={client.id}
-          label={client.label}
-          className={basicCardIconClassName}
-          imageClassName={basicCardIconClassName}
-        />
-      }
       title={client.label || client.id}
       subtitle={
         <>
@@ -796,43 +787,6 @@ function ClientCardActions({
   )
 }
 
-function ClientLogo({
-  clientId,
-  label,
-  className,
-  imageClassName,
-}: {
-  clientId: string
-  label: string
-  className?: string
-  imageClassName?: string
-}) {
-  const iconUrl = clientIconUrls[clientId]
-  return (
-    <span className={cn("flex size-8 shrink-0 items-center justify-center", className)}>
-      {iconUrl ? (
-        <img
-          src={iconUrl}
-          alt=""
-          className={cn("size-7 object-contain", imageClassName)}
-          aria-hidden
-        />
-      ) : (
-        <span
-          aria-hidden
-          className={cn(
-            "flex size-7 items-center justify-center rounded-md bg-muted text-xs font-medium uppercase",
-            imageClassName,
-          )}
-        >
-          {clientId.slice(0, 2)}
-        </span>
-      )}
-      <span className="sr-only">{label}</span>
-    </span>
-  )
-}
-
 function ClientDetailDialog({
   actions,
   client,
@@ -860,12 +814,6 @@ function ClientDetailDialog({
             {t("clientsDetailTitle", { client: client.label })}
           </DialogTitle>
           <div className="flex items-center gap-3 pr-6">
-            <ClientLogo
-              clientId={client.id}
-              label={client.label}
-              className="size-12"
-              imageClassName="size-8"
-            />
             <div className="min-w-0 flex-1">
               <p className="truncate text-base font-semibold">{client.label || client.id}</p>
               <p className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">

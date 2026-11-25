@@ -365,7 +365,7 @@ async fn client_config_import_preserves_secrets_and_rejects_conflicts() {
     let partial_import = client
         .post(format!("{base_url}/client-config/import"))
         .json(&json!({
-            "client": "claude",
+            "client": "alpha",
             "path": path,
             "names": ["new", "conflict"]
         }))
@@ -383,7 +383,7 @@ async fn client_config_import_preserves_secrets_and_rejects_conflicts() {
     let import = client
         .post(format!("{base_url}/client-config/import"))
         .json(&json!({
-            "client": "claude",
+            "client": "alpha",
             "path": path,
             "names": ["existing"]
         }))
@@ -1005,7 +1005,7 @@ async fn post_service_attaches_missing_agent_scope_when_definition_exists() {
             "command": "printf",
             "args": ["store"],
             "transport": "stdio",
-            "_mcpstore": {"scopes": {"agents": {"claude": {}}}}
+            "_mcpstore": {"scopes": {"agents": {"alpha": {}}}}
         }))
         .send()
         .await
@@ -1018,7 +1018,7 @@ async fn post_service_attaches_missing_agent_scope_when_definition_exists() {
 
     let agent_list = client
         .get(format!(
-            "{base_url}/services/list?scope=agent&agent_id=claude"
+            "{base_url}/services/list?scope=agent&agent_id=alpha"
         ))
         .send()
         .await
@@ -1036,7 +1036,7 @@ async fn post_service_attaches_missing_agent_scope_when_definition_exists() {
             "command": "printf",
             "args": ["store"],
             "transport": "stdio",
-            "_mcpstore": {"scopes": {"agents": {"claude": {}}}}
+            "_mcpstore": {"scopes": {"agents": {"alpha": {}}}}
         }))
         .send()
         .await
@@ -2268,7 +2268,7 @@ async fn cross_resource_import_writes_definitions_without_local_paths() {
     let unknown = client
         .post(format!("{base_url}/client-config/import"))
         .header(hosts::HOST_HEADER, "ghost")
-        .json(&json!({"client": "claude", "path": path, "names": ["good"]}))
+        .json(&json!({"client": "alpha", "path": path, "names": ["good"]}))
         .send()
         .await
         .unwrap();
@@ -2278,7 +2278,7 @@ async fn cross_resource_import_writes_definitions_without_local_paths() {
     let agent_scope = client
         .post(format!("{base_url}/client-config/import"))
         .header(hosts::HOST_HEADER, "remote-u")
-        .json(&json!({"client": "claude", "path": path, "names": ["good"], "scope": "agent"}))
+        .json(&json!({"client": "alpha", "path": path, "names": ["good"], "scope": "agent"}))
         .send()
         .await
         .unwrap();
@@ -2288,7 +2288,7 @@ async fn cross_resource_import_writes_definitions_without_local_paths() {
     let import = client
         .post(format!("{base_url}/client-config/import"))
         .header(hosts::HOST_HEADER, "remote-u")
-        .json(&json!({"client": "claude", "path": path, "names": ["good", "bad"]}))
+        .json(&json!({"client": "alpha", "path": path, "names": ["good", "bad"]}))
         .send()
         .await
         .unwrap();
@@ -2390,7 +2390,7 @@ async fn cross_resource_import_preflight_rejects_conflicts_without_writes() {
     let response = client
         .post(format!("http://{addr}/client-config/import"))
         .header(hosts::HOST_HEADER, "remote-u")
-        .json(&json!({"client": "claude", "path": path, "names": ["existing"]}))
+        .json(&json!({"client": "alpha", "path": path, "names": ["existing"]}))
         .send()
         .await
         .unwrap();

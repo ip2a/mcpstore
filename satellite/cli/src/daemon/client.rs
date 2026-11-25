@@ -264,6 +264,16 @@ impl KernelClient {
         self.request(
             KernelOperation::PluginMarket,
             Value::Null,
+            Duration::from_secs(30),
+        )
+        .await
+        .map(|(result, _)| result)
+    }
+
+    pub async fn plugin_refresh(&mut self) -> Result<Value, Error> {
+        self.request(
+            KernelOperation::PluginRefresh,
+            Value::Null,
             Duration::from_secs(120),
         )
         .await
@@ -283,6 +293,16 @@ impl KernelClient {
     pub async fn plugin_install(&mut self, id: &str) -> Result<Value, Error> {
         self.request(
             KernelOperation::PluginInstall,
+            serde_json::json!({ "id": id }),
+            Duration::from_secs(180),
+        )
+        .await
+        .map(|(result, _)| result)
+    }
+
+    pub async fn plugin_update(&mut self, id: &str) -> Result<Value, Error> {
+        self.request(
+            KernelOperation::PluginUpdate,
             serde_json::json!({ "id": id }),
             Duration::from_secs(180),
         )

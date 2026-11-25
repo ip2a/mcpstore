@@ -853,15 +853,20 @@ pub(super) async fn gateway_wire<T: PanelCtx>(
     let path = match query.path {
         Some(path) => path,
         None => {
-            // No explicit path: use the client's own config file from discovery.
-            match mcpstore::agents::detect(setup.as_ref()) {
-                Some(detection) if detection.by == mcpstore::agents::DetectedBy::ConfigFile => {
-                    detection.path.display().to_string()
-                }
-                _ => {
+            // No explicit path: the manifest's [config] declares the writable
+            // MCP document; discovery evidence only finds the client.
+            match mcpstore::agents::first_writable_document(setup.as_ref()) {
+                Some(path) => path.display().to_string(),
+                None => {
                     return Err(ApiError::invalid_request(format!(
-                        "{} config file not found",
-                        setup.label()
+                        "{} has no writable MCP document on disk (declared: {})",
+                        setup.label(),
+                        setup
+                            .writable_paths()
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )))
                 }
             }
@@ -1262,7 +1267,7 @@ pub(super) async fn clients_list<T: PanelCtx>(State(state): State<Arc<T>>) -> Ap
             let config_path = match &detection {
                 Some(detection) if config_exists => detection.path.display().to_string(),
                 _ => setup
-                    .default_config_paths()
+                    .discover_config_paths()
                     .first()
                     .map(|path| path.display().to_string())
                     .unwrap_or_default(),

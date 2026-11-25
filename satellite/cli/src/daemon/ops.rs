@@ -410,8 +410,10 @@ pub(crate) async fn execute(
         | KernelOperation::GetDaemonConfig
         | KernelOperation::PluginList
         | KernelOperation::PluginMarket
+        | KernelOperation::PluginRefresh
         | KernelOperation::PluginDetect
         | KernelOperation::PluginInstall
+        | KernelOperation::PluginUpdate
         | KernelOperation::PluginUninstall
         | KernelOperation::PluginEnable
         | KernelOperation::PluginDisable

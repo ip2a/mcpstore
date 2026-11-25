@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type ReactNode } from "react"
 import { AlertCircleIcon, CheckIcon, CircleIcon, SettingsIcon, XIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import { clientIconUrls } from "@/assets/icons/clients"
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
 import { MarkIcon } from "@/components/shared/mark-icon"
 import { PanelCard } from "@/components/shared/panel-card"
@@ -807,7 +806,6 @@ function CallFlowDiagram({
             <AgentFlowCard
               key={entry.client_id}
               active={activeCaller === entry.client_id}
-              entry={entry}
               label={labelById.get(entry.client_id) ?? entry.client_id}
               onOpen={onOpenScope ? () => onOpenScope(scopeIdFromWired(entry)) : undefined}
             />
@@ -922,17 +920,13 @@ function FlowNodeCard({
 
 function AgentFlowCard({
   active,
-  entry,
   label,
   onOpen,
 }: {
   active: boolean
-  entry: WiredEntry
   label: string
   onOpen?: () => void
 }) {
-  const iconUrl = clientIconUrls[entry.client_id]
-
   return (
     <FlowNodeCard
       className={cn(
@@ -942,16 +936,6 @@ function AgentFlowCard({
       )}
       onClick={onOpen}
     >
-      {iconUrl ? (
-        <img src={iconUrl} alt="" className="size-7 object-contain" aria-hidden />
-      ) : (
-        <span
-          aria-hidden
-          className="flex size-7 items-center justify-center rounded-md bg-muted text-[10px] font-medium uppercase"
-        >
-          {entry.client_id.slice(0, 2)}
-        </span>
-      )}
       <div className="flex min-w-0 max-w-full items-center gap-1.5">
         <span
           className={cn(

@@ -1,7 +1,0 @@
-# Local metadata & detection policy for opencode. Upstream facts live in agents.toml.
-[plugin]
-label = "OpenCode"
-plugin_version = "1.0.0"
-
-[discover]
-cli_commands = ["opencode"]

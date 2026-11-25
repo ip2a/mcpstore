@@ -642,15 +642,15 @@ mod tests {
     }
 
     #[test]
-    fn wire_and_unwire_claude_code() {
+    fn wire_and_unwire_json_client() {
         setup();
         let path = temp_file(
-            "claude",
+            "alpha",
             "{\"mcpServers\":{\"demo\":{\"command\":\"node\"}},\"other\":1}",
         );
         let state = std::env::temp_dir().join(format!("mcpstore-wired-{}", std::process::id()));
         let entry = wired(wire_gateway(
-            "claude",
+            "alpha",
             &path,
             "http://127.0.0.1:1830/mcp",
             &state,
@@ -658,7 +658,7 @@ mod tests {
             None,
             false,
         ));
-        assert_eq!(entry.client_id, "claude");
+        assert_eq!(entry.client_id, "alpha");
         let text = fs::read_to_string(&path).unwrap();
         let document: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(
@@ -668,7 +668,7 @@ mod tests {
         // Existing keys keep their order with preserve_order.
         assert!(text.find("\"mcpServers\"").unwrap() < text.find("\"other\"").unwrap());
         assert!(path.with_extension("mcpstore-bak").exists());
-        let removed = unwire_gateway("claude", &state).unwrap();
+        let removed = unwire_gateway("alpha", &state).unwrap();
         assert_eq!(removed.url, entry.url);
         let document: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(document["mcpServers"].get("mcpstore").is_none());
@@ -688,7 +688,7 @@ mod tests {
         );
         let identical = fs::read_to_string(&path).unwrap();
         wired(wire_gateway(
-            "claude",
+            "alpha",
             &path,
             "http://127.0.0.1:1830/mcp/claude",
             &state,
@@ -697,14 +697,14 @@ mod tests {
             false,
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), identical);
-        unwire_gateway("claude", &state).unwrap();
+        unwire_gateway("alpha", &state).unwrap();
         // Hand-edited entry with no ledger record → conflict, document untouched.
         let diverged = "{\"mcpServers\":{\"mcpstore\":{\"url\":\"http://127.0.0.1:9999/mcp\"}}}";
         fs::write(&path, diverged).unwrap();
         let WireOutcome::Conflict {
             current, expected, ..
         } = wire_gateway(
-            "claude",
+            "alpha",
             &path,
             "http://127.0.0.1:1830/mcp/claude",
             &state,
@@ -721,7 +721,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), diverged);
         // force → replaced, ledger records the client.
         wired(wire_gateway(
-            "claude",
+            "alpha",
             &path,
             "http://127.0.0.1:1830/mcp/claude",
             &state,
@@ -764,16 +764,16 @@ mod tests {
     }
 
     #[test]
-    fn wire_codex_appends_a_table_and_unwire_removes_it() {
+    fn wire_toml_client_appends_a_table_and_unwire_removes_it() {
         setup();
         let path = temp_file(
-            "codex",
+            "beta",
             "# my codex config\nmodel = \"o3\"\n\n[mcp_servers.demo]\ncommand = \"node\"\n",
         );
         let state =
-            std::env::temp_dir().join(format!("mcpstore-wired-codex-{}", std::process::id()));
+            std::env::temp_dir().join(format!("mcpstore-wired-toml-{}", std::process::id()));
         wired(wire_gateway(
-            "codex",
+            "beta",
             &path,
             "http://127.0.0.1:1830/mcp",
             &state,
@@ -784,7 +784,7 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# my codex config"));
         assert!(text.contains("[mcp_servers.mcpstore]\nurl = \"http://127.0.0.1:1830/mcp\""));
-        unwire_gateway("codex", &state).unwrap();
+        unwire_gateway("beta", &state).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("mcp_servers.mcpstore"));
         assert!(text.contains("[mcp_servers.demo]"));
@@ -802,7 +802,7 @@ mod tests {
         );
         let state = std::env::temp_dir().join(format!("mcpstore-wired-cf-{}", std::process::id()));
         let WireOutcome::Conflict { .. } = wire_gateway(
-            "codex",
+            "beta",
             &path,
             "http://127.0.0.1:1830/mcp",
             &state,
@@ -814,7 +814,7 @@ mod tests {
             panic!("expected conflict");
         };
         wired(wire_gateway(
-            "codex",
+            "beta",
             &path,
             "http://127.0.0.1:1830/mcp",
             &state,
@@ -832,7 +832,7 @@ mod tests {
             "http://127.0.0.1:1830/mcp".into()
         );
         assert_eq!(parsed["mcp_servers"]["demo"]["command"], "node".into());
-        unwire_gateway("codex", &state).unwrap();
+        unwire_gateway("beta", &state).unwrap();
         assert!(!fs::read_to_string(&path)
             .unwrap()
             .contains("mcp_servers.mcpstore"));
@@ -846,7 +846,7 @@ mod tests {
         let path = temp_file("edited", "{}");
         let state = std::env::temp_dir().join(format!("mcpstore-wired-ed-{}", std::process::id()));
         wired(wire_gateway(
-            "cursor",
+            "alpha",
             &path,
             "http://127.0.0.1:1830/mcp",
             &state,
@@ -856,7 +856,7 @@ mod tests {
         ));
         let text = fs::read_to_string(&path).unwrap().replace("1830", "9999");
         fs::write(&path, text).unwrap();
-        assert!(unwire_gateway("cursor", &state).is_err());
+        assert!(unwire_gateway("alpha", &state).is_err());
         let _ = fs::remove_file(path);
         let _ = fs::remove_file(state);
     }
@@ -864,22 +864,22 @@ mod tests {
     #[test]
     fn refresh_repoints_unmodified_entries_and_skips_hand_edited() {
         setup();
-        let claude_path = temp_file(
-            "refresh-claude",
+        let json_path = temp_file(
+            "refresh-json",
             "{\"mcpServers\":{\"demo\":{\"command\":\"node\"},\"mcpstore\":{\"url\":\"http://127.0.0.1:1830/mcp\",\"type\":\"http\"}}}",
         );
         let state = std::env::temp_dir().join(format!("mcpstore-refresh-{}", std::process::id()));
         let legacy = format!(
-            "{{\"entries\":[{{\"client_id\":\"claude\",\"path\":{},\"name\":\"mcpstore\",\"url\":\"http://127.0.0.1:1830/mcp\",\"applied_at_unix_ms\":0}}]}}",
-            serde_json::to_string(&claude_path).unwrap()
+            "{{\"entries\":[{{\"client_id\":\"alpha\",\"path\":{},\"name\":\"mcpstore\",\"url\":\"http://127.0.0.1:1830/mcp\",\"applied_at_unix_ms\":0}}]}}",
+            serde_json::to_string(&json_path).unwrap()
         );
         fs::write(&state, legacy).unwrap();
         refresh_wired_urls(&state, |client_id| {
-            assert_eq!(client_id, "claude");
+            assert_eq!(client_id, "alpha");
             "http://127.0.0.1:1830/mcp/claude".to_string()
         });
         let document: Value =
-            serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+            serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
         assert_eq!(
             document["mcpServers"]["mcpstore"]["url"],
             "http://127.0.0.1:1830/mcp/claude"
@@ -888,26 +888,26 @@ mod tests {
         assert_eq!(wired.entries[0].url, "http://127.0.0.1:1830/mcp/claude");
 
         // A hand-edited entry keeps its file and its record url.
-        let cursor_path = temp_file(
-            "refresh-cursor",
+        let second_path = temp_file(
+            "refresh-second",
             "{\"mcpServers\":{\"mcpstore\":{\"url\":\"http://127.0.0.1:1830/mcp\"}}}",
         );
         let hand_edited = format!(
-            "{{\"entries\":[{{\"client_id\":\"cursor\",\"path\":{},\"name\":\"mcpstore\",\"url\":\"http://127.0.0.1:9999/mcp\",\"applied_at_unix_ms\":0}}]}}",
-            serde_json::to_string(&cursor_path).unwrap()
+            "{{\"entries\":[{{\"client_id\":\"alpha\",\"path\":{},\"name\":\"mcpstore\",\"url\":\"http://127.0.0.1:9999/mcp\",\"applied_at_unix_ms\":0}}]}}",
+            serde_json::to_string(&second_path).unwrap()
         );
         fs::write(&state, hand_edited).unwrap();
         refresh_wired_urls(&state, |_| "http://127.0.0.1:1830/mcp/cursor".to_string());
         let document: Value =
-            serde_json::from_str(&fs::read_to_string(&cursor_path).unwrap()).unwrap();
+            serde_json::from_str(&fs::read_to_string(&second_path).unwrap()).unwrap();
         assert_eq!(
             document["mcpServers"]["mcpstore"]["url"],
             "http://127.0.0.1:1830/mcp"
         );
         let wired: WiredState = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
         assert_eq!(wired.entries[0].url, "http://127.0.0.1:9999/mcp");
-        let _ = fs::remove_file(claude_path);
-        let _ = fs::remove_file(cursor_path);
+        let _ = fs::remove_file(json_path);
+        let _ = fs::remove_file(second_path);
         let _ = fs::remove_file(state);
     }
 
@@ -916,14 +916,14 @@ mod tests {
         setup();
         let document = |scope: &str| {
             format!(
-                "{{\"client_id\":\"codex\",\"path\":\"/tmp/x\",\"name\":\"mcpstore\",\"url\":\"http://127.0.0.1:1830/mcp/codex\",\"applied_at_unix_ms\":0{scope}}}"
+                "{{\"client_id\":\"beta\",\"path\":\"/tmp/x\",\"name\":\"mcpstore\",\"url\":\"http://127.0.0.1:1830/mcp/beta\",\"applied_at_unix_ms\":0{scope}}}"
             )
         };
         let entry: WiredEntry = serde_json::from_str(&document("")).unwrap();
         assert_eq!(
             entry.effective_scope().unwrap(),
             ScopeRef::Agent {
-                agent_id: "codex".to_string()
+                agent_id: "beta".to_string()
             }
         );
         assert_eq!(entry.effective_expose(), ExposeConfig::default());

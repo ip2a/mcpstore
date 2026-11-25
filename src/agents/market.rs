@@ -1,24 +1,34 @@
-//! Market client: everything plugin installation needs from the outside —
-//! the index (`index.json` in the plugin repo), one-plugin downloads
-//! (`dist/<id>.zip`, blake3-checked), market-driven discovery, and the
-//! market version cache in the trace file. Base URLs come from
-//! `config.toml [plugins].market_urls` and are tried in order.
+//! The official plugin catalog and the operations that consume it.
+//!
+//! One source: `config.toml [plugins].market_url` points at the market's
+//! `index.json`. Every successful fetch is validated (spec 2, versions,
+//! digests present) and persisted whole to `.market-catalog.json` — that file
+//! plus its fetch time is the daemon's catalog, and every listing surface
+//! (CLI, RPC, panel, UI) reads it. Nothing fetches on list. Installs and
+//! updates resolve their entry from the catalog, so a round of operations
+//! cannot mix snapshots. User intent (the enabled list in `config.toml`, the
+//! uninstall tombstones in `.detections`) lives outside the catalog: clearing
+//! the cache changes no intent, and uninstalling never edits the catalog.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::manifest_setup::ManifestSetup;
+use super::manifest_setup::{valid_plugin_version, ManifestSetup};
 use super::registry::{
     current_enabled, load_trace, now_rfc3339, plugins_dir, reload, save_trace, set_enabled,
-    DetectedClient,
+    DetectedClient, DetectionTrace,
 };
 use super::{detect_by_discovery, ClientSetup, DetectedBy};
 use crate::{Error, FailureCode, Result};
 
+/// Protocol version this engine speaks. Anything else is an error, never a
+/// compatibility path.
+pub const SPEC_VERSION: u32 = 2;
+
 /// One entry of the market index.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MarketEntry {
     pub id: String,
     pub label: String,
@@ -30,31 +40,117 @@ pub struct MarketEntry {
     pub download: String,
     /// blake3 of the zip, hex encoded.
     pub digest: String,
+    /// Brand icon file inside the plugin directory. Only rendered when the
+    /// upstream ships one; absent means no icon, never a guess.
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub icon_source: Option<String>,
+    /// Detection evidence: where this client leaves traces. The writable MCP
+    /// document is not here — it comes from the manifest's `[config]`.
     #[serde(default)]
     pub discover: Option<super::manifest_setup::DiscoverSection>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MarketIndex {
     pub spec_version: u32,
-    #[serde(default)]
-    pub generated_at: Option<String>,
     pub plugins: Vec<MarketEntry>,
 }
 
-/// One market entry as the UI sees it: its version, whether it is installed
-/// here, and whether the market is ahead of the installed copy.
+/// The verified index as cached on disk, with when and where it came from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Catalog {
+    pub fetched_at: String,
+    pub base_url: String,
+    pub index: MarketIndex,
+}
+
+fn catalog_path() -> PathBuf {
+    plugins_dir().join(".market-catalog.json")
+}
+
+/// The daemon's cached catalog. A missing cache is an explicit error, not an
+/// empty listing: the caller (first start, offline) must see the gap.
+pub fn load_catalog() -> Result<Catalog> {
+    let path = catalog_path();
+    let source = std::fs::read_to_string(&path).map_err(|_| {
+        Error::new(
+            FailureCode::Internal,
+            format!(
+                "no cached plugin catalog at {}; refresh once while the market is reachable",
+                path.display()
+            ),
+        )
+    })?;
+    serde_json::from_str(&source).map_err(|error| {
+        Error::new(
+            FailureCode::Internal,
+            format!("cached catalog {} is corrupt: {error}", path.display()),
+        )
+    })
+}
+
+fn save_catalog(catalog: &Catalog) -> Result<()> {
+    let path = catalog_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            Error::new(
+                FailureCode::Internal,
+                format!("failed to create {}: {error}", parent.display()),
+            )
+        })?;
+    }
+    let body = serde_json::to_string_pretty(catalog).map_err(|error| {
+        Error::new(
+            FailureCode::Internal,
+            format!("failed to encode catalog: {error}"),
+        )
+    })?;
+    std::fs::write(&path, body).map_err(|error| {
+        Error::new(
+            FailureCode::Internal,
+            format!("failed to write {}: {error}", path.display()),
+        )
+    })
+}
+
+/// Drop the cached catalog. User intent is untouched: enabled stays in
+/// `config.toml`, uninstall tombstones stay in `.detections`.
+pub fn clear_catalog() -> Result<()> {
+    let path = catalog_path();
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|error| {
+            Error::new(
+                FailureCode::Internal,
+                format!("failed to remove {}: {error}", path.display()),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// One catalog entry as the UI sees it: its version, the on-disk install
+/// state, whether the catalog is ahead, and where its discovery rules matched
+/// this machine right now. Every entry is re-probed, installed or not.
 #[derive(Debug, Serialize)]
-pub struct MarketListing {
+pub struct CatalogListing {
     pub id: String,
     pub label: String,
     pub plugin_version: String,
     pub description: Option<String>,
+    /// Version read from the on-disk manifest; `None` when not installed.
     pub installed: Option<String>,
     pub update_available: bool,
+    /// Live detection hit; `None` when the rules match nothing on this
+    /// machine (including for installed entries whose agent is gone).
+    pub detect: Option<DetectHit>,
+    /// Icon file name when the upstream ships one; the file itself is served
+    /// from disk once installed, so browsing never downloads.
+    pub icon: Option<String>,
 }
 
-/// A client found on this machine whose plugin is not installed.
+/// A client found on this machine.
 #[derive(Debug, Serialize)]
 pub struct DetectHit {
     pub id: String,
@@ -64,29 +160,78 @@ pub struct DetectHit {
     pub by: DetectedBy,
 }
 
-/// Fetch and parse `index.json`, returning it with the base URL that served
-/// it; every URL in the list is named when all of them fail.
-async fn fetch_index(urls: &[String]) -> Result<(MarketIndex, String)> {
+/// Fetch and parse `index.json` from the single market URL, validating every
+/// entry. The base URL is returned for resolving `download` paths.
+async fn fetch_index(url: &str) -> Result<(MarketIndex, String)> {
+    let base = normalize_base(url);
+    let index_url = format!("{base}index.json");
     let client = reqwest::Client::new();
-    let mut failures = Vec::new();
-    for base in urls {
-        let base = normalize_base(base);
-        let index_url = format!("{base}index.json");
-        let outcome = async {
-            let response = client.get(&index_url).send().await?;
-            let response = response.error_for_status()?;
-            response.json::<MarketIndex>().await
+    let response = client.get(&index_url).send().await.map_err(|error| {
+        Error::new(
+            FailureCode::Internal,
+            format!("market unreachable: {index_url}: {error}"),
+        )
+    })?;
+    let response = response.error_for_status().map_err(|error| {
+        Error::new(
+            FailureCode::Internal,
+            format!("market unreachable: {index_url}: {error}"),
+        )
+    })?;
+    let index: MarketIndex = response.json().await.map_err(|error| {
+        Error::new(
+            FailureCode::Internal,
+            format!("invalid market index from {index_url}: {error}"),
+        )
+    })?;
+    validate_index(&index, &index_url)?;
+    Ok((index, base))
+}
+
+fn validate_index(index: &MarketIndex, source: &str) -> Result<()> {
+    if index.spec_version != SPEC_VERSION {
+        return Err(Error::new(
+            FailureCode::Internal,
+            format!(
+                "{source}: unsupported index spec_version {}, want {SPEC_VERSION}",
+                index.spec_version
+            ),
+        ));
+    }
+    let mut seen = HashSet::new();
+    for entry in &index.plugins {
+        if entry.id.is_empty() || entry.download.is_empty() || entry.digest.is_empty() {
+            return Err(Error::new(
+                FailureCode::Internal,
+                format!("{source}: entry {:?} is missing id, download, or digest", entry.id),
+            ));
         }
-        .await;
-        match outcome {
-            Ok(index) => return Ok((index, base)),
-            Err(error) => failures.push(format!("{index_url}: {error}")),
+        if entry.spec_version != SPEC_VERSION {
+            return Err(Error::new(
+                FailureCode::Internal,
+                format!(
+                    "{source}: plugin {} declares spec_version {}, want {SPEC_VERSION}",
+                    entry.id, entry.spec_version
+                ),
+            ));
+        }
+        if !valid_plugin_version(&entry.plugin_version) {
+            return Err(Error::new(
+                FailureCode::Internal,
+                format!(
+                    "{source}: plugin {} has invalid plugin_version {:?}",
+                    entry.id, entry.plugin_version
+                ),
+            ));
+        }
+        if !seen.insert(entry.id.clone()) {
+            return Err(Error::new(
+                FailureCode::Internal,
+                format!("{source}: duplicate plugin id {}", entry.id),
+            ));
         }
     }
-    Err(Error::new(
-        FailureCode::Internal,
-        format!("market unreachable: {}", failures.join("; ")),
-    ))
+    Ok(())
 }
 
 fn normalize_base(url: &str) -> String {
@@ -96,6 +241,18 @@ fn normalize_base(url: &str) -> String {
     } else {
         format!("{trimmed}/")
     }
+}
+
+/// Fetch, validate, and persist the catalog. This is the only writer.
+pub async fn refresh_catalog(url: &str) -> Result<Catalog> {
+    let (index, base_url) = fetch_index(url).await?;
+    let catalog = Catalog {
+        fetched_at: now_rfc3339(),
+        base_url,
+        index,
+    };
+    save_catalog(&catalog)?;
+    Ok(catalog)
 }
 
 /// Segment-wise numeric semver compare; callers validate the triplet shape.
@@ -118,78 +275,97 @@ fn installed_version(id: &str) -> Option<String> {
         .map(|setup| setup.plugin_version().to_string())
 }
 
-/// Pull the market index, refresh the version cache in the trace, and list
-/// every market entry with its install/update status. Updates happen when the
-/// user asks for one — this only reports.
-pub async fn list_market(urls: &[String]) -> Result<Vec<MarketListing>> {
-    let (index, _) = fetch_index(urls).await?;
+/// Re-probe one entry against this machine and record the hit in the trace.
+/// Installed entries are probed too: the listing reflects this machine now,
+/// not at install time. Read-only on the filesystem.
+fn detect_entry(entry: &MarketEntry, trace: &mut DetectionTrace) -> Option<DetectHit> {
+    let discover = entry.discover.as_ref()?;
+    let detection = detect_by_discovery(
+        discover.platform_config_paths(),
+        discover.platform_config_dirs(),
+        discover.cli_commands.clone(),
+    )?;
+    trace
+        .clients
+        .entry(entry.id.clone())
+        .or_insert_with(|| DetectedClient {
+            first_detected: now_rfc3339(),
+            config_path: Some(detection.path.display().to_string()),
+        });
+    Some(DetectHit {
+        id: entry.id.clone(),
+        label: entry.label.clone(),
+        path: detection.path.display().to_string(),
+        by: detection.by,
+    })
+}
+
+fn installed_ids() -> HashSet<String> {
+    super::registry::registry_report()
+        .into_iter()
+        .map(|report| report.id)
+        .collect()
+}
+
+/// List the catalog. Purely a read of the daemon's cache plus live detection;
+/// never fetches, never writes user MCP config. `stale` is not a concept
+/// here: the fetch time travels with the cache.
+pub fn list() -> Result<Vec<CatalogListing>> {
+    let catalog = load_catalog()?;
+    Ok(listings_from(&catalog))
+}
+
+pub fn listings_from(catalog: &Catalog) -> Vec<CatalogListing> {
     let mut trace = load_trace();
     let mut listings = Vec::new();
-    for entry in &index.plugins {
-        trace
-            .market_versions
-            .insert(entry.id.clone(), entry.plugin_version.clone());
-        let installed = installed_version(&entry.id);
-        let update_available = installed
+    for entry in &catalog.index.plugins {
+        let on_disk = installed_version(&entry.id);
+        let update_available = on_disk
             .as_deref()
             .map(|installed| version_gt(&entry.plugin_version, installed))
             .unwrap_or(false);
-        listings.push(MarketListing {
+        let detect = detect_entry(entry, &mut trace);
+        listings.push(CatalogListing {
             id: entry.id.clone(),
             label: entry.label.clone(),
             plugin_version: entry.plugin_version.clone(),
             description: entry.description.clone(),
-            installed,
+            installed: on_disk,
             update_available,
+            detect,
+            icon: entry.icon.clone(),
         });
     }
-    trace.market_fetched_at = Some(now_rfc3339());
-    save_trace(&trace)?;
-    Ok(listings)
+    // Detection records are a cache of hits; a save failure must not break
+    // the listing itself.
+    let _ = save_trace(&trace);
+    listings
 }
 
-/// Run the market's discovery rules against this machine and report every
-/// matched client whose plugin is not installed. Never installs anything.
-pub async fn detect_from_market(urls: &[String]) -> Result<Vec<DetectHit>> {
-    let (index, _) = fetch_index(urls).await?;
-    let installed: HashSet<String> = super::registry::registry_report()
-        .into_iter()
-        .map(|report| report.id)
-        .collect();
+/// Run the catalog's discovery rules and report every matched entry, with the
+/// snapshot the hits were computed from so a round of installs can pin it.
+fn detect_with_snapshot(catalog: &Catalog) -> Vec<DetectHit> {
+    let installed = installed_ids();
     let mut trace = load_trace();
     trace.last_detect = Some(now_rfc3339());
     let mut hits = Vec::new();
-    for entry in &index.plugins {
+    for entry in &catalog.index.plugins {
         if installed.contains(&entry.id) {
             continue;
         }
-        let Some(discover) = &entry.discover else {
-            continue;
-        };
-        let Some(detection) = detect_by_discovery(
-            discover.platform_config_paths(),
-            discover.platform_config_dirs(),
-            discover.cli_commands.clone(),
-        ) else {
-            continue;
-        };
-        trace
-            .clients
-            .entry(entry.id.clone())
-            .or_insert_with(|| DetectedClient {
-                first_detected: now_rfc3339(),
-                config_path: Some(detection.path.display().to_string()),
-                installed_version: None,
-            });
-        hits.push(DetectHit {
-            id: entry.id.clone(),
-            label: entry.label.clone(),
-            path: detection.path.display().to_string(),
-            by: detection.by,
-        });
+        if let Some(hit) = detect_entry(entry, &mut trace) {
+            hits.push(hit);
+        }
     }
-    save_trace(&trace)?;
-    Ok(hits)
+    let _ = save_trace(&trace);
+    hits
+}
+
+/// Detect uninstalled clients on this machine using the cached catalog's
+/// discovery rules. Never installs anything.
+pub fn detect() -> Result<Vec<DetectHit>> {
+    let catalog = load_catalog()?;
+    Ok(detect_with_snapshot(&catalog))
 }
 
 /// What [`bootstrap_detected`] did on one daemon start.
@@ -202,16 +378,14 @@ pub struct BootstrapReport {
     pub failed: Vec<(String, String)>,
 }
 
-/// Daemon startup bootstrap, replacing the retired bundled-plugin copy: the
-/// market's discovery rules (carried in `index.json`) find the agent CLIs on
-/// this machine, and every hit whose plugin is not on disk is installed from
-/// the market and enabled. The app bundles no plugins; the market is their
-/// only source. Detection is skipped for ids already installed, so once the
-/// disk registry is populated bootstrap is a no-op beyond the index fetch.
-pub async fn bootstrap_detected(urls: &[String]) -> BootstrapReport {
+/// Daemon startup bootstrap: refresh the catalog from the market, then
+/// install and enable every uninstalled hit. One snapshot drives the whole
+/// round: each install uses the entry and digest it was detected with. The
+/// app bundles no plugins; the market is their only source.
+pub async fn bootstrap_detected(url: &str) -> BootstrapReport {
     let mut report = BootstrapReport::default();
-    let hits = match detect_from_market(urls).await {
-        Ok(hits) => hits,
+    let catalog = match refresh_catalog(url).await {
+        Ok(catalog) => catalog,
         Err(error) => {
             report
                 .failed
@@ -219,8 +393,16 @@ pub async fn bootstrap_detected(urls: &[String]) -> BootstrapReport {
             return report;
         }
     };
-    for hit in hits {
-        match install(&hit.id, urls).await {
+    for hit in detect_with_snapshot(&catalog) {
+        // An explicit uninstall is honored: the client stays detected, but
+        // bootstrap never brings the plugin back on its own.
+        if load_trace().uninstalled.contains_key(&hit.id) {
+            continue;
+        }
+        let Some(entry) = catalog.index.plugins.iter().find(|entry| entry.id == hit.id) else {
+            continue;
+        };
+        match install_entry(&hit.id, entry, &catalog.base_url).await {
             Ok(()) => match super::registry::enable(&hit.id) {
                 Ok(()) => report.enabled.push(hit.id.clone()),
                 // Installed but not enabled: a manual `plugin enable` fixes it.
@@ -234,24 +416,26 @@ pub async fn bootstrap_detected(urls: &[String]) -> BootstrapReport {
     report
 }
 
-/// Install one plugin from the market: download, verify, stage, validate the
-/// manifest (id and spec), then swap into place. The plugin lands disabled —
-/// enablement is a separate act.
-pub async fn install(id: &str, urls: &[String]) -> Result<()> {
-    let (index, base) = fetch_index(urls).await?;
-    let entry = index
+fn catalog_entry<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a MarketEntry> {
+    catalog
+        .index
         .plugins
         .iter()
         .find(|entry| entry.id == id)
-        .ok_or_else(|| Error::new(FailureCode::Internal, format!("market has no plugin {id}")))?;
-    let target = plugins_dir().join(id);
-    if target.exists() {
-        return Err(Error::new(
-            FailureCode::Internal,
-            format!("plugin {id} is already installed; uninstall it first"),
-        ));
-    }
+        .ok_or_else(|| Error::new(FailureCode::Internal, format!("catalog has no plugin {id}")))
+}
 
+/// Install one plugin from the catalog: download, verify, stage, validate the
+/// manifest (id and spec), then swap into place. Lands disabled — enablement
+/// is a separate act. The entry comes from the daemon's cached catalog, never
+/// a refetch that could have changed underneath.
+pub async fn install(id: &str) -> Result<()> {
+    let catalog = load_catalog()?;
+    let entry = catalog_entry(&catalog, id)?;
+    install_entry(id, entry, &catalog.base_url).await
+}
+
+async fn download_verified(entry: &MarketEntry, base: &str) -> Result<Vec<u8>> {
     let client = reqwest::Client::new();
     let zip_url = format!("{base}{}", entry.download);
     // plugin zips run larger than API bodies; the digest check below still
@@ -272,43 +456,62 @@ pub async fn install(id: &str, urls: &[String]) -> Result<()> {
         return Err(Error::new(
             FailureCode::Internal,
             format!(
-                "plugin {id}: download digest {digest} does not match index {}",
-                entry.digest
+                "plugin {}: download digest {digest} does not match index {}",
+                entry.id, entry.digest
             ),
         ));
     }
+    Ok(bytes)
+}
 
-    // Stage, then swap: a failed install never leaves a half plugin in place.
-    let staging = staging_path(id);
+/// Stage a verified download: unpack, read the root manifest, require the
+/// declared id and spec. The staged path is returned for the caller to swap.
+async fn stage_download(id: &str, bytes: &[u8]) -> Result<PathBuf> {
+    let staging = plugins_dir().join(format!(".staging-{id}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
-    unpack_zip(&bytes, &staging)?;
-    let manifest_source =
-        std::fs::read_to_string(staging.join("plugin.toml")).map_err(|error| {
-            let _ = std::fs::remove_dir_all(&staging);
-            Error::new(
-                FailureCode::Internal,
-                format!("plugin {id}: archive has no plugin.toml at its root: {error}"),
-            )
-        })?;
-    let setup = match ManifestSetup::from_toml(&manifest_source) {
-        Ok(setup) if setup.id() == id => setup,
-        Ok(setup) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(Error::new(
-                FailureCode::Internal,
-                format!("plugin {id}: archive manifest declares id {}", setup.id()),
-            ));
-        }
+    if let Err(error) = unpack_zip(bytes, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    let manifest_source = match std::fs::read_to_string(staging.join("plugin.toml")) {
+        Ok(source) => source,
         Err(error) => {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(Error::new(
                 FailureCode::Internal,
-                format!("plugin {id}: {error}"),
+                format!("plugin {id}: archive has no plugin.toml at its root: {error}"),
             ));
         }
     };
-    drop(setup);
+    match ManifestSetup::from_toml(&manifest_source) {
+        Ok(setup) if setup.id() == id => Ok(staging),
+        Ok(setup) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            Err(Error::new(
+                FailureCode::Internal,
+                format!("plugin {id}: archive manifest declares id {}", setup.id()),
+            ))
+        }
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            Err(Error::new(
+                FailureCode::Internal,
+                format!("plugin {id}: {error}"),
+            ))
+        }
+    }
+}
 
+async fn install_entry(id: &str, entry: &MarketEntry, base: &str) -> Result<()> {
+    let target = plugins_dir().join(id);
+    if target.exists() {
+        return Err(Error::new(
+            FailureCode::Internal,
+            format!("plugin {id} is already installed; uninstall it first"),
+        ));
+    }
+    let bytes = download_verified(entry, base).await?;
+    let staging = stage_download(id, &bytes).await?;
     std::fs::rename(&staging, &target).map_err(|error| {
         let _ = std::fs::remove_dir_all(&staging);
         Error::new(
@@ -319,19 +522,68 @@ pub async fn install(id: &str, urls: &[String]) -> Result<()> {
             ),
         )
     })?;
-
+    // A manual install overrides an earlier uninstall: the choice is the
+    // user's to change.
     let mut trace = load_trace();
-    if let Some(record) = trace.clients.get_mut(id) {
-        record.installed_version = Some(entry.plugin_version.clone());
-    }
+    trace.uninstalled.remove(id);
     save_trace(&trace)?;
     reload();
     Ok(())
 }
 
-/// Uninstall one plugin: remove the folder and every trace of it. Refuses
-/// while the client still has gateway entries — those files are owned by the
-/// wire ledger.
+/// Update one installed plugin in place. The catalog entry must be a valid
+/// newer version of the same id; the archive is verified and staged before
+/// anything moves, and the swap restores the previous directory if the rename
+/// fails — a failed update always keeps the old plugin. Enabled/disabled is
+/// user state and is left exactly as it was. Existing wiring is not touched:
+/// the wire ledger still owns its recorded paths.
+pub async fn update(id: &str) -> Result<String> {
+    super::registry::refuse_while_wired(id, "updating")?;
+    let target = plugins_dir().join(id);
+    let Some(installed) = installed_version(id) else {
+        return Err(Error::new(
+            FailureCode::Internal,
+            format!("plugin {id} is not installed"),
+        ));
+    };
+    let catalog = load_catalog()?;
+    let entry = catalog_entry(&catalog, id)?;
+    if !version_gt(&entry.plugin_version, &installed) {
+        return Err(Error::new(
+            FailureCode::Internal,
+            format!("plugin {id} is already at {installed}; catalog has no newer version"),
+        ));
+    }
+    let bytes = download_verified(entry, &catalog.base_url).await?;
+    let staging = stage_download(id, &bytes).await?;
+
+    let retired = plugins_dir().join(format!(".retired-{id}-{}", std::process::id()));
+    std::fs::rename(&target, &retired).map_err(|error| {
+        let _ = std::fs::remove_dir_all(&staging);
+        Error::new(
+            FailureCode::Internal,
+            format!("plugin {id}: cannot move the old install aside: {error}"),
+        )
+    })?;
+    if let Err(error) = std::fs::rename(&staging, &target) {
+        // Roll back: the old plugin is still fully intact one rename away.
+        let _ = std::fs::rename(&retired, &target);
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(Error::new(
+            FailureCode::Internal,
+            format!("plugin {id}: swap failed, old install restored: {error}"),
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&retired);
+    reload();
+    Ok(entry.plugin_version.clone())
+}
+
+/// Uninstall one plugin: remove the folder, tombstone the choice so bootstrap
+/// never resurrects it, and drop it from the enabled list. Refuses while the
+/// client still has gateway entries — those files are owned by the wire
+/// ledger. The catalog is not edited: the offline directory keeps listing
+/// what the market offers.
 pub async fn uninstall(id: &str) -> Result<()> {
     super::registry::refuse_while_wired(id, "uninstalling")?;
     let target = plugins_dir().join(id);
@@ -352,8 +604,7 @@ pub async fn uninstall(id: &str) -> Result<()> {
     })?;
 
     let mut trace = load_trace();
-    trace.clients.remove(id);
-    trace.market_versions.remove(id);
+    trace.uninstalled.insert(id.to_string(), now_rfc3339());
     save_trace(&trace)?;
 
     let mut enabled = current_enabled();
@@ -363,8 +614,40 @@ pub async fn uninstall(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn staging_path(id: &str) -> PathBuf {
-    plugins_dir().join(format!(".staging-{id}-{}", std::process::id()))
+/// The installed plugin's brand icon, read from disk. Only serves files the
+/// manifest declares (`icon`), so an installed plugin without one 404s and
+/// the UI renders nothing. Browsing an uninstalled plugin never downloads.
+pub fn icon_path(id: &str) -> Result<(PathBuf, String)> {
+    let dir = plugins_dir().join(id);
+    let source = std::fs::read_to_string(dir.join("plugin.toml")).map_err(|error| {
+        Error::new(
+            FailureCode::Internal,
+            format!("plugin {id} is not installed: {error}"),
+        )
+    })?;
+    let setup = ManifestSetup::from_toml(&source)?;
+    let icon = setup.icon_file().ok_or_else(|| {
+        Error::new(
+            FailureCode::Internal,
+            format!("plugin {id} ships no icon"),
+        )
+    })?;
+    // The declared icon is a file name inside the plugin directory; nothing
+    // that escapes it is served.
+    if icon.contains('/') || icon.contains('\\') || icon.starts_with('.') {
+        return Err(Error::new(
+            FailureCode::Internal,
+            format!("plugin {id}: icon must be a plain file name, got {icon:?}"),
+        ));
+    }
+    let path = dir.join(&icon);
+    if !path.is_file() {
+        return Err(Error::new(
+            FailureCode::Internal,
+            format!("plugin {id}: icon {icon:?} is missing from the plugin directory"),
+        ));
+    }
+    Ok((path, icon.to_string()))
 }
 
 fn unpack_zip(bytes: &[u8], target: &Path) -> Result<()> {
@@ -433,4 +716,5 @@ mod tests {
         assert_eq!(normalize_base("https://x/y/"), "https://x/y/");
         assert_eq!(normalize_base("https://x/y"), "https://x/y/");
     }
+
 }

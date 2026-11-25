@@ -327,6 +327,10 @@ fn app_routes<T: PanelCtx>() -> Router<Arc<T>> {
         .route("/plugins", get(plugins::plugins_list::<T>))
         .route("/plugins/market", get(plugins::plugins_market::<T>))
         .route(
+            "/plugins/market/refresh",
+            post(plugins::plugins_market_refresh::<T>),
+        )
+        .route(
             "/plugins/market/services",
             get(services_market::services_market_featured),
         )
@@ -336,12 +340,14 @@ fn app_routes<T: PanelCtx>() -> Router<Arc<T>> {
         )
         .route("/plugins/detect", post(plugins::plugins_detect::<T>))
         .route("/plugins/:id/install", post(plugins::plugin_install::<T>))
+        .route("/plugins/:id/update", post(plugins::plugin_update::<T>))
         .route(
             "/plugins/:id/uninstall",
             post(plugins::plugin_uninstall::<T>),
         )
         .route("/plugins/:id/enable", post(plugins::plugin_enable::<T>))
         .route("/plugins/:id/disable", post(plugins::plugin_disable::<T>))
+        .route("/plugins/:id/icon", get(plugins::plugin_icon::<T>))
         .route("/gateway/wired", get(client::gateway_wired::<T>))
         .route("/gateway/wire", post(client::gateway_wire::<T>))
         .route("/gateway/unwire", post(client::gateway_unwire::<T>))

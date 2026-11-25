@@ -36,25 +36,22 @@ pub struct DetectedClient {
     /// Config file that matched, when detection found one.
     #[serde(default)]
     pub config_path: Option<String>,
-    /// `plugin_version` at install/materialize time; display cache only.
-    #[serde(default)]
-    pub installed_version: Option<String>,
 }
 
-/// Persistent detection record and version cache at `plugins/.detections`.
-/// A cache, not state: deleting it only costs a re-detect. Enablement lives in
-/// `config.toml`, never here.
+/// Persistent detection record at `plugins/.detections`. A cache, not state:
+/// deleting it only costs a re-detect. Enablement lives in `config.toml`,
+/// never here. `uninstalled` is the exception — it records user intent
+/// (explicit uninstalls), which survives cache clears and restarts.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectionTrace {
     #[serde(default)]
     pub last_detect: Option<String>,
     #[serde(default)]
     pub clients: BTreeMap<String, DetectedClient>,
-    /// Market `plugin_version` per id, cached from the last market fetch.
+    /// Ids the user explicitly uninstalled, with when. Startup bootstrap
+    /// never reinstalls these; a manual install clears the choice.
     #[serde(default)]
-    pub market_versions: BTreeMap<String, String>,
-    #[serde(default)]
-    pub market_fetched_at: Option<String>,
+    pub uninstalled: BTreeMap<String, String>,
 }
 
 static REGISTRY: RwLock<Option<Arc<[Arc<dyn ClientSetup>]>>> = RwLock::new(None);
@@ -153,7 +150,7 @@ fn scan_current() -> (Arc<[Arc<dyn ClientSetup>]>, Vec<PluginReport>) {
     scan(&plugins_dir(), &enabled)
 }
 
-pub(crate) fn current_enabled() -> Vec<String> {
+pub fn current_enabled() -> Vec<String> {
     crate::config::ConfigManager::new()
         .load_app_config_or_default()
         .map(|config| config.plugins.enabled)
@@ -317,36 +314,118 @@ fn save_trace_at(path: &Path, trace: &DetectionTrace) -> Result<()> {
     })
 }
 
-/// Test-only: replace the registry with setups parsed from the repo's own
-/// plugin manifests, so client-config tests never depend on a real plugin
-/// directory (a clean CI machine has none). Not cfg(test): the CLI app's
-/// tests live in a separate crate and need this too. Idempotent.
+/// Test-only: replace the registry with setups parsed from synthetic
+/// manifests, so client-config tests never depend on a real plugin directory
+/// or the market. Three shapes cover the JSON and TOML surfaces the wire and
+/// import code dispatches on; ids are synthetic (alpha..delta), never real
+/// client names.
+#[cfg(any(test, feature = "test-agent-fixtures"))]
 #[doc(hidden)]
 pub fn install_for_tests() {
-    let builtins: &[(&str, &str)] = &[
+    let synthetic: &[(&str, &str)] = &[
         (
-            "claude",
-            include_str!("../../satellite/plugins/claude/plugin.toml"),
+            // JSON, Claude-shaped mcpServers, typed gateway entry.
+            "alpha",
+            r#"
+[plugin]
+id = "alpha"
+label = "Alpha"
+spec_version = 2
+plugin_version = "1.0.0"
+description = "Synthetic JSON test client (mcpServers)."
+
+[config]
+paths = ["~/alpha.json"]
+format = "json"
+servers_key = "mcpServers"
+supported_fields = ["command", "args", "env", "url", "headers"]
+
+[gateway]
+url_key = "url"
+extra = { type = "http" }
+
+[discover]
+config_paths = ["~/alpha.json"]
+config_dirs = ["~/.alpha"]
+"#,
         ),
         (
-            "codex",
-            include_str!("../../satellite/plugins/codex/plugin.toml"),
+            // TOML tables under mcp_servers, plain gateway entry.
+            "beta",
+            r#"
+[plugin]
+id = "beta"
+label = "Beta"
+spec_version = 2
+plugin_version = "1.0.0"
+description = "Synthetic TOML test client (mcp_servers)."
+
+[config]
+paths = ["~/.beta/config.toml"]
+format = "toml"
+servers_key = "mcp_servers"
+supported_fields = ["command", "args", "env", "url", "headers"]
+
+[gateway]
+url_key = "url"
+
+[discover]
+config_paths = ["~/.beta/config.toml"]
+config_dirs = ["~/.beta"]
+"#,
         ),
         (
-            "opencode",
-            include_str!("../../satellite/plugins/opencode/plugin.toml"),
+            // JSON with a nonstandard servers key, array commands, typed
+            // entries, custom env key — the lossy-import surface.
+            "gamma",
+            r#"
+[plugin]
+id = "gamma"
+label = "Gamma"
+spec_version = 2
+plugin_version = "1.0.0"
+description = "Synthetic JSON test client (mcp, array commands)."
+
+[config]
+paths = ["~/gamma.json"]
+format = "json"
+servers_key = "mcp"
+supported_fields = ["type", "command", "args", "environment", "url", "headers"]
+command_shape = "array"
+env_key = "environment"
+
+[config.type_map]
+local = "command"
+remote = "url"
+
+[discover]
+config_paths = ["~/gamma.json"]
+"#,
         ),
         (
-            "cursor",
-            include_str!("../../satellite/plugins/cursor/plugin.toml"),
-        ),
-        ("pi", include_str!("../../satellite/plugins/pi/plugin.toml")),
-        (
-            "omp",
-            include_str!("../../satellite/plugins/omp/plugin.toml"),
+            // JSON mcpServers without a gateway section.
+            "delta",
+            r#"
+[plugin]
+id = "delta"
+label = "Delta"
+spec_version = 2
+plugin_version = "1.0.0"
+description = "Synthetic JSON test client (no gateway)."
+
+[config]
+paths = ["~/delta.json"]
+format = "json"
+servers_key = "mcpServers"
+supported_fields = ["command", "args", "env", "url"]
+
+[discover]
+config_paths = ["~/delta.json"]
+config_dirs = ["~/.delta"]
+"#,
         ),
     ];
-    let setups: Vec<Arc<dyn ClientSetup>> = builtins
+    let setups: Vec<Arc<dyn ClientSetup>> = synthetic
         .iter()
         .map(|(id, source)| {
             Arc::new(
@@ -368,16 +447,17 @@ mod tests {
 [plugin]
 id = "{id}"
 label = "Test {id}"
-spec_version = 1
+spec_version = 2
 plugin_version = "1.0.0"
 
 [config]
+paths = ["~/{id}.json"]
 format = "json"
 servers_key = "mcpServers"
 supported_fields = ["command"]
 
 [discover]
-config_paths = ["~/.{id}.json"]
+config_paths = ["~/{id}.json"]
 "#
         )
     }
@@ -428,7 +508,6 @@ config_paths = ["~/.{id}.json"]
             DetectedClient {
                 first_detected: "2026-10-27T00:00:00Z".into(),
                 config_path: Some("/home/x/.claude.json".into()),
-                installed_version: Some("1.0.0".into()),
             },
         );
         save_trace_at(&path, &trace).unwrap();

@@ -11,7 +11,9 @@ import {
   installClientPlugin,
   listClientPlugins,
   listMarketPlugins,
+  refreshMarketCatalog,
   uninstallClientPlugin,
+  updateClientPlugin,
   type ClientPlugin,
   type MarketPlugin,
 } from "@/lib/api/plugins"
@@ -59,22 +61,30 @@ export function usePluginAction() {
   })
 }
 
-/** Update = uninstall → install → enable. */
+/** Real update: verified in-place replacement by the daemon; enablement is kept, never uninstalled. */
 export function usePluginUpdate() {
   const { t } = useI18n()
   const refresh = usePluginRefresh()
   return useMutation({
-    mutationFn: async (id: string) => {
-      await uninstallClientPlugin(id)
-      await installClientPlugin(id)
-      await enableClientPlugin(id)
-    },
+    mutationFn: (id: string) => updateClientPlugin(id),
     onSuccess: () => {
       toast.success(t("clientPluginActionDone"))
       refresh()
     },
     onError: (error) => {
       toast.error(error instanceof Error ? error.message : String(error))
+    },
+  })
+}
+
+/** Fetch, validate, and cache the catalog from the configured market source. */
+export function usePluginCatalogRefresh() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: refreshMarketCatalog,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.clientPlugins })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.clientPluginMarket })
     },
   })
 }
@@ -206,6 +216,8 @@ export function ClientPluginMarketPanel({
             installed: Boolean(entry.installed),
             kind: "agent",
             updateAvailable: entry.update_available,
+            detect: entry.detect,
+            icon: entry.icon,
           }}
           onInstall={onInstall}
           onUpdate={onUpdate}

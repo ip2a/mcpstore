@@ -17,7 +17,7 @@ export function BasicCard({
   onClick,
 }: {
   className?: string
-  icon: ReactNode
+  icon?: ReactNode
   title: ReactNode
   subtitle?: ReactNode
   body?: ReactNode
@@ -73,12 +73,14 @@ export function BasicCard({
     >
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex min-w-0 items-center gap-2">
-          <span
-            aria-hidden
-            className="flex size-8 shrink-0 items-center justify-center text-muted-foreground"
-          >
-            {icon}
-          </span>
+          {icon != null && (
+            <span
+              aria-hidden
+              className="flex size-8 shrink-0 items-center justify-center text-muted-foreground"
+            >
+              {icon}
+            </span>
+          )}
           <span className="min-w-0 flex-1">
             <span className="line-clamp-1 font-mono text-sm font-semibold leading-snug">
               {title}

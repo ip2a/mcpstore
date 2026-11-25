@@ -1,8 +1,9 @@
 import { PuzzleIcon } from "lucide-react"
 
-import { clientIconUrls } from "@/assets/icons/clients"
 import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
 import { Button } from "@/components/ui/button"
+import { appApiUrl } from "@/lib/api/client"
+import type { DetectHit } from "@/lib/api/plugins"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 
@@ -18,6 +19,10 @@ export type PluginItem = {
   installed: boolean
   kind: PluginKind
   updateAvailable?: boolean
+  /** Live detection hit on this machine — probed for installed entries too. */
+  detect?: DetectHit | null
+  /** Icon file name when the upstream ships one; served from disk once installed. */
+  icon?: string | null
 }
 
 export function PluginListCard({
@@ -35,7 +40,6 @@ export function PluginListCard({
 }) {
   const { t } = useI18n()
   const displayName = plugin.title.trim() || plugin.name
-  const iconUrl = clientIconUrls[plugin.id]
   const updateAvailable = Boolean(plugin.updateAvailable)
   const description = plugin.description.trim()
   const statusText = plugin.installed
@@ -50,16 +54,16 @@ export function PluginListCard({
     <BasicCard
       className={className}
       icon={
-        iconUrl ? (
+        plugin.kind === "agent" && plugin.installed && plugin.icon ? (
           <img
-            src={iconUrl}
+            src={appApiUrl(`/plugins/${plugin.id}/icon`)}
             alt=""
-            className={cn(basicCardIconClassName, "object-contain")}
+            className={basicCardIconClassName}
             aria-hidden
           />
-        ) : (
+        ) : plugin.kind === "service" ? (
           <PuzzleIcon className={basicCardIconClassName} aria-hidden />
-        )
+        ) : undefined
       }
       title={displayName}
       subtitle={
@@ -99,7 +103,18 @@ export function PluginListCard({
           </Button>
         )
       }
-      body={<p className="line-clamp-2">{description || t("noDescription")}</p>}
+      body={
+        <>
+          <p className="line-clamp-2">{description || t("noDescription")}</p>
+          {plugin.kind === "agent" ? (
+            <p className="mt-1 truncate font-mono text-xs text-muted-foreground/80">
+              {plugin.detect
+                ? t("clientPluginDetectedHere", { path: plugin.detect.path })
+                : t("clientPluginNotDetectedHere")}
+            </p>
+          ) : null}
+        </>
+      }
       footer={
         plugin.version ? (
           <p className="truncate font-mono tabular-nums">{plugin.version}</p>
