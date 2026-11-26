@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
 import {
   ChevronDownIcon,
@@ -48,6 +48,7 @@ import {
   useWiredClientsQuery,
 } from "@/features/clients/queries"
 import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
+import { useStickyListOrder } from "@/hooks/use-sticky-list-order"
 import { useI18n } from "@/lib/i18n-context"
 import type { ClientInventory, ExposeConfig, WiredEntry, WireOptions, WireResult } from "@/lib/api"
 import type { ClientPlugin, MarketPlugin } from "@/lib/api/plugins"
@@ -98,12 +99,6 @@ function hotRank(clientId: string): number {
 
 function compareClients(a: ClientInventory, b: ClientInventory): number {
   if (a.wired !== b.wired) return a.wired ? -1 : 1
-  const hot = hotRank(a.id) - hotRank(b.id)
-  if (hot !== 0) return hot
-  return (a.label || a.id).localeCompare(b.label || b.id, undefined, { sensitivity: "base" })
-}
-
-function compareByHotThenLabel(a: ClientInventory, b: ClientInventory): number {
   const hot = hotRank(a.id) - hotRank(b.id)
   if (hot !== 0) return hot
   return (a.label || a.id).localeCompare(b.label || b.id, undefined, { sensitivity: "base" })
@@ -181,42 +176,49 @@ export function ClientsView() {
     [clients, installedById],
   )
 
+  // Sticky list order: activate/deactivate keeps position until next enter.
+  const orderedClients = useStickyListOrder(
+    installedClients,
+    (client) => client.id,
+    compareClients,
+  )
+
   const filteredClients = useMemo(() => {
     const normalized = query.trim().toLowerCase()
-    const matched = !normalized
-      ? installedClients
-      : installedClients.filter(
-          (client) =>
-            client.id.toLowerCase().includes(normalized) ||
-            client.label.toLowerCase().includes(normalized),
-        )
-    return [...matched].sort(compareClients)
-  }, [installedClients, query])
+    if (!normalized) return orderedClients
+    return orderedClients.filter(
+      (client) =>
+        client.id.toLowerCase().includes(normalized) ||
+        client.label.toLowerCase().includes(normalized),
+    )
+  }, [orderedClients, query])
+
+  // Freeze the visible cut on enter so wiring does not reshuffle or yank rows forward.
+  const visibleCutRef = useRef<number | null>(null)
+  if (query.trim()) {
+    visibleCutRef.current = null
+  } else if (visibleCutRef.current === null && filteredClients.length > 0) {
+    const activeCount = filteredClients.filter((client) => client.wired).length
+    visibleCutRef.current = Math.min(
+      filteredClients.length,
+      Math.max(activeCount, Math.min(MIN_VISIBLE_INSTALLED, filteredClients.length)),
+    )
+  }
 
   const { visibleClients, remainingClients } = useMemo(() => {
-    // Search shows the full match list — no collapse.
     if (query.trim()) {
       return { visibleClients: filteredClients, remainingClients: [] as ClientInventory[] }
     }
-
-    // Activated always visible. Pad with hot inactive up to MIN_VISIBLE_INSTALLED.
-    // Leftover inactive go behind "show remaining".
-    const active = filteredClients.filter((client) => client.wired)
-    const inactive = filteredClients
-      .filter((client) => !client.wired)
-      .sort(compareByHotThenLabel)
-    const padCount = Math.max(0, MIN_VISIBLE_INSTALLED - active.length)
-    const visibleInactive = inactive.slice(0, padCount)
-    const remaining = inactive.slice(padCount)
+    const cut = visibleCutRef.current ?? filteredClients.length
     return {
-      visibleClients: [...active, ...visibleInactive],
-      remainingClients: remaining,
+      visibleClients: filteredClients.slice(0, cut),
+      remainingClients: filteredClients.slice(cut),
     }
   }, [filteredClients, query])
 
   const listedClients =
     showRemaining || remainingClients.length === 0
-      ? [...visibleClients, ...remainingClients]
+      ? filteredClients
       : visibleClients
 
   // Market entries detected on this machine that still need a plugin install.
@@ -266,10 +268,6 @@ export function ClientsView() {
             <Button size="sm" variant="outline" onClick={refresh} disabled={refreshing}>
               <RefreshCwSpinIcon data-icon="inline-start" spinning={refreshing} />
               {t("refresh")}
-            </Button>
-            <Button size="sm" onClick={() => setAddOpen(true)}>
-              <PlusIcon data-icon="inline-start" />
-              {t("clientsAddCardLabel")}
             </Button>
           </div>
         </div>
@@ -338,7 +336,7 @@ export function ClientsView() {
                     </>
                   }
                 >
-                  <Button size="sm" variant="outline" onClick={() => setAddOpen(true)}>
+                  <Button size="sm" onClick={() => setAddOpen(true)}>
                     <PlusIcon data-icon="inline-start" />
                     {t("clientsAddCardLabel")}
                   </Button>

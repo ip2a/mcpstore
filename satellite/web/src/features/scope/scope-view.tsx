@@ -93,7 +93,6 @@ function servicesForScope(services: ServiceInstance[], scope: ApiScopeView): Ser
 }
 
 export function ScopeView(props: {
-  services: ServiceInstance[]
   agents?: AgentItem[]
   scopeId?: string
   onScopeIdChange?: (scopeId: string | null) => void
@@ -129,14 +128,20 @@ export function ScopeView(props: {
     [selectedScopeId],
   )
 
+  // Overview cards + drilled-in list share the same live policy: poll only while
+  // connecting/disconnecting; otherwise one fetch on mount/refresh.
   const liveServicesQuery = useScopeServicesQuery(selectedScope ?? { type: "all" }, {
-    enabled: Boolean(selectedScope),
+    enabled:
+      selectedScope == null ||
+      selectedScope.type !== "agent" ||
+      Boolean(selectedScope.agent_id),
     ...serviceListLiveQueryOptions,
   })
 
-  const scopeServices = selectedScope ? liveServicesQuery.data || [] : []
+  const liveServices = liveServicesQuery.data || []
+  const scopeServices = selectedScope ? liveServices : []
 
-  const loading = scopesQuery.isFetching || (Boolean(selectedScope) && liveServicesQuery.isFetching)
+  const loading = scopesQuery.isFetching || liveServicesQuery.isFetching
   const error = scopesQuery.error || liveServicesQuery.error
   const errorMessage =
     error instanceof Error ? error.message : error ? String(error) : "Failed to load scope"
@@ -162,13 +167,7 @@ export function ScopeView(props: {
     : ""
 
   async function handleRefresh() {
-    // refetch() ignores enabled:false — only pull services when the view is fetchable.
-    const canRefetchServices =
-      selectedScope != null && (selectedScope.type !== "agent" || Boolean(selectedScope.agent_id))
-    await Promise.all([
-      scopesQuery.refetch(),
-      canRefetchServices ? liveServicesQuery.refetch() : Promise.resolve(),
-    ])
+    await Promise.all([scopesQuery.refetch(), liveServicesQuery.refetch()])
   }
 
   function backToOverview() {
@@ -242,7 +241,7 @@ export function ScopeView(props: {
                     scopes.map((summary) => {
                       const scopeId = scopeIdFromSummary(summary)
                       const title = scopeTitleFromSummary(summary, t)
-                      const scoped = servicesForScope(props.services, summary.scope)
+                      const scoped = servicesForScope(liveServices, summary.scope)
                       return (
                         <ScopeListCard
                           key={scopeId}

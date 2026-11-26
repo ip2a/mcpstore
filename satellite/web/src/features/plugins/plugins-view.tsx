@@ -175,18 +175,18 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
               ))}
             </WorkspaceTabsList>
             <div className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2">
-              {tab === "agents" ? (
-                <AgentsFilterDialog
-                  installedOnly={installedOnly}
-                  onInstalledOnlyChange={setInstalledOnly}
-                />
-              ) : null}
               <UiverseSearchInput
                 id="plugin-list-search"
                 placeholder={t("searchPlugins")}
                 value={query}
                 onChange={setQuery}
               />
+              {tab === "agents" ? (
+                <AgentsFilterDialog
+                  installedOnly={installedOnly}
+                  onInstalledOnlyChange={setInstalledOnly}
+                />
+              ) : null}
               <Button size="sm" variant="outline" onClick={refresh} disabled={refreshing}>
                 <RefreshCwSpinIcon data-icon="inline-start" spinning={refreshing} />
                 {t("refresh")}

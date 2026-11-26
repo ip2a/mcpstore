@@ -225,7 +225,6 @@ export function App() {
                   />
                 ) : view.name === "scope" ? (
                   <ScopeView
-                    services={services}
                     agents={agents}
                     scopeId={view.scopeId}
                     onScopeIdChange={(scopeId) =>
