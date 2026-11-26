@@ -67,6 +67,11 @@ pub struct PluginsConfig {
     /// The single official market index base URL. One source, one cache.
     #[serde(default = "default_market_url")]
     pub market_url: String,
+    /// Optional HTTP(S)/SOCKS proxy used only for plugin-market index and zip
+    /// downloads. Empty or omitted means direct. Never applied to gateway,
+    /// MCP upstreams, or the MCP services registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 impl Default for PluginsConfig {
@@ -74,6 +79,7 @@ impl Default for PluginsConfig {
         Self {
             enabled: Vec::new(),
             market_url: default_market_url(),
+            proxy: None,
         }
     }
 }

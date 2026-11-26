@@ -39,16 +39,23 @@ pub(super) async fn plugins_list<T: PanelCtx>(State(_state): State<Arc<T>>) -> A
 }
 
 /// Read the daemon's cached catalog with live install/detection state per
-/// entry. Never fetches: an explicit refresh is its own endpoint, and with no
-/// cache the error tells the user to refresh once while the market is
-/// reachable.
+/// entry. Never fetches: an explicit refresh is its own endpoint. A missing
+/// cache is an empty listing (not a 500) so the panel can render and prompt
+/// a refresh while the market is unreachable or not yet configured.
 pub(super) async fn plugins_market<T: PanelCtx>(State(_state): State<Arc<T>>) -> ApiResult {
-    let listings = mcpstore::agents::market::list().map_err(ApiError::from_store)?;
-    let catalog = mcpstore::agents::market::load_catalog().map_err(ApiError::from_store)?;
+    let Ok(catalog) = mcpstore::agents::market::load_catalog() else {
+        return Ok(success(
+            "Plugin catalog is empty; refresh once while the market is reachable",
+            json!({
+                "plugins": [],
+                "catalog_fetched_at": null,
+            }),
+        ));
+    };
     Ok(success(
         "Plugin catalog fetched successfully",
         json!({
-            "plugins": listings,
+            "plugins": mcpstore::agents::market::listings_from(&catalog),
             "catalog_fetched_at": catalog.fetched_at,
         }),
     ))

@@ -1,17 +1,20 @@
 //! The official plugin catalog and the operations that consume it.
 //!
 //! One source: `config.toml [plugins].market_url` points at the market's
-//! `index.json`. Every successful fetch is validated (spec 2, versions,
-//! digests present) and persisted whole to `.market-catalog.json` — that file
-//! plus its fetch time is the daemon's catalog, and every listing surface
-//! (CLI, RPC, panel, UI) reads it. Nothing fetches on list. Installs and
-//! updates resolve their entry from the catalog, so a round of operations
+//! `index.json`. Optional `[plugins].proxy` (HTTP(S)/SOCKS) applies only to
+//! those market fetches and zip downloads — never to gateway, MCP upstreams,
+//! or the MCP services registry. Every successful fetch is validated (spec 2,
+//! versions, digests present) and persisted whole to `.market-catalog.json` —
+//! that file plus its fetch time is the daemon's catalog, and every listing
+//! surface (CLI, RPC, panel, UI) reads it. Nothing fetches on list. Installs
+//! and updates resolve their entry from the catalog, so a round of operations
 //! cannot mix snapshots. User intent (the enabled list in `config.toml`, the
 //! uninstall tombstones in `.detections`) lives outside the catalog: clearing
 //! the cache changes no intent, and uninstalling never edits the catalog.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +25,74 @@ use super::registry::{
 };
 use super::{detect_by_discovery, ClientSetup, DetectedBy};
 use crate::{Error, FailureCode, Result};
+
+/// Trim and drop blank proxy values from config / settings.
+pub(crate) fn normalize_market_proxy(proxy: Option<&str>) -> Option<String> {
+    proxy
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn validate_market_proxy_url(proxy: &str) -> Result<()> {
+    let parsed = url::Url::parse(proxy).map_err(|error| {
+        Error::new(
+            FailureCode::Internal,
+            format!("invalid plugins.proxy {proxy}: {error}"),
+        )
+    })?;
+    match parsed.scheme() {
+        "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a" => {}
+        other => {
+            return Err(Error::new(
+                FailureCode::Internal,
+                format!("invalid plugins.proxy {proxy}: unsupported scheme `{other}`"),
+            ));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err(Error::new(
+            FailureCode::Internal,
+            format!("invalid plugins.proxy {proxy}: missing host"),
+        ));
+    }
+    Ok(())
+}
+
+/// HTTP client used only for plugin-market index fetch and zip download.
+/// `proxy` is an optional `http(s)://` or `socks5://` URL; blank means direct.
+pub(crate) fn build_market_client(proxy: Option<&str>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(15));
+    if let Some(proxy_url) = normalize_market_proxy(proxy) {
+        validate_market_proxy_url(&proxy_url)?;
+        let proxy = reqwest::Proxy::all(&proxy_url).map_err(|error| {
+            Error::new(
+                FailureCode::Internal,
+                format!("invalid plugins.proxy {proxy_url}: {error}"),
+            )
+        })?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|error| {
+        Error::new(
+            FailureCode::Internal,
+            format!("market http client: {error}"),
+        )
+    })
+}
+
+fn configured_market_proxy() -> Option<String> {
+    crate::config::ConfigManager::new()
+        .load_app_config_or_default()
+        .ok()
+        .and_then(|config| normalize_market_proxy(config.plugins.proxy.as_deref()))
+}
+
+fn market_http_client() -> Result<reqwest::Client> {
+    build_market_client(configured_market_proxy().as_deref())
+}
 
 /// Protocol version this engine speaks. Anything else is an error, never a
 /// compatibility path.
@@ -165,7 +236,7 @@ pub struct DetectHit {
 async fn fetch_index(url: &str) -> Result<(MarketIndex, String)> {
     let base = normalize_base(url);
     let index_url = format!("{base}index.json");
-    let client = reqwest::Client::new();
+    let client = market_http_client()?;
     let response = client.get(&index_url).send().await.map_err(|error| {
         Error::new(
             FailureCode::Internal,
@@ -436,7 +507,7 @@ pub async fn install(id: &str) -> Result<()> {
 }
 
 async fn download_verified(entry: &MarketEntry, base: &str) -> Result<Vec<u8>> {
-    let client = reqwest::Client::new();
+    let client = market_http_client()?;
     let zip_url = format!("{base}{}", entry.download);
     // plugin zips run larger than API bodies; the digest check below still
     // pins correctness, the cap only bounds the read
@@ -717,4 +788,30 @@ mod tests {
         assert_eq!(normalize_base("https://x/y"), "https://x/y/");
     }
 
+    #[test]
+    fn build_market_client_accepts_http_and_socks_proxy() {
+        build_market_client(None).expect("direct client");
+        build_market_client(Some("http://127.0.0.1:7890")).expect("http proxy");
+        build_market_client(Some("socks5://127.0.0.1:1080")).expect("socks proxy");
+        build_market_client(Some("  ")).expect("blank proxy is direct");
+    }
+
+    #[test]
+    fn build_market_client_rejects_unsupported_proxy() {
+        let error = build_market_client(Some("ftp://127.0.0.1:21")).expect_err("ftp");
+        assert!(
+            error.to_string().contains("plugins.proxy"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn normalize_market_proxy_trims_and_clears_blank() {
+        assert_eq!(
+            normalize_market_proxy(Some("  http://127.0.0.1:7890 ")).as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(normalize_market_proxy(Some("")), None);
+        assert_eq!(normalize_market_proxy(None), None);
+    }
 }

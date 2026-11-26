@@ -117,7 +117,17 @@ export type SettingsDraft = {
   }
   diagnostics: DiagnosticsDraft
   serviceTabs: ServiceTabsPrefs
+  plugins: {
+    /** Plugin-market index base URL. */
+    marketUrl: string
+    /** Plugin-market-only proxy URL; empty means direct. */
+    proxy: string
+  }
 }
+
+/** Keep in sync with `src/config/defaults/plugin.rs`. */
+export const DEFAULT_PLUGIN_MARKET_URL =
+  "https://raw.githubusercontent.com/ip2a/mcpstore-plugin/main/"
 
 export const sections: Array<{ id: SectionId; labelKey: I18nKey }> = [
   { id: "general", labelKey: "general" },
@@ -166,6 +176,10 @@ export function settingsDraft(settings: SettingsPayload): SettingsDraft {
       daemon_output: withDefaults(defaultDiagnostics.daemon_output, diagnostics?.daemon_output),
     },
     serviceTabs: parseServiceTabsPrefs(settings.service_tabs),
+    plugins: {
+      marketUrl: settings.plugins?.market_url?.trim() || DEFAULT_PLUGIN_MARKET_URL,
+      proxy: settings.plugins?.proxy?.trim() ? settings.plugins.proxy : "",
+    },
   }
 }
 
@@ -179,6 +193,10 @@ export function payloadFromDraft(draft: SettingsDraft): UpdateSettingsPayload {
     service_tabs: {
       sort: draft.serviceTabs.sort,
       show_disconnected: draft.serviceTabs.showDisconnected,
+    },
+    plugins: {
+      market_url: draft.plugins.marketUrl.trim(),
+      proxy: draft.plugins.proxy.trim(),
     },
   }
 }

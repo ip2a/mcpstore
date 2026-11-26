@@ -329,6 +329,12 @@ export type ServiceTabsSettingsPayload = {
   show_disconnected?: boolean
 }
 
+export type PluginsSettingsPayload = {
+  market_url?: string
+  /** Plugin-market-only HTTP(S)/SOCKS proxy; empty clears. */
+  proxy?: string | null
+}
+
 export type SettingsPayload = {
   language?: UiLanguage
   api?: { host?: string; port?: number; url_prefix?: string }
@@ -337,6 +343,7 @@ export type SettingsPayload = {
   diagnostics?: DiagnosticsSettingsPayload
   hosts?: HostsPayload
   service_tabs?: ServiceTabsSettingsPayload
+  plugins?: PluginsSettingsPayload
   [key: string]: unknown
 }
 
@@ -417,6 +424,7 @@ export type UpdateSettingsPayload = {
   diagnostics?: DiagnosticsSettingsPayload
   hosts?: HostsPayload
   service_tabs?: ServiceTabsSettingsPayload
+  plugins?: PluginsSettingsPayload
   [key: string]: unknown
 }
 

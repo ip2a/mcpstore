@@ -497,12 +497,16 @@ fn plugin_list(_host: &DaemonHost) -> Result<Value, Error> {
 }
 
 /// Read the daemon's cached catalog; never fetches. `plugin refresh` is the
-/// explicit fetch.
+/// explicit fetch. Missing cache → empty listing (same as the HTTP panel).
 async fn plugin_market(_host: &DaemonHost) -> Result<Value, Error> {
-    let catalog = mcpstore::agents::market::load_catalog()?;
-    let plugins = mcpstore::agents::market::list()?;
+    let Ok(catalog) = mcpstore::agents::market::load_catalog() else {
+        return Ok(json!({
+            "plugins": [],
+            "catalog_fetched_at": null,
+        }));
+    };
     Ok(json!({
-        "plugins": plugins,
+        "plugins": mcpstore::agents::market::listings_from(&catalog),
         "catalog_fetched_at": catalog.fetched_at,
     }))
 }

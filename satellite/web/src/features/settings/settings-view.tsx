@@ -41,6 +41,7 @@ import {
 import { Switch } from "@/components/ui/switch"
 import { DiagnosticsSection } from "@/features/settings/diagnostics-section"
 import {
+  DEFAULT_PLUGIN_MARKET_URL,
   hostsToList,
   payloadFromDraft,
   sections,
@@ -345,6 +346,8 @@ export function SettingsView() {
                     <KvSettingsSection />
                   </SettingsSection>
 
+                  <PluginMarketSettingsSection draft={draft} patchDraft={patchDraft} />
+
                   <SettingsSection title={t("managementMcp")}>
                     <ToggleField
                       title={t("managementMcpEnabled")}
@@ -506,6 +509,152 @@ function ToggleField({
         aria-label={title}
       />
     </SettingsRow>
+  )
+}
+
+type PluginMarketEditField = "marketUrl" | "proxy"
+
+function PluginMarketSettingsSection({
+  draft,
+  patchDraft,
+}: {
+  draft: SettingsDraft
+  patchDraft: (patch: Partial<SettingsDraft>) => void
+}) {
+  const { t } = useI18n()
+  const [editing, setEditing] = useState<PluginMarketEditField | null>(null)
+  const [draftValue, setDraftValue] = useState("")
+
+  function openEdit(field: PluginMarketEditField) {
+    setDraftValue(field === "marketUrl" ? draft.plugins.marketUrl : draft.plugins.proxy)
+    setEditing(field)
+  }
+
+  function closeEdit() {
+    setEditing(null)
+    setDraftValue("")
+  }
+
+  function saveEdit() {
+    if (editing === "marketUrl") {
+      const next = draftValue.trim() || DEFAULT_PLUGIN_MARKET_URL
+      patchDraft({ plugins: { ...draft.plugins, marketUrl: next } })
+    } else if (editing === "proxy") {
+      patchDraft({ plugins: { ...draft.plugins, proxy: draftValue.trim() } })
+    }
+    closeEdit()
+  }
+
+  const proxyDisplay = draft.plugins.proxy.trim()
+    ? draft.plugins.proxy.trim()
+    : t("pluginMarketProxyDirect")
+
+  return (
+    <>
+      <SettingsSection title={t("pluginMarket")} description={t("pluginMarketDescription")}>
+        <SettingsRow
+          title={t("pluginMarketSource")}
+          description={t("pluginMarketSourceDescription")}
+        >
+          <div className="flex max-w-[min(28rem,55vw)] items-center gap-2">
+            <span
+              className="min-w-0 truncate font-mono text-xs text-muted-foreground"
+              title={draft.plugins.marketUrl}
+            >
+              {draft.plugins.marketUrl}
+            </span>
+            <Button type="button" size="sm" variant="outline" onClick={() => openEdit("marketUrl")}>
+              {t("edit")}
+            </Button>
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title={t("pluginMarketProxyUrl")}
+          description={t("pluginMarketProxyUrlDescription")}
+        >
+          <div className="flex max-w-[min(28rem,55vw)] items-center gap-2">
+            <span
+              className={
+                draft.plugins.proxy.trim()
+                  ? "min-w-0 truncate font-mono text-xs text-muted-foreground"
+                  : "min-w-0 truncate text-xs text-muted-foreground"
+              }
+              title={proxyDisplay}
+            >
+              {proxyDisplay}
+            </span>
+            <Button type="button" size="sm" variant="outline" onClick={() => openEdit("proxy")}>
+              {t("edit")}
+            </Button>
+          </div>
+        </SettingsRow>
+      </SettingsSection>
+
+      <Dialog
+        open={editing != null}
+        onOpenChange={(open) => {
+          if (!open) closeEdit()
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              {editing === "marketUrl"
+                ? t("pluginMarketSourceEditTitle")
+                : t("pluginMarketProxyEditTitle")}
+            </DialogTitle>
+            <DialogDescription>
+              {editing === "marketUrl"
+                ? t("pluginMarketSourceDescription")
+                : t("pluginMarketProxyUrlDescription")}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="plugin-market-edit-value">
+              {editing === "marketUrl" ? t("pluginMarketSource") : t("pluginMarketProxyUrl")}
+            </Label>
+            <InputGroup>
+              <InputGroupInput
+                id="plugin-market-edit-value"
+                type="url"
+                autoFocus
+                value={draftValue}
+                placeholder={
+                  editing === "marketUrl"
+                    ? t("pluginMarketSourcePlaceholder")
+                    : t("pluginMarketProxyPlaceholder")
+                }
+                onChange={(event) => setDraftValue(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault()
+                    saveEdit()
+                  }
+                }}
+              />
+            </InputGroup>
+          </div>
+          <DialogFooter className="gap-2 sm:gap-2">
+            {editing === "proxy" && draftValue.trim() ? (
+              <Button
+                type="button"
+                variant="ghost"
+                className="mr-auto"
+                onClick={() => setDraftValue("")}
+              >
+                {t("pluginMarketProxyClear")}
+              </Button>
+            ) : null}
+            <Button type="button" variant="outline" onClick={closeEdit}>
+              {t("cancel")}
+            </Button>
+            <Button type="button" onClick={saveEdit}>
+              {t("save")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   )
 }
 
