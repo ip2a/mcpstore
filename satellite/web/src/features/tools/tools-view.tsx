@@ -9,6 +9,7 @@ import {
   WORKSPACE_TOOLBAR_CLASSNAME,
 } from "@/components/shared/workspace-toolbar"
 import { WorkspaceTabsList } from "@/components/shared/workspace-tabs-list"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { UiverseSearchInput } from "@/components/shared/uiverse-search-input"
 import {
@@ -273,21 +274,20 @@ function ToolsTabContent({
   }
 
   return (
-    <ScrollPane
-      className="min-h-0 flex-1"
-      innerClassName="px-4 py-2 grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4"
-    >
-      {tools.map(({ instance, tool }) => {
-        const key = toolKey(instance.instance_id, tool)
-        return (
-          <ToolListCard
-            key={key}
-            instance={instance}
-            tool={tool}
-            onSelect={() => onOpenTool(instance.instance_id, tool.name)}
-          />
-        )
-      })}
+    <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
+      <FluidCardGrid>
+        {tools.map(({ instance, tool }) => {
+          const key = toolKey(instance.instance_id, tool)
+          return (
+            <ToolListCard
+              key={key}
+              instance={instance}
+              tool={tool}
+              onSelect={() => onOpenTool(instance.instance_id, tool.name)}
+            />
+          )
+        })}
+      </FluidCardGrid>
     </ScrollPane>
   )
 }

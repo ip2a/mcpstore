@@ -12,6 +12,7 @@ import {
 import { WorkspaceTabsList } from "@/components/shared/workspace-tabs-list"
 import { PluginListCard, type PluginItem } from "@/components/shared/plugin-list-card"
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import { PaginationControls } from "@/components/shared/pagination-controls"
@@ -183,17 +184,19 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
                 <>
                   <ScrollPane
                     className="min-h-0 flex-1"
-                    innerClassName={`${WORKSPACE_LIST_INSET_CLASSNAME} grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4`}
+                    innerClassName={WORKSPACE_LIST_INSET_CLASSNAME}
                   >
-                    {paginatedPlugins.map((plugin) => (
-                      <PluginListCard
-                        key={`${plugin.kind}:${plugin.id}`}
-                        busy={pluginBusy}
-                        plugin={plugin}
-                        onInstall={(id) => pluginAction.mutate({ action: "install", id })}
-                        onUpdate={(id) => pluginUpdate.mutate(id)}
-                      />
-                    ))}
+                    <FluidCardGrid>
+                      {paginatedPlugins.map((plugin) => (
+                        <PluginListCard
+                          key={`${plugin.kind}:${plugin.id}`}
+                          busy={pluginBusy}
+                          plugin={plugin}
+                          onInstall={(id) => pluginAction.mutate({ action: "install", id })}
+                          onUpdate={(id) => pluginUpdate.mutate(id)}
+                        />
+                      ))}
+                    </FluidCardGrid>
                   </ScrollPane>
                   <PaginationControls
                     from={from}

@@ -14,6 +14,7 @@ import {
   WORKSPACE_TOOLBAR_CLASSNAME,
 } from "@/components/shared/workspace-toolbar"
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import {
   breadcrumbUppercase,
@@ -61,9 +62,6 @@ const SCOPE_STATUS_COLOR: Record<ServiceDisplayStatus, string> = {
   disconnected: "text-muted-foreground",
   error: "text-destructive",
 }
-
-const SCOPE_LIST_GRID_CLASSNAME =
-  "grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4"
 
 function scopeIdFromSummary(summary: ScopeSummary): string {
   return summary.scope.type === "agent" ? summary.scope.agent_id : summary.scope.type
@@ -220,10 +218,8 @@ export function ScopeView(props: {
             </div>
           </div>
 
-          <ScrollPane
-            className="min-h-0 flex-1"
-            innerClassName={cn(WORKSPACE_LIST_INSET_CLASSNAME, SCOPE_LIST_GRID_CLASSNAME)}
-          >
+          <ScrollPane className="min-h-0 flex-1" innerClassName={WORKSPACE_LIST_INSET_CLASSNAME}>
+            <FluidCardGrid>
             {error ? (
               <PageError
                 className="col-span-full"
@@ -275,6 +271,7 @@ export function ScopeView(props: {
                 />
               ))
             )}
+            </FluidCardGrid>
           </ScrollPane>
         </div>
       </PanelCard>

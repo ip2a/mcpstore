@@ -9,6 +9,7 @@ import {
 } from "@/components/shared/workspace-toolbar"
 import { WorkspaceTabsList } from "@/components/shared/workspace-tabs-list"
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { UiverseSearchInput } from "@/components/shared/uiverse-search-input"
 import {
@@ -229,18 +230,17 @@ function PromptsTabContent({
   }
 
   return (
-    <ScrollPane
-      className="min-h-0 flex-1"
-      innerClassName="px-4 py-2 grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4"
-    >
-      {prompts.map(({ instance, prompt }) => (
-        <PromptListCard
-          key={`${instance.instance_id}:${prompt.name}`}
-          instance={instance}
-          prompt={prompt}
-          onSelect={() => onOpenPrompt(instance.instance_id, prompt.name)}
-        />
-      ))}
+    <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
+      <FluidCardGrid>
+        {prompts.map(({ instance, prompt }) => (
+          <PromptListCard
+            key={`${instance.instance_id}:${prompt.name}`}
+            instance={instance}
+            prompt={prompt}
+            onSelect={() => onOpenPrompt(instance.instance_id, prompt.name)}
+          />
+        ))}
+      </FluidCardGrid>
     </ScrollPane>
   )
 }
