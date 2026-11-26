@@ -28,10 +28,20 @@ import {
 import { AgentsFilterDialog } from "@/features/plugins/agents-filter-dialog"
 import { ServicesMarketTab } from "@/features/plugins/services-market-tab"
 import { usePagination, getPaginationInfo } from "@/hooks/use-pagination"
+import { useStickyListOrder } from "@/hooks/use-sticky-list-order"
 import { queryKeys } from "@/lib/query-keys"
 import { useI18n } from "@/lib/i18n-context"
 
 type PluginTab = "services" | "agents"
+
+/** Weight: installed > detected > title. Installed-not-detected beats detected-not-installed. */
+function comparePluginsInstalledFirst(a: PluginItem, b: PluginItem): number {
+  if (a.installed !== b.installed) return a.installed ? -1 : 1
+  const aDetected = Boolean(a.detect)
+  const bDetected = Boolean(b.detect)
+  if (aDetected !== bDetected) return aDetected ? -1 : 1
+  return a.title.localeCompare(b.title, undefined, { sensitivity: "base" })
+}
 
 export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
   const { t } = useI18n()
@@ -88,9 +98,17 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
     })
   }, [marketQuery.data, pluginsQuery.data])
 
+  // Installed first on enter; install/uninstall keeps position until tab re-enter.
+  const orderedAgentPlugins = useStickyListOrder(
+    agentPlugins,
+    (plugin) => plugin.id,
+    comparePluginsInstalledFirst,
+    tab,
+  )
+
   const visiblePlugins = useMemo(() => {
     const normalized = query.trim().toLowerCase()
-    return agentPlugins.filter((plugin) => {
+    return orderedAgentPlugins.filter((plugin) => {
       if (installedOnly && !plugin.installed) return false
       if (!normalized) return true
       return (
@@ -100,7 +118,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
         plugin.author.toLowerCase().includes(normalized)
       )
     })
-  }, [agentPlugins, query, installedOnly])
+  }, [orderedAgentPlugins, query, installedOnly])
 
   const paginatedPlugins = useMemo(() => {
     const start = pagination.offset

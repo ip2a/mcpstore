@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { ChevronDownIcon, ChevronUpIcon, ListFilterIcon } from "lucide-react"
+import { ChevronDownIcon, ChevronUpIcon, FishingRodIcon } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -151,7 +151,7 @@ export function ServicesFilterDialog(props: {
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogTrigger asChild>
         <Button variant="outline" size="sm">
-          <ListFilterIcon data-icon="inline-start" />
+          <FishingRodIcon data-icon="inline-start" />
           {t("filter")}
           {props.activeFilterCount > 0 ? (
             <Badge variant="secondary" className="h-5 min-w-5 px-1.5">

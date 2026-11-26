@@ -33,6 +33,7 @@ import { addServiceFromConfig } from "@/lib/api/service-config"
 import { queryKeys } from "@/lib/query-keys"
 import { useI18n } from "@/lib/i18n-context"
 import { usePagination, getPaginationInfo } from "@/hooks/use-pagination"
+import { useStickyListOrder } from "@/hooks/use-sticky-list-order"
 import { cn } from "@/lib/utils"
 
 const REGISTRY_PAGE_SIZE = 20
@@ -131,17 +132,33 @@ export function ServicesMarketTab({ query }: { query: string }) {
     () => [...featuredItems, ...shownRegistryItems],
     [featuredItems, shownRegistryItems],
   )
+
+  // Seal installed-first order on enter; install keeps card position until remount.
+  const orderedItems = useStickyListOrder(
+    allItems,
+    (item) => item.id,
+    (a, b) => {
+      const aInstalled = installedNames.has(a.name.toLowerCase())
+      const bInstalled = installedNames.has(b.name.toLowerCase())
+      if (aInstalled !== bInstalled) return aInstalled ? -1 : 1
+      const aFeatured = featuredItems.some((featured) => featured.id === a.id)
+      const bFeatured = featuredItems.some((featured) => featured.id === b.id)
+      if (aFeatured !== bFeatured) return aFeatured ? -1 : 1
+      return a.title.localeCompare(b.title, undefined, { sensitivity: "base" })
+    },
+  )
+
   // Once the registry answers, total = featured + registry (deduped server-side).
   const listTotal =
     registryQuery.isSuccess && !registryFailed
       ? featuredItems.length + registryTotal
-      : allItems.length
+      : orderedItems.length
 
   const paginatedItems = useMemo(() => {
     const start = pagination.offset
     const end = start + pagination.pageSize
-    return allItems.slice(start, end)
-  }, [allItems, pagination.offset, pagination.pageSize])
+    return orderedItems.slice(start, end)
+  }, [orderedItems, pagination.offset, pagination.pageSize])
 
   const pagInfo = getPaginationInfo(
     pagination.offset,
@@ -150,7 +167,7 @@ export function ServicesMarketTab({ query }: { query: string }) {
     pagination.pageSize,
   )
 
-  const hasResults = allItems.length > 0
+  const hasResults = orderedItems.length > 0
   const registryFetching = registryQuery.isFetching
   const nextDisabled =
     pagination.page + 1 >= pagInfo.pageCount &&
@@ -159,7 +176,7 @@ export function ServicesMarketTab({ query }: { query: string }) {
 
   async function handleNextPage() {
     const nextOffset = (pagination.page + 1) * pagination.pageSize
-    if (nextOffset >= allItems.length && registryQuery.hasNextPage) {
+    if (nextOffset >= orderedItems.length && registryQuery.hasNextPage) {
       await registryQuery.fetchNextPage()
     }
     pagination.nextPage()

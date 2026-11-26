@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react"
 
 import {
+  ChevronDownIcon,
   CircleDashed,
   FileJsonIcon,
   FolderIcon,
   PencilIcon,
   PlusIcon,
+  SlidersHorizontalIcon,
   TerminalIcon,
+  Trash2Icon,
 } from "lucide-react"
 import { useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
@@ -81,6 +84,31 @@ const DEFAULT_EXPOSE: ExposeConfig = {
 
 const EMPTY_CLIENTS: ClientInventory[] = []
 
+/** Hot agents — secondary to wired status; only orders within the same activation group. */
+const HOT_CLIENT_IDS = ["claude", "pi", "codex", "opencode", "cursor", "gemini", "omp"] as const
+
+const HOT_CLIENT_RANK = new Map<string, number>(HOT_CLIENT_IDS.map((id, index) => [id, index]))
+
+/** Default list shows at least this many installed agents when available. */
+const MIN_VISIBLE_INSTALLED = 5
+
+function hotRank(clientId: string): number {
+  return HOT_CLIENT_RANK.get(clientId) ?? Number.MAX_SAFE_INTEGER
+}
+
+function compareClients(a: ClientInventory, b: ClientInventory): number {
+  if (a.wired !== b.wired) return a.wired ? -1 : 1
+  const hot = hotRank(a.id) - hotRank(b.id)
+  if (hot !== 0) return hot
+  return (a.label || a.id).localeCompare(b.label || b.id, undefined, { sensitivity: "base" })
+}
+
+function compareByHotThenLabel(a: ClientInventory, b: ClientInventory): number {
+  const hot = hotRank(a.id) - hotRank(b.id)
+  if (hot !== 0) return hot
+  return (a.label || a.id).localeCompare(b.label || b.id, undefined, { sensitivity: "base" })
+}
+
 /** Wire dialog scope toggle only. Management-tool expose is a separate MCP (Settings). */
 export function WireOptionsFields({
   dedicatedScope,
@@ -117,6 +145,7 @@ export function ClientsView() {
   const pluginsQuery = useClientPluginsQuery()
   const marketQuery = useClientPluginMarketQuery()
   const [query, setQuery] = useState("")
+  const [showRemaining, setShowRemaining] = useState(false)
   const [cardClientId, setCardClientId] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [wireDialog, setWireDialog] = useState<WireDialogState | null>(null)
@@ -154,21 +183,49 @@ export function ClientsView() {
 
   const filteredClients = useMemo(() => {
     const normalized = query.trim().toLowerCase()
-    if (!normalized) return installedClients
-    return installedClients.filter(
-      (client) =>
-        client.id.toLowerCase().includes(normalized) ||
-        client.label.toLowerCase().includes(normalized),
-    )
+    const matched = !normalized
+      ? installedClients
+      : installedClients.filter(
+          (client) =>
+            client.id.toLowerCase().includes(normalized) ||
+            client.label.toLowerCase().includes(normalized),
+        )
+    return [...matched].sort(compareClients)
   }, [installedClients, query])
 
-  const activeClients = useMemo(
-    () => filteredClients.filter((client) => client.wired),
-    [filteredClients],
-  )
-  const inactiveClients = useMemo(
-    () => filteredClients.filter((client) => !client.wired),
-    [filteredClients],
+  const { visibleClients, remainingClients } = useMemo(() => {
+    // Search shows the full match list — no collapse.
+    if (query.trim()) {
+      return { visibleClients: filteredClients, remainingClients: [] as ClientInventory[] }
+    }
+
+    // Activated always visible. Pad with hot inactive up to MIN_VISIBLE_INSTALLED.
+    // Leftover inactive go behind "show remaining".
+    const active = filteredClients.filter((client) => client.wired)
+    const inactive = filteredClients
+      .filter((client) => !client.wired)
+      .sort(compareByHotThenLabel)
+    const padCount = Math.max(0, MIN_VISIBLE_INSTALLED - active.length)
+    const visibleInactive = inactive.slice(0, padCount)
+    const remaining = inactive.slice(padCount)
+    return {
+      visibleClients: [...active, ...visibleInactive],
+      remainingClients: remaining,
+    }
+  }, [filteredClients, query])
+
+  const listedClients =
+    showRemaining || remainingClients.length === 0
+      ? [...visibleClients, ...remainingClients]
+      : visibleClients
+
+  // Market entries detected on this machine that still need a plugin install.
+  const detectedNotInstalledCount = useMemo(
+    () =>
+      (marketQuery.data?.plugins ?? []).filter(
+        (entry) => Boolean(entry.detect) && !entry.installed,
+      ).length,
+    [marketQuery.data?.plugins],
   )
 
   const refresh = () => {
@@ -178,22 +235,16 @@ export function ClientsView() {
     void queryClient.invalidateQueries({ queryKey: queryKeys.clientPluginMarket })
   }
 
-  function renderClientRows(list: ClientInventory[]) {
-    if (!list.length) {
-      return (
-        <div className="px-4 py-3.5 text-sm text-muted-foreground">{t("noClients")}</div>
-      )
+  async function handleDelete(client: ClientInventory) {
+    if (client.wired) {
+      await toggle(client, true)
     }
-    return list.map((client) => (
-      <ClientSettingsRow
-        key={client.id}
-        busy={pluginBusy}
-        client={client}
-        onSelect={() => setCardClientId(client.id)}
-        onWire={() => setWireDialog({ mode: "wire", client })}
-        onUnwire={() => void toggle(client, true)}
-      />
-    ))
+    if (installedById[client.id]) {
+      pluginAction.mutate({ action: "uninstall", id: client.id })
+      return
+    }
+    // Detected-only entries leave the list once unwired / after refresh.
+    refresh()
   }
 
   return (
@@ -238,17 +289,55 @@ export function ClientsView() {
         ) : (
           <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-4">
             <section className="flex flex-col gap-6">
-              <SettingsSection title={t("clientsTabActive")}>
-                {renderClientRows(activeClients)}
+              <SettingsSection title={t("clientsWorkspaceTitle")}>
+                {filteredClients.length ? (
+                  <>
+                    {listedClients.map((client) => (
+                      <ClientSettingsRow
+                        key={client.id}
+                        busy={pluginBusy}
+                        client={client}
+                        onDelete={() => void handleDelete(client)}
+                        onSettings={() => setCardClientId(client.id)}
+                        onWire={() => setWireDialog({ mode: "wire", client })}
+                        onUnwire={() => void toggle(client, true)}
+                      />
+                    ))}
+                    {remainingClients.length > 0 ? (
+                      <button
+                        type="button"
+                        className="flex w-full items-center justify-center gap-1 px-4 py-3 text-sm text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
+                        onClick={() => setShowRemaining((value) => !value)}
+                      >
+                        {showRemaining
+                          ? t("clientsHideRemaining")
+                          : t("clientsShowRemaining", { count: remainingClients.length })}
+                        <ChevronDownIcon
+                          className={cn(
+                            "size-4 shrink-0 transition-transform",
+                            showRemaining && "rotate-180",
+                          )}
+                        />
+                      </button>
+                    ) : null}
+                  </>
+                ) : (
+                  <div className="px-4 py-3.5 text-sm text-muted-foreground">{t("noClients")}</div>
+                )}
               </SettingsSection>
 
-              <SettingsSection title={t("clientsTabInactive")}>
-                {renderClientRows(inactiveClients)}
-              </SettingsSection>
-
-              <SettingsSection title={t("clientsTabAll")}>
-                {renderClientRows(filteredClients)}
-                <SettingsRow title={t("clientsAddCardLabel")} description={t("clientsAddDescription")}>
+              <SettingsSection title={t("clientsAddCardLabel")}>
+                <SettingsRow
+                  title={t("clientsAddCardLabel")}
+                  description={
+                    <>
+                      <p>{t("clientsAddDescription")}</p>
+                      <p className="mt-0.5">
+                        {t("clientsDetectedNotInstalled", { count: detectedNotInstalledCount })}
+                      </p>
+                    </>
+                  }
+                >
                   <Button size="sm" variant="outline" onClick={() => setAddOpen(true)}>
                     <PlusIcon data-icon="inline-start" />
                     {t("clientsAddCardLabel")}
@@ -565,43 +654,50 @@ function ClientWireActions({
 function ClientSettingsRow({
   busy,
   client,
-  onSelect,
+  onDelete,
+  onSettings,
   onWire,
   onUnwire,
 }: {
   busy: boolean
   client: ClientInventory
-  onSelect: () => void
+  onDelete: () => void
+  onSettings: () => void
   onWire: () => void
   onUnwire: () => void
 }) {
   const { t } = useI18n()
   const path = client.executable_path?.trim() || client.config_path?.trim() || ""
-  const statusText = clientStatusText(client, t)
-  const description = path ? `${statusText} · ${path}` : statusText
+  const description = path || client.id
 
   return (
     <div className="flex items-center justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-muted/40">
-      <button
-        type="button"
-        className="min-w-0 flex-1 space-y-0.5 text-left"
-        onClick={onSelect}
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          <StatusDot active={client.wired} />
-          <span className="truncate text-sm leading-snug font-medium">
-            {client.label || client.id}
-          </span>
-        </div>
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="truncate text-sm leading-snug font-medium">{client.label || client.id}</div>
         <p className="truncate text-xs leading-normal text-muted-foreground" title={description}>
           {description}
         </p>
-      </button>
-      <div
-        className="flex shrink-0 items-center"
-        onClick={(event) => event.stopPropagation()}
-        onKeyDown={(event) => event.stopPropagation()}
-      >
+      </div>
+      <div className="flex shrink-0 items-center gap-1">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          disabled={busy}
+          aria-label={t("clientPluginUninstall")}
+          onClick={onDelete}
+        >
+          <Trash2Icon />
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label={t("settings")}
+          onClick={onSettings}
+        >
+          <SlidersHorizontalIcon />
+        </Button>
         <Switch
           checked={client.wired}
           disabled={busy}

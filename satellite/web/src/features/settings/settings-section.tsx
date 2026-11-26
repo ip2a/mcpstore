@@ -39,7 +39,7 @@ export function SettingsRow({
   className,
 }: {
   title: string
-  description?: string
+  description?: ReactNode
   children: ReactNode
   className?: string
 }) {
@@ -48,7 +48,11 @@ export function SettingsRow({
       <div className="min-w-0 flex-1 space-y-0.5">
         <div className="text-sm leading-snug font-medium">{title}</div>
         {description ? (
-          <p className="text-xs leading-normal text-muted-foreground">{description}</p>
+          typeof description === "string" ? (
+            <p className="text-xs leading-normal text-muted-foreground">{description}</p>
+          ) : (
+            <div className="text-xs leading-normal text-muted-foreground">{description}</div>
+          )
         ) : null}
       </div>
       <div className="flex shrink-0 items-center">{children}</div>
