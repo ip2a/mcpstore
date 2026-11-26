@@ -215,6 +215,7 @@ export function ClientPluginMarketPanel({
               installed: Boolean(entry.installed),
               kind: "agent",
               updateAvailable: entry.update_available,
+              detect: entry.detect,
               icon: entry.icon,
               iconUrl: entry.icon_url,
             }}

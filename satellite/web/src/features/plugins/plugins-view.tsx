@@ -25,18 +25,20 @@ import {
   usePluginCatalogRefresh,
   usePluginUpdate,
 } from "@/features/clients/client-plugins-panel"
+import { AgentsFilterDialog } from "@/features/plugins/agents-filter-dialog"
 import { ServicesMarketTab } from "@/features/plugins/services-market-tab"
 import { usePagination, getPaginationInfo } from "@/hooks/use-pagination"
 import { queryKeys } from "@/lib/query-keys"
 import { useI18n } from "@/lib/i18n-context"
 
-type PluginTab = "installed" | "services" | "agents"
+type PluginTab = "services" | "agents"
 
 export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
   const { t } = useI18n()
   const queryClient = useQueryClient()
-  const [tab, setTab] = useState<PluginTab>(initialTab ?? "installed")
+  const [tab, setTab] = useState<PluginTab>(initialTab ?? "agents")
   const [query, setQuery] = useState("")
+  const [installedOnly, setInstalledOnly] = useState(false)
   const pluginAction = usePluginAction()
   const pluginUpdate = usePluginUpdate()
   const catalogRefresh = usePluginCatalogRefresh()
@@ -48,7 +50,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
 
   useEffect(() => {
     pagination.resetPage()
-  }, [tab, query])
+  }, [tab, query, installedOnly])
 
   const marketQuery = useClientPluginMarketQuery()
   const pluginsQuery = useClientPluginsQuery()
@@ -57,7 +59,6 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
 
   const tabs = useMemo(
     () => [
-      { id: "installed" as const, label: t("pluginInstalled") },
       { id: "services" as const, label: t("services") },
       { id: "agents" as const, label: t("agents") },
     ],
@@ -80,6 +81,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
         installed: Boolean(entry.installed || installed),
         kind: "agent" as const,
         updateAvailable: entry.update_available,
+        detect: entry.detect,
         icon: entry.icon,
         iconUrl: entry.icon_url,
       }
@@ -89,7 +91,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
   const visiblePlugins = useMemo(() => {
     const normalized = query.trim().toLowerCase()
     return agentPlugins.filter((plugin) => {
-      if (tab === "installed" && !plugin.installed) return false
+      if (installedOnly && !plugin.installed) return false
       if (!normalized) return true
       return (
         plugin.name.toLowerCase().includes(normalized) ||
@@ -98,7 +100,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
         plugin.author.toLowerCase().includes(normalized)
       )
     })
-  }, [agentPlugins, query, tab])
+  }, [agentPlugins, query, installedOnly])
 
   const paginatedPlugins = useMemo(() => {
     const start = pagination.offset
@@ -121,7 +123,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
   // services tab just refetches. The featured key is a prefix of every
   // registry page key: one invalidation covers both.
   const refresh = () => {
-    if (tab === "installed" || tab === "agents") {
+    if (tab === "agents") {
       catalogRefresh.mutate()
       return
     }
@@ -135,7 +137,9 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
     <>
       <WorkspacePageHeader
         title={<h1 className="text-lg font-semibold">{t("pluginRegistryTitle")}</h1>}
-        subtitle={t("pluginRegistryDescription", { count: visiblePlugins.length })}
+        subtitle={t("pluginRegistryDescription", {
+          count: tab === "agents" ? visiblePlugins.length : agentPlugins.length,
+        })}
       />
 
       <PanelCard className="h-full min-h-0 flex-1 gap-0 p-0">
@@ -153,6 +157,12 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
               ))}
             </WorkspaceTabsList>
             <div className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2">
+              {tab === "agents" ? (
+                <AgentsFilterDialog
+                  installedOnly={installedOnly}
+                  onInstalledOnlyChange={setInstalledOnly}
+                />
+              ) : null}
               <UiverseSearchInput
                 id="plugin-list-search"
                 placeholder={t("searchPlugins")}
@@ -170,58 +180,56 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
             {tab !== "services" ? null : <ServicesMarketTab query={query} />}
           </TabsContent>
 
-          {(["installed", "agents"] as const).map((item) => (
-            <TabsContent key={item} value={item} className={tabContentClassName}>
-              {tab !== item ? null : agentsErrored ? (
-                <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-                  <PageError onRefresh={refresh} />
-                </div>
-              ) : agentsLoading ? (
-                <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-                  <PageSkeleton />
-                </div>
-              ) : visiblePlugins.length ? (
-                <>
-                  <ScrollPane
-                    className="min-h-0 flex-1"
-                    innerClassName={WORKSPACE_LIST_INSET_CLASSNAME}
-                  >
-                    <FluidCardGrid>
-                      {paginatedPlugins.map((plugin) => (
-                        <PluginListCard
-                          key={`${plugin.kind}:${plugin.id}`}
-                          busy={pluginBusy}
-                          plugin={plugin}
-                          onInstall={(id) => pluginAction.mutate({ action: "install", id })}
-                          onUpdate={(id) => pluginUpdate.mutate(id)}
-                        />
-                      ))}
-                    </FluidCardGrid>
-                  </ScrollPane>
-                  <PaginationControls
-                    from={from}
-                    to={to}
-                    total={visiblePlugins.length}
-                    pageSize={pagination.pageSize}
-                    pageSizes={pagination.pageSizes}
-                    page={pagination.page}
-                    pageCount={pageCount}
-                    onPageSizeChange={pagination.changePageSize}
-                    onPrevPage={pagination.prevPage}
-                    onNextPage={pagination.nextPage}
-                  />
-                </>
-              ) : (
-                <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-                  <PageEmpty
-                    title={t("noPlugins")}
-                    description={t("noPluginsDescription")}
-                    onRefresh={refresh}
-                  />
-                </div>
-              )}
-            </TabsContent>
-          ))}
+          <TabsContent value="agents" className={tabContentClassName}>
+            {tab !== "agents" ? null : agentsErrored ? (
+              <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
+                <PageError onRefresh={refresh} />
+              </div>
+            ) : agentsLoading ? (
+              <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
+                <PageSkeleton />
+              </div>
+            ) : visiblePlugins.length ? (
+              <>
+                <ScrollPane
+                  className="min-h-0 flex-1"
+                  innerClassName={WORKSPACE_LIST_INSET_CLASSNAME}
+                >
+                  <FluidCardGrid>
+                    {paginatedPlugins.map((plugin) => (
+                      <PluginListCard
+                        key={`${plugin.kind}:${plugin.id}`}
+                        busy={pluginBusy}
+                        plugin={plugin}
+                        onInstall={(id) => pluginAction.mutate({ action: "install", id })}
+                        onUpdate={(id) => pluginUpdate.mutate(id)}
+                      />
+                    ))}
+                  </FluidCardGrid>
+                </ScrollPane>
+                <PaginationControls
+                  from={from}
+                  to={to}
+                  total={visiblePlugins.length}
+                  pageSize={pagination.pageSize}
+                  pageSizes={pagination.pageSizes}
+                  page={pagination.page}
+                  pageCount={pageCount}
+                  onPageSizeChange={pagination.changePageSize}
+                  onPrevPage={pagination.prevPage}
+                  onNextPage={pagination.nextPage}
+                />
+              </>
+            ) : (
+              <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
+                <PageEmpty
+                  title={t("noPlugins")}
+                  description={t("noPluginsDescription")}
+                  onRefresh={refresh}
+                />
+              </div>
+            )}
+          </TabsContent>
         </Tabs>
       </PanelCard>
     </>

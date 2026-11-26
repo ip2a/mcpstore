@@ -4,6 +4,7 @@ import { PuzzleIcon, TerminalIcon } from "lucide-react"
 import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
 import { Button } from "@/components/ui/button"
 import { appApiUrl } from "@/lib/api/client"
+import type { DetectHit } from "@/lib/api/plugins"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 
@@ -15,10 +16,13 @@ export type PluginItem = {
   title: string
   description: string
   version: string
+  /** Publisher / market source shown under the title. */
   author: string
   installed: boolean
   kind: PluginKind
   updateAvailable?: boolean
+  /** Live agent detection on this machine (discover rules), not plugin install state. */
+  detect?: DetectHit | null
   /** Icon file name when the upstream ships one; served from disk once installed. */
   icon?: string | null
   /** Absolute market icon URL when the catalog ships one; usable before install. */
@@ -64,11 +68,7 @@ export function PluginListCard({
   const displayName = plugin.title.trim() || plugin.name
   const updateAvailable = Boolean(plugin.updateAvailable)
   const description = plugin.description.trim()
-  const statusText = plugin.installed
-    ? updateAvailable
-      ? t("clientPluginUpdateAvailable", { version: plugin.version })
-      : t("clientPluginInstalled")
-    : t("clientPluginInstall")
+  const publisher = plugin.author.trim() || plugin.name
   const canInstall = Boolean(onInstall) && !plugin.installed
   const canUpdate = Boolean(onUpdate) && plugin.installed && updateAvailable
 
@@ -95,7 +95,7 @@ export function PluginListCard({
                 : "bg-muted-foreground/40",
             )}
           />
-          <span className="truncate">{statusText}</span>
+          <span className="truncate">{publisher}</span>
         </>
       }
       action={
@@ -122,9 +122,27 @@ export function PluginListCard({
       }
       body={<p className="line-clamp-2">{description || t("noDescription")}</p>}
       footer={
-        plugin.version ? (
-          <p className="truncate font-mono tabular-nums">{plugin.version}</p>
-        ) : undefined
+        <div className="flex min-w-0 items-center gap-2 font-mono text-xs tabular-nums">
+          {plugin.version ? <span className="truncate text-muted-foreground">{plugin.version}</span> : null}
+          {plugin.kind === "agent" ? (
+            <span
+              className={cn(
+                "shrink-0",
+                plugin.detect
+                  ? "text-blue-600 dark:text-blue-400"
+                  : plugin.detect === null
+                    ? "text-foreground"
+                    : "text-muted-foreground",
+              )}
+            >
+              {plugin.detect
+                ? t("clientPluginDetected")
+                : plugin.detect === null
+                  ? t("clientPluginNotDetected")
+                  : t("clientPluginDetectUnknown")}
+            </span>
+          ) : null}
+        </div>
       }
     />
   )

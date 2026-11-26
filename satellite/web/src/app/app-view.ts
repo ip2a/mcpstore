@@ -24,7 +24,7 @@ export type AppView =
   | { name: "services"; cardInstanceId?: string; cardTab?: "sessions" }
   | { name: "scope"; scopeId?: string }
   | { name: "clients" }
-  | { name: "plugins"; tab?: "installed" | "services" | "agents" }
+  | { name: "plugins"; tab?: "services" | "agents" }
   | { name: "tools"; instanceId?: string }
   | { name: "tool"; instanceId: string; toolName: string }
   | { name: "resources" }

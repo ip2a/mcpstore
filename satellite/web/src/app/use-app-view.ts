@@ -123,10 +123,11 @@ function viewFromPath(pathname: string, search: string): AppView {
   if (pathname === "/clients") return { name: "clients" }
   if (pathname === "/plugins") {
     const tab = new URLSearchParams(search).get("tab")
-    if (tab === "installed" || tab === "services" || tab === "agents") {
+    if (tab === "services" || tab === "agents") {
       return { name: "plugins", tab }
     }
-    return { name: "plugins", tab: "installed" }
+    // Legacy ?tab=installed bookmarks land on Agents (use Filter → Installed).
+    return { name: "plugins", tab: "agents" }
   }
   if (pathname === "/gateway") return { name: "gateway" }
   // Legacy /history bookmarks land on Traces → History tab.
