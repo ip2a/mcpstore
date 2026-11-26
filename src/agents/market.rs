@@ -117,6 +117,10 @@ pub struct MarketEntry {
     pub icon: Option<String>,
     #[serde(default)]
     pub icon_source: Option<String>,
+    /// Repo-relative browse path for the shipped icon (e.g. `clients/claude/icon.svg`).
+    /// Resolve against the catalog `base_url` for pre-install rendering.
+    #[serde(default)]
+    pub icon_url: Option<String>,
     /// Detection evidence: where this client leaves traces. The writable MCP
     /// document is not here — it comes from the manifest's `[config]`.
     #[serde(default)]
@@ -216,9 +220,11 @@ pub struct CatalogListing {
     /// Live detection hit; `None` when the rules match nothing on this
     /// machine (including for installed entries whose agent is gone).
     pub detect: Option<DetectHit>,
-    /// Icon file name when the upstream ships one; the file itself is served
-    /// from disk once installed, so browsing never downloads.
+    /// Icon file name when the upstream ships one; served from disk once installed.
     pub icon: Option<String>,
+    /// Absolute browse URL for the market icon (resolved from `icon_url` + base).
+    /// Present when the catalog ships an icon; used before install.
+    pub icon_url: Option<String>,
 }
 
 /// A client found on this machine.
@@ -386,6 +392,14 @@ pub fn list() -> Result<Vec<CatalogListing>> {
     Ok(listings_from(&catalog))
 }
 
+fn resolve_market_url(base: &str, relative_or_absolute: &str) -> String {
+    let trimmed = relative_or_absolute.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    format!("{}{}", normalize_base(base), trimmed.trim_start_matches('/'))
+}
+
 pub fn listings_from(catalog: &Catalog) -> Vec<CatalogListing> {
     let mut trace = load_trace();
     let mut listings = Vec::new();
@@ -396,6 +410,10 @@ pub fn listings_from(catalog: &Catalog) -> Vec<CatalogListing> {
             .map(|installed| version_gt(&entry.plugin_version, installed))
             .unwrap_or(false);
         let detect = detect_entry(entry, &mut trace);
+        let icon_url = entry
+            .icon_url
+            .as_deref()
+            .map(|path| resolve_market_url(&catalog.base_url, path));
         listings.push(CatalogListing {
             id: entry.id.clone(),
             label: entry.label.clone(),
@@ -405,6 +423,7 @@ pub fn listings_from(catalog: &Catalog) -> Vec<CatalogListing> {
             update_available,
             detect,
             icon: entry.icon.clone(),
+            icon_url,
         });
     }
     // Detection records are a cache of hits; a save failure must not break
@@ -786,6 +805,21 @@ mod tests {
     fn normalize_base_keeps_trailing_slash() {
         assert_eq!(normalize_base("https://x/y/"), "https://x/y/");
         assert_eq!(normalize_base("https://x/y"), "https://x/y/");
+    }
+
+    #[test]
+    fn resolve_market_url_joins_relative_and_keeps_absolute() {
+        assert_eq!(
+            resolve_market_url("https://example.com/m/", "clients/claude/icon.svg"),
+            "https://example.com/m/clients/claude/icon.svg"
+        );
+        assert_eq!(
+            resolve_market_url(
+                "https://example.com/m/",
+                "https://cdn.example/claude.svg"
+            ),
+            "https://cdn.example/claude.svg"
+        );
     }
 
     #[test]

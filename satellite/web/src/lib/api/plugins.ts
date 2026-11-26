@@ -27,8 +27,10 @@ export type MarketPlugin = {
   update_available: boolean
   /** Where the entry's discovery rules matched this machine right now — probed for installed entries too. */
   detect?: DetectHit | null
-  /** Icon file inside the plugin folder; only rendered once the plugin is installed. */
+  /** Icon file inside the plugin folder; served from disk once installed. */
   icon?: string | null
+  /** Absolute market icon URL when the catalog ships one; usable before install. */
+  icon_url?: string | null
 }
 
 export type DetectHit = {

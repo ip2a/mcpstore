@@ -1,9 +1,9 @@
-import { PuzzleIcon } from "lucide-react"
+import { useState } from "react"
+import { PuzzleIcon, TerminalIcon } from "lucide-react"
 
 import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
 import { Button } from "@/components/ui/button"
 import { appApiUrl } from "@/lib/api/client"
-import type { DetectHit } from "@/lib/api/plugins"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 
@@ -19,10 +19,32 @@ export type PluginItem = {
   installed: boolean
   kind: PluginKind
   updateAvailable?: boolean
-  /** Live detection hit on this machine — probed for installed entries too. */
-  detect?: DetectHit | null
   /** Icon file name when the upstream ships one; served from disk once installed. */
   icon?: string | null
+  /** Absolute market icon URL when the catalog ships one; usable before install. */
+  iconUrl?: string | null
+}
+
+function AgentPluginIcon({ plugin }: { plugin: PluginItem }) {
+  const [broken, setBroken] = useState(false)
+  const localSrc =
+    plugin.installed && plugin.icon ? appApiUrl(`/plugins/${plugin.id}/icon`) : null
+  const remoteSrc = plugin.iconUrl?.trim() || null
+  const src = !broken ? localSrc || remoteSrc : null
+
+  if (src) {
+    return (
+      <img
+        src={src}
+        alt=""
+        className={cn(basicCardIconClassName, "object-contain")}
+        aria-hidden
+        loading="lazy"
+        onError={() => setBroken(true)}
+      />
+    )
+  }
+  return <TerminalIcon className={basicCardIconClassName} aria-hidden />
 }
 
 export function PluginListCard({
@@ -54,13 +76,8 @@ export function PluginListCard({
     <BasicCard
       className={className}
       icon={
-        plugin.kind === "agent" && plugin.installed && plugin.icon ? (
-          <img
-            src={appApiUrl(`/plugins/${plugin.id}/icon`)}
-            alt=""
-            className={basicCardIconClassName}
-            aria-hidden
-          />
+        plugin.kind === "agent" ? (
+          <AgentPluginIcon plugin={plugin} />
         ) : plugin.kind === "service" ? (
           <PuzzleIcon className={basicCardIconClassName} aria-hidden />
         ) : undefined
@@ -103,18 +120,7 @@ export function PluginListCard({
           </Button>
         )
       }
-      body={
-        <>
-          <p className="line-clamp-2">{description || t("noDescription")}</p>
-          {plugin.kind === "agent" ? (
-            <p className="mt-1 truncate font-mono text-xs text-muted-foreground/80">
-              {plugin.detect
-                ? t("clientPluginDetectedHere", { path: plugin.detect.path })
-                : t("clientPluginNotDetectedHere")}
-            </p>
-          ) : null}
-        </>
-      }
+      body={<p className="line-clamp-2">{description || t("noDescription")}</p>}
       footer={
         plugin.version ? (
           <p className="truncate font-mono tabular-nums">{plugin.version}</p>

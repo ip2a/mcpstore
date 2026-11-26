@@ -80,8 +80,8 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
         installed: Boolean(entry.installed || installed),
         kind: "agent" as const,
         updateAvailable: entry.update_available,
-        detect: entry.detect,
         icon: entry.icon,
+        iconUrl: entry.icon_url,
       }
     })
   }, [marketQuery.data, pluginsQuery.data])
