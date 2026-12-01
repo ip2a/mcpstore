@@ -150,6 +150,65 @@ impl ControlPlane {
         Ok(instance_id)
     }
 
+    /// Read-only view of one scope descriptor (`None` when the scope is not
+    /// declared). Lets clients echo back settings they must not lose on a
+    /// full-descriptor write, e.g. the edit form passing `lifecycle` through.
+    pub async fn get_service_scope_descriptor(
+        &self,
+        store: &MCPStore,
+        service_name: &str,
+        scope: &ScopeRef,
+    ) -> Result<Option<ScopeDescriptor>> {
+        let config = store.show_config_entry().await?;
+        let Some(server) = config.mcp_servers.get(service_name) else {
+            return Err(Error::new(
+                FailureCode::ServiceNotFound,
+                service_name.to_string(),
+            ));
+        };
+        Ok(server
+            .mcpstore
+            .as_ref()
+            .and_then(|extension| extension.scopes.descriptor(scope))
+            .cloned())
+    }
+
+    /// Writes `auth` into one scope descriptor's config without touching
+    /// anything else on that scope (other config keys, lifecycle) or the
+    /// definition. This is the first-login write path: a user click opts a
+    /// single scope into OAuth, and every pre-existing scope setting survives.
+    /// The auth payload is validated here so an invalid config fails at the
+    /// trust boundary instead of poisoning the descriptor.
+    pub async fn patch_service_scope_auth(
+        &self,
+        store: &MCPStore,
+        service_name: &str,
+        scope: &ScopeRef,
+        auth: serde_json::Value,
+    ) -> Result<InstanceId> {
+        if serde_json::from_value::<crate::config::AuthConfig>(auth.clone()).is_err() {
+            return Err(Error::new(
+                FailureCode::ConfigInvalid,
+                format!("auth config for service '{service_name}' is not a valid AuthConfig"),
+            ));
+        }
+        let config = store.show_config_entry().await?;
+        let server = config
+            .mcp_servers
+            .get(service_name)
+            .ok_or_else(|| Error::new(FailureCode::ServiceNotFound, service_name.to_string()))?;
+        let mut descriptor = server
+            .mcpstore
+            .as_ref()
+            .and_then(|extension| extension.scopes.descriptor(scope))
+            .cloned()
+            .unwrap_or_default();
+        descriptor.config.insert("auth".to_string(), auth);
+        drop(config);
+        self.apply_declare_service_scope(store, service_name, scope, descriptor)
+            .await
+    }
+
     pub async fn remove_service_scope(
         &self,
         store: &MCPStore,

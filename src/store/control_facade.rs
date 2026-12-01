@@ -55,6 +55,32 @@ impl MCPStore {
             .await
     }
 
+    /// First-login write path: replace only the scope's `auth` config member,
+    /// preserving every other scope setting and the definition.
+    pub async fn patch_service_scope_auth(
+        &self,
+        service_name: &str,
+        scope: &ScopeRef,
+        auth: Value,
+    ) -> Result<InstanceId> {
+        self.kernel
+            .control
+            .patch_service_scope_auth(self, service_name, scope, auth)
+            .await
+    }
+
+    /// Read-only scope descriptor lookup (`None` when undeclared).
+    pub async fn get_service_scope_descriptor(
+        &self,
+        service_name: &str,
+        scope: &ScopeRef,
+    ) -> Result<Option<ScopeDescriptor>> {
+        self.kernel
+            .control
+            .get_service_scope_descriptor(self, service_name, scope)
+            .await
+    }
+
     pub async fn remove_service_scope(&self, service_name: &str, scope: &ScopeRef) -> Result<()> {
         self.kernel
             .control

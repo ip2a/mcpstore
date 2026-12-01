@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react"
-import { ExternalLinkIcon, LogInIcon, LogOutIcon, RefreshCwIcon } from "lucide-react"
+import { ExternalLinkIcon, LogInIcon, LogOutIcon, RefreshCwIcon, ShieldAlertIcon } from "lucide-react"
 
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
 import { toast } from "sonner"
@@ -9,14 +9,19 @@ import { Spinner } from "@/components/ui/spinner"
 import { useServiceAuthQuery } from "@/features/services/queries"
 import {
   logoutInstanceAuthorization,
+  patchServiceScopeAuth,
   refreshInstanceAuthorization,
   startInstanceAuthorization,
   upgradeInstanceAuthorizationScope,
   type AuthOperationResult,
   type AuthStatus,
+  type AuthStatusView,
   type ServiceInstance,
 } from "@/lib/api"
+import { queryKeys } from "@/lib/query-keys"
 import { useI18n } from "@/lib/i18n-context"
+import { hasExplicitCredentials } from "@/features/services/credential-headers"
+import { useQueryClient } from "@tanstack/react-query"
 
 type Translate = ReturnType<typeof useI18n>["t"]
 
@@ -76,10 +81,16 @@ function useServiceAuthController(service: ServiceInstance) {
 }
 
 function ServiceAuthStatusView({
+  service,
   t,
   authQuery,
   auth,
-}: ReturnType<typeof useServiceAuthController>) {
+}: {
+  service?: ServiceInstance
+  t: Translate
+  authQuery: ReturnType<typeof useServiceAuthQuery>
+  auth: AuthStatusView | undefined
+}) {
   if (authQuery.isLoading) {
     return (
       <span className="inline-flex items-center gap-2 text-sm text-muted-foreground">
@@ -98,9 +109,15 @@ function ServiceAuthStatusView({
     )
   }
 
+  // "not_required" lies for an endpoint that just answered 401 + Bearer
+  // challenge: the service is protected until the user logs in.
+  const challenged =
+    auth.status === "not_required" &&
+    service?.state?.failure?.code === "connection_auth_required"
+
   return (
     <span className="inline-flex flex-wrap items-center gap-2 text-sm">
-      <span>{authStatusLabel(auth.status, t)}</span>
+      <span>{challenged ? t("oauthLoginRequiredState") : authStatusLabel(auth.status, t)}</span>
       {auth.flow ? (
         <span className="font-mono text-xs text-muted-foreground">{auth.flow}</span>
       ) : null}
@@ -119,6 +136,13 @@ function ServiceAuthActionsView({
 
   if (authQuery.isLoading || authQuery.error || !auth) {
     return null
+  }
+
+  // The endpoint rejected the connection with a Bearer challenge but no auth
+  // is configured yet: surface the protected state and let the user opt in to
+  // a browser login (dynamic registration). This is the first-login entry.
+  if (auth.status === "not_required") {
+    return <ProtectedServiceLogin service={service} controller={controller} />
   }
 
   const pending = Boolean(busy) || auth.status === "authorizing" || auth.status === "refreshing"
@@ -230,6 +254,74 @@ function ServiceAuthActionsView({
   )
 }
 
+/** Header names whose values are credentials. A 401 challenge on a service
+ * configured with one of these means the credential itself was rejected, so
+ * the fix is editing that credential — the panel never starts a new login.
+ * Any other header is ordinary metadata and does not block a login. */
+/** First-login entry for URL-only services whose endpoint answered 401 + Bearer challenge. */
+function ProtectedServiceLogin({
+  service,
+  controller,
+}: {
+  service: ServiceInstance
+  controller: ReturnType<typeof useServiceAuthController>
+}) {
+  const { t, busy, run } = controller
+  const queryClient = useQueryClient()
+
+  const failure = service.state?.failure
+  if (failure?.code !== "connection_auth_required") return null
+
+  // Explicit credentials (auth config or a credential header) were rejected:
+  // show fix-credentials guidance only — no button, no automatic account.
+  if (hasExplicitCredentials(service.effective_config)) {
+    return (
+      <p className="flex items-start gap-2 text-sm text-muted-foreground">
+        <ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />
+        {t("oauthStaticHeaderRejected")}
+      </p>
+    )
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          onClick={() =>
+            run(
+              "login",
+              async () => {
+                // The click is the opt-in: persist the dynamic-registration
+                // auth config via the auth-only scope patch (other scope
+                // settings survive), then start the browser login. Connect
+                // paths never register.
+                await patchServiceScopeAuth({
+                  serviceName: service.service_name,
+                  scope: service.scope,
+                  auth: { type: "oauth_authorization_code", client_registration: "dynamic" },
+                })
+                void queryClient.invalidateQueries({ queryKey: queryKeys.instance(service) })
+                return startInstanceAuthorization(service)
+              },
+              true,
+            )
+          }
+          disabled={Boolean(busy)}
+        >
+          {busy === "login" ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <LogInIcon data-icon="inline-start" />
+          )}
+          {t("oauthBrowserLogin")}
+        </Button>
+      </div>
+    </div>
+  )
+}
+
 export function ServiceAuthConnectionFields({
   service,
   render,
@@ -245,7 +337,7 @@ export function ServiceAuthConnectionFields({
       <div className="grid gap-1">
         <dt className="font-mono text-xs uppercase text-muted-foreground">{t("authentication")}</dt>
         <dd className="text-sm">
-          <ServiceAuthStatusView {...controller} />
+          <ServiceAuthStatusView service={service} {...controller} />
         </dd>
       </div>
     ),
@@ -258,7 +350,7 @@ export function ServiceAuthPanel({ service }: { service: ServiceInstance }) {
 
   return (
     <div className="flex flex-col gap-3">
-      <ServiceAuthStatusView {...controller} />
+      <ServiceAuthStatusView service={service} {...controller} />
       <ServiceAuthActionsView service={service} controller={controller} />
     </div>
   )

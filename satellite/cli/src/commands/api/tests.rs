@@ -875,6 +875,119 @@ async fn store_scope_endpoint_declares_scope_for_existing_agent_only_definition(
 }
 
 #[tokio::test]
+async fn scope_auth_patch_replaces_only_auth_and_preserves_scope_settings() {
+    let fixture_dir = unique_temp_dir_path("mcpstore-api-scope-auth-patch");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let config_path = fixture_dir.join("mcp.json");
+    let store = MCPStore::setup(Some(config_path.to_str().unwrap())).unwrap();
+    let mut config = stdio_config();
+    let mut scopes = ScopeDeclarations::default();
+    scopes
+        .agents
+        .insert("agent-a".to_string(), ScopeDescriptor::default());
+    config.mcpstore = Some(McpStoreExtension {
+        scopes,
+        ..McpStoreExtension::default()
+    });
+    store.add_service("demo", config).await.unwrap();
+
+    let (addr, handle) = spawn_test_api(store).await;
+    let client = reqwest::Client::new();
+    let base_url = format!("http://{addr}");
+
+    // Give the store scope settings a first-login patch must not lose:
+    // transport/url/headers overrides plus a lifecycle policy.
+    let declare = client
+        .put(format!("{base_url}/services/demo/scopes/store"))
+        .json(&json!({
+            "config": {
+                "transport": "streamable-http",
+                "url": "https://mcp.example/mcp",
+                "headers": {"X-Trace-Route": "eu-central"}
+            },
+            "lifecycle": {"startup_policy": "lazy", "restart_policy": "on-failure:3"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        declare.status().is_success(),
+        "scope declare failed: {} {}",
+        declare.status(),
+        declare.text().await.unwrap_or_default()
+    );
+
+    let patch = client
+        .put(format!("{base_url}/services/demo/scopes/auth?scope=store"))
+        .json(&json!({
+            "auth": {"type": "oauth_authorization_code", "client_registration": "dynamic"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        patch.status().is_success(),
+        "auth patch failed: {} {}",
+        patch.status(),
+        patch.text().await.unwrap_or_default()
+    );
+
+    let native = client
+        .get(format!("{base_url}/config"))
+        .send()
+        .await
+        .unwrap();
+    let native_payload = native.json::<Value>().await.unwrap();
+    let scope_config =
+        &native_payload["data"]["mcpServers"]["demo"]["_mcpstore"]["scopes"]["store"];
+    // Auth landed…
+    assert_eq!(
+        scope_config["config"]["auth"],
+        json!({"type": "oauth_authorization_code", "client_registration": "dynamic"})
+    );
+    // …while every pre-existing scope setting survived the patch.
+    assert_eq!(scope_config["config"]["url"], "https://mcp.example/mcp");
+    assert_eq!(
+        scope_config["config"]["headers"]["X-Trace-Route"],
+        "eu-central"
+    );
+    assert_eq!(scope_config["config"]["transport"], "streamable-http");
+    assert_eq!(scope_config["lifecycle"]["startup_policy"], "lazy");
+    assert_eq!(scope_config["lifecycle"]["restart_policy"], "on-failure:3");
+
+    // The read-only descriptor endpoint mirrors what the edit form echoes back.
+    let descriptor = client
+        .get(format!(
+            "{base_url}/services/demo/scopes/descriptor?scope=store"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(descriptor.status().is_success());
+    let descriptor_payload = descriptor.json::<Value>().await.unwrap();
+    assert_eq!(
+        descriptor_payload["data"]["descriptor"]["config"]["auth"],
+        json!({"type": "oauth_authorization_code", "client_registration": "dynamic"})
+    );
+    assert_eq!(
+        descriptor_payload["data"]["descriptor"]["lifecycle"]["restart_policy"],
+        "on-failure:3"
+    );
+
+    // An invalid auth payload must be rejected at the boundary, not stored.
+    let invalid = client
+        .put(format!("{base_url}/services/demo/scopes/auth?scope=store"))
+        .json(&json!({"auth": {"type": "nonsense"}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(!invalid.status().is_success());
+
+    handle.abort();
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+#[tokio::test]
 async fn definition_and_scope_routes_are_explicit_and_isolated() {
     let fixture_dir = unique_temp_dir_path("mcpstore-api-explicit-scope-routes");
     std::fs::create_dir_all(&fixture_dir).unwrap();

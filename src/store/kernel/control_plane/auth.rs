@@ -519,7 +519,7 @@ impl ControlPlane {
         );
         Err(Error::new(
             FailureCode::ConnectionAuthRequired,
-            "endpoint returned 401 Unauthorized with a Bearer challenge (including any configured headers); configure auth.client_id or auth.client_metadata_url, or fix the service credentials"
+            "endpoint returned 401 Unauthorized with a Bearer challenge (including any configured headers); start a browser sign-in (dynamic registration when supported), configure auth.client_id or auth.client_metadata_url, or fix the service credentials"
                 .to_string(),
         ))
     }

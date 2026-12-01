@@ -490,6 +490,14 @@ fn core_routes(state: Arc<ApiState>) -> Router {
             put(service::declare_store_scope).delete(service::remove_store_scope),
         )
         .route(
+            "/services/:service_name/scopes/auth",
+            put(service::patch_service_scope_auth),
+        )
+        .route(
+            "/services/:service_name/scopes/descriptor",
+            get(service::get_service_scope_descriptor),
+        )
+        .route(
             "/services/:service_name/scopes/agents/:agent_id",
             put(service::declare_agent_scope).delete(service::remove_agent_scope),
         )
@@ -549,20 +557,14 @@ fn core_routes(state: Arc<ApiState>) -> Router {
         .route("/config/export", get(config_ops::config_export))
         .route("/config/reload", post(config_ops::config_reload))
         .route("/config/import", post(config_ops::config_import))
-        .route(
-            "/prompt_routes",
-            get(service::store_list_prompt_routes),
-        )
+        .route("/prompt_routes", get(service::store_list_prompt_routes))
         .route(
             "/services/:service_name/prompt_routes/:prompt_name",
             get(service::service_get_prompt_route)
                 .put(service::service_set_prompt_route)
                 .delete(service::service_remove_prompt_route),
         )
-        .route(
-            "/resource_routes",
-            get(service::store_list_resource_routes),
-        )
+        .route("/resource_routes", get(service::store_list_resource_routes))
         .route(
             "/services/:service_name/resource_routes",
             get(service::service_get_resource_route)

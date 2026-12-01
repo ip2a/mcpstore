@@ -4,6 +4,13 @@ use url::Url;
 /// Default OAuth redirect URI for browser login flows (CLI and API listener).
 pub const DEFAULT_OAUTH_REDIRECT_URI: &str = "http://127.0.0.1:8787/oauth/callback";
 
+/// Credential-slot sentinel used as the key's client_id for dynamically
+/// registered clients. Dynamic slots are issuer-namespaced (see
+/// `AuthCredentialKey::with_issuer`), so they never collide with an explicit
+/// `client_id` that happens to equal this string — explicit identities keep
+/// their legacy issuer-less key shape and remain fully legal here.
+pub(crate) const RESERVED_DYNAMIC_CLIENT_ID: &str = "dynamic";
+
 pub fn default_oauth_redirect_uri() -> String {
     DEFAULT_OAUTH_REDIRECT_URI.to_string()
 }
@@ -91,9 +98,15 @@ impl AuthConfig {
                 let mut config = config.clone();
                 config.normalize();
                 require_non_empty("auth.redirect_uri", &config.redirect_uri)?;
-                match (&config.client_id, &config.client_metadata_url) {
-                    (Some(client_id), None) => require_non_empty("auth.client_id", client_id)?,
-                    (None, Some(client_metadata_url)) => {
+                match (
+                    &config.client_id,
+                    &config.client_metadata_url,
+                    config.client_registration,
+                ) {
+                    (Some(client_id), None, ClientRegistrationMode::Explicit) => {
+                        require_non_empty("auth.client_id", client_id)?
+                    }
+                    (None, Some(client_metadata_url), ClientRegistrationMode::Explicit) => {
                         validate_client_metadata_url(client_metadata_url)?;
                         if !matches!(
                             config.client_auth_method,
@@ -105,15 +118,33 @@ impl AuthConfig {
                             );
                         }
                     }
-                    (Some(_), Some(_)) => {
+                    (None, None, ClientRegistrationMode::Dynamic) => {
+                        if !matches!(
+                            config.client_auth_method,
+                            AuthorizationCodeClientAuthMethod::None
+                        ) {
+                            return Err(
+                                "dynamic client registration creates a public client; auth.client_auth_method requires a pre-registered auth.client_id"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    (Some(_), Some(_), ClientRegistrationMode::Explicit) => {
                         return Err(
                             "configure exactly one of auth.client_id or auth.client_metadata_url"
                                 .to_string(),
                         );
                     }
-                    (None, None) => {
+                    (_, _, ClientRegistrationMode::Dynamic) => {
                         return Err(
-                            "configure auth.client_id or auth.client_metadata_url".to_string()
+                            "dynamic registration is mutually exclusive with auth.client_id and auth.client_metadata_url"
+                                .to_string(),
+                        );
+                    }
+                    (None, None, ClientRegistrationMode::Explicit) => {
+                        return Err(
+                            "configure auth.client_id, auth.client_metadata_url, or set auth.client_registration to dynamic"
+                                .to_string(),
                         );
                     }
                 }
@@ -183,6 +214,13 @@ pub struct OAuthAuthorizationCodeConfig {
     pub client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_metadata_url: Option<String>,
+    /// How the OAuth client identity is obtained. Defaults to an explicitly
+    /// configured client; `dynamic` registers a public client at the
+    /// authorization server's `registration_endpoint` when the user starts a
+    /// browser login. Registration only ever happens through the explicit
+    /// login action, never while connecting.
+    #[serde(default, skip_serializing_if = "ClientRegistrationMode::is_explicit")]
+    pub client_registration: ClientRegistrationMode,
     #[serde(default = "default_oauth_redirect_uri")]
     pub redirect_uri: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -212,6 +250,30 @@ pub enum AuthorizationCodeClientAuthMethod {
     None,
     ClientSecretBasic,
     ClientSecretPost,
+}
+
+/// How the OAuth client identity for the Authorization Code flow is obtained.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientRegistrationMode {
+    /// A client identity configured out of band (`client_id` or
+    /// `client_metadata_url`). Never registers anything.
+    #[default]
+    Explicit,
+    /// Dynamic Client Registration at the authorization server, started only
+    /// by an explicit user login. The registered client id and tokens persist
+    /// in the system keychain, so later connects reuse the registration.
+    Dynamic,
+}
+
+impl ClientRegistrationMode {
+    pub fn is_explicit(&self) -> bool {
+        matches!(self, Self::Explicit)
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

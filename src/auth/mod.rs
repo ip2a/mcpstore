@@ -11,8 +11,8 @@ mod state;
 pub use callback_listener::{LocalCallbackListener, OAuthCallback};
 pub use config::{
     default_oauth_redirect_uri, AuthConfig, AuthorizationCodeClientAuthMethod,
-    ClientCredentialsAuthMethod, JwtSigningAlgorithm, OAuthAuthorizationCodeConfig,
-    OAuthClientCredentialsConfig, DEFAULT_OAUTH_REDIRECT_URI,
+    ClientCredentialsAuthMethod, ClientRegistrationMode, JwtSigningAlgorithm,
+    OAuthAuthorizationCodeConfig, OAuthClientCredentialsConfig, DEFAULT_OAUTH_REDIRECT_URI,
 };
 #[cfg(test)]
 pub(crate) use coordinator::test_state_manager;

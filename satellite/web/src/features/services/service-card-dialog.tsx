@@ -413,7 +413,6 @@ function ServiceCardDialogBody({
                   <QuietScroll className="h-full">
                     <ServiceConfigFormFields
                       fields={configFields}
-                      showOauth={false}
                       onFieldsChange={setConfigFields}
                     />
                   </QuietScroll>

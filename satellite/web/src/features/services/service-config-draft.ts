@@ -19,8 +19,16 @@ export type ServiceConfigFields = {
   envText: string
   headersText: string
   oauthEnabled: boolean
+  /** Which OAuth flow the saved auth config uses (preserved from config). */
+  oauthMode: "authorization_code" | "client_credentials"
   oauthClientId: string
   oauthClientMetadataUrl: string
+  /** How the OAuth client identity is obtained (authorization_code flow only). */
+  oauthRegistration: "dynamic" | "explicit_client_id" | "explicit_metadata"
+  /** Preserved advanced authorization_code fields (redirect_uri, scopes, resource, audience, credential_profile, client_auth_method). */
+  oauthAdvanced: Record<string, unknown>
+  /** Preserved full oauth_client_credentials config; round-tripped untouched. */
+  oauthClientCredentials: Record<string, unknown> | null
   handshakeMode: HandshakeMode
 }
 
@@ -34,8 +42,12 @@ export const DEFAULT_SERVICE_CONFIG_FIELDS: ServiceConfigFields = {
   envText: "",
   headersText: "",
   oauthEnabled: false,
+  oauthMode: "authorization_code",
   oauthClientId: "",
   oauthClientMetadataUrl: "",
+  oauthRegistration: "dynamic",
+  oauthAdvanced: {},
+  oauthClientCredentials: null,
   handshakeMode: "initialize",
 }
 
@@ -78,6 +90,14 @@ function normalizeHandshakeMode(value: unknown): HandshakeMode {
     : "auto"
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function isDynamicRegistration(value: unknown): boolean {
+  return value === "dynamic"
+}
+
 export function fieldsToConfig(fields: ServiceConfigFields): Record<string, unknown> {
   const config: Record<string, unknown> = {
     transport: fields.transport,
@@ -100,12 +120,33 @@ export function fieldsToConfig(fields: ServiceConfigFields): Record<string, unkn
     if (fields.url.trim()) config.url = fields.url.trim()
     if (Object.keys(headers).length) config.headers = headers
     if (fields.oauthEnabled) {
-      const clientId = fields.oauthClientId.trim()
-      config.auth = {
-        type: "oauth_authorization_code",
-        ...(clientId
-          ? { client_id: clientId }
-          : { client_metadata_url: fields.oauthClientMetadataUrl.trim() }),
+      if (fields.oauthMode === "client_credentials" && fields.oauthClientCredentials) {
+        // Client credentials config is preserved verbatim; it is edited in the
+        // raw config preview, not in this form.
+        config.auth = { ...fields.oauthClientCredentials }
+      } else if (fields.oauthMode === "authorization_code") {
+        const auth: Record<string, unknown> = {
+          type: "oauth_authorization_code",
+          ...fields.oauthAdvanced,
+        }
+        if (fields.oauthRegistration === "dynamic") {
+          auth.client_registration = "dynamic"
+          delete auth.client_id
+          delete auth.client_metadata_url
+        } else if (fields.oauthRegistration === "explicit_client_id") {
+          const clientId = fields.oauthClientId.trim()
+          if (clientId) {
+            auth.client_id = clientId
+            delete auth.client_metadata_url
+          }
+        } else {
+          const metadataUrl = fields.oauthClientMetadataUrl.trim()
+          if (metadataUrl) {
+            auth.client_metadata_url = metadataUrl
+            delete auth.client_id
+          }
+        }
+        config.auth = auth
       }
     }
   }
@@ -114,19 +155,13 @@ export function fieldsToConfig(fields: ServiceConfigFields): Record<string, unkn
 }
 
 export function configToFields(config: Record<string, unknown>): ServiceConfigFields {
-  const auth = config.auth
-  const oauthEnabled =
-    typeof auth === "object" &&
-    auth !== null &&
-    !Array.isArray(auth) &&
-    (auth as Record<string, unknown>).type === "oauth_authorization_code"
-  const oauthConfig = oauthEnabled ? (auth as Record<string, unknown>) : undefined
+  const auth = isRecord(config.auth) ? config.auth : undefined
+  const authType = auth?.type
+  const oauthEnabled = authType === "oauth_authorization_code" || authType === "oauth_client_credentials"
   const mcpstore =
-    config._mcpstore && typeof config._mcpstore === "object" && !Array.isArray(config._mcpstore)
-      ? (config._mcpstore as Record<string, unknown>)
-      : undefined
+    config._mcpstore && isRecord(config._mcpstore) ? config._mcpstore : undefined
 
-  return {
+  const base: ServiceConfigFields = {
     transport: normalizeTransport(config.transport),
     command: String(config.command || ""),
     argsText: formatArgsText(config.args),
@@ -136,10 +171,38 @@ export function configToFields(config: Record<string, unknown>): ServiceConfigFi
     envText: formatKvText(config.env as Record<string, unknown> | undefined),
     headersText: formatKvText(config.headers as Record<string, unknown> | undefined),
     oauthEnabled,
-    oauthClientId: String(oauthConfig?.client_id || ""),
-    oauthClientMetadataUrl: String(oauthConfig?.client_metadata_url || ""),
+    oauthMode: authType === "oauth_client_credentials" ? "client_credentials" : "authorization_code",
+    oauthClientId: "",
+    oauthClientMetadataUrl: "",
+    oauthRegistration: "dynamic",
+    oauthAdvanced: {},
+    oauthClientCredentials: null,
     handshakeMode: normalizeHandshakeMode(mcpstore?.handshake_mode),
   }
+
+  if (authType === "oauth_client_credentials") {
+    return { ...base, oauthClientCredentials: { ...auth } }
+  }
+  if (authType === "oauth_authorization_code" && auth) {
+    const advanced: Record<string, unknown> = {}
+    for (const [key, value] of Object.entries(auth)) {
+      if (!["type", "client_id", "client_metadata_url", "client_registration"].includes(key)) {
+        advanced[key] = value
+      }
+    }
+    return {
+      ...base,
+      oauthClientId: String(auth.client_id || ""),
+      oauthClientMetadataUrl: String(auth.client_metadata_url || ""),
+      oauthRegistration: isDynamicRegistration(auth.client_registration)
+        ? "dynamic"
+        : auth.client_id
+          ? "explicit_client_id"
+          : "explicit_metadata",
+      oauthAdvanced: advanced,
+    }
+  }
+  return base
 }
 
 export type ParsedServiceConfigImport = {

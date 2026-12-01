@@ -550,6 +550,8 @@ export {
   addService,
   addServiceFromConfig,
   declareAgentServiceScope,
+  getServiceScopeDescriptor,
+  patchServiceScopeAuth,
   removeServiceScope,
   updateServiceScope,
   parseKvLines,

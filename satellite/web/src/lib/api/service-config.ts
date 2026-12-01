@@ -130,6 +130,48 @@ export async function updateServiceScope(input: UpdateServiceScopeInput) {
   })
 }
 
+/**
+ * First-login write path: replaces only the scope's `auth` config member.
+ * Unlike `updateServiceScope` (full descriptor overwrite) this never touches
+ * the scope's other config keys, its lifecycle, or the service definition.
+ */
+export async function patchServiceScopeAuth(input: {
+  serviceName: string
+  scope: ScopeRef
+  auth: Record<string, unknown>
+}) {
+  const query =
+    input.scope.type === "store"
+      ? "scope=store"
+      : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
+  return api(
+    `/services/${encodeURIComponent(input.serviceName)}/scopes/auth?${query}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ auth: input.auth }),
+    },
+  )
+}
+
+/**
+ * Read-only scope descriptor lookup (`null` when undeclared). Full-descriptor
+ * writers that don't own lifecycle — the edit form — echo it back on save so
+ * the overwrite cannot drop it.
+ */
+export async function getServiceScopeDescriptor(input: {
+  serviceName: string
+  scope: ScopeRef
+}): Promise<ScopeDescriptor | null> {
+  const query =
+    input.scope.type === "store"
+      ? "scope=store"
+      : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
+  const payload = (await api(
+    `/services/${encodeURIComponent(input.serviceName)}/scopes/descriptor?${query}`,
+  )) as { descriptor?: ScopeDescriptor | null }
+  return payload.descriptor ?? null
+}
+
 export function parseKvLines(value: string) {
   return value
     .split("\n")

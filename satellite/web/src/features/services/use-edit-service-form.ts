@@ -7,7 +7,7 @@ import {
   type ServiceConfigFields,
   type ServiceConfigFormat,
 } from "@/features/services/service-config-draft"
-import { updateServiceScope } from "@/lib/api"
+import { getServiceScopeDescriptor, updateServiceScope } from "@/lib/api"
 import type { ServiceInstance } from "@/lib/api"
 
 export function useEditServiceForm({
@@ -40,6 +40,12 @@ export function useEditServiceForm({
         throw new Error("http config requires url")
       }
 
+      // The PUT replaces the whole descriptor, and this form does not own
+      // lifecycle: echo back the current one so saving never drops it.
+      const descriptor = await getServiceScopeDescriptor({
+        serviceName: service.service_name,
+        scope: service.scope,
+      })
       await updateServiceScope({
         serviceName: service.service_name,
         scope: service.scope,
@@ -47,6 +53,7 @@ export function useEditServiceForm({
         commandOrUrl: "",
         config,
         handshakeMode: configFields.handshakeMode,
+        ...(descriptor?.lifecycle ? { lifecycle: descriptor.lifecycle } : {}),
       })
       toast.success("Service updated")
       await onUpdated()

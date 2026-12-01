@@ -13,9 +13,19 @@ pub struct AuthCredentialKey {
     scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     credential_profile: Option<String>,
+    /// Issuer component of the credential slot. Only dynamic registration sets
+    /// it (per-issuer isolation); explicit identities stay issuer-less so the
+    /// serialized form — and therefore stored credentials from earlier
+    /// versions — keeps resolving byte-for-byte.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issuer: Option<String>,
 }
 
 impl AuthCredentialKey {
+    /// Legacy public constructor: builds the issuer-less key shape that has
+    /// always been serialized, so explicit-identity credentials keep
+    /// resolving byte-for-byte across versions.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         instance_id: InstanceId,
         resource: Option<String>,
@@ -23,6 +33,30 @@ impl AuthCredentialKey {
         client_id: impl Into<String>,
         scopes: impl IntoIterator<Item = String>,
         credential_profile: Option<String>,
+    ) -> Self {
+        Self::with_issuer(
+            instance_id,
+            resource,
+            audience,
+            client_id,
+            scopes,
+            credential_profile,
+            None,
+        )
+    }
+
+    /// Internal constructor with an explicit issuer component. Only dynamic
+    /// registration may set it (per-issuer credential isolation); explicit
+    /// identities must stay issuer-less and use [`AuthCredentialKey::new`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_issuer(
+        instance_id: InstanceId,
+        resource: Option<String>,
+        audience: Option<String>,
+        client_id: impl Into<String>,
+        scopes: impl IntoIterator<Item = String>,
+        credential_profile: Option<String>,
+        issuer: Option<String>,
     ) -> Self {
         let mut scopes = scopes.into_iter().collect::<Vec<_>>();
         scopes.sort();
@@ -34,6 +68,7 @@ impl AuthCredentialKey {
             client_id: client_id.into(),
             scopes,
             credential_profile,
+            issuer,
         }
     }
 

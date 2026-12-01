@@ -5,6 +5,7 @@ import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 import { Switch } from "@/components/ui/switch"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useI18n } from "@/lib/i18n-context"
 import {
   getUiTransportMode,
@@ -120,35 +121,73 @@ export function ServiceConfigFormFields({
                     aria-label={t("oauthEnabled")}
                   />
                 </div>
-                {fields.oauthEnabled ? (
+                {fields.oauthEnabled && fields.oauthMode === "client_credentials" ? (
+                  <span className="text-xs text-muted-foreground">
+                    {t("oauthClientCredentialsPreserved")}
+                  </span>
+                ) : null}
+                {fields.oauthEnabled && fields.oauthMode === "authorization_code" ? (
                   <>
                     <Field>
-                      <FieldLabel htmlFor="config-oauth-client-id">{t("oauthClientId")}</FieldLabel>
-                      <Input
-                        id="config-oauth-client-id"
-                        value={fields.oauthClientId}
-                        placeholder={t("oauthClientIdHint")}
-                        onChange={(event) => updateFields({ oauthClientId: event.target.value })}
-                      />
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="config-oauth-client-metadata-url">
-                        {t("oauthClientMetadataUrl")}
-                      </FieldLabel>
-                      <Input
-                        id="config-oauth-client-metadata-url"
-                        type="url"
-                        value={fields.oauthClientMetadataUrl}
-                        placeholder="https://client.example/mcpstore.json"
-                        required={!fields.oauthClientId.trim()}
-                        onChange={(event) =>
-                          updateFields({ oauthClientMetadataUrl: event.target.value })
+                      <FieldLabel>{t("oauthRegistration")}</FieldLabel>
+                      <Tabs
+                        value={fields.oauthRegistration}
+                        onValueChange={(value) =>
+                          updateFields({
+                            oauthRegistration: value as ServiceConfigFields["oauthRegistration"],
+                          })
                         }
-                      />
-                      <span className="text-xs text-muted-foreground">
-                        {t("oauthClientMetadataUrlHint")}
-                      </span>
+                      >
+                        <TabsList className="grid h-9 w-full grid-cols-3">
+                          <TabsTrigger value="dynamic">{t("oauthRegistrationDynamic")}</TabsTrigger>
+                          <TabsTrigger value="explicit_client_id">
+                            {t("oauthRegistrationClientId")}
+                          </TabsTrigger>
+                          <TabsTrigger value="explicit_metadata">
+                            {t("oauthRegistrationMetadataUrl")}
+                          </TabsTrigger>
+                        </TabsList>
+                      </Tabs>
+                      {fields.oauthRegistration === "dynamic" ? (
+                        <span className="text-xs text-muted-foreground">
+                          {t("oauthRegistrationDynamicHint")}
+                        </span>
+                      ) : null}
                     </Field>
+                    {fields.oauthRegistration === "explicit_client_id" ? (
+                      <Field>
+                        <FieldLabel htmlFor="config-oauth-client-id">
+                          {t("oauthClientId")}
+                        </FieldLabel>
+                        <Input
+                          id="config-oauth-client-id"
+                          value={fields.oauthClientId}
+                          placeholder={t("oauthClientIdHint")}
+                          required
+                          onChange={(event) => updateFields({ oauthClientId: event.target.value })}
+                        />
+                      </Field>
+                    ) : null}
+                    {fields.oauthRegistration === "explicit_metadata" ? (
+                      <Field>
+                        <FieldLabel htmlFor="config-oauth-client-metadata-url">
+                          {t("oauthClientMetadataUrl")}
+                        </FieldLabel>
+                        <Input
+                          id="config-oauth-client-metadata-url"
+                          type="url"
+                          value={fields.oauthClientMetadataUrl}
+                          placeholder="https://client.example/mcpstore.json"
+                          required
+                          onChange={(event) =>
+                            updateFields({ oauthClientMetadataUrl: event.target.value })
+                          }
+                        />
+                        <span className="text-xs text-muted-foreground">
+                          {t("oauthClientMetadataUrlHint")}
+                        </span>
+                      </Field>
+                    ) : null}
                   </>
                 ) : null}
               </div>
