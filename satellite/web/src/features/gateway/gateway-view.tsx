@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
-import { AlertCircleIcon, CheckIcon, CircleIcon, SettingsIcon, XIcon } from "lucide-react"
+import { AlertCircleIcon, CheckIcon, CircleIcon, SettingsIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
@@ -222,7 +222,16 @@ export function GatewayView({
             <div className="shrink-0 border-t border-border/50" />
 
             <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden py-1">
-              <h3 className="shrink-0 text-base font-semibold">{t("gatewayFlowLatestTitle")}</h3>
+              <div className="shrink-0 space-y-0.5">
+                <h3 className="text-base font-semibold">{t("gatewayFlowLatestTitle")}</h3>
+                <p className="line-clamp-2 text-sm text-muted-foreground">
+                  {latestCallSubtitle(
+                    latest,
+                    latest?.caller ? labelById.get(latest.caller) : undefined,
+                    t,
+                  )}
+                </p>
+              </div>
               <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                 <LatestCallNarrative
                   callerLabel={latest?.caller ? labelById.get(latest.caller) : undefined}
@@ -483,37 +492,20 @@ function LaunchSettingsDialog({
   )
 }
 
-/** Narrative markers for the latest-call story. */
+/** Session-log line roles (prefix glyph + color only; copy unchanged). */
 type NarrativeKind = "muted" | "emphasis" | "ok" | "error" | "detail"
 
-function NarrativeMarker({ kind }: { kind: NarrativeKind }) {
-  if (kind === "error") {
-    return <XIcon className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden />
-  }
-  if (kind === "detail") {
-    return (
-      <span
-        aria-hidden
-        className="mt-1 size-2.5 shrink-0 rounded-full border border-muted-foreground/70"
-      />
-    )
-  }
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "mt-1 size-2.5 shrink-0 rounded-full",
-        kind === "muted" && "bg-muted-foreground/50",
-        kind === "emphasis" && "bg-foreground",
-        kind === "ok" && "bg-emerald-500",
-      )}
-    />
-  )
+const NARRATIVE_PREFIX: Record<NarrativeKind, { glyph: string; className: string }> = {
+  muted: { glyph: "·", className: "text-zinc-500" },
+  detail: { glyph: "│", className: "text-zinc-500" },
+  emphasis: { glyph: "→", className: "text-sky-400" },
+  ok: { glyph: "✓", className: "text-emerald-400" },
+  error: { glyph: "✗", className: "text-red-400" },
 }
 
 function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
   const { t } = useI18n()
-  const terminal = !isGatewayRequestActive(record)
+  const done = !isGatewayRequestActive(record)
   const points = [
     {
       key: "routing",
@@ -525,13 +517,13 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
       key: "request-write",
       label: t("gatewayFlowTimingRequestWrite"),
       value: record.request_write_ms,
-      color: "bg-amber-700",
+      color: "bg-amber-600",
     },
     {
       key: "first-byte",
       label: t("gatewayFlowTimingFirstByte"),
       value: record.first_byte_ms,
-      color: "bg-zinc-700",
+      color: "bg-zinc-500",
     },
     {
       key: "response-read",
@@ -552,22 +544,26 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
   const scaleMs = Math.max(
     1,
     ...points.map((point) => point.value ?? 0),
-    terminal ? record.duration_ms : 0,
+    done ? record.duration_ms : 0,
   )
-  const hasTiming = terminal || points.some((point) => point.value != null)
+  const hasTiming = done || points.some((point) => point.value != null)
 
   return (
-    <li className="flex items-start gap-2.5">
-      <NarrativeMarker kind="detail" />
-      <div className="flex min-w-0 flex-1 flex-col gap-2">
-        <span className="text-sm font-medium">{t("gatewayFlowTimingTitle")}</span>
+    <details className="group border-t border-white/10 pt-2 open:pb-0">
+      <summary className="flex cursor-pointer list-none items-center gap-2 text-[11px] text-zinc-400 marker:content-none [&::-webkit-details-marker]:hidden">
+        <span aria-hidden className="text-zinc-600 transition-transform group-open:rotate-90">
+          ▸
+        </span>
+        <span>{t("gatewayFlowTimingTitle")}</span>
+      </summary>
+      <div className="mt-2 flex flex-col gap-2 pl-4">
         {!hasTiming ? (
-          <span className="text-xs text-muted-foreground">{t("gatewayFlowTimingEmpty")}</span>
+          <span className="text-[11px] text-zinc-500">{t("gatewayFlowTimingEmpty")}</span>
         ) : (
           <>
             {segments.length > 0 ? (
               <>
-                <div className="relative h-2 w-full overflow-hidden rounded-sm bg-muted">
+                <div className="relative h-1.5 w-full overflow-hidden rounded-sm bg-zinc-800">
                   {segments.map((segment) => (
                     <div
                       key={segment.key}
@@ -580,40 +576,47 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
                     />
                   ))}
                 </div>
-                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                <div className="flex flex-col gap-0.5 text-[11px] text-zinc-400">
                   {segments.map((segment) => (
-                    <span key={segment.key} className="inline-flex items-center gap-1.5">
+                    <div key={segment.key} className="flex items-baseline gap-2">
                       <span
-                        className={cn("size-2.5 shrink-0 rounded-sm", segment.color)}
+                        className={cn("mt-1 size-1.5 shrink-0 rounded-sm", segment.color)}
                         aria-hidden
                       />
-                      {segment.label} {t("gatewayFlowTimingMs", { ms: segment.ms })}
-                    </span>
+                      <span className="min-w-0 truncate">{segment.label}</span>
+                      <span className="ml-auto shrink-0 tabular-nums text-zinc-500">
+                        {t("gatewayFlowTimingMs", { ms: segment.ms })}
+                      </span>
+                    </div>
                   ))}
                 </div>
               </>
             ) : null}
-            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            <div className="flex flex-col gap-0.5 border-t border-white/5 pt-1.5 text-[11px] text-zinc-500">
               {points.map((point) => (
-                <span key={point.key}>
-                  {point.value == null
-                    ? t("gatewayFlowTimingPointMissing", { label: point.label })
-                    : t("gatewayFlowTimingPointMs", { label: point.label, ms: point.value })}
-                </span>
+                <div key={point.key} className="flex gap-2">
+                  <span className="min-w-0 flex-1 truncate">
+                    {point.value == null
+                      ? t("gatewayFlowTimingPointMissing", { label: point.label })
+                      : t("gatewayFlowTimingPointMs", { label: point.label, ms: point.value })}
+                  </span>
+                </div>
               ))}
-              {terminal ? (
-                <span>
-                  {t("gatewayFlowTimingPointMs", {
-                    label: t("gatewayFlowTimingTotal"),
-                    ms: record.duration_ms,
-                  })}
-                </span>
+              {done ? (
+                <div className="flex gap-2 text-zinc-400">
+                  <span className="min-w-0 flex-1 truncate">
+                    {t("gatewayFlowTimingPointMs", {
+                      label: t("gatewayFlowTimingTotal"),
+                      ms: record.duration_ms,
+                    })}
+                  </span>
+                </div>
               ) : null}
             </div>
           </>
         )}
       </div>
-    </li>
+    </details>
   )
 }
 
@@ -623,18 +626,25 @@ const NARRATIVE_KIND_LABEL_KEYS = {
   resource: "gatewayCallKindResource",
 } as const
 
-function LatestCallNarrative({
-  callerLabel,
-  record,
-}: {
-  callerLabel?: string
-  record: GatewayRequestRecord | null
-}) {
-  const { t } = useI18n()
-  if (!record) {
-    return <p className="text-sm text-muted-foreground">{t("gatewayFlowLatestEmpty")}</p>
-  }
+type TranslateFn = (key: string, vars?: Record<string, string | number | null | undefined>) => string
 
+/** Subtitle mirrors the full narrative beats (request → route → mapping → result). */
+function latestCallSubtitle(
+  record: GatewayRequestRecord | null,
+  callerLabel: string | undefined,
+  t: TranslateFn,
+): string {
+  if (!record) return t("gatewayFlowLatestEmpty")
+  return buildNarrativeSteps(record, callerLabel, t)
+    .map((step) => step.text)
+    .join(" · ")
+}
+
+function buildNarrativeSteps(
+  record: GatewayRequestRecord,
+  callerLabel: string | undefined,
+  t: TranslateFn,
+): { key: string; kind: NarrativeKind; text: string }[] {
   const caller = record.caller ? (callerLabel ?? record.caller) : t("gatewayCallDirect")
   const steps: { key: string; kind: NarrativeKind; text: string }[] = [
     {
@@ -719,35 +729,68 @@ function LatestCallNarrative({
     })
   }
 
+  return steps
+}
+
+function LatestCallNarrative({
+  callerLabel,
+  record,
+}: {
+  callerLabel?: string
+  record: GatewayRequestRecord | null
+}) {
+  const { t } = useI18n()
+  if (!record) {
+    return (
+      <div className="flex h-full min-h-[7rem] items-center justify-center rounded-lg border border-dashed border-zinc-800 bg-zinc-950/80 px-4" />
+    )
+  }
+
+  const steps = buildNarrativeSteps(record, callerLabel, t)
+
   return (
-    <ul className="flex flex-col gap-2.5 text-sm">
-      {steps.map((step) => (
-        <li key={step.key} className="flex items-start gap-2.5">
-          <NarrativeMarker kind={step.kind} />
-          <span
-            className={cn(
-              "min-w-0 break-words leading-snug",
-              step.kind === "error" && "text-destructive",
-            )}
-          >
-            {step.text}
-          </span>
-        </li>
-      ))}
-      <TimingBreakdown record={record} />
-      {record.error ? (
-        <li className="flex items-start gap-2.5">
-          <NarrativeMarker kind="error" />
-          <span className="min-w-0 break-words leading-snug text-destructive">{record.error}</span>
-        </li>
-      ) : null}
-      <li className="flex items-start gap-2.5">
-        <NarrativeMarker kind="detail" />
-        <span className="min-w-0 break-all leading-snug">
-          {t("gatewayFlowNarrativeCallId", { id: record.call_id })}
-        </span>
-      </li>
-    </ul>
+    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 text-zinc-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5 font-mono text-[12px] leading-relaxed [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <ul className="flex flex-col gap-1">
+          {steps.map((step) => {
+            const prefix = NARRATIVE_PREFIX[step.kind]
+            return (
+              <li key={step.key} className="flex items-start gap-2.5">
+                <span
+                  aria-hidden
+                  className={cn("w-3 shrink-0 select-none text-center", prefix.className)}
+                >
+                  {prefix.glyph}
+                </span>
+                <span
+                  className={cn(
+                    "min-w-0 break-words text-zinc-300",
+                    step.kind === "ok" && "text-emerald-300/90",
+                    step.kind === "error" && "text-red-300",
+                    step.kind === "emphasis" && "text-zinc-100",
+                    step.kind === "muted" && "text-zinc-400",
+                  )}
+                >
+                  {step.text}
+                </span>
+              </li>
+            )
+          })}
+          {record.error ? (
+            <li className="flex items-start gap-2.5">
+              <span aria-hidden className="w-3 shrink-0 select-none text-center text-red-400">
+                ✗
+              </span>
+              <span className="min-w-0 break-words text-red-300">{record.error}</span>
+            </li>
+          ) : null}
+        </ul>
+
+        <div className="mt-3">
+          <TimingBreakdown record={record} />
+        </div>
+      </div>
+    </div>
   )
 }
 
