@@ -109,22 +109,36 @@ pub(super) async fn connect(
             name.to_string(),
             "streamable-http",
         );
-        return rmcp::service::serve_client_with_lifecycle(
+        return match rmcp::service::serve_client_with_lifecycle(
             handler,
             transport,
             crate::transport::client_lifecycle_mode(server_config.handshake_mode()),
         )
         .await
-        .map_err(|error| {
-            tracing::warn!(
-                target: "mcpstore::transport::http",
-                service = name,
-                url,
-                error = %error,
-                "http connect failed"
-            );
-            crate::transport::handshake_error(server_config.handshake_mode(), error)
-        });
+        {
+            Ok(client) => Ok(client),
+            Err(error) => {
+                tracing::warn!(
+                    target: "mcpstore::transport::http",
+                    service = name,
+                    url,
+                    error = %error,
+                    "http connect failed"
+                );
+                // The handshake's own 401 challenge is the authoritative
+                // discovery hint for this endpoint; keep it for the OAuth
+                // login that usually follows a connect failure here.
+                if let Some(challenge) = error.auth_challenge() {
+                    auth_coordinator
+                        .remember_challenge(instance_id, url, challenge)
+                        .await;
+                }
+                Err(crate::transport::handshake_error(
+                    server_config.handshake_mode(),
+                    error,
+                ))
+            }
+        };
     }
 
     let authorization_manager = auth_coordinator

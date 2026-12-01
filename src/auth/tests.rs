@@ -959,6 +959,215 @@ async fn dynamic_registration_credentials_are_isolated_per_issuer() {
     assert_eq!(oauth_client.register_call_count(), 2);
 }
 
+/// Discovery fixture that publishes OAuth metadata ONLY behind the
+/// resource_metadata pointer advertised in a challenge; every well-known URL
+/// derived from the base URL 404s. A dynamic login that succeeds against this
+/// fixture must have followed the challenge pointer.
+#[derive(Default)]
+struct PointerDiscoveryClient {
+    requests: Mutex<Vec<String>>,
+}
+
+impl rmcp::transport::auth::OAuthHttpClient for PointerDiscoveryClient {
+    fn execute(
+        &self,
+        request: rmcp::transport::auth::OAuthHttpRequest,
+    ) -> rmcp::transport::auth::OAuthHttpClientFuture<'_> {
+        let uri = request.request.uri().to_string();
+        let method = request.request.method().clone();
+        self.requests.lock().unwrap().push(uri.clone());
+        let response = if uri == "https://pointer.example/.well-known/oauth-protected-resource" {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "resource": "https://mcp.example/mcp",
+                        "authorization_servers": ["https://issuer.example"]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+        } else if uri == "https://issuer.example/.well-known/oauth-authorization-server" {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "issuer": "https://issuer.example",
+                        "authorization_endpoint": "https://issuer.example/authorize",
+                        "token_endpoint": "https://issuer.example/token",
+                        "registration_endpoint": "https://issuer.example/register",
+                        "response_types_supported": ["code"],
+                        "code_challenge_methods_supported": ["S256"]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+        } else if method == http::Method::POST && uri == "https://issuer.example/register" {
+            http::Response::builder()
+                .status(StatusCode::CREATED)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "client_id": "dyn-client-123",
+                        "client_name": "mcpstore",
+                        "redirect_uris": ["http://127.0.0.1:8787/oauth/callback"],
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "token_endpoint_auth_method": "none",
+                        "response_types": ["code"]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+        } else {
+            http::Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Vec::new())
+                .unwrap()
+        };
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+/// A remembered challenge must not leak across instances or resources: the
+/// hint only applies to the exact (instance, resource) pair it was issued
+/// for, non-Bearer challenges are ignored, and dropping the instance drops
+/// the hint.
+#[tokio::test]
+async fn remembered_challenges_are_bearer_only_and_bound_to_instance_and_resource() {
+    let coordinator =
+        AuthCoordinator::for_tests(test_keyring(), test_state_manager()).unwrap();
+    let instance = instance_id("challenge-binding");
+    let challenge = r#"Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource""#;
+
+    coordinator
+        .remember_challenge(instance, "https://mcp.example/mcp", "Basic realm=\"mcp\"")
+        .await;
+    assert_eq!(
+        coordinator
+            .remembered_challenge(instance, "https://mcp.example/mcp")
+            .await,
+        None,
+        "non-Bearer challenges are not OAuth hints"
+    );
+
+    coordinator
+        .remember_challenge(instance, "https://mcp.example/mcp", challenge)
+        .await;
+    assert_eq!(
+        coordinator
+            .remembered_challenge(instance, "https://mcp.example/mcp")
+            .await
+            .as_deref(),
+        Some(challenge)
+    );
+    assert_eq!(
+        coordinator
+            .remembered_challenge(instance, "https://other.example/mcp")
+            .await,
+        None,
+        "a challenge must not be reused for a different resource"
+    );
+    assert_eq!(
+        coordinator
+            .remembered_challenge(instance_id("challenge-other"), "https://mcp.example/mcp")
+            .await,
+        None,
+        "a challenge must not be reused for a different instance"
+    );
+
+    coordinator.remove_status(instance).await;
+    assert_eq!(
+        coordinator
+            .remembered_challenge(instance, "https://mcp.example/mcp")
+            .await,
+        None,
+        "removing the instance drops its challenge"
+    );
+}
+
+/// Metadata discovery must prefer the resource_metadata pointer of the
+/// challenge a real handshake received over well-known guessing — and on a
+/// fresh coordinator (no challenge cached, e.g. after a daemon restart) it
+/// must still behave sanely without one.
+#[tokio::test]
+async fn remembered_bearer_challenge_routes_discovery_to_the_advertised_pointer() {
+    let oauth_client = Arc::new(PointerDiscoveryClient::default());
+    let state_manager = test_state_manager();
+    let instance = seeded_instance(&state_manager, "challenge-pointer").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let base_url = "https://mcp.example/mcp";
+    let auth = dynamic_auth_config();
+
+    // No challenge cached (fresh start): the pointer is load-bearing, and the
+    // login fails cleanly instead of registering against guessed endpoints.
+    let error = coordinator
+        .begin_authorization(instance, base_url, &auth)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AuthError::InvalidConfig(_)),
+        "expected InvalidConfig without a challenge, got: {error:?}"
+    );
+    let requests = oauth_client.requests.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .all(|uri| !uri.starts_with("https://pointer.example/")),
+        "well-known guessing must not reach the pointer-only document: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|uri| !uri.ends_with("/register")),
+        "no dynamic registration without usable metadata: {requests:?}"
+    );
+
+    // With the handshake's challenge remembered, discovery follows its
+    // resource_metadata pointer (which here is the only published document)
+    // and dynamic registration runs against the discovered issuer.
+    coordinator
+        .remember_challenge(
+            instance,
+            base_url,
+            r#"Bearer resource_metadata="https://pointer.example/.well-known/oauth-protected-resource""#,
+        )
+        .await;
+    let requests_before = oauth_client.requests.lock().unwrap().len();
+    let start = coordinator
+        .begin_authorization(instance, base_url, &auth)
+        .await
+        .unwrap();
+    let query = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>();
+    assert_eq!(
+        query.get("client_id").map(String::as_str),
+        Some("dyn-client-123")
+    );
+    let requests = oauth_client.requests.lock().unwrap()[requests_before..].to_vec();
+    assert!(
+        requests
+            .iter()
+            .any(|uri| uri == "https://pointer.example/.well-known/oauth-protected-resource"),
+        "discovery must fetch the challenge's resource_metadata pointer: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|uri| !uri.starts_with("https://mcp.example/.well-known")),
+        "the challenge pointer must pre-empt well-known guessing: {requests:?}"
+    );
+}
+
 async fn seeded_instance(
     state_manager: &Arc<crate::state::ServiceStateManager>,
     name: &str,
@@ -993,21 +1202,20 @@ fn dynamic_auth_config() -> AuthConfig {
 /// passes, and the browser login registers exactly once.
 #[tokio::test]
 async fn url_only_401_surfaces_the_panel_login_pathway() {
-    // The empty preflight is rejected as malformed. Only the real MCP
-    // handshake receives the Bearer challenge (as on deployed endpoints).
+    // Every request is rejected with the Bearer challenge (as on deployed
+    // endpoints): auth detection rides the real MCP handshake, there is no
+    // separate preflight probe anymore.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
-        let mut preflight = true;
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut buf = [0_u8; 2048];
             let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
-            let response: &[u8] = if std::mem::take(&mut preflight) {
-                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            } else {
-                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            };
-            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut socket,
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
         }
     });
 
@@ -1030,6 +1238,19 @@ async fn url_only_401_surfaces_the_panel_login_pathway() {
     assert_eq!(
         error.code(),
         crate::error::FailureCode::ConnectionAuthRequired
+    );
+    // The handshake's own challenge is remembered for the OAuth login that
+    // follows, bound to this instance and endpoint.
+    let remembered = store
+        .kernel
+        .control
+        .auth
+        .remembered_challenge(instance, &endpoint)
+        .await
+        .expect("challenge remembered from the failed handshake");
+    assert!(
+        remembered.starts_with("Bearer"),
+        "expected the Bearer challenge, got: {remembered}"
     );
 
     // 2. Auth status: not_required — unverified services must not read as

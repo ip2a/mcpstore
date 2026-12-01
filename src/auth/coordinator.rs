@@ -24,6 +24,10 @@ use super::{
 
 const AUTHORIZATION_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// Upper bound for a remembered `WWW-Authenticate` challenge. Real Bearer
+/// challenges are short header values; anything larger is noise, not a hint.
+const MAX_CHALLENGE_LEN: usize = 4096;
+
 /// Stable keychain account component for dynamically registered clients. The
 /// registered client id is only known after registration, so the credential
 /// key uses this sentinel; the assigned id and tokens persist under it and
@@ -39,6 +43,13 @@ pub struct AuthCoordinator {
     state_manager: Arc<ServiceStateManager>,
     refresh_locks: Arc<Mutex<HashMap<InstanceId, Arc<Mutex<()>>>>>,
     sessions: Arc<Mutex<HashMap<InstanceId, AuthorizationSession>>>,
+    /// Bearer challenge from the last real handshake, keyed by instance and
+    /// the exact resource URL it was issued for. Feeds rmcp's reactive
+    /// metadata discovery (the challenge's resource_metadata pointer beats
+    /// well-known guessing). In-memory only: a fresh daemon discovers without
+    /// a challenge until the next handshake supplies one. The raw header
+    /// never leaves this map — only rmcp discovery consumes it.
+    challenges: Arc<Mutex<HashMap<(InstanceId, String), String>>>,
     #[cfg(test)]
     oauth_http_client: Option<Arc<dyn OAuthHttpClient>>,
 }
@@ -63,6 +74,7 @@ impl AuthCoordinator {
             state_manager,
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            challenges: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             oauth_http_client: None,
         })
@@ -199,11 +211,16 @@ impl AuthCoordinator {
     pub async fn remove_status(&self, instance_id: InstanceId) {
         self.refresh_locks.lock().await.remove(&instance_id);
         self.sessions.lock().await.remove(&instance_id);
+        self.challenges
+            .lock()
+            .await
+            .retain(|(removed, _), _| removed != &instance_id);
     }
 
     pub async fn clear_statuses(&self) {
         self.refresh_locks.lock().await.clear();
         self.sessions.lock().await.clear();
+        self.challenges.lock().await.clear();
     }
 
     pub async fn retain_statuses(&self, instance_ids: &HashSet<InstanceId>) {
@@ -215,6 +232,10 @@ impl AuthCoordinator {
             .lock()
             .await
             .retain(|instance_id, _| instance_ids.contains(instance_id));
+        self.challenges
+            .lock()
+            .await
+            .retain(|(instance_id, _), _| instance_ids.contains(instance_id));
     }
 
     pub fn credential_store(&self, key: &AuthCredentialKey) -> KeyringCredentialStore {
@@ -279,14 +300,17 @@ impl AuthCoordinator {
             let mut manager = self.new_manager(base_url, &key).await?;
             let resolution = match pre_resolution {
                 Some(resolution) => resolution,
-                None => manager.resolve_metadata().await.map_err(|error| {
-                    tracing::warn!(
-                        instance_id = %instance_id,
-                        error = %error,
-                        "OAuth metadata resolution failed"
-                    );
-                    AuthError::AuthorizationStartFailed
-                })?,
+                None => self
+                    .resolve_metadata(instance_id, base_url, &manager)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(
+                            instance_id = %instance_id,
+                            error = %error,
+                            "OAuth metadata resolution failed"
+                        );
+                        AuthError::AuthorizationStartFailed
+                    })?,
             };
             validate_authorization_code_client_auth_method(
                 config.client_auth_method.clone(),
@@ -450,8 +474,8 @@ impl AuthCoordinator {
                             super::AuthorizationCodeClientAuthMethod::None
                         ) =>
                         {
-                            let resolution = manager
-                                .resolve_metadata()
+                            let resolution = self
+                                .resolve_metadata(instance_id, base_url, &manager)
                                 .await
                                 .map_err(|_| AuthError::RefreshFailed)?;
                             validate_authorization_code_client_auth_method(
@@ -529,8 +553,8 @@ impl AuthCoordinator {
         let mut manager = self.new_manager(base_url, &key).await?;
         let resolution = match pre_resolution {
             Some(resolution) => resolution,
-            None => manager
-                .resolve_metadata()
+            None => self
+                .resolve_metadata(instance_id, base_url, &manager)
                 .await
                 .map_err(|_| AuthError::AuthorizationStartFailed)?,
         };
@@ -625,8 +649,8 @@ impl AuthCoordinator {
         if initialized {
             if let AuthConfig::OAuthAuthorizationCode(config) = auth {
                 if pre_resolution.is_none() {
-                    let resolution = manager
-                        .resolve_metadata()
+                    let resolution = self
+                        .resolve_metadata(instance_id, base_url, &manager)
                         .await
                         .map_err(|_| AuthError::ProviderFailure)?;
                     validate_authorization_code_client_auth_method(
@@ -752,6 +776,61 @@ impl AuthCoordinator {
         )
     }
 
+    /// Remember the Bearer challenge carried by a real handshake response,
+    /// keyed by instance and the exact resource URL it was issued for, so
+    /// later metadata discovery follows the server's own resource_metadata
+    /// pointer instead of guessing well-known URLs. Non-Bearer challenges are
+    /// not OAuth hints and are ignored.
+    pub(crate) async fn remember_challenge(
+        &self,
+        instance_id: InstanceId,
+        resource: &str,
+        www_authenticate: &str,
+    ) {
+        let is_bearer = www_authenticate
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Bearer"));
+        if !is_bearer || www_authenticate.len() > MAX_CHALLENGE_LEN {
+            return;
+        }
+        self.challenges.lock().await.insert(
+            (instance_id, resource.to_string()),
+            www_authenticate.to_string(),
+        );
+    }
+
+    /// The challenge remembered for this exact instance and resource, if any.
+    /// `None` on a fresh start or after the resource changed — discovery then
+    /// proceeds without a challenge hint.
+    pub(crate) async fn remembered_challenge(
+        &self,
+        instance_id: InstanceId,
+        resource: &str,
+    ) -> Option<String> {
+        self.challenges
+            .lock()
+            .await
+            .get(&(instance_id, resource.to_string()))
+            .cloned()
+    }
+
+    /// Metadata resolution that prefers the challenge remembered from the
+    /// last real handshake (its resource_metadata pointer outranks
+    /// well-known guessing). Without a cached challenge this is plain
+    /// discovery, matching the pre-challenge behavior.
+    async fn resolve_metadata(
+        &self,
+        instance_id: InstanceId,
+        base_url: &str,
+        manager: &AuthorizationManager,
+    ) -> Result<rmcp::transport::auth::AuthorizationMetadataResolution, RmcpAuthError> {
+        let challenge = self.remembered_challenge(instance_id, base_url).await;
+        manager
+            .resolve_metadata_from_challenge(challenge.as_deref())
+            .await
+    }
+
     async fn bare_manager(&self, base_url: &str) -> Result<AuthorizationManager, AuthError> {
         #[cfg(test)]
         let manager = match self.oauth_http_client.as_ref() {
@@ -801,8 +880,7 @@ impl AuthCoordinator {
             {
                 let manager = self.bare_manager(base_url).await?;
                 Some(
-                    manager
-                        .resolve_metadata()
+                    self.resolve_metadata(instance_id, base_url, &manager)
                         .await
                         .map_err(|_| AuthError::ProviderFailure)?,
                 )

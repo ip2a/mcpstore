@@ -96,6 +96,22 @@ impl McpStoreOAuthClient {
             .invalidate_authorization(self.instance_id, &self.base_url, &self.auth)
             .await;
     }
+
+    /// Feed a real handshake 401 challenge back to the coordinator so the
+    /// next metadata discovery follows the server's own resource_metadata
+    /// pointer. `None` (every other outcome) is a no-op.
+    ///
+    /// The borrow of the result is confined to the synchronous extraction:
+    /// SSE-carrying results own a stream that is not Sync, so it must not be
+    /// held across the coordinator lock.
+    async fn remember_challenge(&self, challenge: Option<String>) {
+        let Some(challenge) = challenge else {
+            return;
+        };
+        self.auth_coordinator
+            .remember_challenge(self.instance_id, &self.base_url, &challenge)
+            .await;
+    }
 }
 
 impl StreamableHttpClient for McpStoreOAuthClient {
@@ -141,6 +157,7 @@ impl StreamableHttpClient for McpStoreOAuthClient {
                 max_sse_event_size,
             )
             .await;
+        self.remember_challenge(auth_challenge_of(&first)).await;
 
         match first {
             Err(first_error @ StreamableHttpError::AuthRequired(_)) => {
@@ -158,6 +175,7 @@ impl StreamableHttpClient for McpStoreOAuthClient {
                         max_sse_event_size,
                     )
                     .await;
+                self.remember_challenge(auth_challenge_of(&retry)).await;
                 match &retry {
                     Err(StreamableHttpError::AuthRequired(_)) => {
                         self.invalidate_rejected_token().await;
@@ -204,6 +222,7 @@ impl StreamableHttpClient for McpStoreOAuthClient {
             }
             return first;
         }
+        self.remember_challenge(auth_challenge_of(&first)).await;
 
         let Some(retry_token) = self.refresh_rejected_token(&token).await else {
             return first;
@@ -212,6 +231,7 @@ impl StreamableHttpClient for McpStoreOAuthClient {
             .auth_client
             .delete_session(uri, session_id, Some(retry_token), custom_headers)
             .await;
+        self.remember_challenge(auth_challenge_of(&retry)).await;
         if is_unauthorized(&retry) {
             self.invalidate_rejected_token().await;
         } else if is_forbidden(&retry) {
@@ -267,6 +287,7 @@ impl StreamableHttpClient for McpStoreOAuthClient {
             }
             return first;
         }
+        self.remember_challenge(auth_challenge_of(&first)).await;
 
         let Some(retry_token) = self.refresh_rejected_token(&token).await else {
             return first;
@@ -282,6 +303,7 @@ impl StreamableHttpClient for McpStoreOAuthClient {
                 max_sse_event_size,
             )
             .await;
+        self.remember_challenge(auth_challenge_of(&retry)).await;
         if is_unauthorized(&retry) {
             self.invalidate_rejected_token().await;
         } else if is_forbidden(&retry) {
@@ -309,4 +331,14 @@ fn is_forbidden<T>(result: &Result<T, StreamableHttpError<reqwest::Error>>) -> b
         }
         _ => false,
     }
+}
+
+/// The `WWW-Authenticate` challenge of a 401 `AuthRequired` outcome, cloned
+/// out so nothing borrows the (possibly stream-carrying) result across an
+/// await.
+fn auth_challenge_of<T>(result: &Result<T, StreamableHttpError<reqwest::Error>>) -> Option<String> {
+    if let Err(StreamableHttpError::AuthRequired(error)) = result {
+        return Some(error.www_authenticate_header.clone());
+    }
+    None
 }

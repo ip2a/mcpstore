@@ -460,6 +460,10 @@ fn required_auth_base_url(instance_id: InstanceId, config: &ServerConfig) -> Res
 }
 
 impl ControlPlane {
+    /// Standalone OAuth preflight probe, retained as an explicit check. The
+    /// connect path no longer calls it — auth detection rides the real
+    /// handshake — so this is currently exercised from tests only.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn ensure_http_oauth_config(
         &self,
         store: &MCPStore,
