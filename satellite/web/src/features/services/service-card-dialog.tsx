@@ -30,6 +30,7 @@ import {
   ServiceRoutePane,
   type ServiceRoutePaneHandle,
 } from "@/features/services/service-route-pane"
+import { ServiceAuthPanel } from "@/features/services/service-auth-panel"
 import { ServiceConfigFormFields } from "@/features/services/service-config-form-fields"
 import {
   isServiceRunning,
@@ -293,6 +294,12 @@ function ServiceCardDialogBody({
             {t("serviceListMoreActionsDescription", { name: service.service_name })}
           </DialogDescription>
         </DialogHeader>
+
+        {service.state?.failure?.code === "connection_auth_required" && (
+          <div className="shrink-0 border-b px-5 py-3" aria-live="polite">
+            <ServiceAuthPanel service={service} />
+          </div>
+        )}
 
         <form
           className="flex min-h-0 flex-1 flex-col"

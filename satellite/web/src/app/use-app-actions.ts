@@ -7,11 +7,16 @@ type AppActionSuccess = () => Promise<void> | void
 export function useAppActions(refresh: () => Promise<void>) {
   const [busy, setBusy] = useState<string | null>(null)
 
-  async function runAction(label: string, action: AppAction, onSuccess?: AppActionSuccess) {
+  async function runAction(
+    label: string,
+    action: AppAction,
+    onSuccess?: AppActionSuccess,
+    showSuccess = true,
+  ) {
     setBusy(label)
     try {
       await action()
-      toast.success("Operation completed")
+      if (showSuccess) toast.success("Operation completed")
       if (onSuccess) {
         await onSuccess()
       } else {

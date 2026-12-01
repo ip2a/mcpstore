@@ -993,19 +993,21 @@ fn dynamic_auth_config() -> AuthConfig {
 /// passes, and the browser login registers exactly once.
 #[tokio::test]
 async fn url_only_401_surfaces_the_panel_login_pathway() {
-    // Local endpoint that rejects every request with a Bearer challenge
-    // (reached with real reqwest by the connect auth gate).
+    // The empty preflight is rejected as malformed. Only the real MCP
+    // handshake receives the Bearer challenge (as on deployed endpoints).
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
+        let mut preflight = true;
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut buf = [0_u8; 2048];
             let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
-            let _ = tokio::io::AsyncWriteExt::write_all(
-                &mut socket,
-                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
+            let response: &[u8] = if std::mem::take(&mut preflight) {
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response).await;
         }
     });
 

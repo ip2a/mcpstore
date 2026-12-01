@@ -81,6 +81,16 @@ pub(crate) fn handshake_error(
         Option<String>,
         Option<String>,
     ) = match &error {
+        _ if error.is_authorization_required()
+            && error.auth_challenge().is_some_and(|challenge| {
+                challenge
+                    .split_ascii_whitespace()
+                    .next()
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Bearer"))
+            }) =>
+        {
+            (FailureCode::ConnectionAuthRequired, None, None, None)
+        }
         ClientInitializeError::UncorrelatedErrorResponse { expected, received } => (
             FailureCode::HandshakeUncorrelated,
             None,
