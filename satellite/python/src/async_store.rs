@@ -6,9 +6,8 @@
 
 use mcpstore::core::store::{MCPStore, StoreOptions};
 use mcpstore::{
-    CreateSessionRequest, Prompt, PromptRoutePatch, Resource, ResourceRoutePatch,
-    ResourceTemplate, ResourceTemplateRoutePatch, ScopeContext, Service, SessionRetryPolicy,
-    Tool, ToolRoutePatch,
+    CreateSessionRequest, Prompt, PromptRoutePatch, Resource, ResourceRoutePatch, ResourceTemplate,
+    ResourceTemplateRoutePatch, ScopeContext, Service, SessionRetryPolicy, Tool, ToolRoutePatch,
 };
 
 use pyo3::prelude::*;
@@ -150,6 +149,36 @@ impl PyAsyncMCPStore {
         future_into_py(py, async move {
             inner
                 .remove_service(&service_name)
+                .await
+                .map_err(map_store_err)?;
+            Ok(Python::with_gil(|py| py.None()))
+        })
+    }
+
+    fn begin_authorization<'a>(
+        &self,
+        py: Python<'a>,
+        instance_id: &str,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let id = parse_instance_id(instance_id)?;
+        let store = self.inner.clone();
+        future_into_py(py, async move {
+            let start = store.begin_authorization(id).await.map_err(map_store_err)?;
+            Python::with_gil(|py| serializable_to_py(py, &start, "authorization"))
+        })
+    }
+
+    fn complete_authorization<'a>(
+        &self,
+        py: Python<'a>,
+        instance_id: &str,
+        callback_url: String,
+    ) -> PyResult<Bound<'a, PyAny>> {
+        let id = parse_instance_id(instance_id)?;
+        let store = self.inner.clone();
+        future_into_py(py, async move {
+            store
+                .complete_authorization(id, &callback_url)
                 .await
                 .map_err(map_store_err)?;
             Ok(Python::with_gil(|py| py.None()))
@@ -1475,10 +1504,7 @@ impl PyAsyncService {
     fn list_resource_routes<'a>(&self, py: Python<'a>) -> PyResult<Bound<'a, PyAny>> {
         let inner = self.inner.clone();
         future_into_py(py, async move {
-            let values = inner
-                .list_resource_routes()
-                .await
-                .map_err(map_store_err)?;
+            let values = inner.list_resource_routes().await.map_err(map_store_err)?;
             Python::with_gil(|py| serializable_to_py(py, &values, "Resource routes"))
         })
     }

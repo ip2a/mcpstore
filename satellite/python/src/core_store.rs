@@ -873,6 +873,32 @@ impl PyMCPStore {
             .map_err(map_store_err)
     }
 
+    /// Start an explicitly configured browser login; the embedding host owns the redirect UI.
+    fn begin_authorization(&self, py: Python<'_>, instance_id: &str) -> PyResult<Py<PyAny>> {
+        let id = parse_instance_id(instance_id)?;
+        let start = py
+            .allow_threads(|| {
+                pyo3_async_runtimes::tokio::get_runtime()
+                    .block_on(self.inner.begin_authorization(id))
+            })
+            .map_err(map_store_err)?;
+        serializable_to_py(py, &start, "authorization")
+    }
+
+    fn complete_authorization(
+        &self,
+        py: Python<'_>,
+        instance_id: &str,
+        callback_url: &str,
+    ) -> PyResult<()> {
+        let id = parse_instance_id(instance_id)?;
+        py.allow_threads(|| {
+            pyo3_async_runtimes::tokio::get_runtime()
+                .block_on(self.inner.complete_authorization(id, callback_url))
+        })
+        .map_err(map_store_err)
+    }
+
     fn connect_service(&self, instance_id: &str) -> PyResult<()> {
         let instance_id = parse_instance_id(instance_id)?;
         pyo3_async_runtimes::tokio::get_runtime()

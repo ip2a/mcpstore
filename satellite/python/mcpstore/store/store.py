@@ -60,6 +60,14 @@ class RustStoreBackend:
     list_instances_scoped = instances.list_instances_scoped
     find_instance = instances.find_instance
     instance_info = instances.instance_info
+    def begin_authorization(self, instance_id: str) -> Dict[str, Any]:
+        """Return the authorization URL; the host handles its registered redirect."""
+        return self._inner.begin_authorization(instance_id)
+
+    def complete_authorization(self, instance_id: str, callback_url: str) -> None:
+        """Exchange the callback from this store's pending login. Never log the URL."""
+        self._inner.complete_authorization(instance_id, callback_url)
+
     connect_service = instances.connect_service
     disconnect_service = instances.disconnect_service
     restart_service = instances.restart_service
