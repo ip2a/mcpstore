@@ -18,8 +18,8 @@ const EMPTY: AuthHandoffEntry = { url: null, error: null }
 const entries = new Map<string, AuthHandoffEntry>()
 const listeners = new Set<() => void>()
 
-export function authHandoffKey(addr: { service_name: string; scope: unknown }): string {
-  return JSON.stringify([addr.service_name, addr.scope])
+export function authHandoffKey(addr: { service_name: string; scope: unknown }, host: string): string {
+  return JSON.stringify([host, addr.service_name, addr.scope])
 }
 
 function update(key: string, patch: Partial<AuthHandoffEntry>) {

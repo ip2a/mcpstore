@@ -22,8 +22,10 @@ function assert(condition, message) {
 }
 
 // Key: stable per service identity, distinct across names/scopes.
-const keyA = authHandoffKey({ service_name: "docs", scope: { type: "store" } })
-const keyA2 = authHandoffKey({ service_name: "docs", scope: { type: "store" } })
+const address = { service_name: "docs", scope: { type: "store" } }
+const keyA = authHandoffKey(address, "local")
+const keyA2 = authHandoffKey(address, "local")
+assert(keyA !== authHandoffKey(address, "remote"), "same name on another host is isolated")
 const keyB = authHandoffKey({ service_name: "docs", scope: { type: "agent", agent_id: "a1" } })
 const keyC = authHandoffKey({ service_name: "other", scope: { type: "store" } })
 assert(keyA === keyA2, "same service+scope maps to the same key")

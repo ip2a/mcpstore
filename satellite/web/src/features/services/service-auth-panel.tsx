@@ -38,6 +38,7 @@ import {
   type AuthStatusView,
   type ServiceInstance,
 } from "@/lib/api"
+import { getSelectedHost } from "@/lib/api/backend"
 import { queryKeys } from "@/lib/query-keys"
 import { useI18n } from "@/lib/i18n-context"
 import { hasExplicitCredentials } from "@/features/services/credential-headers"
@@ -67,7 +68,7 @@ function useServiceAuthController(service: ServiceInstance) {
   // Handoff URL and the last auth/start error live in a durable store so the
   // auth patch + instance invalidations in the first-login flow cannot drop
   // them by remounting the panel mid-flow.
-  const handoffKey = authHandoffKey(service)
+  const handoffKey = authHandoffKey(service, getSelectedHost())
   const handoff = useSyncExternalStore(subscribeAuthHandoff, () => getAuthHandoff(handoffKey))
 
   useEffect(() => {
