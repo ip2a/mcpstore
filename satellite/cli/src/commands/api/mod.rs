@@ -25,6 +25,7 @@ use tower_http::cors::CorsLayer;
 
 mod app;
 mod auth;
+mod callback_ports;
 pub(crate) mod client;
 mod config_ops;
 mod envelope;
@@ -61,6 +62,7 @@ pub(crate) trait PanelCtx: Send + Sync + 'static {
 
 #[derive(Clone)]
 pub struct ApiState {
+    callback_ports: Arc<callback_ports::CallbackPorts>,
     store: Arc<MCPStore>,
     gateway: Arc<Mutex<Option<GatewayProcess>>>,
     /// The only MCP backend. Proxy children borrow it through the internal
@@ -186,6 +188,7 @@ async fn resolve_instance(
 /// Build the daemon-shared ApiState.
 pub fn state_for_store(store: Arc<MCPStore>) -> Arc<ApiState> {
     Arc::new(ApiState {
+        callback_ports: Default::default(),
         store,
         gateway: Arc::new(Mutex::new(None)),
         gateway_backend: Arc::new(Mutex::new(None)),
@@ -679,9 +682,11 @@ async fn audit_mutations(
     if !request_config.enabled || !request_config.capture_management {
         return next.run(request).await;
     }
-    let capture_payload = request_config.capture_payload;
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
+    // Never persist callback codes, CSRF state, client secrets or private keys.
+    let capture_payload =
+        request_config.capture_payload && !path.split('/').any(|part| part == "auth");
     let query = capture_payload
         .then(|| request.uri().query().map(str::to_string))
         .flatten();

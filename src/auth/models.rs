@@ -32,11 +32,16 @@ pub struct AuthorizationStart {
     pub authorization_url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
-    /// CSRF `state` issued for this in-flight authorization. Never
-    /// serialized: callers hold it in memory to bind timeout/denial recovery
-    /// to this exact flow, so a stale abandon cannot cancel a newer one.
-    #[serde(skip)]
-    pub expected_state: Option<String>,
+}
+
+impl AuthorizationStart {
+    /// Identifies this browser flow without adding a field to the public record.
+    pub fn expected_state(&self) -> Option<String> {
+        let url = url::Url::parse(&self.authorization_url).ok()?;
+        url.query_pairs()
+            .find(|(key, value)| key == "state" && !value.is_empty())
+            .map(|(_, value)| value.into_owned())
+    }
 }
 
 impl std::fmt::Debug for AuthorizationStart {
@@ -44,7 +49,7 @@ impl std::fmt::Debug for AuthorizationStart {
         formatter
             .debug_struct("AuthorizationStart")
             .field("instance_id", &self.instance_id)
-            .field("authorization_url", &self.authorization_url)
+            .field("authorization_url", &"[redacted]")
             .field("scopes", &self.scopes)
             .finish_non_exhaustive()
     }

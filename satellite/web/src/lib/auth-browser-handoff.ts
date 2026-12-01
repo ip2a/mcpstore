@@ -52,5 +52,10 @@ export async function openAuthUrlInBrowser(url: string): Promise<boolean> {
       return false
     }
   }
-  return window.open(url, "_blank", "noopener,noreferrer") != null
+  // With noopener the browser may return null even when it opened the tab.
+  const popup = window.open("about:blank", "_blank")
+  if (!popup) return false
+  popup.opener = null
+  popup.location.replace(url)
+  return true
 }

@@ -1036,10 +1036,10 @@ impl rmcp::transport::auth::OAuthHttpClient for PointerDiscoveryClient {
 /// the hint.
 #[tokio::test]
 async fn remembered_challenges_are_bearer_only_and_bound_to_instance_and_resource() {
-    let coordinator =
-        AuthCoordinator::for_tests(test_keyring(), test_state_manager()).unwrap();
+    let coordinator = AuthCoordinator::for_tests(test_keyring(), test_state_manager()).unwrap();
     let instance = instance_id("challenge-binding");
-    let challenge = r#"Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource""#;
+    let challenge =
+        r#"Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource""#;
 
     coordinator
         .remember_challenge(instance, "https://mcp.example/mcp", "Basic realm=\"mcp\"")
@@ -1123,9 +1123,7 @@ async fn remembered_bearer_challenge_routes_discovery_to_the_advertised_pointer(
         "well-known guessing must not reach the pointer-only document: {requests:?}"
     );
     assert!(
-        requests
-            .iter()
-            .all(|uri| !uri.ends_with("/register")),
+        requests.iter().all(|uri| !uri.ends_with("/register")),
         "no dynamic registration without usable metadata: {requests:?}"
     );
 
@@ -2033,6 +2031,11 @@ async fn abandoned_authorization_restores_pre_flow_state_and_is_generation_bound
     let coordinator = flow_test_coordinator(oauth_client, state_manager).await;
     let auth = authorization_code_config();
 
+    // Retry while the first authorization is still waiting on the browser.
+    let first = coordinator
+        .begin_authorization(instance_id, "https://mcp.example/mcp", &auth)
+        .await
+        .unwrap();
     let start = coordinator
         .begin_authorization(instance_id, "https://mcp.example/mcp", &auth)
         .await
@@ -2044,7 +2047,7 @@ async fn abandoned_authorization_restores_pre_flow_state_and_is_generation_bound
         .collect::<HashMap<_, _>>()
         .remove("state")
         .expect("csrf state in URL");
-    assert_eq!(start.expected_state.as_deref(), Some(url_state.as_str()));
+    assert_eq!(start.expected_state().as_deref(), Some(url_state.as_str()));
     assert_eq!(
         coordinator.status(instance_id).await,
         AuthStatus::Authorizing
@@ -2052,7 +2055,7 @@ async fn abandoned_authorization_restores_pre_flow_state_and_is_generation_bound
 
     // A stale abandon (wrong generation) must not cancel the pending flow.
     coordinator
-        .abandon_authorization(instance_id, Some("stale-state"))
+        .abandon_authorization(instance_id, first.expected_state().as_deref())
         .await;
     assert_eq!(
         coordinator.status(instance_id).await,
@@ -2097,7 +2100,7 @@ async fn stale_callback_leaves_pending_and_completed_flows_intact() {
         .begin_authorization(instance_id, "https://mcp.example/mcp", &auth)
         .await
         .unwrap();
-    let expected_state = start.expected_state.expect("csrf state captured");
+    let expected_state = start.expected_state().expect("csrf state captured");
 
     let error = coordinator
         .complete_authorization_callback(instance_id, "the-code", "foreign-state", None)
@@ -2172,7 +2175,7 @@ async fn abandoned_scope_upgrade_restores_upgrade_required_with_scope() {
     );
 
     coordinator
-        .abandon_authorization(instance_id, start.expected_state.as_deref())
+        .abandon_authorization(instance_id, start.expected_state().as_deref())
         .await;
     assert_eq!(
         coordinator.status(instance_id).await,

@@ -39,15 +39,6 @@ struct PendingAuthorization {
     restore_state: AuthState,
 }
 
-/// Extracts the CSRF `state` an authorization URL carries.
-fn authorization_state_token(authorization_url: &str) -> Option<String> {
-    url::Url::parse(authorization_url).ok().and_then(|url| {
-        url.query_pairs()
-            .find(|(key, _)| key == "state")
-            .map(|(_, value)| value.into_owned())
-    })
-}
-
 /// Stable keychain account component for dynamically registered clients. The
 /// registered client id is only known after registration, so the credential
 /// key uses this sentinel; the assigned id and tokens persist under it and
@@ -309,7 +300,13 @@ impl AuthCoordinator {
 
         let flow_lock = self.flow_lock(instance_id).await;
         let _flow_guard = flow_lock.lock().await;
-        let restore_state = self.current_auth_state(instance_id).await;
+        // A retry supersedes the old browser flow. Its timeout must restore
+        // the original status, not the transient Authorizing status.
+        let previous = self.sessions.lock().await.remove(&instance_id);
+        let restore_state = match previous {
+            Some(pending) => pending.restore_state,
+            None => self.current_auth_state(instance_id).await,
+        };
         self.set_status(instance_id, AuthStatus::Authorizing).await;
         let result = async {
             // Dynamic slots are issuer-namespaced: resolve metadata before
@@ -390,22 +387,20 @@ impl AuthCoordinator {
                 },
             )?;
 
-            let authorization_url = session.get_authorization_url().to_string();
-            let expected_state = authorization_state_token(&authorization_url);
+            let start = AuthorizationStart {
+                instance_id,
+                authorization_url: session.get_authorization_url().to_string(),
+                scopes: config.scopes.clone(),
+            };
             self.sessions.lock().await.insert(
                 instance_id,
                 PendingAuthorization {
                     session,
-                    expected_state: expected_state.clone(),
+                    expected_state: start.expected_state(),
                     restore_state,
                 },
             );
-            Ok(AuthorizationStart {
-                instance_id,
-                authorization_url,
-                scopes: config.scopes.clone(),
-                expected_state,
-            })
+            Ok(start)
         }
         .await;
 
@@ -672,30 +667,29 @@ impl AuthCoordinator {
             authorization_url.clone(),
             &config.redirect_uri,
         );
-        let expected_state = authorization_state_token(&authorization_url);
+        let mut scopes = config.scopes.clone();
+        scopes.extend(required_scope.split_whitespace().map(ToString::to_string));
+        scopes.sort();
+        scopes.dedup();
+        let start = AuthorizationStart {
+            instance_id,
+            authorization_url,
+            scopes,
+        };
         // An abandoned scope upgrade must fall back to the upgrade-required
         // prompt (the scope is still missing), not to plain "authorizing".
         self.sessions.lock().await.insert(
             instance_id,
             PendingAuthorization {
                 session,
-                expected_state: expected_state.clone(),
+                expected_state: start.expected_state(),
                 restore_state: AuthState::ScopeUpgradeRequired {
                     required_scope: Some(required_scope.trim().to_string()),
                 },
             },
         );
         self.set_status(instance_id, AuthStatus::Authorizing).await;
-        let mut scopes = config.scopes.clone();
-        scopes.extend(required_scope.split_whitespace().map(ToString::to_string));
-        scopes.sort();
-        scopes.dedup();
-        Ok(AuthorizationStart {
-            instance_id,
-            authorization_url,
-            scopes,
-            expected_state,
-        })
+        Ok(start)
     }
 
     pub async fn logout(
@@ -1232,7 +1226,7 @@ fn auth_state(status: AuthStatus) -> AuthState {
 #[cfg(test)]
 pub(crate) fn test_state_manager() -> Arc<ServiceStateManager> {
     use crate::events::EventBus;
-    use crate::kv::{KvLayerManager, memory_kv_store};
+    use crate::kv::{memory_kv_store, KvLayerManager};
 
     Arc::new(ServiceStateManager::new(
         Arc::new(KvLayerManager::new(memory_kv_store(), "auth-test-state")),

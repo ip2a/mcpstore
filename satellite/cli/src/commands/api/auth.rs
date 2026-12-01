@@ -1,12 +1,9 @@
 use super::*;
 use axum::{
-    Json,
     extract::{Path, Query, State},
+    Json,
 };
-use mcpstore::{
-    CallbackPage, InstanceId, LocalCallbackListener, MCPStore, OAuthCallbackOutcome,
-    PendingOAuthCallback,
-};
+use mcpstore::{CallbackPage, InstanceId, MCPStore, OAuthCallbackOutcome, PendingOAuthCallback};
 use serde::Deserialize;
 use tokio::sync::oneshot;
 
@@ -83,22 +80,21 @@ pub(super) async fn service_auth_start(
                 .ok_or_else(|| {
                     ApiError::invalid_request("Authorization Code flow has no callback URI")
                 })?;
-            let listener = LocalCallbackListener::bind(&callback_uri)
+            let endpoint = state.callback_ports.reserve(&callback_uri)
                 .await
-                .map_err(ApiError::invalid_request)?;
+                .map_err(|reason| { tracing::warn!(%instance_id, stage="callback_bind", %reason, "OAuth start failed"); ApiError::invalid_request(reason) })?;
             let authorization = state
                 .store
                 .begin_authorization(instance_id)
                 .await
-                .map_err(ApiError::from_store)?;
-            let (callback_tx, callback_rx) = oneshot::channel();
-            spawn_oauth_callback_task(
-                state.store.clone(),
+                .map_err(|err| { tracing::warn!(%instance_id, stage="authorization_start", code=%err.code(), "OAuth start failed"); ApiError::from_store(err) })?;
+            attach_callback(
+                &state.store,
                 instance_id,
-                authorization.expected_state.clone(),
-                callback_rx,
-            );
-            tokio::spawn(relay_first_callback(listener, callback_tx));
+                endpoint,
+                authorization.expected_state(),
+            )
+            .await?;
             let auth = state
                 .store
                 .auth_status_view(instance_id)
@@ -295,22 +291,26 @@ pub(super) async fn service_auth_scope_upgrade(
         .ok_or_else(|| {
             ApiError::invalid_request("Scope upgrade requires Authorization Code authentication")
         })?;
-    let listener = LocalCallbackListener::bind(&callback_uri)
+    let endpoint = state
+        .callback_ports
+        .reserve(&callback_uri)
         .await
-        .map_err(ApiError::invalid_request)?;
+        .map_err(|reason| {
+            tracing::warn!(%instance_id, stage="callback_bind", %reason, "OAuth start failed");
+            ApiError::invalid_request(reason)
+        })?;
     let authorization = state
         .store
         .begin_scope_upgrade(instance_id, &payload.required_scope)
         .await
         .map_err(ApiError::from_store)?;
-    let (callback_tx, callback_rx) = oneshot::channel();
-    spawn_oauth_callback_task(
-        state.store.clone(),
+    attach_callback(
+        &state.store,
         instance_id,
-        authorization.expected_state.clone(),
-        callback_rx,
-    );
-    tokio::spawn(relay_first_callback(listener, callback_tx));
+        endpoint,
+        authorization.expected_state(),
+    )
+    .await?;
     let auth = state
         .store
         .auth_status_view(instance_id)
@@ -322,15 +322,28 @@ pub(super) async fn service_auth_scope_upgrade(
     ))
 }
 
-/// Interim wiring until the shared callback dispatcher lands: a dedicated
-/// listener per flow relays the first parsed callback (socket still open) to
-/// the consumer. A timeout closes the channel, which settles the consumer.
-async fn relay_first_callback(
-    listener: LocalCallbackListener,
-    sender: oneshot::Sender<PendingOAuthCallback>,
-) {
-    if let Ok(pending) = listener.wait_deferred(OAUTH_CALLBACK_TIMEOUT_SECS).await {
-        let _ = sender.send(pending);
+async fn attach_callback(
+    store: &Arc<MCPStore>,
+    instance_id: InstanceId,
+    endpoint: Arc<super::callback_ports::Endpoint>,
+    expected: Option<String>,
+) -> Result<(), ApiError> {
+    let subscription = endpoint.subscribe(
+        expected.as_deref().unwrap_or_default(),
+        std::time::Duration::from_secs(OAUTH_CALLBACK_TIMEOUT_SECS),
+    );
+    match subscription {
+        Ok(rx) => {
+            tracing::info!(%instance_id, stage="waiting_for_callback", "OAuth browser authorization started");
+            spawn_oauth_callback_task(store.clone(), instance_id, expected, rx);
+            Ok(())
+        }
+        Err(reason) => {
+            store
+                .abandon_authorization(instance_id, expected.as_deref())
+                .await;
+            Err(ApiError::internal(reason))
+        }
     }
 }
 
