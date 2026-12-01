@@ -1,10 +1,14 @@
 use super::*;
 use axum::{
-    extract::{Path, Query, State},
     Json,
+    extract::{Path, Query, State},
 };
-use mcpstore::{InstanceId, LocalCallbackListener, MCPStore};
+use mcpstore::{
+    CallbackPage, InstanceId, LocalCallbackListener, MCPStore, OAuthCallbackOutcome,
+    PendingOAuthCallback,
+};
 use serde::Deserialize;
+use tokio::sync::oneshot;
 
 const OAUTH_CALLBACK_TIMEOUT_SECS: u64 = 300;
 
@@ -87,7 +91,14 @@ pub(super) async fn service_auth_start(
                 .begin_authorization(instance_id)
                 .await
                 .map_err(ApiError::from_store)?;
-            spawn_oauth_callback_task(state.store.clone(), instance_id, listener);
+            let (callback_tx, callback_rx) = oneshot::channel();
+            spawn_oauth_callback_task(
+                state.store.clone(),
+                instance_id,
+                authorization.expected_state.clone(),
+                callback_rx,
+            );
+            tokio::spawn(relay_first_callback(listener, callback_tx));
             let auth = state
                 .store
                 .auth_status_view(instance_id)
@@ -292,7 +303,14 @@ pub(super) async fn service_auth_scope_upgrade(
         .begin_scope_upgrade(instance_id, &payload.required_scope)
         .await
         .map_err(ApiError::from_store)?;
-    spawn_oauth_callback_task(state.store.clone(), instance_id, listener);
+    let (callback_tx, callback_rx) = oneshot::channel();
+    spawn_oauth_callback_task(
+        state.store.clone(),
+        instance_id,
+        authorization.expected_state.clone(),
+        callback_rx,
+    );
+    tokio::spawn(relay_first_callback(listener, callback_tx));
     let auth = state
         .store
         .auth_status_view(instance_id)
@@ -304,38 +322,81 @@ pub(super) async fn service_auth_scope_upgrade(
     ))
 }
 
+/// Interim wiring until the shared callback dispatcher lands: a dedicated
+/// listener per flow relays the first parsed callback (socket still open) to
+/// the consumer. A timeout closes the channel, which settles the consumer.
+async fn relay_first_callback(
+    listener: LocalCallbackListener,
+    sender: oneshot::Sender<PendingOAuthCallback>,
+) {
+    if let Ok(pending) = listener.wait_deferred(OAUTH_CALLBACK_TIMEOUT_SECS).await {
+        let _ = sender.send(pending);
+    }
+}
+
+/// Settles a pending browser OAuth flow. The browser page is written only
+/// after the token exchange, and timeout/denial recovery is generation-bound
+/// to the CSRF state the flow was started with.
 fn spawn_oauth_callback_task(
     store: Arc<MCPStore>,
     instance_id: InstanceId,
-    listener: LocalCallbackListener,
+    expected_state: Option<String>,
+    callback: oneshot::Receiver<PendingOAuthCallback>,
 ) {
     tokio::spawn(async move {
-        let callback = match listener.wait(OAUTH_CALLBACK_TIMEOUT_SECS).await {
-            Ok(callback) => callback,
-            Err(error) => {
+        let mut pending = match callback.await {
+            Ok(pending) => pending,
+            Err(_) => {
+                // The dispatcher/relay dropped the flow (timeout, shutdown, or
+                // replacement by a newer authorization): recover the state.
                 tracing::warn!(
-                    "OAuth callback listener failed for instance {instance_id}: {error}"
+                    "OAuth callback delivery closed for instance {instance_id}; abandoning pending authorization"
                 );
+                store
+                    .abandon_authorization(instance_id, expected_state.as_deref())
+                    .await;
                 return;
             }
         };
-        if store
-            .complete_authorization_callback(
-                instance_id,
-                &callback.code,
-                &callback.state,
-                callback.issuer.as_deref(),
-            )
-            .await
-            .is_err()
-        {
-            return;
-        }
-        store.disconnect_service(instance_id).await.ok();
-        if let Err(error) = store.connect_service(instance_id).await {
-            tracing::warn!(
-                "Reconnect after OAuth callback failed for instance {instance_id}: {error}"
-            );
+        let mut reconnect = false;
+        let page = match &pending.outcome {
+            OAuthCallbackOutcome::Authorized(callback) => {
+                let completed = store
+                    .complete_authorization_callback(
+                        instance_id,
+                        &callback.code,
+                        &callback.state,
+                        callback.issuer.as_deref(),
+                    )
+                    .await;
+                if completed.is_err() {
+                    // The error text is provider-controlled; never log it.
+                    tracing::warn!("OAuth token exchange failed for instance {instance_id}");
+                }
+                reconnect = completed.is_ok();
+                if reconnect {
+                    CallbackPage::Complete
+                } else {
+                    CallbackPage::Failed
+                }
+            }
+            OAuthCallbackOutcome::Denied { .. } => {
+                // The denial code is provider-controlled; never log it.
+                tracing::warn!("OAuth authorization denied for instance {instance_id}");
+                store
+                    .abandon_authorization(instance_id, expected_state.as_deref())
+                    .await;
+                CallbackPage::Denied
+            }
+        };
+        let _ = pending.respond(page).await;
+        if reconnect {
+            store.disconnect_service(instance_id).await.ok();
+            if let Err(error) = store.connect_service(instance_id).await {
+                tracing::warn!(
+                    "Reconnect after OAuth callback failed for instance {instance_id}: {error}"
+                );
+            }
         }
     });
 }

@@ -34,10 +34,11 @@ pub mod transport;
 pub use auth::{
     default_oauth_redirect_uri, http_endpoint_requires_oauth, AuthConfig, AuthCredentialKey,
     AuthError, AuthFlow, AuthRequired, AuthStatus, AuthStatusView,
-    AuthorizationCodeClientAuthMethod, AuthorizationStart, ClientCredentialsAuthMethod,
-    ClientSecret, JwtSigningAlgorithm, KeyringClientSecretStore, KeyringCredentialStore,
-    KeyringPrivateKeyStore, KeyringStateStore, LocalCallbackListener, OAuthAuthorizationCodeConfig,
-    OAuthCallback, OAuthClientCredentialsConfig, PrivateKey, DEFAULT_OAUTH_REDIRECT_URI,
+    AuthorizationCodeClientAuthMethod, AuthorizationStart, CallbackPage,
+    ClientCredentialsAuthMethod, ClientSecret, JwtSigningAlgorithm, KeyringClientSecretStore,
+    KeyringCredentialStore, KeyringPrivateKeyStore, KeyringStateStore, LocalCallbackListener,
+    OAuthAuthorizationCodeConfig, OAuthCallback, OAuthCallbackOutcome,
+    OAuthClientCredentialsConfig, PendingOAuthCallback, PrivateKey, DEFAULT_OAUTH_REDIRECT_URI,
 };
 pub use config::{
     AppConfig, ConfigManager, GatewayConfig, KvConfig, McpConfig, RouteConfig, RouteConfigError,

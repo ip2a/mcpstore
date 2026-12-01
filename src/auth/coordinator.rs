@@ -27,6 +27,26 @@ const AUTHORIZATION_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Upper bound for a remembered `WWW-Authenticate` challenge. Real Bearer
 /// challenges are short header values; anything larger is noise, not a hint.
 const MAX_CHALLENGE_LEN: usize = 4096;
+/// An in-flight browser authorization. `expected_state` is the CSRF state
+/// issued at flow start: callbacks and timeout/denial recovery are bound to
+/// it, so a stale listener cannot consume or cancel a newer authorization.
+/// `restore_state` is the canonical auth state captured before the flow moved
+/// to `Authorizing`; abandoning the flow restores it so the status does not
+/// stick at "authorizing".
+struct PendingAuthorization {
+    session: AuthorizationSession,
+    expected_state: Option<String>,
+    restore_state: AuthState,
+}
+
+/// Extracts the CSRF `state` an authorization URL carries.
+fn authorization_state_token(authorization_url: &str) -> Option<String> {
+    url::Url::parse(authorization_url).ok().and_then(|url| {
+        url.query_pairs()
+            .find(|(key, _)| key == "state")
+            .map(|(_, value)| value.into_owned())
+    })
+}
 
 /// Stable keychain account component for dynamically registered clients. The
 /// registered client id is only known after registration, so the credential
@@ -42,7 +62,6 @@ pub struct AuthCoordinator {
     keyring: SystemKeyring,
     state_manager: Arc<ServiceStateManager>,
     refresh_locks: Arc<Mutex<HashMap<InstanceId, Arc<Mutex<()>>>>>,
-    sessions: Arc<Mutex<HashMap<InstanceId, AuthorizationSession>>>,
     /// Bearer challenge from the last real handshake, keyed by instance and
     /// the exact resource URL it was issued for. Feeds rmcp's reactive
     /// metadata discovery (the challenge's resource_metadata pointer beats
@@ -50,6 +69,7 @@ pub struct AuthCoordinator {
     /// a challenge until the next handshake supplies one. The raw header
     /// never leaves this map — only rmcp discovery consumes it.
     challenges: Arc<Mutex<HashMap<(InstanceId, String), String>>>,
+    sessions: Arc<Mutex<HashMap<InstanceId, PendingAuthorization>>>,
     #[cfg(test)]
     oauth_http_client: Option<Arc<dyn OAuthHttpClient>>,
 }
@@ -287,6 +307,9 @@ impl AuthCoordinator {
         };
         validate_rmcp_resource(base_url, auth)?;
 
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
+        let restore_state = self.current_auth_state(instance_id).await;
         self.set_status(instance_id, AuthStatus::Authorizing).await;
         let result = async {
             // Dynamic slots are issuer-namespaced: resolve metadata before
@@ -368,11 +391,20 @@ impl AuthCoordinator {
             )?;
 
             let authorization_url = session.get_authorization_url().to_string();
-            self.sessions.lock().await.insert(instance_id, session);
+            let expected_state = authorization_state_token(&authorization_url);
+            self.sessions.lock().await.insert(
+                instance_id,
+                PendingAuthorization {
+                    session,
+                    expected_state: expected_state.clone(),
+                    restore_state,
+                },
+            );
             Ok(AuthorizationStart {
                 instance_id,
                 authorization_url,
                 scopes: config.scopes.clone(),
+                expected_state,
             })
         }
         .await;
@@ -406,14 +438,25 @@ impl AuthCoordinator {
         state: &str,
         issuer: Option<&str>,
     ) -> Result<(), AuthError> {
-        let session = self.sessions.lock().await.remove(&instance_id);
-        let Some(session) = session else {
-            self.set_status(instance_id, AuthStatus::Unauthenticated)
-                .await;
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
+        let pending = self.sessions.lock().await.remove(&instance_id);
+        let Some(pending) = pending else {
+            // No pending flow (never begun, already completed, or abandoned):
+            // reject without touching the status, so a duplicate browser
+            // request cannot stomp the state a completed flow just recorded.
             return Err(AuthError::CallbackRejected);
         };
+        if pending.expected_state.is_some() && pending.expected_state.as_deref() != Some(state) {
+            // Wrong generation (stale listener, wrong service on a shared
+            // port): put the pending flow back untouched so the legitimate
+            // callback can still complete.
+            self.sessions.lock().await.insert(instance_id, pending);
+            return Err(AuthError::CallbackRejected);
+        }
 
-        match session
+        match pending
+            .session
             .handle_callback_with_issuer(code, state, issuer)
             .await
         {
@@ -427,6 +470,54 @@ impl AuthCoordinator {
                     .await;
                 Err(AuthError::CallbackRejected)
             }
+        }
+    }
+
+    /// Recovers a pending browser authorization after a listener timeout or a
+    /// provider denial. Generation-bound: `expected_state` must match the
+    /// state issued when the flow began, so a stale abandon can never cancel
+    /// a newer authorization. Restores the auth state captured at flow start;
+    /// a flow that already completed or was reset elsewhere is left untouched.
+    pub(crate) async fn abandon_authorization(
+        &self,
+        instance_id: InstanceId,
+        expected_state: Option<&str>,
+    ) {
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
+        let pending = self.sessions.lock().await.remove(&instance_id);
+        let Some(pending) = pending else {
+            return; // no pending flow: nothing to recover
+        };
+        if pending.expected_state.as_deref() != expected_state {
+            // Stale abandonment aimed at an older flow: restore the entry.
+            self.sessions.lock().await.insert(instance_id, pending);
+            return;
+        }
+        let current = match self.state_manager.get(instance_id).await {
+            Ok(Some(state)) => state.auth,
+            // Racy teardown dropped the record; nothing left to recover.
+            Ok(None) | Err(_) => return,
+        };
+        if !matches!(current, AuthState::Authorizing) {
+            return;
+        }
+        self.state_manager
+            .dispatch(
+                instance_id,
+                ServiceStateEvent::AuthChanged(pending.restore_state, None),
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("canonical auth transition failed for {instance_id}: {error}")
+            });
+    }
+
+    async fn current_auth_state(&self, instance_id: InstanceId) -> AuthState {
+        match self.state_manager.get(instance_id).await {
+            Ok(Some(state)) => state.auth,
+            Ok(None) | Err(_) => AuthState::Unauthenticated,
         }
     }
 
@@ -448,8 +539,8 @@ impl AuthCoordinator {
         auth: &AuthConfig,
     ) -> Result<AuthorizationManager, AuthError> {
         validate_rmcp_resource(base_url, auth)?;
-        let refresh_lock = self.refresh_lock(instance_id).await;
-        let _refresh_guard = refresh_lock.lock().await;
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
         self.set_status(instance_id, AuthStatus::Refreshing).await;
         let result: Result<AuthorizationManager, AuthError> = async {
             match auth {
@@ -546,6 +637,8 @@ impl AuthCoordinator {
             return Err(AuthError::UnsupportedFlow);
         };
         validate_rmcp_resource(base_url, auth)?;
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
         let (key, pre_resolution) = self
             .resolved_credential_key(instance_id, base_url, auth)
             .await
@@ -579,7 +672,19 @@ impl AuthCoordinator {
             authorization_url.clone(),
             &config.redirect_uri,
         );
-        self.sessions.lock().await.insert(instance_id, session);
+        let expected_state = authorization_state_token(&authorization_url);
+        // An abandoned scope upgrade must fall back to the upgrade-required
+        // prompt (the scope is still missing), not to plain "authorizing".
+        self.sessions.lock().await.insert(
+            instance_id,
+            PendingAuthorization {
+                session,
+                expected_state: expected_state.clone(),
+                restore_state: AuthState::ScopeUpgradeRequired {
+                    required_scope: Some(required_scope.trim().to_string()),
+                },
+            },
+        );
         self.set_status(instance_id, AuthStatus::Authorizing).await;
         let mut scopes = config.scopes.clone();
         scopes.extend(required_scope.split_whitespace().map(ToString::to_string));
@@ -589,6 +694,7 @@ impl AuthCoordinator {
             instance_id,
             authorization_url,
             scopes,
+            expected_state,
         })
     }
 
@@ -601,6 +707,8 @@ impl AuthCoordinator {
         if auth.is_none() {
             return Err(AuthError::UnsupportedFlow);
         }
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
         let (key, _) = self
             .resolved_credential_key(instance_id, base_url, auth)
             .await
@@ -767,7 +875,12 @@ impl AuthCoordinator {
         .map_err(|_| AuthError::ProviderFailure)?
     }
 
-    async fn refresh_lock(&self, instance_id: InstanceId) -> Arc<Mutex<()>> {
+    /// Per-instance gate for the auth flows that mutate the pending session
+    /// and the auth status (begin/complete/abandon/refresh/logout). Held
+    /// across the whole operation so their check-then-act sequences cannot
+    /// interleave; a stale timeout/denial and a completing callback therefore
+    /// observe a coherent session-and-status pair.
+    async fn flow_lock(&self, instance_id: InstanceId) -> Arc<Mutex<()>> {
         let mut locks = self.refresh_locks.lock().await;
         Arc::clone(
             locks
@@ -1119,7 +1232,7 @@ fn auth_state(status: AuthStatus) -> AuthState {
 #[cfg(test)]
 pub(crate) fn test_state_manager() -> Arc<ServiceStateManager> {
     use crate::events::EventBus;
-    use crate::kv::{memory_kv_store, KvLayerManager};
+    use crate::kv::{KvLayerManager, memory_kv_store};
 
     Arc::new(ServiceStateManager::new(
         Arc::new(KvLayerManager::new(memory_kv_store(), "auth-test-state")),

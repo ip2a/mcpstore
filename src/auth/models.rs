@@ -26,12 +26,28 @@ pub struct AuthStatusView {
     pub required_scope: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuthorizationStart {
     pub instance_id: InstanceId,
     pub authorization_url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
+    /// CSRF `state` issued for this in-flight authorization. Never
+    /// serialized: callers hold it in memory to bind timeout/denial recovery
+    /// to this exact flow, so a stale abandon cannot cancel a newer one.
+    #[serde(skip)]
+    pub expected_state: Option<String>,
+}
+
+impl std::fmt::Debug for AuthorizationStart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AuthorizationStart")
+            .field("instance_id", &self.instance_id)
+            .field("authorization_url", &self.authorization_url)
+            .field("scopes", &self.scopes)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

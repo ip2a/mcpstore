@@ -2010,3 +2010,176 @@ async fn private_key_jwt_uses_rmcp_official_client_credentials_flow() {
     assert_eq!(claims["sub"], "machine-client");
     assert_eq!(claims["aud"], "https://issuer.example");
 }
+
+async fn flow_test_coordinator(
+    oauth_client: Arc<dyn rmcp::transport::auth::OAuthHttpClient>,
+    state_manager: Arc<crate::state::ServiceStateManager>,
+) -> AuthCoordinator {
+    AuthCoordinator::for_tests_with_oauth_http_client(test_keyring(), oauth_client, state_manager)
+        .unwrap()
+}
+
+/// Timeout/denial recovery is generation-bound: abandoning with the flow's
+/// own CSRF state restores the pre-flow auth state, a foreign state is a
+/// no-op, and a repeat abandon finds no pending flow and changes nothing.
+#[tokio::test]
+async fn abandoned_authorization_restores_pre_flow_state_and_is_generation_bound() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "abandon-restore").await;
+    let coordinator = flow_test_coordinator(oauth_client, state_manager).await;
+    let auth = authorization_code_config();
+
+    let start = coordinator
+        .begin_authorization(instance_id, "https://mcp.example/mcp", &auth)
+        .await
+        .unwrap();
+    let url_state = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>()
+        .remove("state")
+        .expect("csrf state in URL");
+    assert_eq!(start.expected_state.as_deref(), Some(url_state.as_str()));
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authorizing
+    );
+
+    // A stale abandon (wrong generation) must not cancel the pending flow.
+    coordinator
+        .abandon_authorization(instance_id, Some("stale-state"))
+        .await;
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authorizing
+    );
+
+    // The flow's own timeout/denial restores the pre-flow state.
+    coordinator
+        .abandon_authorization(instance_id, Some(&url_state))
+        .await;
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::NotRequired
+    );
+
+    // A second abandon finds no pending flow and changes nothing.
+    coordinator
+        .abandon_authorization(instance_id, Some(&url_state))
+        .await;
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::NotRequired
+    );
+}
+
+/// A callback whose state does not match the pending flow must not consume
+/// the session (the real callback still completes afterwards), and a
+/// duplicated browser request after completion must not stomp the recorded
+/// state.
+#[tokio::test]
+async fn stale_callback_leaves_pending_and_completed_flows_intact() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "stale-callback").await;
+    let coordinator = flow_test_coordinator(oauth_client, state_manager).await;
+    let auth = authorization_code_config();
+
+    let start = coordinator
+        .begin_authorization(instance_id, "https://mcp.example/mcp", &auth)
+        .await
+        .unwrap();
+    let expected_state = start.expected_state.expect("csrf state captured");
+
+    let error = coordinator
+        .complete_authorization_callback(instance_id, "the-code", "foreign-state", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AuthError::CallbackRejected));
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authorizing
+    );
+
+    // The legitimate callback completes the flow on the surviving session.
+    coordinator
+        .complete_authorization_callback(instance_id, "the-code", &expected_state, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authenticated
+    );
+
+    // A duplicated browser request after completion is rejected without
+    // touching the state a completed flow just recorded.
+    let error = coordinator
+        .complete_authorization_callback(instance_id, "the-code", &expected_state, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AuthError::CallbackRejected));
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authenticated
+    );
+}
+
+/// An abandoned scope upgrade falls back to the upgrade-required prompt with
+/// the scope that started the upgrade, not to a stuck "authorizing".
+#[tokio::test]
+async fn abandoned_scope_upgrade_restores_upgrade_required_with_scope() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "abandon-scope-upgrade").await;
+    let coordinator = flow_test_coordinator(oauth_client, state_manager).await;
+    let auth = authorization_code_config();
+    let base_url = "https://mcp.example/mcp";
+
+    // Seed credentials so the scope-upgrade flow can start from a logged-in
+    // session.
+    let key = AuthCredentialKey::new(
+        instance_id,
+        Some(base_url.to_string()),
+        None,
+        "client-1",
+        ["tools.read".to_string()],
+        None,
+    );
+    coordinator
+        .credential_store(&key)
+        .save(stored_credentials())
+        .await
+        .unwrap();
+
+    let start = coordinator
+        .begin_scope_upgrade(instance_id, base_url, &auth, "tools.call")
+        .await
+        .unwrap();
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authorizing
+    );
+
+    coordinator
+        .abandon_authorization(instance_id, start.expected_state.as_deref())
+        .await;
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::ScopeUpgradeRequired
+    );
+    assert_eq!(
+        coordinator.required_scope(instance_id).await,
+        Some("tools.call".to_string())
+    );
+}

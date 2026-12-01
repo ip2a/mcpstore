@@ -202,6 +202,22 @@ impl MCPStore {
             .await
     }
 
+    /// Recovers a pending browser authorization after timeout or denial.
+    /// Generation-bound via `expected_state` (the CSRF state returned by
+    /// [`MCPStore::begin_authorization`]): a stale abandon cannot cancel a
+    /// newer authorization.
+    pub async fn abandon_authorization(
+        &self,
+        instance_id: InstanceId,
+        expected_state: Option<&str>,
+    ) {
+        self.kernel
+            .control
+            .auth
+            .abandon_authorization(instance_id, expected_state)
+            .await;
+    }
+
     pub async fn save_oauth_client_secret(
         &self,
         instance_id: InstanceId,
