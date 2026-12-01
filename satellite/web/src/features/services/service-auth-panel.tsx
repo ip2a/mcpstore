@@ -1,12 +1,32 @@
-import { useEffect, useState, type ReactNode } from "react"
-import { ExternalLinkIcon, LogInIcon, LogOutIcon, RefreshCwIcon, ShieldAlertIcon } from "lucide-react"
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react"
+import {
+  CopyIcon,
+  ExternalLinkIcon,
+  LogInIcon,
+  LogOutIcon,
+  RefreshCwIcon,
+  ShieldAlertIcon,
+  XIcon,
+} from "lucide-react"
 
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
 import { toast } from "sonner"
 
+import { openAuthHandoffWindow, openAuthUrlInBrowser } from "@/lib/auth-browser-handoff"
+import {
+  authHandoffKey,
+  clearAuthHandoff,
+  clearAuthHandoffError,
+  getAuthHandoff,
+  setAuthHandoffError,
+  setAuthHandoffUrl,
+  subscribeAuthHandoff,
+} from "@/lib/auth-handoff-store"
+import { isSafeAuthUrl } from "@/lib/safe-auth-url"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { useServiceAuthQuery } from "@/features/services/queries"
+import { isDesktopShell } from "@/features/settings/updater"
 import {
   logoutInstanceAuthorization,
   patchServiceScopeAuth,
@@ -44,40 +64,100 @@ function useServiceAuthController(service: ServiceInstance) {
   const [busy, setBusy] = useState<string | null>(null)
   const auth = authQuery.data
 
+  // Handoff URL and the last auth/start error live in a durable store so the
+  // auth patch + instance invalidations in the first-login flow cannot drop
+  // them by remounting the panel mid-flow.
+  const handoffKey = authHandoffKey(service)
+  const handoff = useSyncExternalStore(subscribeAuthHandoff, () => getAuthHandoff(handoffKey))
+
   useEffect(() => {
     if (auth?.status !== "authorizing" && auth?.status !== "refreshing") return
     const timer = window.setInterval(() => void authQuery.refetch(), 1500)
     return () => window.clearInterval(timer)
   }, [auth?.status, authQuery.refetch])
 
+  // Flow finished: drop the stale handoff entry. Only "authenticated" clears —
+  // "not_required" can still be reported while a just-started flow is settling,
+  // and clearing there would race away a freshly stored URL.
+  useEffect(() => {
+    if (auth?.status === "authenticated") {
+      clearAuthHandoff(handoffKey)
+    }
+  }, [auth?.status, handoffKey])
+
   async function run(
     label: string,
     action: () => Promise<AuthOperationResult>,
     expectsAuthorizationUrl = false,
   ) {
-    const popup = expectsAuthorizationUrl ? window.open("about:blank", "_blank") : null
-    if (popup) popup.opener = null
+    // Desktop opens the system browser after the URL arrives (nothing to
+    // pre-open); web pre-opens the popup inside this user gesture so blockers
+    // allow the later navigation. The popup immediately shows a placeholder,
+    // never a blank window.
+    const handoffWindow =
+      expectsAuthorizationUrl && !isDesktopShell
+        ? openAuthHandoffWindow(t("oauthPreparingPage"))
+        : null
 
     setBusy(label)
+    clearAuthHandoffError(handoffKey)
     try {
       const result = await action()
       await authQuery.refetch()
-      if (result.authorization?.authorization_url) {
-        if (popup) popup.location.replace(result.authorization.authorization_url)
-        else toast.info(t("oauthPopupBlocked"))
+      const rawUrl = result.authorization?.authorization_url
+      if (rawUrl) {
+        if (!isSafeAuthUrl(rawUrl)) {
+          throw new Error(t("oauthInvalidAuthorizationUrl"))
+        }
+        // Store write survives any remount triggered by the auth patch /
+        // invalidations, so the handoff card keeps rendering.
+        setAuthHandoffUrl(handoffKey, rawUrl)
+        if (isDesktopShell) {
+          if (!(await openAuthUrlInBrowser(rawUrl))) {
+            toast.error(t("oauthOpenBrowserFailed"))
+          }
+        } else if (handoffWindow) {
+          handoffWindow.navigate(rawUrl)
+        } else {
+          toast.warning(t("oauthPopupBlocked"))
+        }
       } else {
-        popup?.close()
+        handoffWindow?.close()
+        clearAuthHandoff(handoffKey)
       }
     } catch (error) {
-      popup?.close()
-      toast.error(error instanceof Error ? error.message : t("oauthActionFailed"))
+      handoffWindow?.close()
+      // Durable inline error (e.g. a 400 from the auth patch or auth/start):
+      // a toast alone disappears before the user can read or retry it.
+      const message = error instanceof Error ? error.message : t("oauthActionFailed")
+      setAuthHandoffError(handoffKey, message)
+      toast.error(message)
       await authQuery.refetch()
     } finally {
       setBusy(null)
     }
   }
 
-  return { t, authQuery, auth, busy, run }
+  async function reopenHandoff() {
+    const url = getAuthHandoff(handoffKey).url
+    if (!url) return
+    if (!(await openAuthUrlInBrowser(url))) {
+      toast.warning(t("oauthPopupBlocked"))
+    }
+  }
+
+  async function copyHandoffUrl() {
+    const url = getAuthHandoff(handoffKey).url
+    if (!url) return
+    try {
+      await navigator.clipboard.writeText(url)
+      toast.success(t("oauthHandoffCopied"))
+    } catch {
+      toast.error(t("oauthHandoffCopyFailed"))
+    }
+  }
+
+  return { t, authQuery, auth, busy, handoffKey, handoff, run, reopenHandoff, copyHandoffUrl }
 }
 
 function ServiceAuthStatusView({
@@ -112,8 +192,7 @@ function ServiceAuthStatusView({
   // "not_required" lies for an endpoint that just answered 401 + Bearer
   // challenge: the service is protected until the user logs in.
   const challenged =
-    auth.status === "not_required" &&
-    service?.state?.failure?.code === "connection_auth_required"
+    auth.status === "not_required" && service?.state?.failure?.code === "connection_auth_required"
 
   return (
     <span className="inline-flex flex-wrap items-center gap-2 text-sm">
@@ -122,6 +201,72 @@ function ServiceAuthStatusView({
         <span className="font-mono text-xs text-muted-foreground">{auth.flow}</span>
       ) : null}
     </span>
+  )
+}
+
+function ServiceAuthHandoffError({
+  controller,
+}: {
+  controller: ReturnType<typeof useServiceAuthController>
+}) {
+  const { t, handoffKey, handoff } = controller
+  if (!handoff.error) return null
+
+  return (
+    <div className="flex items-start justify-between gap-2 rounded-md border border-destructive/40 p-3 text-sm">
+      <p role="alert" className="break-words text-destructive">
+        {handoff.error}
+      </p>
+      <Button
+        size="icon-xs"
+        variant="ghost"
+        aria-label={t("oauthHandoffDismiss")}
+        onClick={() => clearAuthHandoffError(handoffKey)}
+      >
+        <XIcon />
+      </Button>
+    </div>
+  )
+}
+
+function ServiceAuthHandoffCard({
+  controller,
+}: {
+  controller: ReturnType<typeof useServiceAuthController>
+}) {
+  const { t, auth, handoff, reopenHandoff, copyHandoffUrl } = controller
+  if (!handoff.url || auth?.status !== "authorizing") return null
+
+  return (
+    <div className="flex flex-col gap-2 rounded-md border p-3 text-sm">
+      <p className="text-muted-foreground">{t("oauthHandoffHint")}</p>
+      <p className="min-w-0 break-all font-mono text-xs">
+        <a
+          href={handoff.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-foreground underline underline-offset-2"
+          onClick={(event) => {
+            // Uniform open path so failures surface as a visible toast on
+            // both shells; href stays for right-click / middle-click.
+            event.preventDefault()
+            void reopenHandoff()
+          }}
+        >
+          {handoff.url}
+        </a>
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" variant="outline" onClick={() => void reopenHandoff()}>
+          <ExternalLinkIcon data-icon="inline-start" />
+          {t("oauthHandoffReopen")}
+        </Button>
+        <Button size="sm" variant="outline" onClick={() => void copyHandoffUrl()}>
+          <CopyIcon data-icon="inline-start" />
+          {t("oauthHandoffCopy")}
+        </Button>
+      </div>
+    </div>
   )
 }
 
@@ -250,14 +395,17 @@ function ServiceAuthActionsView({
           </Button>
         ) : null}
       </div>
+      <ServiceAuthHandoffError controller={controller} />
+      <ServiceAuthHandoffCard controller={controller} />
     </div>
   )
 }
 
-/** Header names whose values are credentials. A 401 challenge on a service
- * configured with one of these means the credential itself was rejected, so
- * the fix is editing that credential — the panel never starts a new login.
- * Any other header is ordinary metadata and does not block a login. */
+/** Header names whose values are credentials (bearer tokens, cookies, API
+ * keys). Matched case-insensitively against configured request headers to
+ * decide whether a service already carries explicit credentials. Ordinary
+ * business headers (trace ids, content types, ...) are not credentials and
+ * never block the first-login pathway. */
 /** First-login entry for URL-only services whose endpoint answered 401 + Bearer challenge. */
 function ProtectedServiceLogin({
   service,
@@ -266,7 +414,7 @@ function ProtectedServiceLogin({
   service: ServiceInstance
   controller: ReturnType<typeof useServiceAuthController>
 }) {
-  const { t, busy, run } = controller
+  const { t, busy, run, handoff } = controller
   const queryClient = useQueryClient()
 
   const failure = service.state?.failure
@@ -274,7 +422,10 @@ function ProtectedServiceLogin({
 
   // Explicit credentials (auth config or a credential header) were rejected:
   // show fix-credentials guidance only — no button, no automatic account.
-  if (hasExplicitCredentials(service.effective_config)) {
+  // Exception: the login this panel itself started is still in flight (the
+  // auth patch has landed but the status has not flipped to authorizing
+  // yet) — keep the login view instead of flashing "credentials rejected".
+  if (hasExplicitCredentials(service.effective_config) && busy !== "login" && !handoff.error) {
     return (
       <p className="flex items-start gap-2 text-sm text-muted-foreground">
         <ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />
@@ -286,6 +437,7 @@ function ProtectedServiceLogin({
   return (
     <div className="flex flex-col gap-3">
       <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
+      <ServiceAuthHandoffError controller={controller} />
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
