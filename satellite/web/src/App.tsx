@@ -155,7 +155,7 @@ export function App() {
                     />
                   ) : selectedServiceError ? (
                     <PageError
-                      title="Instance failed to load"
+                      title={t("serviceDetailLoadFailed")}
                       message={
                         selectedServiceError instanceof Error
                           ? selectedServiceError.message

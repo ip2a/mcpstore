@@ -372,22 +372,16 @@ export function ClientsView({
         </div>
 
         {isError ? (
-          <div className="px-4 py-2">
-            <PageError
-              title={t("clientsLoadFailed")}
-              message={error instanceof Error ? error.message : String(error)}
-              onRefresh={refresh}
-            />
-          </div>
+          <PageError
+            title={t("clientsLoadFailed")}
+            message={error instanceof Error ? error.message : String(error)}
+            onRefresh={refresh}
+          />
         ) : isPending ? (
-          <div className="px-4 py-2">
-            <PageSkeleton />
-          </div>
+          <PageSkeleton />
         ) : selectedClient && entryName ? (
           documentQuery.isPending ? (
-            <div className="px-4 py-2">
-              <PageSkeleton />
-            </div>
+            <PageSkeleton />
           ) : selected && isEntry(selected.value) && documentQuery.data ? (
             <ClientMcpEntryDetail
               key={selected.id}
@@ -404,13 +398,11 @@ export function ClientsView({
               }}
             />
           ) : (
-            <div className="px-4 py-2">
-              <PageError
-                title={t("clientDocumentLoadError")}
-                message={t("clientDocumentEmpty")}
-                onRefresh={() => onNavigate?.({ clientId: selectedClient.id })}
-              />
-            </div>
+            <PageError
+              title={t("clientDocumentLoadError")}
+              message={t("clientDocumentEmpty")}
+              onRefresh={() => onNavigate?.({ clientId: selectedClient.id })}
+            />
           )
         ) : selectedClient ? (
           <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-4">
@@ -527,13 +519,11 @@ export function ClientsView({
             </section>
           </ScrollPane>
         ) : clientId ? (
-          <div className="px-4 py-2">
-            <PageError
-              title={t("clientsLoadFailed")}
-              message={t("noClients")}
-              onRefresh={() => onNavigate?.({})}
-            />
-          </div>
+          <PageError
+            title={t("clientsLoadFailed")}
+            message={t("noClients")}
+            onRefresh={() => onNavigate?.({})}
+          />
         ) : (
           <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-4">
             <section className="flex flex-col gap-6">

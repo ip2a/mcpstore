@@ -209,13 +209,9 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
 
           <TabsContent value="agents" className={tabContentClassName}>
             {tab !== "agents" ? null : agentsErrored ? (
-              <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-                <PageError onRefresh={refresh} />
-              </div>
+              <PageError onRefresh={refresh} />
             ) : agentsLoading ? (
-              <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-                <PageSkeleton />
-              </div>
+              <PageSkeleton />
             ) : tab === "agents" && marketUnreachable ? (
               <>
                 <div className={WORKSPACE_LIST_INSET_CLASSNAME}>

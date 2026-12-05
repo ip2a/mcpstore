@@ -188,7 +188,7 @@ export function SettingsView() {
 
       <PanelCard className="@container flex h-full min-h-0 flex-1 flex-col gap-0 overflow-hidden p-0">
         {stateGuard ? (
-          <div className="p-4">{stateGuard}</div>
+          stateGuard
         ) : draft ? (
           <Tabs
             value={activeTab}
