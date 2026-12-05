@@ -6,21 +6,31 @@ import { cn } from "@/lib/utils"
 export function SettingsSection({
   title,
   description,
+  titleAction,
   children,
   className,
 }: {
   title?: string
   description?: string
+  /** Shown after the title on hover / keyboard focus (e.g. remove project). */
+  titleAction?: ReactNode
   children: ReactNode
   className?: string
 }) {
   return (
     <div className={cn("flex flex-col gap-2", className)}>
-      {title || description ? (
-        <div className="px-0.5">
-          {title ? <h3 className="text-sm font-medium text-foreground">{title}</h3> : null}
-          {description ? (
-            <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
+      {title || description || titleAction ? (
+        <div className="group/section-title flex items-center gap-2 px-0.5">
+          <div className="min-w-0 flex-1">
+            {title ? <h3 className="text-sm font-medium text-foreground">{title}</h3> : null}
+            {description ? (
+              <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
+            ) : null}
+          </div>
+          {titleAction ? (
+            <div className="shrink-0 opacity-0 transition-opacity group-hover/section-title:opacity-100 focus-within:opacity-100">
+              {titleAction}
+            </div>
           ) : null}
         </div>
       ) : null}
