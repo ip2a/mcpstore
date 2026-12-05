@@ -67,32 +67,6 @@ function entryEnabled(value: unknown): boolean {
 }
 
 /** stdio / http (or raw type) for the source path line — no status or tool counts. */
-function mcpEntryTypeLabel(value: unknown): string | null {
-  if (!isEntry(value)) return null
-  const type = typeof value.type === "string" ? value.type.trim().toLowerCase() : ""
-  const transport =
-    typeof value.transport === "string" ? value.transport.trim().toLowerCase() : ""
-  if (
-    type === "stdio" ||
-    transport === "stdio" ||
-    (typeof value.command === "string" && value.command.trim())
-  ) {
-    return "stdio"
-  }
-  if (
-    type === "http" ||
-    type === "sse" ||
-    type.includes("http") ||
-    transport.includes("http") ||
-    (typeof value.url === "string" && value.url.trim())
-  ) {
-    return "http"
-  }
-  if (type) return type
-  if (transport) return transport
-  return null
-}
-
 /** Command+args or URL — the connection config summary under the path. */
 function mcpEntryConfigLine(value: unknown): string | null {
   if (!isEntry(value)) return null
@@ -168,7 +142,9 @@ export function ClientsView({
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false)
+  const [clearingWorkspace, setClearingWorkspace] = useState(false)
   const [deletingClient, setDeletingClient] = useState<ClientInventory | null>(null)
+  const workspaceLabel = workspace.trim() ? projectFolderName(workspace) : ""
 
   useEffect(() => {
     if (workspace.trim()) writeClientsWorkspace(workspace)
@@ -404,7 +380,22 @@ export function ClientsView({
               </SettingsSection>
 
               {workspace.trim() ? (
-                <SettingsSection title={projectFolderName(workspace)}>
+                <SettingsSection
+                  title={workspaceLabel}
+                  titleAction={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      className="text-muted-foreground hover:text-destructive"
+                      aria-label={t("clientMcpClearWorkspace")}
+                      title={t("clientMcpClearWorkspace")}
+                      onClick={() => setClearingWorkspace(true)}
+                    >
+                      <Trash2Icon />
+                    </Button>
+                  }
+                >
                   {documentQuery.isPending ? (
                     <div className="px-4 py-3.5">
                       <PageSkeleton />
@@ -555,6 +546,30 @@ export function ClientsView({
         }}
       />
 
+      <AlertDialog open={clearingWorkspace} onOpenChange={setClearingWorkspace}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("clientMcpClearWorkspaceTitle", { name: workspaceLabel })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>{t("clientMcpClearWorkspaceHint")}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                writeClientsWorkspace("")
+                setClearingWorkspace(false)
+                onNavigate?.({ clientId: selectedClient?.id, workspace: "" })
+              }}
+            >
+              {t("clientMcpClearWorkspace")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <AlertDialog open={deletingClient !== null} onOpenChange={(open) => { if (!open) setDeletingClient(null) }}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -602,7 +617,6 @@ function ClientMcpEntryRow({
   const { t } = useI18n()
   const title = name
   const enabled = entryEnabled(value)
-  const typeLabel = mcpEntryTypeLabel(value)
   const configLine = mcpEntryConfigLine(value)
 
   return (
@@ -615,11 +629,6 @@ function ClientMcpEntryRow({
         >
           {title}
         </button>
-        {typeLabel ? (
-          <p className="truncate text-xs leading-normal text-muted-foreground" title={typeLabel}>
-            {typeLabel}
-          </p>
-        ) : null}
         {configLine ? (
           <p className="truncate text-xs leading-normal text-muted-foreground" title={configLine}>
             {configLine}

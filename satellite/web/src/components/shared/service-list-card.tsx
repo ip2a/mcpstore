@@ -1,4 +1,4 @@
-import { AlertCircleIcon, BadgeCheckIcon, Loader2Icon } from "lucide-react"
+import { AlertCircleIcon, CircleCheckBigIcon, Loader2Icon } from "lucide-react"
 
 import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
@@ -69,7 +69,7 @@ export function ServiceListCard({
       subtitle={
         <>
           {status === "connected" ? (
-            <BadgeCheckIcon className={cn("size-3.5 shrink-0", statusColorClass)} />
+            <CircleCheckBigIcon className={cn("size-3.5 shrink-0", statusColorClass)} />
           ) : status === "connecting" ? (
             <Loader2Icon className={cn("size-3.5 shrink-0 animate-spin", statusColorClass)} />
           ) : status === "error" ? (
