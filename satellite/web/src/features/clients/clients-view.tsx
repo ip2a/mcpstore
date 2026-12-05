@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react"
 
 import {
   ChevronDownIcon,
+  ChevronRightIcon,
   PencilIcon,
   PlusIcon,
-  SlidersHorizontalIcon,
   Trash2Icon,
 } from "lucide-react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -42,7 +42,6 @@ import {
 } from "@/features/clients/client-plugins-panel"
 import { writeClientsWorkspace } from "@/features/clients/clients-workspace-cache"
 import { useClientLifecycle, useClientsQuery } from "@/features/clients/queries"
-import { ClientDocumentDialog } from "@/features/clients/client-document-dialog"
 import { ClientMcpEntryDialog } from "@/features/clients/client-mcp-entry-dialog"
 import { sourceLabel } from "@/features/clients/mcp-source"
 import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
@@ -67,6 +66,46 @@ function entryEnabled(value: unknown): boolean {
   return value.enabled !== false
 }
 
+/** stdio / http (or raw type) for the source path line — no status or tool counts. */
+function mcpEntryTypeLabel(value: unknown): string | null {
+  if (!isEntry(value)) return null
+  const type = typeof value.type === "string" ? value.type.trim().toLowerCase() : ""
+  const transport =
+    typeof value.transport === "string" ? value.transport.trim().toLowerCase() : ""
+  if (
+    type === "stdio" ||
+    transport === "stdio" ||
+    (typeof value.command === "string" && value.command.trim())
+  ) {
+    return "stdio"
+  }
+  if (
+    type === "http" ||
+    type === "sse" ||
+    type.includes("http") ||
+    transport.includes("http") ||
+    (typeof value.url === "string" && value.url.trim())
+  ) {
+    return "http"
+  }
+  if (type) return type
+  if (transport) return transport
+  return null
+}
+
+/** Command+args or URL — the connection config summary under the path. */
+function mcpEntryConfigLine(value: unknown): string | null {
+  if (!isEntry(value)) return null
+  if (typeof value.command === "string" && value.command.trim()) {
+    const args = Array.isArray(value.args)
+      ? value.args.map((item) => String(item ?? "")).filter(Boolean).join(" ")
+      : ""
+    return [value.command.trim(), args].filter(Boolean).join(" ")
+  }
+  if (typeof value.url === "string" && value.url.trim()) return value.url.trim()
+  return null
+}
+
 type ClientsNavigate = (next: { clientId?: string; entryName?: string; workspace?: string }) => void
 
 type ClientDocumentItem = ClientMcpItem & { value: unknown }
@@ -83,11 +122,6 @@ function projectFolderName(path: string): string {
   const trimmed = path.replace(/[\\/]+$/, "")
   const parts = trimmed.split(/[\\/]/).filter(Boolean)
   return parts[parts.length - 1] || path
-}
-
-/** Short row hint under a project section — avoid repeating project path / Claude inventory noise. */
-function projectEntryHint(item: ClientMcpItem): string {
-  return item.path
 }
 
 const EMPTY_CLIENTS: ClientInventory[] = []
@@ -131,7 +165,6 @@ export function ClientsView({
   const marketQuery = useClientPluginMarketQuery()
   const [query, setQuery] = useState("")
   const [showRemaining, setShowRemaining] = useState(false)
-  const [cardClientId, setCardClientId] = useState<string | null>(null)
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false)
@@ -144,9 +177,6 @@ export function ClientsView({
   const clients = data ?? EMPTY_CLIENTS
   const refreshing = isFetching || pluginsQuery.isFetching || marketQuery.isFetching
   const installedIds = useMemo(() => new Set(pluginsQuery.data?.plugins.map((plugin) => plugin.id)), [pluginsQuery.data])
-  const cardClient = cardClientId
-    ? (clients.find((client) => client.id === cardClientId) ?? null)
-    : null
   const selectedClient = clientId
     ? (clients.find((client) => client.id === clientId) ?? null)
     : null
@@ -355,7 +385,6 @@ export function ClientsView({
                     <ClientMcpEntryRow
                       key={item.id}
                       busy={saveEntry.isPending}
-                      description={item.path}
                       name={item.name}
                       value={item.value}
                       onEdit={() => setEditingEntryId(item.id)}
@@ -371,13 +400,11 @@ export function ClientsView({
                     />
                   ))
                 )}
+                <SettingsCardAddRow />
               </SettingsSection>
 
               {workspace.trim() ? (
-                <SettingsSection
-                  title={projectFolderName(workspace)}
-                  titleTooltip={workspace}
-                >
+                <SettingsSection title={projectFolderName(workspace)}>
                   {documentQuery.isPending ? (
                     <div className="px-4 py-3.5">
                       <PageSkeleton />
@@ -395,7 +422,6 @@ export function ClientsView({
                       <ClientMcpEntryRow
                         key={item.id}
                         busy={saveEntry.isPending}
-                        description={projectEntryHint(item)}
                         name={item.name}
                         value={item.value}
                         onEdit={() => setEditingEntryId(item.id)}
@@ -411,6 +437,7 @@ export function ClientsView({
                       />
                     ))
                   )}
+                  <SettingsCardAddRow />
                 </SettingsSection>
               ) : null}
 
@@ -445,7 +472,6 @@ export function ClientsView({
                         client={client}
                         onOpen={() => onNavigate?.({ clientId: client.id })}
                         onDelete={() => setDeletingClient(client)}
-                        onSettings={() => setCardClientId(client.id)}
                         onToggle={(enabled) => lifecycle.mutate({ client, action: enabled ? "activate" : "deactivate" })}
                       />
                     ))}
@@ -497,15 +523,6 @@ export function ClientsView({
         )}
       </PanelCard>
 
-      {cardClient ? (
-        <ClientDocumentDialog
-          key={`${cardClient.id}:${workspace}`}
-          workspace={workspace}
-          client={cardClient}
-          onClose={() => setCardClientId(null)}
-        />
-      ) : null}
-
       {selectedClient && documentQuery.data && editingEntry ? (
         <ClientMcpEntryDialog
           key={`${selectedClient.id}:${editingEntry.id}:${workspace}`}
@@ -556,16 +573,27 @@ export function ClientsView({
   )
 }
 
+/** Footer row matching clients "Show remaining" height; action TBD. */
+function SettingsCardAddRow() {
+  return (
+    <button
+      type="button"
+      className="flex w-full items-center justify-center gap-1 px-4 py-3 text-sm text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
+      aria-label="Add"
+    >
+      <PlusIcon className="size-4" />
+    </button>
+  )
+}
+
 function ClientMcpEntryRow({
   busy,
-  description,
   name,
   onEdit,
   onToggle,
   value,
 }: {
   busy: boolean
-  description: string
   name: string
   onEdit: () => void
   onToggle: (enabled: boolean) => void
@@ -574,6 +602,8 @@ function ClientMcpEntryRow({
   const { t } = useI18n()
   const title = name
   const enabled = entryEnabled(value)
+  const typeLabel = mcpEntryTypeLabel(value)
+  const configLine = mcpEntryConfigLine(value)
 
   return (
     <div className="flex items-center justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-muted/40">
@@ -585,11 +615,18 @@ function ClientMcpEntryRow({
         >
           {title}
         </button>
-        <p className="truncate text-xs leading-normal text-muted-foreground" title={description}>
-          {description}
-        </p>
+        {typeLabel ? (
+          <p className="truncate text-xs leading-normal text-muted-foreground" title={typeLabel}>
+            {typeLabel}
+          </p>
+        ) : null}
+        {configLine ? (
+          <p className="truncate text-xs leading-normal text-muted-foreground" title={configLine}>
+            {configLine}
+          </p>
+        ) : null}
       </div>
-      <div className="flex shrink-0 items-center gap-1">
+      <div className="flex shrink-0 items-center gap-2">
         <Button
           type="button"
           variant="ghost"
@@ -616,60 +653,62 @@ function ClientSettingsRow({
   client,
   onDelete,
   onOpen,
-  onSettings,
   onToggle,
 }: {
   busy: boolean
   client: ClientInventory
   onDelete: () => void
   onOpen: () => void
-  onSettings: () => void
   onToggle: (enabled: boolean) => void
 }) {
   const { t } = useI18n()
   const path = client.executable_path?.trim() || client.config_path?.trim() || ""
   const description = path || client.id
+  const title = client.label || client.id
 
   return (
-    <div className="flex items-center justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-muted/40">
+    <div
+      role="button"
+      tabIndex={0}
+      className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/40"
+      onClick={onOpen}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault()
+          onOpen()
+        }
+      }}
+    >
       <div className="min-w-0 flex-1 space-y-0.5">
-        <button
-          type="button"
-          className="block max-w-full truncate text-left text-sm leading-snug font-medium underline-offset-4 hover:underline"
-          onClick={onOpen}
-        >
-          {client.label || client.id}
-        </button>
+        <div className="truncate text-sm leading-snug font-medium">{title}</div>
         <p className="truncate text-xs leading-normal text-muted-foreground" title={description}>
           {description}
         </p>
       </div>
-      <div className="flex shrink-0 items-center gap-1">
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          disabled={busy}
-          aria-label={t("clientsDeleteTitle", { client: client.label })}
-          onClick={onDelete}
+      <div className="flex shrink-0 items-center gap-2">
+        <div
+          className="flex items-center gap-2"
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => event.stopPropagation()}
         >
-          <Trash2Icon />
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label={t("clientDocumentTitle", { client: client.label })}
-          onClick={onSettings}
-        >
-          <SlidersHorizontalIcon />
-        </Button>
-        <Switch
-          checked={client.wired}
-          disabled={busy}
-          aria-label={client.wired ? t("clientsUnwire") : t("clientsWire")}
-          onCheckedChange={onToggle}
-        />
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            disabled={busy}
+            aria-label={t("clientsDeleteTitle", { client: client.label })}
+            onClick={onDelete}
+          >
+            <Trash2Icon />
+          </Button>
+          <Switch
+            checked={client.wired}
+            disabled={busy}
+            aria-label={client.wired ? t("clientsUnwire") : t("clientsWire")}
+            onCheckedChange={onToggle}
+          />
+        </div>
+        <ChevronRightIcon className="size-4 text-muted-foreground" aria-hidden />
       </div>
     </div>
   )

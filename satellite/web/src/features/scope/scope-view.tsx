@@ -260,15 +260,18 @@ export function ScopeView(props: {
                   <SettingsSection title={t("scopeProfile")}>
                     <SettingsRow
                       title={t("scopeProfileMcpUrl")}
-                      description={t("scopeProfileMcpUrlDescription")}
+                      description={
+                        mcpUrl ? (
+                          <span className="break-all font-mono" title={mcpUrl}>
+                            {mcpUrl}
+                          </span>
+                        ) : (
+                          t("scopeProfileMcpUrlDescription")
+                        )
+                      }
                     >
                       {mcpUrl ? (
-                        <div className="flex max-w-[min(100%,28rem)] items-center gap-2">
-                          <code className="min-w-0 truncate font-mono text-xs" title={mcpUrl}>
-                            {mcpUrl}
-                          </code>
-                          <CodeBlockCopyButton value={mcpUrl} />
-                        </div>
+                        <CodeBlockCopyButton value={mcpUrl} iconOnly />
                       ) : (
                         <span className="text-xs text-muted-foreground">—</span>
                       )}
@@ -465,16 +468,17 @@ function ScopeServiceRow({
   const { t } = useI18n()
   const title = service.display_name?.trim() || service.service_name
   const endpoint = getServiceEndpointLabel(service)
-  const description =
+  const blurb =
     service.description?.trim() ||
     String(service.effective_config?.description || "").trim() ||
-    endpoint ||
-    service.service_name
+    ""
+  const configLine = blurb || endpoint || service.service_name
   const status = deriveServiceDisplayStatus(service.state)
   const toolCount = service.tool_count ?? service.tools?.length ?? 0
   const transport = getServiceTransport(service)
   const transportLabel =
     transport === "stdio" ? "stdio" : transport.includes("http") ? "http" : null
+  // Name → status meta → config/URL.
   const statusParts = [
     t(SERVICE_STATUS_LABEL_KEYS[status]),
     transportLabel,
@@ -489,16 +493,14 @@ function ScopeServiceRow({
     >
       <div className="min-w-0 flex-1 space-y-0.5">
         <div className="truncate text-sm leading-snug font-medium">{title}</div>
-        <p className="truncate text-xs leading-normal text-muted-foreground" title={description}>
-          {description}
+        <p className={cn("truncate text-xs leading-normal lowercase", SCOPE_STATUS_COLOR[status])}>
+          {statusParts.join(" · ")}
+        </p>
+        <p className="truncate text-xs leading-normal text-muted-foreground" title={configLine}>
+          {configLine}
         </p>
       </div>
-      <div className="flex shrink-0 items-center gap-2">
-        <span className={cn("text-xs lowercase", SCOPE_STATUS_COLOR[status])}>
-          {statusParts.join(" · ")}
-        </span>
-        <ChevronRightIcon className="size-4 text-muted-foreground" />
-      </div>
+      <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
     </button>
   )
 }

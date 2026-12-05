@@ -420,7 +420,7 @@ export function ClientDocumentDialog({
                       <div
                         key={item.id}
                         className={cn(
-                          "flex items-center gap-1 rounded-md border px-2 py-1.5",
+                          "flex items-center gap-2 rounded-md border px-2 py-1.5",
                           selectedId === item.id && "border-border bg-muted/40",
                         )}
                       >
