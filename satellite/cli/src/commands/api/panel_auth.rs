@@ -118,7 +118,7 @@ pub(crate) fn load_or_create_token(manager: &ConfigManager) -> Result<String, Er
 
 pub(crate) async fn enforce(
     State(auth): State<PanelAuthGuard>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
     if auth.loopback_host_only {
@@ -159,8 +159,16 @@ pub(crate) async fn enforce(
         }
     }
 
+    if auth.loopback_host_only || auth.bearer_enabled() {
+        request.extensions_mut().insert(TrustedPanel);
+    }
     next.run(request).await
 }
+
+/// Permission to manage local application files, set only after the panel's
+/// loopback Host check or Bearer authentication has succeeded.
+#[derive(Clone, Copy)]
+pub(super) struct TrustedPanel;
 
 /// Host header value ("host", "host:port", "[::1]:port") → is this machine.
 pub(crate) fn is_loopback_host(host_header: &str) -> bool {

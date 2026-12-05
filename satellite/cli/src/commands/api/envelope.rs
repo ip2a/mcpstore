@@ -139,7 +139,8 @@ pub(super) fn http_status(code: FailureCode) -> StatusCode {
         | Code::ToolNotAvailable => Http::NOT_FOUND,
         Code::ConnectionAuthRequired | Code::PanelAuthRequired => Http::UNAUTHORIZED,
         Code::ConnectionScope => Http::FORBIDDEN,
-        Code::CallCancelled
+        Code::ConfigConflict
+        | Code::CallCancelled
         | Code::CapabilityUnsupported
         | Code::TaskNotCancellable
         | Code::ElicitationCancelled
@@ -153,6 +154,7 @@ pub(super) fn http_status(code: FailureCode) -> StatusCode {
         | Code::HealthCheckFailed
         | Code::ProbeTimedOut
         | Code::ToolSyncFailed
+        | Code::MarketUnreachable
         | Code::OpenapiRequestFailed => Http::SERVICE_UNAVAILABLE,
         Code::AuthFailed
         | Code::SecureStorageUnavailable
@@ -270,6 +272,10 @@ mod tests {
     fn failure_codes_map_to_documented_http_statuses() {
         for (code, expected) in [
             (FailureCode::HandshakeIncompatible, StatusCode::BAD_GATEWAY),
+            (
+                FailureCode::MarketUnreachable,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
             (
                 FailureCode::ConnectionAuthRequired,
                 StatusCode::UNAUTHORIZED,

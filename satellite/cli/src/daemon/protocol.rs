@@ -158,6 +158,8 @@ pub enum KernelOperation {
     PluginUninstall,
     PluginEnable,
     PluginDisable,
+    ClientActivate,
+    ClientDeactivate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

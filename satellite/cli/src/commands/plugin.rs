@@ -17,9 +17,9 @@ pub enum PluginAction {
     /// Install a plugin from the cached catalog (lands disabled).
     Install { id: String },
     /// Update an installed plugin to the catalog's newer version, keeping
-    /// its enablement (refused while wired).
+    /// its enablement.
     Update { id: String },
-    /// Remove a plugin folder and its traces (refused while wired).
+    /// Remove a plugin, its gateway mount and its dedicated agent scope.
     Uninstall { id: String },
     /// Enable an installed plugin.
     Enable { id: String },

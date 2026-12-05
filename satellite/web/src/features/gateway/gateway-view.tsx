@@ -496,11 +496,11 @@ function LaunchSettingsDialog({
 type NarrativeKind = "muted" | "emphasis" | "ok" | "error" | "detail"
 
 const NARRATIVE_PREFIX: Record<NarrativeKind, { glyph: string; className: string }> = {
-  muted: { glyph: "·", className: "text-zinc-500" },
-  detail: { glyph: "│", className: "text-zinc-500" },
-  emphasis: { glyph: "→", className: "text-sky-400" },
-  ok: { glyph: "✓", className: "text-emerald-400" },
-  error: { glyph: "✗", className: "text-red-400" },
+  muted: { glyph: "·", className: "text-muted-foreground" },
+  detail: { glyph: "│", className: "text-muted-foreground" },
+  emphasis: { glyph: "→", className: "text-sky-600 dark:text-sky-400" },
+  ok: { glyph: "✓", className: "text-emerald-600 dark:text-emerald-400" },
+  error: { glyph: "✗", className: "text-destructive" },
 }
 
 function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
@@ -523,13 +523,13 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
       key: "first-byte",
       label: t("gatewayFlowTimingFirstByte"),
       value: record.first_byte_ms,
-      color: "bg-zinc-500",
+      color: "bg-muted-foreground/50",
     },
     {
       key: "response-read",
       label: t("gatewayFlowTimingResponseRead"),
       value: record.response_read_ms,
-      color: "bg-zinc-400",
+      color: "bg-muted-foreground/30",
     },
   ] as const
   const segments = [
@@ -549,21 +549,21 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
   const hasTiming = done || points.some((point) => point.value != null)
 
   return (
-    <details className="group border-t border-white/10 pt-2 open:pb-0">
-      <summary className="flex cursor-pointer list-none items-center gap-2 text-[11px] text-zinc-400 marker:content-none [&::-webkit-details-marker]:hidden">
-        <span aria-hidden className="text-zinc-600 transition-transform group-open:rotate-90">
+    <details className="group border-t border-border/60 pt-2 open:pb-0">
+      <summary className="flex cursor-pointer list-none items-center gap-2 text-[11px] text-muted-foreground marker:content-none [&::-webkit-details-marker]:hidden">
+        <span aria-hidden className="text-muted-foreground/70 transition-transform group-open:rotate-90">
           ▸
         </span>
         <span>{t("gatewayFlowTimingTitle")}</span>
       </summary>
       <div className="mt-2 flex flex-col gap-2 pl-4">
         {!hasTiming ? (
-          <span className="text-[11px] text-zinc-500">{t("gatewayFlowTimingEmpty")}</span>
+          <span className="text-[11px] text-muted-foreground">{t("gatewayFlowTimingEmpty")}</span>
         ) : (
           <>
             {segments.length > 0 ? (
               <>
-                <div className="relative h-1.5 w-full overflow-hidden rounded-sm bg-zinc-800">
+                <div className="relative h-1.5 w-full overflow-hidden rounded-sm bg-muted">
                   {segments.map((segment) => (
                     <div
                       key={segment.key}
@@ -576,7 +576,7 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
                     />
                   ))}
                 </div>
-                <div className="flex flex-col gap-0.5 text-[11px] text-zinc-400">
+                <div className="flex flex-col gap-0.5 text-[11px] text-muted-foreground">
                   {segments.map((segment) => (
                     <div key={segment.key} className="flex items-baseline gap-2">
                       <span
@@ -584,7 +584,7 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
                         aria-hidden
                       />
                       <span className="min-w-0 truncate">{segment.label}</span>
-                      <span className="ml-auto shrink-0 tabular-nums text-zinc-500">
+                      <span className="ml-auto shrink-0 tabular-nums text-muted-foreground/80">
                         {t("gatewayFlowTimingMs", { ms: segment.ms })}
                       </span>
                     </div>
@@ -592,7 +592,7 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
                 </div>
               </>
             ) : null}
-            <div className="flex flex-col gap-0.5 border-t border-white/5 pt-1.5 text-[11px] text-zinc-500">
+            <div className="flex flex-col gap-0.5 border-t border-border/50 pt-1.5 text-[11px] text-muted-foreground">
               {points.map((point) => (
                 <div key={point.key} className="flex gap-2">
                   <span className="min-w-0 flex-1 truncate">
@@ -603,7 +603,7 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
                 </div>
               ))}
               {done ? (
-                <div className="flex gap-2 text-zinc-400">
+                <div className="flex gap-2 text-foreground/80">
                   <span className="min-w-0 flex-1 truncate">
                     {t("gatewayFlowTimingPointMs", {
                       label: t("gatewayFlowTimingTotal"),
@@ -742,14 +742,14 @@ function LatestCallNarrative({
   const { t } = useI18n()
   if (!record) {
     return (
-      <div className="flex h-full min-h-[7rem] items-center justify-center rounded-lg border border-dashed border-zinc-800 bg-zinc-950/80 px-4" />
+      <div className="flex h-full min-h-[7rem] items-center justify-center rounded-lg border border-dashed border-border bg-muted/30 px-4" />
     )
   }
 
   const steps = buildNarrativeSteps(record, callerLabel, t)
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 text-zinc-200 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-muted/30 text-foreground">
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5 font-mono text-[12px] leading-relaxed [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <ul className="flex flex-col gap-1">
           {steps.map((step) => {
@@ -764,11 +764,11 @@ function LatestCallNarrative({
                 </span>
                 <span
                   className={cn(
-                    "min-w-0 break-words text-zinc-300",
-                    step.kind === "ok" && "text-emerald-300/90",
-                    step.kind === "error" && "text-red-300",
-                    step.kind === "emphasis" && "text-zinc-100",
-                    step.kind === "muted" && "text-zinc-400",
+                    "min-w-0 break-words text-foreground/80",
+                    step.kind === "ok" && "text-emerald-700 dark:text-emerald-400",
+                    step.kind === "error" && "text-destructive",
+                    step.kind === "emphasis" && "text-foreground",
+                    step.kind === "muted" && "text-muted-foreground",
                   )}
                 >
                   {step.text}
@@ -778,10 +778,10 @@ function LatestCallNarrative({
           })}
           {record.error ? (
             <li className="flex items-start gap-2.5">
-              <span aria-hidden className="w-3 shrink-0 select-none text-center text-red-400">
+              <span aria-hidden className="w-3 shrink-0 select-none text-center text-destructive">
                 ✗
               </span>
-              <span className="min-w-0 break-words text-red-300">{record.error}</span>
+              <span className="min-w-0 break-words text-destructive">{record.error}</span>
             </li>
           ) : null}
         </ul>

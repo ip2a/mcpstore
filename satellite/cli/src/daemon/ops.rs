@@ -417,6 +417,8 @@ pub(crate) async fn execute(
         | KernelOperation::PluginUninstall
         | KernelOperation::PluginEnable
         | KernelOperation::PluginDisable
+        | KernelOperation::ClientActivate
+        | KernelOperation::ClientDeactivate
         | KernelOperation::SetDaemonConfig => {
             unreachable!("stream/admin operations are handled by the daemon server")
         }

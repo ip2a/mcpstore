@@ -200,6 +200,7 @@ fn wired_ledger_path(store: &MCPStore) -> std::path::PathBuf {
 pub(crate) struct GatewayRuntime {
     options: GatewayOptions,
     router: axum::Router,
+    mounts: Arc<MountReconciler>,
     reconcile: tokio::task::JoinHandle<()>,
 }
 
@@ -235,33 +236,45 @@ impl GatewayRuntime {
                 mounts: Arc::clone(&mounts),
                 projections: Arc::clone(&projections),
             });
-        // Wired mounts and the generic `/mcp` mount all live in `mounts` and
-        // are reached through `mount_dispatch` (longest-prefix). Nesting the
-        // generic router on this outer tree would steal `/mcp/<client>` because
-        // axum nest(`/mcp`) is a prefix match.
+        // Exact mount dispatch: an inactive client URL must never fall back to `/mcp`.
         let router = axum::Router::new()
             .merge(calls)
             .merge(projection)
             .merge(health)
             .fallback(axum::routing::any(mount_dispatch).with_state(Arc::clone(&mounts)));
-        let reconcile = tokio::spawn(reconcile_loop(
-            store,
-            options.clone(),
-            call_log,
-            wired_path,
-            mounts,
-            projections,
-            generic_path,
-        ));
+        let mounts = Arc::new(MountReconciler {
+            store, options: options.clone(), call_log, wired_path, mounts, projections,
+            generic_path, update: tokio::sync::Mutex::new(()),
+        });
+        let reconcile = tokio::spawn(reconcile_loop(Arc::clone(&mounts)));
         Ok(Arc::new(Self {
             options,
             router,
+            mounts,
             reconcile,
         }))
     }
 
     pub(crate) fn matches(&self, options: &GatewayOptions) -> bool {
         &self.options == options
+    }
+
+    /// Reconcile the daemon's authoritative ledger before acknowledging a
+    /// lifecycle change. The periodic reader shares this lock, so it cannot
+    /// publish a stale mount after a successful deactivation.
+    pub(crate) async fn sync_client(&self, id: &str, active: bool) -> mcpstore::Result<()> {
+        let _update = self.mounts.update.lock().await;
+        let state = client_wire::load_wired_state(&self.mounts.wired_path)?;
+        self.mounts.apply(&state).await;
+        let path = format!("/mcp/{id}");
+        let mounted = self.mounts.mounts.read().map_err(|_| mcpstore::Error::new(
+            mcpstore::FailureCode::Internal, "Gateway mounts unavailable"
+        ))?.get(&path).is_some_and(|mount| mount.projection.caller.as_deref() == Some(id));
+        if mounted != active {
+            return Err(mcpstore::Error::new(mcpstore::FailureCode::Internal,
+                format!("Failed to reconcile gateway mount {path}")));
+        }
+        Ok(())
     }
 
     pub(crate) async fn handle(&self, request: Request<Body>) -> Response {
@@ -307,15 +320,13 @@ async fn build_mount(
     shared_log: &Arc<GatewayCallLog>,
     entry: &client_wire::WiredEntry,
 ) -> Result<(String, LiveMount), BoxErr> {
-    let scope = entry.effective_scope().map_err(|error| {
-        err(&format!(
-            "failed to resolve scope for {}: {error}",
-            entry.client_id
-        ))
-    })?;
+    let scope = entry.scope();
     let expose = entry.effective_expose();
     let wired_options = GatewayOptions {
         scope: scope.clone(),
+        // A caller mount must not inherit a generic gateway's explicit target.
+        instance_id: None,
+        session_key: None,
         expose_session_state_tools: expose.session_state,
         expose_tool_route_tools: expose.tool,
         expose_prompt_route_tools: expose.prompt,
@@ -357,9 +368,7 @@ async fn build_mount(
 /// a mount that individually fails to build so one bad client doesn't take
 /// down the rest of the gateway (projection resilience, M2).
 ///
-/// The generic `/mcp` mount is registered in the same map as wired
-/// `/mcp/<client>` mounts so dispatch can longest-prefix pick the client
-/// mount instead of letting an axum nest(`/mcp`) steal those paths.
+/// The generic `/mcp` path and client mounts are separate exact routes.
 async fn build_mounts(
     store: &Arc<MCPStore>,
     options: &GatewayOptions,
@@ -502,26 +511,12 @@ async fn health_route(State(health): State<HealthState>) -> Response {
     .into_response()
 }
 
-/// Pick the mount whose path is an exact or boundary-aware prefix of `path`,
-/// preferring the longest match (`/mcp/claude` over `/mcp`).
+/// Only registered endpoints are routable, not children of the generic mount.
 fn select_mount<'a>(
     path: &str,
     mounts: &'a std::collections::HashMap<String, LiveMount>,
 ) -> Option<&'a LiveMount> {
-    mounts.get(path).or_else(|| {
-        mounts
-            .iter()
-            .filter(|(mount_path, _)| mount_path_matches(path, mount_path))
-            .max_by_key(|(mount_path, _)| mount_path.len())
-            .map(|(_, mount)| mount)
-    })
-}
-
-fn mount_path_matches(request_path: &str, mount_path: &str) -> bool {
-    request_path == mount_path
-        || request_path
-            .strip_prefix(mount_path)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    mounts.get(path.trim_end_matches('/'))
 }
 
 /// Dispatch a request onto its mount's router (wired `/mcp/<id>` or generic
@@ -531,11 +526,11 @@ async fn mount_dispatch(
     State(mounts): State<Arc<std::sync::RwLock<std::collections::HashMap<String, LiveMount>>>>,
     request: axum::extract::Request,
 ) -> Response {
-    let path = request.uri().path().to_string();
+    let path = request.uri().path();
     let router = mounts
         .read()
         .ok()
-        .and_then(|map| select_mount(&path, &map).map(|mount| mount.router.clone()));
+        .and_then(|map| select_mount(path, &map).map(|mount| mount.router.clone()));
     match router {
         Some(router) => router
             .oneshot(request)
@@ -573,7 +568,7 @@ const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5
 /// Fail-safe prune: a ledger that can't be read (parse failure or vanished
 /// file) means nothing is killed; the warning repeats only when the ledger
 /// state changes, not every 5s.
-async fn reconcile_loop(
+struct MountReconciler {
     store: Arc<MCPStore>,
     options: GatewayOptions,
     call_log: Arc<GatewayCallLog>,
@@ -581,7 +576,17 @@ async fn reconcile_loop(
     mounts: Arc<std::sync::RwLock<std::collections::HashMap<String, LiveMount>>>,
     projections: Arc<std::sync::RwLock<ProjectionMounts>>,
     generic_path: String,
-) {
+    update: tokio::sync::Mutex<()>,
+}
+
+impl MountReconciler {
+    async fn apply(&self, state: &client_wire::WiredState) {
+        reconcile_once(&self.store, &self.options, &self.call_log, state,
+            &self.mounts, &self.projections, &self.generic_path).await;
+    }
+}
+
+async fn reconcile_loop(mounts: Arc<MountReconciler>) {
     let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // the first tick fires immediately; the mounts were just built
@@ -589,19 +594,11 @@ async fn reconcile_loop(
     let mut quiet = false;
     loop {
         ticker.tick().await;
-        match read_wired_ledger(&wired_path) {
+        let _update = mounts.update.lock().await;
+        match read_wired_ledger(&mounts.wired_path) {
             LedgerRead::State(state) => {
                 quiet = false;
-                reconcile_once(
-                    &store,
-                    &options,
-                    &call_log,
-                    &state,
-                    &mounts,
-                    &projections,
-                    &generic_path,
-                )
-                .await;
+                mounts.apply(&state).await;
             }
             unreadable => {
                 let reason = match unreadable {
@@ -681,11 +678,7 @@ async fn reconcile_once(
     }
 }
 
-/// Pure diff between the running mounts and the ledger: what to add, what
-/// to rebuild (fingerprint drift), what to remove, and per-entry warnings
-/// for entries whose scope can't be resolved (fail-safe: keep what runs).
-/// Ordering note: entries are `Clone` so adds and rebuilds carry their own
-/// copy and `rebuilds.contains(entry)` works by value.
+/// Diff the persisted activation records against the live mounts.
 type MountPlan = (
     Vec<client_wire::WiredEntry>,
     Vec<client_wire::WiredEntry>,
@@ -703,34 +696,23 @@ fn plan_mount_changes(
     let mut removes = Vec::new();
     let mut warnings = Vec::new();
     let running = match mounts.read() {
-        Ok(map) => map
-            .iter()
-            .map(|(path, mount)| (path.clone(), mount.fingerprint.clone()))
-            .collect::<std::collections::HashMap<String, MountFingerprint>>(),
+        Ok(map) => map,
         Err(_) => {
             warnings.push("mount registry poisoned; reconciliation skipped".to_string());
             return (adds, rebuilds, removes, warnings);
         }
     };
-    let mut ledger_paths = Vec::new();
+    let mut ledger_paths = std::collections::HashSet::with_capacity(state.entries.len());
     for entry in &state.entries {
         let path = format!("/mcp/{}", entry.client_id);
-        ledger_paths.push(path.clone());
-        let fingerprint = entry.effective_scope().ok().map(|scope| MountFingerprint {
-            scope,
-            expose: entry.effective_expose(),
-        });
-        match (running.get(&path), fingerprint) {
-            (None, Some(_fingerprint)) => adds.push(entry.clone()),
-            (Some(existing), Some(fingerprint)) if existing != &fingerprint => {
-                rebuilds.push(entry.clone())
+        match running.get(&path) {
+            None => adds.push(entry.clone()),
+            Some(mount) if mount.fingerprint.scope != entry.scope() || mount.fingerprint.expose != entry.effective_expose() => {
+                rebuilds.push(entry.clone());
             }
-            (Some(_), None) => warnings.push(format!(
-                "scope for {} no longer resolvable; keeping its current mount",
-                entry.client_id
-            )),
             _ => {}
         }
+        ledger_paths.insert(path);
     }
     for path in running.keys() {
         // The generic `/mcp` mount is not ledger-backed; never prune it.
@@ -823,11 +805,7 @@ mod tests {
     fn entry(client_id: &str, expose_tool: bool) -> client_wire::WiredEntry {
         client_wire::WiredEntry {
             client_id: client_id.into(),
-            path: "/tmp/unused-agent-config.json".into(),
-            name: client_id.into(),
-            url: format!("http://127.0.0.1:1830/mcp/{client_id}"),
             applied_at_unix_ms: 0,
-            scope: Some(mcpstore::ScopeRef::Store),
             expose: Some(ExposeConfig {
                 tool: expose_tool,
                 ..Default::default()
@@ -848,7 +826,7 @@ mod tests {
         let map = entries
             .iter()
             .map(|entry| {
-                let scope = entry.effective_scope().expect("explicit scope resolves");
+                let scope = entry.scope();
                 let expose = entry.effective_expose();
                 (
                     format!("/mcp/{}", entry.client_id),
@@ -880,12 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn mount_dispatch_prefers_client_path_over_generic_prefix() {
-        assert!(mount_path_matches("/mcp/claude", "/mcp/claude"));
-        assert!(mount_path_matches("/mcp/claude", "/mcp"));
-        assert!(mount_path_matches("/mcp/", "/mcp"));
-        assert!(!mount_path_matches("/mcpfoo", "/mcp"));
-
+    fn mount_dispatch_never_routes_an_inactive_client_to_the_generic_mount() {
         let mounts = running_with(&[entry("claude", false)]);
         // Inject the generic `/mcp` mount alongside the wired client.
         {
@@ -921,6 +894,8 @@ mod tests {
             assert_eq!(selected.projection.caller.as_deref(), Some("claude"));
             let selected = select_mount("/mcp", &map).expect("generic");
             assert_eq!(selected.projection.caller, None);
+            assert!(select_mount("/mcp/inactive", &map).is_none());
+            assert!(select_mount("/mcp/claude/other", &map).is_none());
         }
 
         // Empty ledger must not prune the generic mount.
@@ -959,21 +934,6 @@ mod tests {
         assert!(adds.is_empty() && removes.is_empty() && warnings.is_empty());
         assert_eq!(rebuilds.len(), 1);
         assert_eq!(rebuilds[0].client_id, "agent-a");
-    }
-
-    #[test]
-    fn plan_keeps_mount_when_scope_unresolvable() {
-        // the running mount was built with an explicit Store scope, but the
-        // ledger entry now carries no scope and its plugin is not installed:
-        // reconciliation keeps the mount alive and warns instead of
-        // unmounting it (fail-safe: unreadable intent ≠ absence)
-        let mounts = running_with(&[entry("ghost-plugin", false)]);
-        let mut orphan = entry("ghost-plugin", false);
-        orphan.scope = None;
-        let (adds, rebuilds, removes, warnings) = plan_of(&mounts, vec![orphan]);
-        assert!(adds.is_empty() && rebuilds.is_empty());
-        assert_eq!(removes, Vec::<String>::new());
-        assert_eq!(warnings.len(), 1);
     }
 
     #[test]

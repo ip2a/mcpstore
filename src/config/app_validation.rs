@@ -24,11 +24,16 @@ pub fn validate_app_config(config: &AppConfig) -> Result<()> {
 }
 
 fn validate_plugins_config(config: &AppConfig, errors: &mut Vec<String>) {
-    let market_url = config.plugins.market_url.trim();
-    if market_url.is_empty() {
-        errors.push("plugins.market_url must not be empty".to_string());
-    } else if let Err(reason) = validate_http_url(market_url) {
-        errors.push(format!("plugins.market_url is invalid: {reason}"));
+    if config.plugins.market_urls.is_empty() {
+        errors.push("plugins.market_urls must not be empty".to_string());
+    }
+    for (index, market_url) in config.plugins.market_urls.iter().enumerate() {
+        let market_url = market_url.trim();
+        if market_url.is_empty() {
+            errors.push(format!("plugins.market_urls[{index}] must not be empty"));
+        } else if let Err(reason) = validate_http_url(market_url) {
+            errors.push(format!("plugins.market_urls[{index}] is invalid: {reason}"));
+        }
     }
 
     if let Some(proxy) = config

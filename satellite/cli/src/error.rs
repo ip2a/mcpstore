@@ -35,6 +35,7 @@ pub fn exit_code(code: FailureCode) -> i32 {
         Code::ServiceNotFound => 10,
         Code::RouteNotFound => 12,
         Code::ConfigInvalid => 11,
+        Code::ConfigConflict => 13,
         Code::ConnectionUnsupported => 20,
         Code::ConnectionSpawnFailed => 21,
         Code::ConnectionRefused => 22,
@@ -76,6 +77,7 @@ pub fn exit_code(code: FailureCode) -> i32 {
         Code::StopFailed => 94,
         Code::OpenapiRequestFailed => 95,
         Code::RateLimited => 96,
+        Code::MarketUnreachable => 97,
         Code::Internal => 99,
     }
 }

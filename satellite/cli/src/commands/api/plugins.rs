@@ -1,9 +1,8 @@
 //! Plugin management over HTTP: registry status, the daemon's cached market
 //! catalog, detection, install/update/uninstall, enable/disable. The catalog
 //! is written only by an explicit refresh (or daemon-start bootstrap); every
-//! other call reads the cache. Uninstall, disable and update refuse while the
-//! client still has gateway entries — those files are owned by the wire
-//! ledger, and mutating a wired client behind its back corrupts it.
+//! other call reads the cache. Removing a plugin also removes its dedicated
+//! scope and mount, without changing external MCP configuration.
 
 use std::sync::Arc;
 
@@ -12,12 +11,12 @@ use super::PanelCtx;
 use axum::extract::{Path, State};
 use serde_json::json;
 
-/// The configured market source.
-fn market_url<T: PanelCtx>(state: &T) -> String {
+/// The configured market sources in preference order.
+fn market_urls<T: PanelCtx>(state: &T) -> Vec<String> {
     state
         .config_manager()
         .load_app_config_or_default()
-        .map(|config| config.plugins.market_url)
+        .map(|config| config.plugins.market_urls)
         .unwrap_or_default()
 }
 
@@ -64,8 +63,8 @@ pub(super) async fn plugins_market<T: PanelCtx>(State(_state): State<Arc<T>>) ->
 /// Fetch, validate, and cache the catalog from the configured market source.
 /// The only writer; every later read serves this snapshot.
 pub(super) async fn plugins_market_refresh<T: PanelCtx>(State(state): State<Arc<T>>) -> ApiResult {
-    let url = market_url(state.as_ref());
-    let catalog = mcpstore::agents::market::refresh_catalog(&url)
+    let urls = market_urls(state.as_ref());
+    let catalog = mcpstore::agents::market::refresh_catalog(&urls)
         .await
         .map_err(ApiError::from_store)?;
     Ok(success(
@@ -102,7 +101,7 @@ pub(super) async fn plugin_install<T: PanelCtx>(
 }
 
 /// Replace an installed plugin with the catalog's newer version, keeping its
-/// enablement. Refused while wired; the old folder is kept on failure.
+/// enablement. The old folder is kept on failure.
 pub(super) async fn plugin_update<T: PanelCtx>(
     State(_state): State<Arc<T>>,
     Path(id): Path<String>,
@@ -117,12 +116,16 @@ pub(super) async fn plugin_update<T: PanelCtx>(
 }
 
 pub(super) async fn plugin_uninstall<T: PanelCtx>(
-    State(_state): State<Arc<T>>,
+    State(state): State<Arc<T>>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    mcpstore::agents::market::uninstall(&id)
-        .await
-        .map_err(ApiError::from_store)?;
+    if let Some(daemon) = state.daemon_state() {
+        super::client::uninstall_client(daemon, &id).await.map_err(ApiError::from_store)?;
+    } else {
+        crate::daemon::client::connect_admin(None).await.map_err(ApiError::from_store)?
+            .plugin_uninstall(&id).await.map_err(ApiError::from_store)?;
+        mcpstore::agents::reload();
+    }
     Ok(success(
         &format!("Plugin {id} uninstalled"),
         json!({ "id": id }),
@@ -130,10 +133,16 @@ pub(super) async fn plugin_uninstall<T: PanelCtx>(
 }
 
 pub(super) async fn plugin_enable<T: PanelCtx>(
-    State(_state): State<Arc<T>>,
+    State(state): State<Arc<T>>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    mcpstore::agents::registry::enable(&id).map_err(ApiError::from_store)?;
+    if state.daemon_state().is_some() {
+        mcpstore::agents::registry::enable(&id).map_err(ApiError::from_store)?;
+    } else {
+        crate::daemon::client::connect_admin(None).await.map_err(ApiError::from_store)?
+            .plugin_enable(&id).await.map_err(ApiError::from_store)?;
+        mcpstore::agents::reload();
+    }
     Ok(success(
         &format!("Plugin {id} enabled"),
         json!({ "id": id, "enabled": true }),
@@ -141,10 +150,16 @@ pub(super) async fn plugin_enable<T: PanelCtx>(
 }
 
 pub(super) async fn plugin_disable<T: PanelCtx>(
-    State(_state): State<Arc<T>>,
+    State(state): State<Arc<T>>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    mcpstore::agents::registry::disable(&id).map_err(ApiError::from_store)?;
+    if let Some(daemon) = state.daemon_state() {
+        super::client::disable_client(daemon, &id).await.map_err(ApiError::from_store)?;
+    } else {
+        crate::daemon::client::connect_admin(None).await.map_err(ApiError::from_store)?
+            .plugin_disable(&id).await.map_err(ApiError::from_store)?;
+        mcpstore::agents::reload();
+    }
     Ok(success(
         &format!("Plugin {id} disabled"),
         json!({ "id": id, "enabled": false }),

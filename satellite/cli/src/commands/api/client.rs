@@ -4,9 +4,9 @@ use super::*;
 use crate::gateway::{GatewayBootPhase, GATEWAY_BOOT_PREFIX};
 use axum::{
     extract::{Path, Query},
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use mcpstore::ScopeRef;
 use serde::Deserialize;
@@ -380,13 +380,17 @@ fn gateway_options(
             ))
         }
     };
+    let path = crate::gateway::normalize_http_path(query.path.as_deref().unwrap_or("/mcp"));
+    if path.starts_with("/mcp/") {
+        return Err(ApiError::invalid_parameter("/mcp/<client> is reserved for activated clients", Some("path")));
+    }
     Ok(GatewayOptions {
         scope,
         instance_id: query.instance_id,
         session_key: query.session_key.clone(),
         host: query.host.clone().unwrap_or_else(|| "127.0.0.1".into()),
         port: query.port.unwrap_or(app_config.gateway.port),
-        path: query.path.clone().unwrap_or_else(|| "/mcp".into()),
+        path,
         expose_session_state_tools: query.expose_session_state.unwrap_or(false),
         expose_tool_route_tools: query.expose_tool.unwrap_or(false),
         expose_prompt_route_tools: query.expose_prompt.unwrap_or(false),
@@ -726,22 +730,7 @@ pub(super) async fn gateway_projection(State(state): State<Arc<ApiState>>) -> Ap
 }
 
 pub(super) fn wired_state_path<T: PanelCtx>(state: &T) -> std::path::PathBuf {
-    let app_config_path = state.config_manager().app_config_path();
-    app_config_path
-        .parent()
-        .map(|dir| dir.join("gateway-wired.json"))
-        .unwrap_or_else(|| std::path::PathBuf::from("gateway-wired.json"))
-}
-
-/// Re-point legacy wired entries at their caller-mounted URLs before the faces start.
-pub(crate) fn refresh_wired_urls(state: &ApiState) {
-    let Ok(app_config) = state.store.config_manager().load_app_config_or_default() else {
-        return;
-    };
-    let (host, port) = (app_config.gateway.host.clone(), app_config.gateway.port);
-    mcpstore::client_wire::refresh_wired_urls(&wired_state_path(state), |client_id| {
-        gateway_entry_url(&host, port, client_id)
-    });
+    state.config_manager().app_config_path().with_file_name("gateway-wired.json")
 }
 
 /// Entry URL host for wired clients: the address an agent can actually dial
@@ -768,34 +757,21 @@ fn primary_lan_address() -> Option<String> {
 
 /// The single place wired entry URLs are generated from config.
 fn gateway_entry_url(gateway_host: &str, port: u16, client_id: &str) -> String {
-    format!(
-        "http://{}:{port}/mcp/{client_id}",
-        gateway_entry_host(gateway_host)
-    )
+    let host = gateway_entry_host(gateway_host);
+    if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{port}/mcp/{client_id}")
+    } else {
+        format!("http://{host}:{port}/mcp/{client_id}")
+    }
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct GatewayWireQuery {
     client: String,
-    path: Option<String>,
-    url: Option<String>,
-    // Scope override: "store" or "agent"; if "agent" without agent_id, derives from client_id.
-    scope: Option<String>,
-    agent_id: Option<String>,
-    // Exposure overrides (8 flags); if omitted, all default to false.
-    expose_session_state: Option<bool>,
-    expose_tool: Option<bool>,
-    expose_prompt: Option<bool>,
-    expose_resource: Option<bool>,
-    expose_openapi: Option<bool>,
-    expose_service: Option<bool>,
-    expose_kv: Option<bool>,
-    expose_search: Option<bool>,
-    // Replace a diverging existing mcpstore entry (the confirm step of the wire-conflict flow).
-    force: Option<bool>,
 }
 
-fn default_gateway_url<T: PanelCtx>(state: &T, client_id: &str) -> Result<String, ApiError> {
+pub(super) fn default_gateway_url<T: PanelCtx>(state: &T, client_id: &str) -> Result<String, ApiError> {
     let app_config = state
         .config_manager()
         .load_app_config_or_default()
@@ -809,160 +785,93 @@ fn default_gateway_url<T: PanelCtx>(state: &T, client_id: &str) -> Result<String
     ))
 }
 
+fn mount_payload(entry: &mcpstore::client_wire::WiredEntry, url: String) -> Value {
+    json!({"client_id": entry.client_id, "applied_at_unix_ms": entry.applied_at_unix_ms,
+        "scope": entry.scope(), "expose": entry.effective_expose(), "url": url})
+}
+
 pub(super) async fn gateway_wired<T: PanelCtx>(State(state): State<Arc<T>>) -> ApiResult {
     let wired = mcpstore::client_wire::load_wired_state(&wired_state_path(state.as_ref()))
         .map_err(ApiError::from_store)?;
-    // Resolve per-client effective scope/expose so the frontend sees derived defaults,
-    // not absent fields (the stored entry omits them when unset).
-    let mut entries = Vec::with_capacity(wired.entries.len());
-    for entry in &wired.entries {
-        let mut value = serde_json::to_value(entry)
-            .map_err(|error| ApiError::invalid_request(error.to_string()))?;
-        let scope = entry.effective_scope().map_err(ApiError::from_store)?;
-        value["scope"] = serde_json::to_value(scope)
-            .map_err(|error| ApiError::invalid_request(error.to_string()))?;
-        value["expose"] = serde_json::to_value(entry.effective_expose())
-            .map_err(|error| ApiError::invalid_request(error.to_string()))?;
-        entries.push(value);
+    let config = state.config_manager().load_app_config_or_default()
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    let entries = wired.entries.iter().map(|entry| mount_payload(entry,
+        gateway_entry_url(&config.gateway.host, config.gateway.port, &entry.client_id))).collect();
+    Ok(success("Active gateway mounts", Value::Array(entries)))
+}
+
+async fn sync_client_mount(state: &ApiState, id: &str, active: bool) -> mcpstore::Result<()> {
+    let backend = state.gateway_backend.lock().map_err(|_| mcpstore::Error::new(
+        mcpstore::FailureCode::Internal, "Gateway backend unavailable"))?.clone();
+    if let Some(backend) = backend {
+        backend.sync_client(id, active).await?;
     }
-    Ok(success(
-        "Gateway wiring state fetched successfully",
-        serde_json::to_value(entries)
-            .map_err(|error| ApiError::invalid_request(error.to_string()))?,
-    ))
+    Ok(())
+}
+
+pub(crate) async fn set_activation(state: &ApiState, id: &str, active: bool) -> mcpstore::Result<Value> {
+    let _launch = state.gateway_launch.lock().await;
+    let ledger = wired_state_path(state);
+    let url = default_gateway_url(state, id).map_err(|error| mcpstore::Error::new(
+        mcpstore::FailureCode::ConfigInvalid, error.message()))?;
+    if !active {
+        let entry = mcpstore::client_wire::unwire_gateway(id, &ledger)?;
+        sync_client_mount(state, id, false).await?;
+        let entry = entry.ok_or_else(|| mcpstore::Error::new(
+            mcpstore::FailureCode::InvalidInput, format!("Client {id} is not active")))?;
+        return Ok(mount_payload(&entry, url));
+    }
+    if mcpstore::agents::by_id(id).is_none() {
+        return Err(mcpstore::Error::new(mcpstore::FailureCode::InvalidInput,
+            format!("Unknown or disabled client plugin: {id}")));
+    }
+    mcpstore::agent_shell::validate_agent_shell_id(id)?;
+    let bindings = ledger.with_file_name("client-agents.json");
+    mcpstore::client_agent::ensure_client_agent_binding(&bindings, id)?;
+    let entry = mcpstore::client_wire::wire_gateway(id, &ledger)?;
+    if let Err(error) = sync_client_mount(state, id, true).await {
+        mcpstore::client_wire::unwire_gateway(id, &ledger)?;
+        return Err(error);
+    }
+    Ok(mount_payload(&entry, url))
+}
+
+pub(crate) async fn disable_client(state: &ApiState, id: &str) -> mcpstore::Result<()> {
+    let _launch = state.gateway_launch.lock().await;
+    mcpstore::agents::registry::disable(id, &wired_state_path(state))
+}
+
+pub(crate) async fn uninstall_client(state: &ApiState, id: &str) -> mcpstore::Result<()> {
+    let _launch = state.gateway_launch.lock().await;
+    mcpstore::client_wire::unwire_gateway(id, &wired_state_path(state))?;
+    sync_client_mount(state, id, false).await?;
+    mcpstore::agents::market::uninstall(&state.store, id).await
+}
+
+async fn client_activation<T: PanelCtx>(state: &T, id: &str, active: bool) -> ApiResult {
+    let payload = if let Some(daemon) = state.daemon_state() {
+        set_activation(daemon, id, active).await.map_err(ApiError::from_store)?
+    } else {
+        use crate::daemon::protocol::KernelOperation::{ClientActivate, ClientDeactivate};
+        crate::daemon::client::connect_admin(None).await.map_err(ApiError::from_store)?
+            .request(if active { ClientActivate } else { ClientDeactivate }, json!({"id": id}), Duration::from_secs(180))
+            .await.map_err(ApiError::from_store)?.0
+    };
+    Ok(success(if active { "Client activated" } else { "Client deactivated" }, payload))
 }
 
 pub(super) async fn gateway_wire<T: PanelCtx>(
     State(state): State<Arc<T>>,
     Query(query): Query<GatewayWireQuery>,
 ) -> ApiResult {
-    let setup = mcpstore::agents::by_id(&query.client).ok_or_else(|| {
-        ApiError::invalid_parameter(
-            format!(
-                "unknown client plugin: {}; installed: {}",
-                query.client,
-                mcpstore::agents::all()
-                    .iter()
-                    .map(|setup| setup.id())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Some("client"),
-        )
-    })?;
-    let path = match query.path {
-        Some(path) => path,
-        None => {
-            // No explicit path: the manifest's [config] declares the writable
-            // MCP document; discovery evidence only finds the client.
-            match mcpstore::agents::first_writable_document(setup.as_ref()) {
-                Some(path) => path.display().to_string(),
-                None => {
-                    return Err(ApiError::invalid_request(format!(
-                        "{} has no writable MCP document on disk (declared: {})",
-                        setup.label(),
-                        setup
-                            .writable_paths()
-                            .iter()
-                            .map(|path| path.display().to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )))
-                }
-            }
-        }
-    };
-    let url = match query.url {
-        Some(url) => url,
-        None => default_gateway_url(state.as_ref(), setup.id())?,
-    };
-
-    // Parse scope: explicit "store"/"agent" or None (will derive from client_id).
-    let scope = match query.scope.as_deref() {
-        Some("store") => Some(ScopeRef::Store),
-        Some("agent") => {
-            let agent_id = query.agent_id.as_deref().unwrap_or_else(|| setup.id());
-            Some(ScopeRef::Agent {
-                agent_id: agent_id.to_string(),
-            })
-        }
-        None => None, // Will derive Agent { agent_id: client_id } in effective_scope()
-        Some(other) => {
-            return Err(ApiError::invalid_request(format!(
-                "Invalid scope '{other}'; must be 'store' or 'agent'"
-            )))
-        }
-    };
-
-    // Build expose config if any flag was set; otherwise None (will default to all false).
-    let expose = if query.expose_session_state.is_some()
-        || query.expose_tool.is_some()
-        || query.expose_prompt.is_some()
-        || query.expose_resource.is_some()
-        || query.expose_openapi.is_some()
-        || query.expose_service.is_some()
-        || query.expose_kv.is_some()
-        || query.expose_search.is_some()
-    {
-        Some(mcpstore::client_wire::ExposeConfig {
-            session_state: query.expose_session_state.unwrap_or(false),
-            tool: query.expose_tool.unwrap_or(false),
-            prompt: query.expose_prompt.unwrap_or(false),
-            resource: query.expose_resource.unwrap_or(false),
-            openapi: query.expose_openapi.unwrap_or(false),
-            service: query.expose_service.unwrap_or(false),
-            kv: query.expose_kv.unwrap_or(false),
-            search: query.expose_search.unwrap_or(false),
-        })
-    } else {
-        None
-    };
-
-    // Ensure client-agent binding exists (persists client-agents.json; the agent itself
-    // materializes when real services are imported into its scope).
-    let agent_registry_path = {
-        let app_config_path = state.config_manager().app_config_path();
-        app_config_path
-            .parent()
-            .map(|dir| dir.join("client-agents.json"))
-            .unwrap_or_else(|| std::path::PathBuf::from("client-agents.json"))
-    };
-    let _bound_agent_id =
-        mcpstore::client_agent::ensure_client_agent_binding(&agent_registry_path, setup.id())
-            .map_err(ApiError::from_store)?;
-
-    let outcome = mcpstore::client_wire::wire_gateway(
-        setup.id(),
-        std::path::Path::new(&path),
-        &url,
-        &wired_state_path(state.as_ref()),
-        scope,
-        expose,
-        query.force.unwrap_or(false),
-    )
-    .map_err(ApiError::from_store)?;
-    let payload = serde_json::to_value(outcome)
-        .map_err(|error| ApiError::invalid_request(error.to_string()))?;
-    let message = if payload["outcome"] == "conflict" {
-        "Existing mcpstore entry with different content detected"
-    } else {
-        "Client wired to gateway"
-    };
-    Ok(success(message, payload))
+    client_activation(state.as_ref(), &query.client, true).await
 }
 
 pub(super) async fn gateway_unwire<T: PanelCtx>(
     State(state): State<Arc<T>>,
     Query(query): Query<GatewayWireQuery>,
 ) -> ApiResult {
-    let entry =
-        mcpstore::client_wire::unwire_gateway(&query.client, &wired_state_path(state.as_ref()))
-            .map_err(ApiError::from_store)?;
-    Ok(success(
-        "Client unwired from gateway",
-        serde_json::to_value(entry)
-            .map_err(|error| ApiError::invalid_request(error.to_string()))?,
-    ))
+    client_activation(state.as_ref(), &query.client, false).await
 }
 
 pub(super) async fn client_config_import<T: PanelCtx>(
@@ -977,9 +886,9 @@ pub(super) async fn client_config_import<T: PanelCtx>(
     let services = import_selected_services(&inspection, &request.names)
         .map_err(|error| ApiError::invalid_request(error.message().to_string()))?;
     match super::hosts::resolve_selected(state.as_ref(), &headers)? {
-        None => match state.daemon() {
+        None => match state.daemon_state() {
             // Embedded daemon: definitions land in-process.
-            Some(daemon) => import_into_local(state.as_ref(), daemon, request, services).await,
+            Some(daemon) => import_into_local(daemon, request, services).await,
             // Standalone web panel: the local daemon is just the "local" entry.
             None => {
                 let (name, entry) = local_host_entry(state.as_ref())?;
@@ -1010,12 +919,17 @@ fn local_host_entry<T: PanelCtx>(
 
 /// Local import: definitions land in this daemon's store, scoped to the
 /// client's bound agent unless scope=store opts out.
-async fn import_into_local<T: PanelCtx>(
-    state: &T,
-    daemon: &MCPStore,
+async fn import_into_local(
+    state: &ApiState,
     request: ClientConfigImportRequest,
     services: Vec<(String, ServerConfig)>,
 ) -> ApiResult {
+    // Keep plugin deletion and binding mutations serialized through the whole import.
+    let _lifecycle = state.gateway_launch.lock().await;
+    let daemon = &state.store;
+    if mcpstore::agents::by_id(&request.client).is_none() {
+        return Err(ApiError::invalid_parameter("Client plugin is no longer enabled", Some("client")));
+    }
     for (name, _) in &services {
         if daemon
             .get_definition_config(name)
@@ -1043,13 +957,7 @@ async fn import_into_local<T: PanelCtx>(
             )))
         }
         None => {
-            let agent_registry_path = {
-                let app_config_path = state.config_manager().app_config_path();
-                app_config_path
-                    .parent()
-                    .map(|dir| dir.join("client-agents.json"))
-                    .unwrap_or_else(|| std::path::PathBuf::from("client-agents.json"))
-            };
+            let agent_registry_path = state.config_manager().app_config_path().with_file_name("client-agents.json");
             let agent_id = mcpstore::client_agent::ensure_client_agent_binding(
                 &agent_registry_path,
                 &request.client,
@@ -1251,27 +1159,53 @@ pub(super) async fn client_version(Path(client_id): Path<String>) -> ApiResult {
 
 /// Read-only inventory: every known client, discovered, inspected, and matched
 /// against the wire ledger. Never writes.
-pub(super) async fn clients_list<T: PanelCtx>(State(state): State<Arc<T>>) -> ApiResult {
-    let wired = mcpstore::client_wire::load_wired_state(&wired_state_path(state.as_ref()))
-        .unwrap_or_default();
-    let clients = mcpstore::agents::all()
-        .iter()
+pub(super) async fn clients_list<T: PanelCtx>(
+    State(state): State<Arc<T>>,
+    Query(query): Query<client_document::WorkspaceQuery>,
+    trusted: Option<Extension<panel_auth::TrustedPanel>>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let access = client_document::authorize(trusted, &headers);
+    let scoped = access.is_ok();
+    if query.workspace.is_some() {
+        access?;
+    }
+    let clients = tokio::task::spawn_blocking(move || client_inventory(state.as_ref(), query, scoped))
+        .await
+        .map_err(|_| ApiError::internal("Client inventory worker failed"))??;
+    let mut response = success(
+        "Client inventory fetched successfully",
+        json!({ "clients": clients }),
+    )
+    .into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+fn client_inventory<T: PanelCtx>(
+    state: &T,
+    query: client_document::WorkspaceQuery,
+    scoped: bool,
+) -> Result<Vec<Value>, ApiError> {
+    let setups = mcpstore::agents::all();
+    let mut documents = if scoped {
+        mcpstore::client_config::client_inventory_documents(&setups, query.workspace.as_deref())
+            .map_err(ApiError::from_store)?
+    } else {
+        // Public inventory historically shows only the primary document's names.
+        // Project paths, readers and scoped entries require document access.
+        Value::Null
+    };
+    let wired = mcpstore::client_wire::load_wired_state(&wired_state_path(state))
+        .map_err(ApiError::from_store)?;
+    let config = state.config_manager().load_app_config_or_default()
+        .map_err(|error| ApiError::internal(error.to_string()))?;
+    setups.iter()
         .map(|setup| {
             let detection = mcpstore::agents::detect(setup.as_ref());
             let detected_by = detection
                 .as_ref()
                 .map(|detection| serde_json::to_value(detection.by).unwrap_or(Value::Null));
-            let config_exists = detection
-                .as_ref()
-                .is_some_and(|detection| detection.by == mcpstore::agents::DetectedBy::ConfigFile);
-            let config_path = match &detection {
-                Some(detection) if config_exists => detection.path.display().to_string(),
-                _ => setup
-                    .discover_config_paths()
-                    .first()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_default(),
-            };
             // Prefer the command-detection path when that is how we found the
             // client; otherwise resolve cli_commands against PATH independently
             // so config_file hits still surface the real binary.
@@ -1282,43 +1216,43 @@ pub(super) async fn clients_list<T: PanelCtx>(State(state): State<Arc<T>>) -> Ap
                 _ => mcpstore::agents::cli_executable(setup.as_ref())
                     .map(|path| path.display().to_string()),
             };
-            let inspection = if config_exists {
-                inspect_client_config(setup.id(), &detection.as_ref().unwrap().path).ok()
-            } else {
-                None
-            };
-            let mcp_servers = inspection.as_ref().map(|inspection| {
-                inspection
-                    .services
-                    .iter()
-                    .map(|service| service.name.clone())
-                    .collect::<Vec<_>>()
-            });
-            let unsupported_fields = inspection
-                .map(|inspection| inspection.unsupported_fields)
-                .unwrap_or_default();
             let entry = wired
                 .entries
                 .iter()
                 .find(|entry| entry.client_id == setup.id());
-            json!({
-                "id": setup.id(),
-                "label": setup.label(),
-                "detected_by": detected_by,
-                "config_path": config_path,
-                "executable_path": executable_path,
-                "config_exists": config_exists,
-                "mcp_servers": mcp_servers,
-                "unsupported_fields": unsupported_fields,
-                "wired": entry.is_some(),
-                "wired_url": entry.map(|entry| entry.url.clone()),
-            })
+            let mut value = if scoped {
+                documents.as_object_mut()
+                    .and_then(|rows| rows.remove(setup.id()))
+                    .filter(Value::is_object)
+                    .ok_or_else(|| ApiError::internal("Missing client inventory summary"))?
+            } else {
+                public_client_summary(setup.as_ref())
+            };
+            value["id"] = json!(setup.id());
+            value["label"] = json!(setup.label());
+            value["detected_by"] = json!(detected_by);
+            value["executable_path"] = json!(executable_path);
+            value["wired"] = json!(entry.is_some());
+            value["wired_url"] = json!(entry.map(|entry| gateway_entry_url(
+                &config.gateway.host, config.gateway.port, &entry.client_id,
+            )));
+            Ok(value)
         })
-        .collect::<Vec<_>>();
-    Ok(success(
-        "Client inventory fetched successfully",
-        json!({ "clients": clients }),
-    ))
+        .collect()
+}
+
+fn public_client_summary(setup: &dyn mcpstore::agents::ClientSetup) -> Value {
+    let document = mcpstore::agents::first_writable_document(setup);
+    let inspection = document.as_ref().and_then(|path| inspect_client_config(setup.id(), path).ok());
+    let config_path = document.clone().or_else(|| setup.writable_paths().into_iter().next());
+    json!({
+        "config_path": config_path.unwrap_or_default(),
+        "config_exists": document.is_some(),
+        "mcp_servers": inspection.as_ref().map(|report| report.services.iter().map(|service| &service.name).collect::<Vec<_>>()),
+        "unsupported_fields": inspection.map(|report| report.unsupported_fields).unwrap_or_default(),
+        "items": [],
+        "diagnostics": [],
+    })
 }
 
 #[cfg(test)]

@@ -242,7 +242,12 @@ export function App() {
                     }
                   />
                 ) : view.name === "clients" ? (
-                  <ClientsView />
+                  <ClientsView
+                    clientId={view.clientId}
+                    entryName={view.entryName}
+                    workspace={view.workspace}
+                    onNavigate={(next) => setView({ name: "clients", workspace: view.workspace, ...next })}
+                  />
                 ) : view.name === "plugins" ? (
                   <PluginsView initialTab={view.tab} />
                 ) : view.name === "gateway" ? (

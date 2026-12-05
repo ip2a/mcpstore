@@ -219,7 +219,12 @@ export function CodeBlockCopyButton({ value, className }: { value: string; class
   const [copied, setCopied] = useState(false)
 
   async function onCopy() {
-    await navigator.clipboard.writeText(value)
+    try {
+      await navigator.clipboard.writeText(value)
+    } catch {
+      toast.error(t("clipboardUnavailable"))
+      return
+    }
     setCopied(true)
     toast.success(t("copied"))
     window.setTimeout(() => setCopied(false), 1500)

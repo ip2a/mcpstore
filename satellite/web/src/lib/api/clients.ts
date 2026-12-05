@@ -2,6 +2,17 @@
 import { api, appApi, buildQuery } from "./client"
 export type DetectedBy = "config_file" | "config_dir" | "command"
 
+export type ClientMcpItem = {
+  id: string
+  name: string
+  path: string
+  format: "json" | "toml"
+  scope: "user" | "project_local" | "project_shared"
+  project: string | null
+  readers: string[]
+  writable: boolean
+}
+
 export type ClientInventory = {
   id: string
   label: string
@@ -12,6 +23,8 @@ export type ClientInventory = {
   executable_path?: string | null
   config_exists: boolean
   mcp_servers: string[] | null
+  items: ClientMcpItem[]
+  diagnostics: string[]
   unsupported_fields: string[]
   wired: boolean
   wired_url: string | null
@@ -82,8 +95,6 @@ export type ExposeConfig = {
 
 export type WiredEntry = {
   client_id: string
-  path: string
-  name: string
   url: string
   applied_at_unix_ms: number
   // Effective values injected by the backend (default config derives to Agent{agent_id:client_id} + all false).
@@ -91,24 +102,26 @@ export type WiredEntry = {
   expose: ExposeConfig
 }
 
-/** Scope/expose config that can be overridden on wire; omit for backend defaults (dedicated scope + all false). */
-export type WireOptions = {
-  scope?: "store" | "agent"
-  agentId?: string
-  expose?: Partial<ExposeConfig>
+export type ClientDocument = {
+  has_documents: boolean
+  path: string | null
+  format: "json" | "toml" | null
+  servers_key: string | null
+  entries: Record<string, unknown>
+  items: (ClientMcpItem & { value: unknown })[]
+  diagnostics: string[]
+  revision: string
+  url: string
+  recommended: Record<string, unknown> | null
 }
 
-/**
- * Wire result: either wired normally (entry written or adopted as-is), or an
- * existing mcpstore entry with different content was found — includes the path
- * and current/expected values; the frontend confirms and re-sends with force to replace.
- */
-export type WireResult =
-  | ({ outcome: "wired" } & WiredEntry)
-  | { outcome: "conflict"; path: string; current: unknown; expected: unknown }
+export type ClientDocumentChange = { name: string; revision: string; entry_id?: string } & (
+  | { action: "add" | "edit"; value: Record<string, unknown> }
+  | { action: "delete" }
+)
 
-export function listClients(): Promise<ClientInventory[]> {
-  return appApi<{ clients: ClientInventory[] }>("/clients").then((payload) => payload.clients)
+export function listClients(workspace?: string): Promise<ClientInventory[]> {
+  return appApi<{ clients: ClientInventory[] }>(`/clients${buildQuery({ workspace })}`).then((payload) => payload.clients)
 }
 
 export function getClientVersion(clientId: string): Promise<string | null> {
@@ -117,28 +130,16 @@ export function getClientVersion(clientId: string): Promise<string | null> {
   )
 }
 
-/** When path/url are omitted, the backend discovers the config file and generates the caller URL. */
-export function wireClient(
-  client: string,
-  options?: WireOptions,
-  force = false,
-): Promise<WireResult> {
-  const expose = options?.expose
-  const query = buildQuery({
-    client,
-    scope: options?.scope,
-    agent_id: options?.agentId,
-    expose_session_state: expose?.session_state,
-    expose_tool: expose?.tool,
-    expose_prompt: expose?.prompt,
-    expose_resource: expose?.resource,
-    expose_openapi: expose?.openapi,
-    expose_service: expose?.service,
-    expose_kv: expose?.kv,
-    expose_search: expose?.search,
-    force: force || undefined,
-  })
-  return appApi(`/gateway/wire${query}`, { method: "POST" })
+export function getClientDocument(client: string, workspace?: string): Promise<ClientDocument> {
+  return appApi(`/clients/${encodeURIComponent(client)}/document${buildQuery({ workspace })}`, { cache: "no-store" })
+}
+
+export function saveClientDocument(client: string, change: ClientDocumentChange, workspace?: string): Promise<ClientDocument> {
+  return appApi(`/clients/${encodeURIComponent(client)}/document${buildQuery({ workspace })}`, { method: "POST", body: JSON.stringify(change) })
+}
+
+export function wireClient(client: string): Promise<WiredEntry> {
+  return appApi(`/gateway/wire${buildQuery({ client })}`, { method: "POST" })
 }
 
 export function unwireClient(client: string): Promise<WiredEntry> {

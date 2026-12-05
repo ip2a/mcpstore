@@ -28,8 +28,8 @@ pub(super) struct UpdateSettingsRequest {
 
 #[derive(Deserialize)]
 struct UpdatePluginsRequest {
-    /// Official plugin-market index base URL.
-    market_url: Option<String>,
+    /// Official plugin-market index base URLs, in preference order.
+    market_urls: Option<Vec<String>>,
     /// Present empty string clears the market-only proxy.
     proxy: Option<String>,
 }
@@ -233,15 +233,18 @@ pub(super) async fn update_settings<T: PanelCtx>(
     }
 
     if let Some(plugins) = payload.plugins {
-        if let Some(market_url) = plugins.market_url {
-            let trimmed = market_url.trim();
-            if trimmed.is_empty() {
+        if let Some(market_urls) = plugins.market_urls {
+            let trimmed: Vec<String> = market_urls
+                .iter()
+                .map(|url| url.trim().to_string())
+                .collect();
+            if trimmed.iter().any(String::is_empty) {
                 return Err(ApiError::invalid_parameter(
-                    "plugins.market_url must not be empty",
-                    Some("plugins.market_url"),
+                    "plugins.market_urls must not contain empty entries",
+                    Some("plugins.market_urls"),
                 ));
             }
-            config.plugins.market_url = trimmed.to_string();
+            config.plugins.market_urls = trimmed;
         }
         if let Some(proxy) = plugins.proxy {
             let trimmed = proxy.trim();
@@ -485,7 +488,7 @@ fn settings_payload(
             "show_disconnected": panel_settings.service_tabs.show_disconnected,
         },
         "plugins": {
-            "market_url": config.plugins.market_url,
+            "market_urls": config.plugins.market_urls,
             "proxy": config.plugins.proxy,
         },
     })

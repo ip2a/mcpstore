@@ -27,6 +27,7 @@ mod app;
 mod auth;
 mod callback_ports;
 pub(crate) mod client;
+mod client_document;
 mod config_ops;
 mod envelope;
 mod filesystem;
@@ -57,6 +58,9 @@ use parse::{
 pub(crate) trait PanelCtx: Send + Sync + 'static {
     fn config_manager(&self) -> &ConfigManager;
     fn daemon(&self) -> Option<&MCPStore>;
+    fn daemon_state(&self) -> Option<&ApiState> {
+        None
+    }
     fn http_client(&self) -> &reqwest::Client;
 }
 
@@ -104,6 +108,10 @@ impl PanelCtx for ApiState {
 
     fn daemon(&self) -> Option<&MCPStore> {
         Some(&self.store)
+    }
+
+    fn daemon_state(&self) -> Option<&ApiState> {
+        Some(self)
     }
 
     fn http_client(&self) -> &reqwest::Client {
@@ -322,6 +330,10 @@ fn app_routes<T: PanelCtx>() -> Router<Arc<T>> {
         .route("/v1/settings", put(app::update_settings::<T>))
         .route("/v1/hosts/:name/status", get(hosts::host_status::<T>))
         .route("/clients/:id/version", get(client::client_version))
+        .route(
+            "/clients/:id/document",
+            get(client_document::read::<T>).post(client_document::mutate::<T>),
+        )
         .route("/clients", get(client::clients_list::<T>))
         .route(
             "/filesystem/directories",

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { GlobeIcon, RefreshCwIcon } from "lucide-react"
+import { DownloadIcon, GlobeIcon, RefreshCwIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { useScopeServicesQuery } from "@/features/agents/queries"
@@ -340,8 +340,15 @@ function ServiceMarketCard({
             {t("clientPluginInstalled")}
           </Button>
         ) : (
-          <Button size="sm" className="shrink-0" disabled={busy} onClick={onInstall}>
-            {t("clientPluginInstall")}
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            className="shrink-0 text-muted-foreground hover:bg-transparent hover:text-foreground"
+            disabled={busy}
+            aria-label={t("clientPluginInstall")}
+            onClick={onInstall}
+          >
+            <DownloadIcon />
           </Button>
         )
       }
