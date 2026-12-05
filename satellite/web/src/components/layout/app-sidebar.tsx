@@ -197,11 +197,15 @@ export function AppSidebar({
       )}
       style={{ width }}
     >
-      {rail ? (
-        <div className="flex h-12 shrink-0 items-center justify-center border-b border-border/40">
-          <MarkIcon className="size-5 text-foreground" />
-        </div>
-      ) : null}
+      <div
+        className={cn(
+          "flex shrink-0 items-center border-b border-border/40 text-muted-foreground",
+          rail ? "h-12 justify-center" : "h-8 gap-2 px-3",
+        )}
+      >
+        <MarkIcon className={rail ? "size-5 text-foreground" : "size-3.5"} />
+        {!rail ? <span className="truncate font-mono text-xs">mcpstore</span> : null}
+      </div>
       <nav
         className={cn(
           "flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden",
