@@ -740,22 +740,20 @@ async fn gateway_search_helpers_activate_per_kind_inner() -> TestResult {
     let config_path = temp_dir.join("mcp.json");
     let call_log_path = temp_dir.join("fixture-calls.log");
     assert_success(
-        &run_cli(
-            &fixture_add_args(
-                &config_path,
-                "demo",
-                &[
-                    ("MCPSTORE_FIXTURE_EXTRA_TOOLS", "8".to_string()),
-                    ("MCPSTORE_FIXTURE_EXTRA_PROMPTS", "9".to_string()),
-                    ("MCPSTORE_FIXTURE_EXTRA_RESOURCES", "5".to_string()),
-                    ("MCPSTORE_FIXTURE_TEMPLATES", "4".to_string()),
-                    (
-                        "MCPSTORE_FIXTURE_CALL_LOG",
-                        call_log_path.display().to_string(),
-                    ),
-                ],
-            ),
-        ),
+        &run_cli(&fixture_add_args(
+            &config_path,
+            "demo",
+            &[
+                ("MCPSTORE_FIXTURE_EXTRA_TOOLS", "8".to_string()),
+                ("MCPSTORE_FIXTURE_EXTRA_PROMPTS", "9".to_string()),
+                ("MCPSTORE_FIXTURE_EXTRA_RESOURCES", "5".to_string()),
+                ("MCPSTORE_FIXTURE_TEMPLATES", "4".to_string()),
+                (
+                    "MCPSTORE_FIXTURE_CALL_LOG",
+                    call_log_path.display().to_string(),
+                ),
+            ],
+        )),
         "add demo",
     );
 
@@ -829,9 +827,8 @@ async fn gateway_search_helpers_activate_per_kind_inner() -> TestResult {
     // limit is honored, misses stay empty.
     let limited = client
         .call_tool(
-            CallToolRequestParams::new("search_prompt").with_arguments(call_args(
-                serde_json::json!({"query": "extra", "limit": 2}),
-            )),
+            CallToolRequestParams::new("search_prompt")
+                .with_arguments(call_args(serde_json::json!({"query": "extra", "limit": 2}))),
         )
         .await?;
     assert!(
@@ -848,18 +845,19 @@ async fn gateway_search_helpers_activate_per_kind_inner() -> TestResult {
             )),
         )
         .await?;
-    assert!(miss.structured_content.expect("structured payload")["items"]
-        .as_array()
-        .expect("items array")
-        .is_empty());
+    assert!(
+        miss.structured_content.expect("structured payload")["items"]
+            .as_array()
+            .expect("items array")
+            .is_empty()
+    );
 
     // search_resource: a concrete resource hit is readable through its
     // returned public uri; a template hit reports uriTemplate only.
     let resource_hit = client
         .call_tool(
-            CallToolRequestParams::new("search_resource").with_arguments(call_args(
-                serde_json::json!({"query": "readme"}),
-            )),
+            CallToolRequestParams::new("search_resource")
+                .with_arguments(call_args(serde_json::json!({"query": "readme"}))),
         )
         .await?;
     let structured = resource_hit.structured_content.expect("structured payload");
@@ -879,9 +877,8 @@ async fn gateway_search_helpers_activate_per_kind_inner() -> TestResult {
     }
     let template_hit = client
         .call_tool(
-            CallToolRequestParams::new("search_resource").with_arguments(call_args(
-                serde_json::json!({"query": "template 2"}),
-            )),
+            CallToolRequestParams::new("search_resource")
+                .with_arguments(call_args(serde_json::json!({"query": "template 2"}))),
         )
         .await?;
     let structured = template_hit.structured_content.expect("structured payload");
@@ -891,9 +888,8 @@ async fn gateway_search_helpers_activate_per_kind_inner() -> TestResult {
     // Below-threshold search_tools is not dispatchable.
     let error = client
         .call_tool(
-            CallToolRequestParams::new("search_tools").with_arguments(call_args(
-                serde_json::json!({"query": "greet"}),
-            )),
+            CallToolRequestParams::new("search_tools")
+                .with_arguments(call_args(serde_json::json!({"query": "greet"}))),
         )
         .await;
     assert!(error.is_err(), "9 tools must not activate search_tools");
@@ -906,11 +902,12 @@ async fn gateway_search_helpers_activate_per_kind_inner() -> TestResult {
         serde_json::json!({"query": "x", "_mcpstore_session_key": "store:elsewhere"}),
     ] {
         let error = client
-            .call_tool(
-                CallToolRequestParams::new("search_prompt").with_arguments(call_args(bad)),
-            )
+            .call_tool(CallToolRequestParams::new("search_prompt").with_arguments(call_args(bad)))
             .await;
-        assert!(error.is_err(), "invalid arguments must be rejected: {error:?}");
+        assert!(
+            error.is_err(),
+            "invalid arguments must be rejected: {error:?}"
+        );
     }
 
     // Zero extra upstream access from hot searches: the fixture logs every
@@ -920,16 +917,14 @@ async fn gateway_search_helpers_activate_per_kind_inner() -> TestResult {
     for _ in 0..50 {
         client
             .call_tool(
-                CallToolRequestParams::new("search_prompt").with_arguments(call_args(
-                    serde_json::json!({"query": "explain"}),
-                )),
+                CallToolRequestParams::new("search_prompt")
+                    .with_arguments(call_args(serde_json::json!({"query": "explain"}))),
             )
             .await?;
         client
             .call_tool(
-                CallToolRequestParams::new("search_resource").with_arguments(call_args(
-                    serde_json::json!({"query": "extra resource"}),
-                )),
+                CallToolRequestParams::new("search_resource")
+                    .with_arguments(call_args(serde_json::json!({"query": "extra resource"}))),
             )
             .await?;
     }
@@ -959,18 +954,16 @@ async fn gateway_search_tools_helper_needs_ten_tools_inner() -> TestResult {
     let temp_dir = unique_temp_dir();
     let config_path = temp_dir.join("mcp.json");
     assert_success(
-        &run_cli(
-            &fixture_add_args(
-                &config_path,
-                "demo",
-                &[
-                    ("MCPSTORE_FIXTURE_EXTRA_TOOLS", "9".to_string()),
-                    ("MCPSTORE_FIXTURE_EXTRA_PROMPTS", "9".to_string()),
-                    ("MCPSTORE_FIXTURE_EXTRA_RESOURCES", "5".to_string()),
-                    ("MCPSTORE_FIXTURE_TEMPLATES", "4".to_string()),
-                ],
-            ),
-        ),
+        &run_cli(&fixture_add_args(
+            &config_path,
+            "demo",
+            &[
+                ("MCPSTORE_FIXTURE_EXTRA_TOOLS", "9".to_string()),
+                ("MCPSTORE_FIXTURE_EXTRA_PROMPTS", "9".to_string()),
+                ("MCPSTORE_FIXTURE_EXTRA_RESOURCES", "5".to_string()),
+                ("MCPSTORE_FIXTURE_TEMPLATES", "4".to_string()),
+            ],
+        )),
         "add demo",
     );
 
@@ -999,9 +992,8 @@ async fn gateway_search_tools_helper_needs_ten_tools_inner() -> TestResult {
 
     let hit = client
         .call_tool(
-            CallToolRequestParams::new("search_tools").with_arguments(call_args(
-                serde_json::json!({"query": "extra tool four"}),
-            )),
+            CallToolRequestParams::new("search_tools")
+                .with_arguments(call_args(serde_json::json!({"query": "extra tool four"}))),
         )
         .await?;
     let structured = hit.structured_content.expect("structured payload");
@@ -1036,7 +1028,10 @@ async fn gateway_search_tools_helper_needs_ten_tools_inner() -> TestResult {
         .map(|tool| tool.name.to_string())
         .collect();
     for helper in ["search_tools", "search_prompt", "search_resource"] {
-        assert!(names.contains(&helper.to_string()), "{helper} must be declared");
+        assert!(
+            names.contains(&helper.to_string()),
+            "{helper} must be declared"
+        );
     }
 
     client.cancel().await?;
@@ -1060,19 +1055,17 @@ async fn gateway_search_collision_suppresses_helper_but_keeps_business_tool_inne
     let temp_dir = unique_temp_dir();
     let config_path = temp_dir.join("mcp.json");
     assert_success(
-        &run_cli(
-            &fixture_add_args(
-                &config_path,
-                "demo",
-                &[
-                    ("MCPSTORE_FIXTURE_EXTRA_TOOLS", "8".to_string()),
-                    ("MCPSTORE_FIXTURE_COLLISION", "1".to_string()),
-                    ("MCPSTORE_FIXTURE_EXTRA_PROMPTS", "9".to_string()),
-                    ("MCPSTORE_FIXTURE_EXTRA_RESOURCES", "5".to_string()),
-                    ("MCPSTORE_FIXTURE_TEMPLATES", "4".to_string()),
-                ],
-            ),
-        ),
+        &run_cli(&fixture_add_args(
+            &config_path,
+            "demo",
+            &[
+                ("MCPSTORE_FIXTURE_EXTRA_TOOLS", "8".to_string()),
+                ("MCPSTORE_FIXTURE_COLLISION", "1".to_string()),
+                ("MCPSTORE_FIXTURE_EXTRA_PROMPTS", "9".to_string()),
+                ("MCPSTORE_FIXTURE_EXTRA_RESOURCES", "5".to_string()),
+                ("MCPSTORE_FIXTURE_TEMPLATES", "4".to_string()),
+            ],
+        )),
         "add demo",
     );
 
@@ -1131,7 +1124,10 @@ async fn gateway_search_collision_suppresses_helper_but_keeps_business_tool_inne
 
     // The suppression is visible as a projection issue on the mount.
     let projection: serde_json::Value = reqwest::Client::new()
-        .get(format!("http://127.0.0.1:{}/projection", gateway_child.port))
+        .get(format!(
+            "http://127.0.0.1:{}/projection",
+            gateway_child.port
+        ))
         .send()
         .await?
         .json()
@@ -1145,9 +1141,8 @@ async fn gateway_search_collision_suppresses_helper_but_keeps_business_tool_inne
     // The other two helpers still search their own kinds.
     let hit = client
         .call_tool(
-            CallToolRequestParams::new("search_prompt").with_arguments(call_args(
-                serde_json::json!({"query": "extra prompt one"}),
-            )),
+            CallToolRequestParams::new("search_prompt")
+                .with_arguments(call_args(serde_json::json!({"query": "extra prompt one"}))),
         )
         .await?;
     assert_eq!(
@@ -1175,17 +1170,16 @@ async fn gateway_search_partial_scope_never_publishes_and_mounts_stay_isolated()
 /// healthy service starts afterwards: a fresh mount has zero discovery rows
 /// (nothing leaks in from the scope face) and publishes search_prompt only
 /// from its own complete page.
-async fn gateway_search_partial_scope_never_publishes_and_mounts_stay_isolated_inner() -> TestResult {
+async fn gateway_search_partial_scope_never_publishes_and_mounts_stay_isolated_inner() -> TestResult
+{
     let temp_dir = unique_temp_dir();
     let config_path = temp_dir.join("mcp.json");
     assert_success(
-        &run_cli(
-            &fixture_add_args(
-                &config_path,
-                "demo",
-                &[("MCPSTORE_FIXTURE_EXTRA_PROMPTS", "9".to_string())],
-            ),
-        ),
+        &run_cli(&fixture_add_args(
+            &config_path,
+            "demo",
+            &[("MCPSTORE_FIXTURE_EXTRA_PROMPTS", "9".to_string())],
+        )),
         "add demo",
     );
     // Registered but never connectable: the scope page over it must skip it.
@@ -1239,10 +1233,7 @@ async fn gateway_search_partial_scope_never_publishes_and_mounts_stay_isolated_i
                     .with_arguments(call_args(serde_json::json!({"query": "greet"}))),
             )
             .await;
-        assert!(
-            error.is_err(),
-            "partial scope must never activate {helper}"
-        );
+        assert!(error.is_err(), "partial scope must never activate {helper}");
     }
     scope_client.cancel().await?;
     let _ = scope_child.shutdown().await;
@@ -1650,22 +1641,17 @@ impl TestDaemon {
                 .await?
                 .json()
                 .await?;
-            let registered = catalog["data"]["tools"]
-                .as_array()
-                .is_some_and(|tools| {
-                    tools
-                        .iter()
-                        .any(|tool| tool["service_name"].as_str() == Some(service_name))
-                });
+            let registered = catalog["data"]["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["service_name"].as_str() == Some(service_name))
+            });
             if registered {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Err(format!(
-            "service {service_name} registered but its scope catalog stayed empty"
-        )
-        .into())
+        Err(format!("service {service_name} registered but its scope catalog stayed empty").into())
     }
 }
 

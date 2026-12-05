@@ -109,43 +109,23 @@ type ClientsNavigate = (next: { clientId?: string; entryName?: string; workspace
 
 type ClientDocumentItem = ClientMcpItem & { value: unknown }
 
+function isGlobalScope(item: ClientMcpItem): boolean {
+  return item.scope === "user"
+}
+
 function isProjectScope(item: ClientMcpItem): boolean {
   return item.scope === "project_local" || item.scope === "project_shared"
 }
 
-function projectGroupKey(item: ClientMcpItem): string {
-  return item.project || item.path || item.id
-}
-
-function projectGroupTitle(key: string): string {
-  const trimmed = key.replace(/[\\/]+$/, "")
+function projectFolderName(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "")
   const parts = trimmed.split(/[\\/]/).filter(Boolean)
-  return parts[parts.length - 1] || key
+  return parts[parts.length - 1] || path
 }
 
-function groupProjectItems(items: ClientDocumentItem[]): {
-  key: string
-  title: string
-  path: string
-  items: ClientDocumentItem[]
-}[] {
-  const groups = new Map<string, { key: string; title: string; path: string; items: ClientDocumentItem[] }>()
-  for (const item of items) {
-    if (!isProjectScope(item)) continue
-    const key = projectGroupKey(item)
-    const existing = groups.get(key)
-    if (existing) {
-      existing.items.push(item)
-      continue
-    }
-    groups.set(key, {
-      key,
-      title: projectGroupTitle(key),
-      path: item.project || item.path || key,
-      items: [item],
-    })
-  }
-  return Array.from(groups.values())
+/** Short row hint under a project section — avoid repeating project path / Claude inventory noise. */
+function projectEntryHint(item: ClientMcpItem): string {
+  return item.path
 }
 
 const FIELD_EDIT_DIALOG_SIZE =
@@ -231,7 +211,7 @@ export function ClientsView({
         name: item.name,
         entry_id: item.id,
         value,
-        revision: doc.revision,
+        revision: item.revision ?? doc.revision,
       }, workspace),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["client-document"] })
@@ -241,8 +221,11 @@ export function ClientsView({
     onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
   })
   const items: ClientDocumentItem[] = documentQuery.data?.items ?? []
-  const agentItems = useMemo(() => items.filter((item) => !isProjectScope(item)), [items])
-  const projectGroups = useMemo(() => groupProjectItems(items), [items])
+  const globalItems = useMemo(() => items.filter(isGlobalScope), [items])
+  const projectItems = useMemo(
+    () => (workspace.trim() ? items.filter(isProjectScope) : []),
+    [items, workspace],
+  )
   const named = items.filter((item) => item.name === entryName)
   const selected = items.find((item) => item.id === entryName) ?? (named.length === 1 ? named[0] : null)
   const shared = new Map<string, ClientMcpItem>()
@@ -385,7 +368,7 @@ export function ClientsView({
           ) : selected && isEntry(selected.value) && documentQuery.data ? (
             <ClientMcpEntryDetail
               key={selected.id}
-              busy={saveEntry.isPending || !selected.writable}
+              busy={saveEntry.isPending}
               name={selected.name}
               value={selected.value}
               onSave={(next) => {
@@ -407,78 +390,7 @@ export function ClientsView({
         ) : selectedClient ? (
           <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-4">
             <section className="flex flex-col gap-6">
-              {documentQuery.isPending ? (
-                <SettingsSection title={t("clientMcpWorkspaceTitle")}>
-                  <div className="px-4 py-3.5">
-                    <PageSkeleton />
-                  </div>
-                </SettingsSection>
-              ) : documentQuery.isError ? (
-                <SettingsSection title={t("clientMcpWorkspaceTitle")}>
-                  <div className="px-4 py-3.5 text-sm text-muted-foreground">
-                    {documentQuery.error.message}
-                  </div>
-                </SettingsSection>
-              ) : projectGroups.length === 0 ? (
-                <SettingsSection title={t("clientMcpWorkspaceTitle")}>
-                  <SettingsRow
-                    title={t("clientMcpWorkspaceEmptyTitle")}
-                    description={workspace || t("clientMcpWorkspaceHint")}
-                  >
-                    <Button size="sm" onClick={() => setWorkspacePickerOpen(true)}>
-                      <FolderIcon data-icon="inline-start" />
-                      {workspace ? t("clientMcpChangeDirectory") : t("clientMcpSelectDirectory")}
-                    </Button>
-                  </SettingsRow>
-                </SettingsSection>
-              ) : (
-                <>
-                  {projectGroups.map((group) => (
-                    <SettingsSection key={group.key} title={group.title} description={group.path}>
-                      {group.items.length === 0 ? (
-                        <div className="px-4 py-3.5 text-sm text-muted-foreground">
-                          {t("clientMcpProjectEmpty")}
-                        </div>
-                      ) : (
-                        group.items.map((item) => (
-                          <ClientMcpEntryRow
-                            key={item.id}
-                            busy={saveEntry.isPending || !item.writable}
-                            description={sourceLabel(item, t)}
-                            name={item.name}
-                            value={item.value}
-                            onEdit={() =>
-                              onNavigate?.({ clientId: selectedClient.id, entryName: item.id })
-                            }
-                            onToggle={(enabled) => {
-                              if (!documentQuery.data || !item.writable || !isEntry(item.value)) return
-                              saveEntry.mutate({
-                                client: selectedClient,
-                                doc: documentQuery.data,
-                                item,
-                                value: { ...item.value, enabled },
-                              })
-                            }}
-                          />
-                        ))
-                      )}
-                    </SettingsSection>
-                  ))}
-                  <SettingsSection>
-                    <SettingsRow
-                      title={t("clientMcpSelectDirectory")}
-                      description={workspace || t("clientMcpWorkspaceHint")}
-                    >
-                      <Button size="sm" onClick={() => setWorkspacePickerOpen(true)}>
-                        <FolderIcon data-icon="inline-start" />
-                        {t("clientMcpChangeDirectory")}
-                      </Button>
-                    </SettingsRow>
-                  </SettingsSection>
-                </>
-              )}
-
-              <SettingsSection title={t("clientsServersAgent")}>
+              <SettingsSection title={t("clientsServersGlobal")}>
                 {documentQuery.isPending ? (
                   <div className="px-4 py-3.5">
                     <PageSkeleton />
@@ -487,23 +399,23 @@ export function ClientsView({
                   <div className="px-4 py-3.5 text-sm text-muted-foreground">
                     {documentQuery.error.message}
                   </div>
-                ) : agentItems.length === 0 ? (
+                ) : globalItems.length === 0 ? (
                   <div className="px-4 py-3.5 text-sm text-muted-foreground">
                     {t("clientDocumentEmpty")}
                   </div>
                 ) : (
-                  agentItems.map((item) => (
+                  globalItems.map((item) => (
                     <ClientMcpEntryRow
                       key={item.id}
-                      busy={saveEntry.isPending || !item.writable}
-                      description={sourceLabel(item, t)}
+                      busy={saveEntry.isPending}
+                      description={item.path}
                       name={item.name}
                       value={item.value}
                       onEdit={() =>
                         onNavigate?.({ clientId: selectedClient.id, entryName: item.id })
                       }
                       onToggle={(enabled) => {
-                        if (!documentQuery.data || !item.writable || !isEntry(item.value)) return
+                        if (!documentQuery.data || !isEntry(item.value)) return
                         saveEntry.mutate({
                           client: selectedClient,
                           doc: documentQuery.data,
@@ -515,6 +427,71 @@ export function ClientsView({
                   ))
                 )}
               </SettingsSection>
+
+              {!workspace.trim() ? (
+                <SettingsSection title={t("clientMcpWorkspaceTitle")}>
+                  <SettingsRow
+                    title={t("clientMcpWorkspaceEmptyTitle")}
+                    description={t("clientMcpWorkspaceHint")}
+                  >
+                    <Button size="sm" onClick={() => setWorkspacePickerOpen(true)}>
+                      <FolderIcon data-icon="inline-start" />
+                      {t("clientMcpSelectDirectory")}
+                    </Button>
+                  </SettingsRow>
+                </SettingsSection>
+              ) : (
+                <SettingsSection
+                  title={projectFolderName(workspace)}
+                  description={workspace}
+                >
+                  {documentQuery.isPending ? (
+                    <div className="px-4 py-3.5">
+                      <PageSkeleton />
+                    </div>
+                  ) : documentQuery.isError ? (
+                    <div className="px-4 py-3.5 text-sm text-muted-foreground">
+                      {documentQuery.error.message}
+                    </div>
+                  ) : projectItems.length === 0 ? (
+                    <div className="px-4 py-3.5 text-sm text-muted-foreground">
+                      {t("clientMcpProjectEmpty")}
+                    </div>
+                  ) : (
+                    projectItems.map((item) => (
+                      <ClientMcpEntryRow
+                        key={item.id}
+                        busy={saveEntry.isPending}
+                        description={projectEntryHint(item)}
+                        name={item.name}
+                        value={item.value}
+                        onEdit={() =>
+                          onNavigate?.({ clientId: selectedClient.id, entryName: item.id })
+                        }
+                        onToggle={(enabled) => {
+                          if (!documentQuery.data || !isEntry(item.value)) return
+                          saveEntry.mutate({
+                            client: selectedClient,
+                            doc: documentQuery.data,
+                            item,
+                            value: { ...item.value, enabled },
+                          })
+                        }}
+                      />
+                    ))
+                  )}
+                  <SettingsRow
+                    title={t("clientMcpChangeDirectory")}
+                    description={t("clientMcpWorkspaceHint")}
+                  >
+                    <Button size="sm" variant="outline" onClick={() => setWorkspacePickerOpen(true)}>
+                      <FolderIcon data-icon="inline-start" />
+                      {t("clientMcpSelectDirectory")}
+                    </Button>
+                  </SettingsRow>
+                </SettingsSection>
+              )}
+
               {documentQuery.data?.diagnostics.map((message) => <p key={message} className="text-sm text-muted-foreground">{message}</p>)}
             </section>
           </ScrollPane>

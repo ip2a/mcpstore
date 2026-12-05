@@ -119,21 +119,14 @@ pub(crate) fn trace_for_call_id(call_id: &str) -> Option<Arc<CallTrace>> {
     call_traces().lock().unwrap().get(call_id).cloned()
 }
 
-pub(crate) fn bind_jsonrpc_trace(
-    instance_id: &str,
-    jsonrpc_id: String,
-    trace: Arc<CallTrace>,
-) {
+pub(crate) fn bind_jsonrpc_trace(instance_id: &str, jsonrpc_id: String, trace: Arc<CallTrace>) {
     jsonrpc_traces()
         .lock()
         .unwrap()
         .insert((instance_id.to_string(), jsonrpc_id), trace);
 }
 
-pub(crate) fn trace_for_jsonrpc(
-    instance_id: &str,
-    jsonrpc_id: &str,
-) -> Option<Arc<CallTrace>> {
+pub(crate) fn trace_for_jsonrpc(instance_id: &str, jsonrpc_id: &str) -> Option<Arc<CallTrace>> {
     jsonrpc_traces()
         .lock()
         .unwrap()
@@ -141,11 +134,7 @@ pub(crate) fn trace_for_jsonrpc(
         .cloned()
 }
 
-pub(crate) fn mark_stdio_response(
-    instance_id: &str,
-    jsonrpc_id: &str,
-    first_byte: Instant,
-) {
+pub(crate) fn mark_stdio_response(instance_id: &str, jsonrpc_id: &str, first_byte: Instant) {
     let trace = jsonrpc_traces()
         .lock()
         .unwrap()

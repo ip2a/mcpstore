@@ -15,11 +15,11 @@ use crate::auth::{AuthConfig, AuthCoordinator, AuthStatus};
 use crate::error::Result;
 use crate::error::{Error, FailureCode};
 use crate::identity::InstanceId;
+use crate::telemetry::CallTrace;
 use crate::transport::client::McpConnection;
 use crate::transport::content::content_item_from_rmcp;
 use crate::transport::handler::McpStoreClientHandler;
 use crate::transport::{McpTask, McpToolExecution, ToolCallResult};
-use crate::telemetry::CallTrace;
 
 const EXECUTION_UPDATE_BUFFER: usize = 64;
 

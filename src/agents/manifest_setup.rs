@@ -6,11 +6,11 @@
 //! plus named `[import_profiles.*]` / `[gateway_profiles.*]`. A v2 `[config]` /
 //! `[gateway]` manifest is an unknown-field error, never a compatibility path.
 //!
-//! Call points that predate multi-scope documents (import, wiring, the
-//! writable-document editor) are served by the manifest's **primary locator**:
-//! the first `access = "read_write"` locator, whose table must be a single
-//! literal key. Its document supplies format, candidates and the entry table
-//! key; its profiles supply import and gateway-entry semantics.
+//! Legacy call points that still need one writer (import, wiring, bare add)
+//! are served by the manifest's **primary locator**: the first locator whose
+//! document has file candidates. Its document supplies format, candidates and
+//! the entry table key; its profiles supply import and gateway-entry
+//! semantics. The host owns editability; plugins describe positions only.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -98,16 +98,6 @@ pub enum Scope {
     ProjectShared,
 }
 
-/// `read_write` allows managed add/edit/delete on this table; `read_only`
-/// only enumerates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Access {
-    #[default]
-    ReadOnly,
-    ReadWrite,
-}
-
 /// Names one entry table inside a document.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,8 +105,6 @@ pub struct Locator {
     pub id: String,
     pub table: Vec<TableSegment>,
     pub scope: Scope,
-    #[serde(default)]
-    pub access: Access,
     /// Allow creating the missing document file on explicit add.
     #[serde(default)]
     pub create_file: bool,
@@ -240,7 +228,7 @@ pub struct ManifestSetup {
     supported_fields: &'static [&'static str],
     cli_commands: &'static [&'static str],
     manifest: PluginManifest,
-    /// (document index, locator index) of the first `read_write` locator.
+    /// (document index, locator index) of the primary file-based locator.
     primary: Option<(usize, usize)>,
 }
 
@@ -321,7 +309,10 @@ impl ManifestSetup {
                 other => {
                     return Err(Error::new(
                         FailureCode::Internal,
-                        format!("plugin {id}: document {}: unknown format {other:?}", document.id),
+                        format!(
+                            "plugin {id}: document {}: unknown format {other:?}",
+                            document.id
+                        ),
                     ))
                 }
             }
@@ -373,34 +364,6 @@ impl ManifestSetup {
                             locator.id, document.id
                         ),
                     ));
-                }
-                if locator.access == Access::ReadOnly
-                    && (locator.create_file || locator.create_container)
-                {
-                    return Err(Error::new(
-                        FailureCode::Internal,
-                        format!(
-                            "plugin {id}: locator {} is read_only and cannot create files or containers",
-                            locator.id
-                        ),
-                    ));
-                }
-                // ponytail: writable tables must be one literal key — the
-                // panel editor and import surface address the entry map by a
-                // single key; deeper nesting needs the editor to grow paths.
-                if locator.access == Access::ReadWrite {
-                    match locator.table.as_slice() {
-                        [TableSegment::Literal(_)] => {}
-                        _ => {
-                            return Err(Error::new(
-                                FailureCode::Internal,
-                                format!(
-                                    "plugin {id}: read_write locator {} must address a single literal table key",
-                                    locator.id
-                                ),
-                            ))
-                        }
-                    }
                 }
                 if locator.scope == Scope::ProjectLocal
                     && !locator
@@ -469,7 +432,10 @@ impl ManifestSetup {
                     .enumerate()
                     .map(move |(li, locator)| (di, li, locator))
             })
-            .find(|(_, _, locator)| locator.access == Access::ReadWrite)
+            .find(|(di, _, locator)| {
+                manifest.documents[*di].workspace_file.is_none()
+                    && matches!(locator.table.first(), Some(TableSegment::Literal(_)))
+            })
             .map(|(di, li, _)| (di, li));
         let primary_locator = primary.map(|(di, li)| &manifest.documents[di].locators[li]);
         let supported_fields = primary_locator
@@ -480,7 +446,9 @@ impl ManifestSetup {
         let servers_key = primary_locator
             .map(|locator| match &locator.table[0] {
                 TableSegment::Literal(key) => leak_str(key),
-                TableSegment::Capture { .. } => unreachable!("read_write tables are literal"),
+                TableSegment::Capture { .. } => {
+                    unreachable!("primary locator is selected for a literal first key")
+                }
             })
             .unwrap_or_default();
 
@@ -635,7 +603,10 @@ impl ClientSetup for ManifestSetup {
     }
 
     fn format(&self) -> ConfigFormat {
-        match self.primary_document().map(|document| document.format.as_str()) {
+        match self
+            .primary_document()
+            .map(|document| document.format.as_str())
+        {
             Some("toml") => ConfigFormat::Toml,
             _ => ConfigFormat::Json,
         }
@@ -668,7 +639,10 @@ impl ClientSetup for ManifestSetup {
         let Some(profile) = self.primary_import_profile() else {
             return Err(Error::new(
                 FailureCode::Internal,
-                format!("{} is detect-only: no writable MCP config declared", self.label),
+                format!(
+                    "{} is detect-only: no writable MCP config declared",
+                    self.label
+                ),
             ));
         };
         let object = as_object(name, value)?;
@@ -732,7 +706,8 @@ impl ClientSetup for ManifestSetup {
     }
 
     fn allows_create_file(&self) -> bool {
-        self.primary_locator().is_some_and(|locator| locator.create_file)
+        self.primary_locator()
+            .is_some_and(|locator| locator.create_file)
     }
 
     fn allows_create_container(&self) -> bool {
@@ -788,7 +763,6 @@ candidates = ["~/alpha.json"]
   id = "user"
   table = ["mcpServers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"
@@ -821,7 +795,6 @@ candidates = ["~/.beta/config.toml"]
   id = "user"
   table = ["mcp_servers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"
@@ -846,8 +819,8 @@ config_paths = ["~/.evidence/gamma.json"]
 config_dirs = ["~/.gamma"]
 "#;
 
-    /// Claude-shaped: one file, two scopes — a writable user table and a
-    /// read-only capture over every project's private table.
+    /// Claude-shaped: one file, two scopes — a user table and a capture over
+    /// every project's private table.
     const CAPTURE_AGENT: &str = r#"
 [plugin]
 id = "scoped"
@@ -864,7 +837,6 @@ candidates = ["~/.claude.json"]
   id = "user"
   table = ["mcpServers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"
@@ -874,7 +846,6 @@ candidates = ["~/.claude.json"]
   id = "project_local"
   table = ["projects", { capture = "project" }, "mcpServers"]
   scope = "project_local"
-  access = "read_only"
 
 [[documents]]
 id = "shared"
@@ -885,7 +856,6 @@ workspace_file = ".mcp.json"
   id = "shared"
   table = ["mcpServers"]
   scope = "project_shared"
-  access = "read_only"
 
 [import_profiles.default]
 supported_fields = ["type", "command", "args", "env", "url", "headers"]
@@ -929,7 +899,9 @@ config_paths = ["~/.claude.json"]
             gamma.discover_config_paths(),
             vec![PathBuf::from("~/.evidence/gamma.json")]
         );
-        assert!(gamma.import_service("a", &serde_json::json!({"command": "node"})).is_err());
+        assert!(gamma
+            .import_service("a", &serde_json::json!({"command": "node"}))
+            .is_err());
         assert!(gamma.entry_value("http://g/mcp").is_err());
     }
 
@@ -938,10 +910,16 @@ config_paths = ["~/.claude.json"]
         let setup = ManifestSetup::from_toml(CAPTURE_AGENT).unwrap();
         assert_eq!(setup.servers_key(), "mcpServers");
         assert_eq!(setup.format(), ConfigFormat::Json);
-        assert_eq!(setup.writable_paths(), vec![PathBuf::from("~/.claude.json")]);
+        assert_eq!(
+            setup.writable_paths(),
+            vec![PathBuf::from("~/.claude.json")]
+        );
         assert_eq!(setup.document_sections().len(), 2);
         assert_eq!(setup.primary_document_index(), Some(0));
-        assert_eq!(setup.document_sections()[1].workspace_file.as_deref(), Some(".mcp.json"));
+        assert_eq!(
+            setup.document_sections()[1].workspace_file.as_deref(),
+            Some(".mcp.json")
+        );
     }
 
     #[test]
@@ -984,9 +962,7 @@ config_paths = ["~/old.json"]
 
     #[test]
     fn plugin_version_must_be_semver_triplet() {
-        let source = |version: &str| {
-            JSON_AGENT.replace("1.0.0\"", &format!("{version}\""))
-        };
+        let source = |version: &str| JSON_AGENT.replace("1.0.0\"", &format!("{version}\""));
         let err = ManifestSetup::from_toml(&source("1.0")).unwrap_err();
         assert!(err.to_string().contains("plugin_version"), "{err}");
         let err = ManifestSetup::from_toml(&source("1.0.0.0")).unwrap_err();
@@ -1026,30 +1002,39 @@ config_paths = ["~/old.json"]
     fn documents_need_candidates_or_workspace_file() {
         let source = JSON_AGENT.replace("candidates = [\"~/alpha.json\"]\n", "");
         let err = ManifestSetup::from_toml(&source).unwrap_err();
-        assert!(err.to_string().contains("candidates or a workspace_file"), "{err}");
+        assert!(
+            err.to_string().contains("candidates or a workspace_file"),
+            "{err}"
+        );
 
         let both = JSON_AGENT.replace(
             "candidates = [\"~/alpha.json\"]",
             "candidates = [\"~/alpha.json\"]\nworkspace_file = \".mcp.json\"",
         );
         let err = ManifestSetup::from_toml(&both).unwrap_err();
-        assert!(err.to_string().contains("exclusive with candidates"), "{err}");
+        assert!(
+            err.to_string().contains("exclusive with candidates"),
+            "{err}"
+        );
     }
 
     #[test]
     fn locator_references_must_resolve() {
-        let dangling = JSON_AGENT.replace("import_profile = \"default\"", "import_profile = \"nope\"");
+        let dangling =
+            JSON_AGENT.replace("import_profile = \"default\"", "import_profile = \"nope\"");
         let err = ManifestSetup::from_toml(&dangling).unwrap_err();
         assert!(err.to_string().contains("unknown import_profile"), "{err}");
 
-        let dangling_gateway =
-            JSON_AGENT.replace("gateway_profile = \"default\"", "gateway_profile = \"nope\"");
+        let dangling_gateway = JSON_AGENT.replace(
+            "gateway_profile = \"default\"",
+            "gateway_profile = \"nope\"",
+        );
         let err = ManifestSetup::from_toml(&dangling_gateway).unwrap_err();
         assert!(err.to_string().contains("unknown gateway_profile"), "{err}");
     }
 
     #[test]
-    fn locator_scope_and_access_contracts_are_enforced() {
+    fn locator_scope_contracts_are_enforced() {
         let no_capture = CAPTURE_AGENT.replace(
             "  table = [\"projects\", { capture = \"project\" }, \"mcpServers\"]",
             "  table = [\"projects\", \"mcpServers\"]",
@@ -1057,32 +1042,12 @@ config_paths = ["~/old.json"]
         let err = ManifestSetup::from_toml(&no_capture).unwrap_err();
         assert!(err.to_string().contains("capture"), "{err}");
 
-        let shared_without_workspace = CAPTURE_AGENT
-            .replace("workspace_file = \".mcp.json\"", "candidates = [\"~/shared.json\"]");
+        let shared_without_workspace = CAPTURE_AGENT.replace(
+            "workspace_file = \".mcp.json\"",
+            "candidates = [\"~/shared.json\"]",
+        );
         let err = ManifestSetup::from_toml(&shared_without_workspace).unwrap_err();
-        assert!(
-            err.to_string().contains("project_shared"),
-            "{err}"
-        );
-
-        let read_only_creating = CAPTURE_AGENT.replace(
-            "  id = \"project_local\"\n  table",
-            "  id = \"project_local\"\n  create_file = true\n  table",
-        );
-        let err = ManifestSetup::from_toml(&read_only_creating).unwrap_err();
-        assert!(err.to_string().contains("read_only"), "{err}");
-
-        // ponytail: writable tables must stay single-literal; deeper nesting
-        // needs the editor to grow paths first.
-        let nested_writable = CAPTURE_AGENT.replace(
-            "  table = [\"projects\", { capture = \"project\" }, \"mcpServers\"]\n  scope = \"project_local\"\n  access = \"read_only\"",
-            "  table = [\"projects\", \"mcpServers\"]\n  scope = \"project_local\"\n  access = \"read_write\"",
-        );
-        let err = ManifestSetup::from_toml(&nested_writable).unwrap_err();
-        assert!(
-            err.to_string().contains("single literal table key"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("project_shared"), "{err}");
     }
 
     #[test]
@@ -1113,7 +1078,6 @@ candidates = ["~/x.json"]
   id = "user"
   table = ["mcpServers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"
@@ -1178,7 +1142,6 @@ candidates = ["~/x.json"]
   id = "user"
   table = ["mcpServers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"
@@ -1218,7 +1181,6 @@ candidates = ["~/x.json"]
   id = "user"
   table = ["mcpServers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"
@@ -1274,7 +1236,6 @@ candidates = ["~/x.json"]
   id = "user"
   table = ["mcpServers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"

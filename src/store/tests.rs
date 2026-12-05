@@ -4731,10 +4731,7 @@ async fn tool_route_rules_affect_only_the_addressed_instance_view() {
         "echo"
     );
     assert_eq!(store.list_tool_routes().await.unwrap().len(), 1);
-    store
-        .remove_tool_route(instance_id, "say")
-        .await
-        .unwrap();
+    store.remove_tool_route(instance_id, "say").await.unwrap();
     assert!(store
         .get_tool_route(instance_id, "echo")
         .await

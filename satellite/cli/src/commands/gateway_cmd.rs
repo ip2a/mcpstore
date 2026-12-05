@@ -243,8 +243,14 @@ impl GatewayRuntime {
             .merge(health)
             .fallback(axum::routing::any(mount_dispatch).with_state(Arc::clone(&mounts)));
         let mounts = Arc::new(MountReconciler {
-            store, options: options.clone(), call_log, wired_path, mounts, projections,
-            generic_path, update: tokio::sync::Mutex::new(()),
+            store,
+            options: options.clone(),
+            call_log,
+            wired_path,
+            mounts,
+            projections,
+            generic_path,
+            update: tokio::sync::Mutex::new(()),
         });
         let reconcile = tokio::spawn(reconcile_loop(Arc::clone(&mounts)));
         Ok(Arc::new(Self {
@@ -267,12 +273,23 @@ impl GatewayRuntime {
         let state = client_wire::load_wired_state(&self.mounts.wired_path)?;
         self.mounts.apply(&state).await;
         let path = format!("/mcp/{id}");
-        let mounted = self.mounts.mounts.read().map_err(|_| mcpstore::Error::new(
-            mcpstore::FailureCode::Internal, "Gateway mounts unavailable"
-        ))?.get(&path).is_some_and(|mount| mount.projection.caller.as_deref() == Some(id));
+        let mounted = self
+            .mounts
+            .mounts
+            .read()
+            .map_err(|_| {
+                mcpstore::Error::new(
+                    mcpstore::FailureCode::Internal,
+                    "Gateway mounts unavailable",
+                )
+            })?
+            .get(&path)
+            .is_some_and(|mount| mount.projection.caller.as_deref() == Some(id));
         if mounted != active {
-            return Err(mcpstore::Error::new(mcpstore::FailureCode::Internal,
-                format!("Failed to reconcile gateway mount {path}")));
+            return Err(mcpstore::Error::new(
+                mcpstore::FailureCode::Internal,
+                format!("Failed to reconcile gateway mount {path}"),
+            ));
         }
         Ok(())
     }
@@ -581,8 +598,16 @@ struct MountReconciler {
 
 impl MountReconciler {
     async fn apply(&self, state: &client_wire::WiredState) {
-        reconcile_once(&self.store, &self.options, &self.call_log, state,
-            &self.mounts, &self.projections, &self.generic_path).await;
+        reconcile_once(
+            &self.store,
+            &self.options,
+            &self.call_log,
+            state,
+            &self.mounts,
+            &self.projections,
+            &self.generic_path,
+        )
+        .await;
     }
 }
 
@@ -707,7 +732,10 @@ fn plan_mount_changes(
         let path = format!("/mcp/{}", entry.client_id);
         match running.get(&path) {
             None => adds.push(entry.clone()),
-            Some(mount) if mount.fingerprint.scope != entry.scope() || mount.fingerprint.expose != entry.effective_expose() => {
+            Some(mount)
+                if mount.fingerprint.scope != entry.scope()
+                    || mount.fingerprint.expose != entry.effective_expose() =>
+            {
                 rebuilds.push(entry.clone());
             }
             _ => {}

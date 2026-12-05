@@ -382,7 +382,10 @@ fn gateway_options(
     };
     let path = crate::gateway::normalize_http_path(query.path.as_deref().unwrap_or("/mcp"));
     if path.starts_with("/mcp/") {
-        return Err(ApiError::invalid_parameter("/mcp/<client> is reserved for activated clients", Some("path")));
+        return Err(ApiError::invalid_parameter(
+            "/mcp/<client> is reserved for activated clients",
+            Some("path"),
+        ));
     }
     Ok(GatewayOptions {
         scope,
@@ -730,7 +733,10 @@ pub(super) async fn gateway_projection(State(state): State<Arc<ApiState>>) -> Ap
 }
 
 pub(super) fn wired_state_path<T: PanelCtx>(state: &T) -> std::path::PathBuf {
-    state.config_manager().app_config_path().with_file_name("gateway-wired.json")
+    state
+        .config_manager()
+        .app_config_path()
+        .with_file_name("gateway-wired.json")
 }
 
 /// Entry URL host for wired clients: the address an agent can actually dial
@@ -771,7 +777,10 @@ pub(super) struct GatewayWireQuery {
     client: String,
 }
 
-pub(super) fn default_gateway_url<T: PanelCtx>(state: &T, client_id: &str) -> Result<String, ApiError> {
+pub(super) fn default_gateway_url<T: PanelCtx>(
+    state: &T,
+    client_id: &str,
+) -> Result<String, ApiError> {
     let app_config = state
         .config_manager()
         .load_app_config_or_default()
@@ -793,37 +802,66 @@ fn mount_payload(entry: &mcpstore::client_wire::WiredEntry, url: String) -> Valu
 pub(super) async fn gateway_wired<T: PanelCtx>(State(state): State<Arc<T>>) -> ApiResult {
     let wired = mcpstore::client_wire::load_wired_state(&wired_state_path(state.as_ref()))
         .map_err(ApiError::from_store)?;
-    let config = state.config_manager().load_app_config_or_default()
+    let config = state
+        .config_manager()
+        .load_app_config_or_default()
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    let entries = wired.entries.iter().map(|entry| mount_payload(entry,
-        gateway_entry_url(&config.gateway.host, config.gateway.port, &entry.client_id))).collect();
+    let entries = wired
+        .entries
+        .iter()
+        .map(|entry| {
+            mount_payload(
+                entry,
+                gateway_entry_url(&config.gateway.host, config.gateway.port, &entry.client_id),
+            )
+        })
+        .collect();
     Ok(success("Active gateway mounts", Value::Array(entries)))
 }
 
 async fn sync_client_mount(state: &ApiState, id: &str, active: bool) -> mcpstore::Result<()> {
-    let backend = state.gateway_backend.lock().map_err(|_| mcpstore::Error::new(
-        mcpstore::FailureCode::Internal, "Gateway backend unavailable"))?.clone();
+    let backend = state
+        .gateway_backend
+        .lock()
+        .map_err(|_| {
+            mcpstore::Error::new(
+                mcpstore::FailureCode::Internal,
+                "Gateway backend unavailable",
+            )
+        })?
+        .clone();
     if let Some(backend) = backend {
         backend.sync_client(id, active).await?;
     }
     Ok(())
 }
 
-pub(crate) async fn set_activation(state: &ApiState, id: &str, active: bool) -> mcpstore::Result<Value> {
+pub(crate) async fn set_activation(
+    state: &ApiState,
+    id: &str,
+    active: bool,
+) -> mcpstore::Result<Value> {
     let _launch = state.gateway_launch.lock().await;
     let ledger = wired_state_path(state);
-    let url = default_gateway_url(state, id).map_err(|error| mcpstore::Error::new(
-        mcpstore::FailureCode::ConfigInvalid, error.message()))?;
+    let url = default_gateway_url(state, id).map_err(|error| {
+        mcpstore::Error::new(mcpstore::FailureCode::ConfigInvalid, error.message())
+    })?;
     if !active {
         let entry = mcpstore::client_wire::unwire_gateway(id, &ledger)?;
         sync_client_mount(state, id, false).await?;
-        let entry = entry.ok_or_else(|| mcpstore::Error::new(
-            mcpstore::FailureCode::InvalidInput, format!("Client {id} is not active")))?;
+        let entry = entry.ok_or_else(|| {
+            mcpstore::Error::new(
+                mcpstore::FailureCode::InvalidInput,
+                format!("Client {id} is not active"),
+            )
+        })?;
         return Ok(mount_payload(&entry, url));
     }
     if mcpstore::agents::by_id(id).is_none() {
-        return Err(mcpstore::Error::new(mcpstore::FailureCode::InvalidInput,
-            format!("Unknown or disabled client plugin: {id}")));
+        return Err(mcpstore::Error::new(
+            mcpstore::FailureCode::InvalidInput,
+            format!("Unknown or disabled client plugin: {id}"),
+        ));
     }
     mcpstore::agent_shell::validate_agent_shell_id(id)?;
     let bindings = ledger.with_file_name("client-agents.json");
@@ -850,14 +888,35 @@ pub(crate) async fn uninstall_client(state: &ApiState, id: &str) -> mcpstore::Re
 
 async fn client_activation<T: PanelCtx>(state: &T, id: &str, active: bool) -> ApiResult {
     let payload = if let Some(daemon) = state.daemon_state() {
-        set_activation(daemon, id, active).await.map_err(ApiError::from_store)?
+        set_activation(daemon, id, active)
+            .await
+            .map_err(ApiError::from_store)?
     } else {
         use crate::daemon::protocol::KernelOperation::{ClientActivate, ClientDeactivate};
-        crate::daemon::client::connect_admin(None).await.map_err(ApiError::from_store)?
-            .request(if active { ClientActivate } else { ClientDeactivate }, json!({"id": id}), Duration::from_secs(180))
-            .await.map_err(ApiError::from_store)?.0
+        crate::daemon::client::connect_admin(None)
+            .await
+            .map_err(ApiError::from_store)?
+            .request(
+                if active {
+                    ClientActivate
+                } else {
+                    ClientDeactivate
+                },
+                json!({"id": id}),
+                Duration::from_secs(180),
+            )
+            .await
+            .map_err(ApiError::from_store)?
+            .0
     };
-    Ok(success(if active { "Client activated" } else { "Client deactivated" }, payload))
+    Ok(success(
+        if active {
+            "Client activated"
+        } else {
+            "Client deactivated"
+        },
+        payload,
+    ))
 }
 
 pub(super) async fn gateway_wire<T: PanelCtx>(
@@ -928,7 +987,10 @@ async fn import_into_local(
     let _lifecycle = state.gateway_launch.lock().await;
     let daemon = &state.store;
     if mcpstore::agents::by_id(&request.client).is_none() {
-        return Err(ApiError::invalid_parameter("Client plugin is no longer enabled", Some("client")));
+        return Err(ApiError::invalid_parameter(
+            "Client plugin is no longer enabled",
+            Some("client"),
+        ));
     }
     for (name, _) in &services {
         if daemon
@@ -957,7 +1019,10 @@ async fn import_into_local(
             )))
         }
         None => {
-            let agent_registry_path = state.config_manager().app_config_path().with_file_name("client-agents.json");
+            let agent_registry_path = state
+                .config_manager()
+                .app_config_path()
+                .with_file_name("client-agents.json");
             let agent_id = mcpstore::client_agent::ensure_client_agent_binding(
                 &agent_registry_path,
                 &request.client,
@@ -1170,15 +1235,18 @@ pub(super) async fn clients_list<T: PanelCtx>(
     if query.workspace.is_some() {
         access?;
     }
-    let clients = tokio::task::spawn_blocking(move || client_inventory(state.as_ref(), query, scoped))
-        .await
-        .map_err(|_| ApiError::internal("Client inventory worker failed"))??;
+    let clients =
+        tokio::task::spawn_blocking(move || client_inventory(state.as_ref(), query, scoped))
+            .await
+            .map_err(|_| ApiError::internal("Client inventory worker failed"))??;
     let mut response = success(
         "Client inventory fetched successfully",
         json!({ "clients": clients }),
     )
     .into_response();
-    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
 
@@ -1198,9 +1266,12 @@ fn client_inventory<T: PanelCtx>(
     };
     let wired = mcpstore::client_wire::load_wired_state(&wired_state_path(state))
         .map_err(ApiError::from_store)?;
-    let config = state.config_manager().load_app_config_or_default()
+    let config = state
+        .config_manager()
+        .load_app_config_or_default()
         .map_err(|error| ApiError::internal(error.to_string()))?;
-    setups.iter()
+    setups
+        .iter()
         .map(|setup| {
             let detection = mcpstore::agents::detect(setup.as_ref());
             let detected_by = detection
@@ -1221,7 +1292,8 @@ fn client_inventory<T: PanelCtx>(
                 .iter()
                 .find(|entry| entry.client_id == setup.id());
             let mut value = if scoped {
-                documents.as_object_mut()
+                documents
+                    .as_object_mut()
                     .and_then(|rows| rows.remove(setup.id()))
                     .filter(Value::is_object)
                     .ok_or_else(|| ApiError::internal("Missing client inventory summary"))?
@@ -1234,7 +1306,9 @@ fn client_inventory<T: PanelCtx>(
             value["executable_path"] = json!(executable_path);
             value["wired"] = json!(entry.is_some());
             value["wired_url"] = json!(entry.map(|entry| gateway_entry_url(
-                &config.gateway.host, config.gateway.port, &entry.client_id,
+                &config.gateway.host,
+                config.gateway.port,
+                &entry.client_id,
             )));
             Ok(value)
         })
@@ -1243,8 +1317,12 @@ fn client_inventory<T: PanelCtx>(
 
 fn public_client_summary(setup: &dyn mcpstore::agents::ClientSetup) -> Value {
     let document = mcpstore::agents::first_writable_document(setup);
-    let inspection = document.as_ref().and_then(|path| inspect_client_config(setup.id(), path).ok());
-    let config_path = document.clone().or_else(|| setup.writable_paths().into_iter().next());
+    let inspection = document
+        .as_ref()
+        .and_then(|path| inspect_client_config(setup.id(), path).ok());
+    let config_path = document
+        .clone()
+        .or_else(|| setup.writable_paths().into_iter().next());
     json!({
         "config_path": config_path.unwrap_or_default(),
         "config_exists": document.is_some(),

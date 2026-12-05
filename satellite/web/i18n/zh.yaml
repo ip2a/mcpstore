@@ -1228,9 +1228,9 @@ clientMcpWorkspace: 项目目录（绝对路径）
 clientMcpApply: 应用
 clientMcpWorkspaceTitle: 项目级 MCP
 clientMcpWorkspaceEmptyTitle: 还没有项目级 MCP
-clientMcpWorkspaceHint: 添加项目目录后，可查看并管理该项目的 MCP 服务。
-clientMcpSelectDirectory: 添加项目
+clientMcpWorkspaceHint: 选择一个项目目录后，将自动扫描并显示该项目的 MCP 服务。
+clientMcpSelectDirectory: 选择项目
 clientMcpChangeDirectory: 更换项目
 clientMcpWorkspaceDialogTitle: 选择项目目录
 clientMcpProjectEmpty: 此项目还没有 MCP 条目。
-clientsServersAgent: Agent 级 MCP
+clientsServersGlobal: 全局 MCP

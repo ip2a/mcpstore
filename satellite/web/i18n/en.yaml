@@ -1227,9 +1227,9 @@ clientMcpWorkspace: Project directory (absolute path)
 clientMcpApply: Apply
 clientMcpWorkspaceTitle: Project-level MCP
 clientMcpWorkspaceEmptyTitle: No project-level MCP yet
-clientMcpWorkspaceHint: Add a project directory to view and manage its MCP servers.
-clientMcpSelectDirectory: Add project
+clientMcpWorkspaceHint: Select a project directory to scan and show its MCP servers.
+clientMcpSelectDirectory: Select project
 clientMcpChangeDirectory: Change project
 clientMcpWorkspaceDialogTitle: Select project directory
 clientMcpProjectEmpty: This project has no MCP entries yet.
-clientsServersAgent: Agent-level MCP
+clientsServersGlobal: Global MCP

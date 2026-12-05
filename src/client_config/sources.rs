@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use super::{content_hash, invalid, io_message, parse_document, require_url};
-use crate::agents::manifest_setup::{Access, DocumentSection, Locator, Scope, TableSegment};
+use crate::agents::manifest_setup::{DocumentSection, Locator, Scope, TableSegment};
 use crate::agents::ClientSetup;
 use crate::{Error, FailureCode, Result};
 
@@ -97,6 +97,17 @@ struct Source<'a> {
     primary: bool,
     path: PathBuf,
     identity: PathBuf,
+    revision: String,
+}
+
+/// Where an entry-level mutation should land. The host owns editability and
+/// resolves the locator address that produced the selected entry.
+pub(super) struct EntryMutationTarget {
+    pub path: PathBuf,
+    pub address: Vec<String>,
+    pub format: String,
+    pub create_container: bool,
+    pub create_file: bool,
 }
 
 /// An absolute, explicitly chosen directory fixes the boundary for workspace-relative sources.
@@ -275,18 +286,19 @@ fn enumerate(
                 primary,
                 path,
                 identity,
+                revision: String::new(),
             });
         }
     }
 
-    let wanted: HashSet<_> = sources
+    let wanted: HashSet<PathBuf> = sources
         .iter()
         .filter(|s| client.is_none_or(|id| s.setup.id() == id))
-        .map(|s| &s.identity)
+        .map(|s| s.identity.clone())
         .collect();
     let mut snapshots = HashMap::new();
     let mut readers = HashMap::<String, BTreeSet<&str>>::new();
-    for source in &sources {
+    for source in &mut sources {
         if !wanted.contains(&source.identity) {
             continue;
         }
@@ -294,7 +306,7 @@ fn enumerate(
             .get_mut(source.setup.id())
             .expect("registered client");
         let snapshot = snapshots
-            .entry(&source.identity)
+            .entry(source.identity.clone())
             .or_insert_with(|| open_snapshot(&source.identity));
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
@@ -303,6 +315,7 @@ fn enumerate(
                 continue;
             }
         };
+        source.revision.clone_from(&snapshot.revision);
         if source.primary {
             report.revision.clone_from(&snapshot.revision);
         }
@@ -447,10 +460,6 @@ impl TableReader<'_, '_> {
             .entry(id.clone())
             .or_default()
             .insert(source.setup.id());
-        let writable = source.primary
-            && self.locator.access == Access::ReadWrite
-            && address.len() == 1
-            && address[0] == source.setup.servers_key();
         if self.detail {
             let key = capture.map_or_else(|| name.to_owned(), |key| format!("{key}::{name}"));
             self.report
@@ -459,9 +468,7 @@ impl TableReader<'_, '_> {
                 .or_insert_with(|| value.clone());
         }
         if let Some(index) = self.report.item_indexes.get(&id) {
-            if writable {
-                self.report.items[*index]["writable"] = Value::Bool(true);
-            }
+            self.report.items[*index]["writable"] = Value::Bool(true);
             return;
         }
         let (scope, project) = match self.locator.scope {
@@ -469,7 +476,16 @@ impl TableReader<'_, '_> {
             Scope::ProjectLocal => ("project_local", capture),
             Scope::ProjectShared => ("project_shared", self.workspace.and_then(Path::to_str)),
         };
-        let mut item = json!({"id": id, "name": name, "path": source.path.display().to_string(), "scope": scope, "project": project, "writable": writable, "format": source.document.format});
+        let mut item = json!({
+            "id": id,
+            "name": name,
+            "path": source.path.display().to_string(),
+            "scope": scope,
+            "project": project,
+            "writable": true,
+            "revision": source.revision,
+            "format": source.document.format,
+        });
         if self.detail {
             item["value"] = value.clone();
         }
@@ -494,4 +510,84 @@ pub(super) fn entry_id(path: &Path, address: &[String], name: &str) -> String {
         hash.update(part);
     }
     hash.finalize().to_hex().to_string()
+}
+
+/// Resolve the file + table address for an existing entry. Used by
+/// host-owned mutations.
+pub(super) fn resolve_entry_mutation(
+    client_id: &str,
+    workspace: Option<&Path>,
+    selected_id: &str,
+    name: &str,
+) -> Result<EntryMutationTarget> {
+    let setup = crate::agents::by_id(client_id)
+        .ok_or_else(|| invalid(format!("Unknown client plugin: {client_id}")))?;
+    let workspace = workspace.map(workspace_root).transpose()?;
+    for document in setup.document_sections() {
+        let path = match resolve_path(document, workspace.as_deref())? {
+            Some(path) if path.is_file() => path,
+            _ => continue,
+        };
+        let identity = fs::canonicalize(&path).map_err(|e| invalid(io_message(&path, &e)))?;
+        let snapshot = open_snapshot(&identity)?;
+        if snapshot.bytes.is_empty() {
+            continue;
+        }
+        let parsed = parse_document(&document.format, &document.format, &snapshot.bytes)?;
+        for locator in &document.locators {
+            if let Some(address) =
+                find_entry_address(&parsed, &locator.table, name, workspace.as_deref(), locator)
+            {
+                if entry_id(&identity, &address, name) == selected_id {
+                    return Ok(EntryMutationTarget {
+                        path,
+                        address,
+                        format: document.format.clone(),
+                        create_container: locator.create_container,
+                        create_file: locator.create_file,
+                    });
+                }
+            }
+        }
+    }
+    Err(invalid(
+        "the selected entry does not belong to a known document table",
+    ))
+}
+
+fn find_entry_address(
+    node: &Value,
+    segments: &[TableSegment],
+    name: &str,
+    workspace: Option<&Path>,
+    locator: &Locator,
+) -> Option<Vec<String>> {
+    match segments.split_first() {
+        None => node
+            .as_object()
+            .filter(|map| map.contains_key(name))
+            .map(|_| Vec::new()),
+        Some((TableSegment::Literal(key), rest)) => {
+            let next = node.get(key)?;
+            let mut address = find_entry_address(next, rest, name, workspace, locator)?;
+            address.insert(0, key.clone());
+            Some(address)
+        }
+        Some((TableSegment::Capture { .. }, rest)) => {
+            let members = node.as_object()?;
+            for (member, next) in members {
+                if locator.scope == Scope::ProjectLocal
+                    && workspace.is_some_and(|root| !same_project(root, member))
+                {
+                    continue;
+                }
+                if let Some(mut address) = find_entry_address(next, rest, name, workspace, locator)
+                {
+                    address.insert(0, member.clone());
+                    return Some(address);
+                }
+            }
+            None
+        }
+    }
 }

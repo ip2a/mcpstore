@@ -323,26 +323,52 @@ async fn activation_registers_empty_scope_and_deactivation_revokes_live_url() {
         store: Some(JsonStoreConfig::memory()),
         namespace: Some(unique_namespace()),
         ..Default::default()
-    }).unwrap();
+    })
+    .unwrap();
     let state = state_for_store(store.clone());
-    let runtime = client::ensure_gateway_backend(&state, &GatewayOptions::default()).await.unwrap();
-    let request = || axum::http::Request::builder().method("POST").uri("/mcp/detected-only")
-        .header("content-type", "application/json").header("accept", "*/*")
-        .header("host", "127.0.0.1")
-        .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)).unwrap();
+    let runtime = client::ensure_gateway_backend(&state, &GatewayOptions::default())
+        .await
+        .unwrap();
+    let request = || {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp/detected-only")
+            .header("content-type", "application/json")
+            .header("accept", "*/*")
+            .header("host", "127.0.0.1")
+            .body(axum::body::Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            ))
+            .unwrap()
+    };
     assert_eq!(runtime.handle(request()).await.status(), 404);
     // No external MCP document or recommended entry exists for this plugin.
-    let mount = client::set_activation(&state, "detected-only", true).await.unwrap();
+    let mount = client::set_activation(&state, "detected-only", true)
+        .await
+        .unwrap();
     assert_eq!(mount["scope"]["agent_id"], "detected-only");
-    assert!(mount["url"].as_str().unwrap().ends_with("/mcp/detected-only"));
+    assert!(mount["url"]
+        .as_str()
+        .unwrap()
+        .ends_with("/mcp/detected-only"));
     let response = runtime.handle(request()).await;
     assert_eq!(response.status(), 200);
-    let body = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
     let message: Value = serde_json::from_slice(&body).unwrap();
     assert!(message["result"]["tools"].is_array(), "{message}");
-    client::set_activation(&state, "detected-only", false).await.unwrap();
+    client::set_activation(&state, "detected-only", false)
+        .await
+        .unwrap();
     assert_eq!(runtime.handle(request()).await.status(), 404);
-    assert!(store.find_agent("detected-only").await.unwrap().unwrap().instance_ids.is_empty());
+    assert!(store
+        .find_agent("detected-only")
+        .await
+        .unwrap()
+        .unwrap()
+        .instance_ids
+        .is_empty());
     drop(runtime);
     drop(state);
     std::fs::remove_dir_all(base).unwrap();

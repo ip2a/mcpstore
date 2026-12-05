@@ -114,13 +114,10 @@ impl McpConnection {
         self.require_resources()?;
         let mut params = ReadResourceRequestParams::new(uri);
         if let Some(trace) = trace {
-            params
-                .meta
-                .get_or_insert_default()
-                .insert(
-                    crate::telemetry::CALL_ID_META_KEY.to_string(),
-                    trace.call_id().to_string().into(),
-                );
+            params.meta.get_or_insert_default().insert(
+                crate::telemetry::CALL_ID_META_KEY.to_string(),
+                trace.call_id().to_string().into(),
+            );
         }
         let result = send_protocol_request(
             self.get_client()?,

@@ -20,9 +20,9 @@ pub mod identity;
 pub mod kv;
 pub mod openapi;
 pub mod openapi_runtime;
-pub mod routing;
 pub mod perspective;
 pub mod registry;
+pub mod routing;
 pub(crate) mod service;
 pub mod session;
 pub mod state;
@@ -113,10 +113,9 @@ pub use error::{Error, ErrorContext, FailureCategory, FailureCode, RecoveryPolic
 // Facade re-exports: core store
 pub use error::Result;
 pub use routing::{
-    ComponentKind, RouteFields, PromptRoutePatch, PromptRouteRule,
-    ResourceRoutePatch, ResourceRouteRule, ResourceTemplateRoutePatch,
-    ResourceTemplateRouteRule, ServiceRoutePatch, ServiceRouteRule, ToolArgumentRoute,
-    ToolRoutePatch, ToolRouteRule, ToolRouteSafetyPolicy,
+    ComponentKind, PromptRoutePatch, PromptRouteRule, ResourceRoutePatch, ResourceRouteRule,
+    ResourceTemplateRoutePatch, ResourceTemplateRouteRule, RouteFields, ServiceRoutePatch,
+    ServiceRouteRule, ToolArgumentRoute, ToolRoutePatch, ToolRouteRule, ToolRouteSafetyPolicy,
 };
 pub use store::swap::SwapResult;
 #[cfg(unix)]

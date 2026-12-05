@@ -11,6 +11,8 @@ export type ClientMcpItem = {
   project: string | null
   readers: string[]
   writable: boolean
+  /** Content hash of the source file this entry lives in. */
+  revision?: string
 }
 
 export type ClientInventory = {

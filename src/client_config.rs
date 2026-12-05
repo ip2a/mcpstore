@@ -3,7 +3,10 @@
 //! manifest; neither activation nor discovery evidence grants access to a file.
 
 mod document;
-pub use document::{client_inventory_documents, mutate_document, mutate_document_in_workspace, read_document, read_document_in_workspace};
+pub use document::{
+    client_inventory_documents, mutate_document, mutate_document_in_workspace, read_document,
+    read_document_in_workspace,
+};
 
 use crate::{config::ServerConfig, Error, FailureCode, Result};
 use serde_json::{Map, Value};
@@ -123,7 +126,10 @@ pub fn inspect_client_config(
         )
     })?;
     if setup.document_sections().is_empty() {
-        return Err(Error::new(FailureCode::InvalidInput, format!("{client_id} is detect-only: no MCP document declared")));
+        return Err(Error::new(
+            FailureCode::InvalidInput,
+            format!("{client_id} is detect-only: no MCP document declared"),
+        ));
     }
     let path = path.as_ref().to_path_buf();
     let bytes = fs::read(&path).map_err(|error| {

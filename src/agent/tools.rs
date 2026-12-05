@@ -1,6 +1,6 @@
+use crate::registry::ToolInfo;
 use crate::routing::tools::applied_route;
 use crate::routing::ToolRouteRule;
-use crate::registry::ToolInfo;
 use crate::store::prelude::*;
 use std::collections::HashMap;
 
@@ -16,9 +16,7 @@ impl MCPStore {
         let instance = self.require_instance(instance_id).await?;
         let mut tools = self.list_tools(instance_id).await?;
         tools.sort_by(|left, right| left.name.cmp(&right.name));
-        let routes = self
-            .tool_routes_for_instance(instance_id)
-            .await?;
+        let routes = self.tool_routes_for_instance(instance_id).await?;
 
         let mut payload = Vec::with_capacity(tools.len());
         for tool in tools {
@@ -165,9 +163,7 @@ impl MCPStore {
         mut tools: Vec<ToolInfo>,
     ) -> Result<Vec<ScopedToolEntry>> {
         tools.sort_by(|left, right| left.name.cmp(&right.name));
-        let routes = self
-            .tool_routes_for_instance(instance.instance_id)
-            .await?;
+        let routes = self.tool_routes_for_instance(instance.instance_id).await?;
         Ok(self.project_tool_entries(instance, tools, &routes))
     }
 

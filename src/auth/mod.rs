@@ -16,9 +16,9 @@ pub use config::{
     ClientCredentialsAuthMethod, ClientRegistrationMode, JwtSigningAlgorithm,
     OAuthAuthorizationCodeConfig, OAuthClientCredentialsConfig, DEFAULT_OAUTH_REDIRECT_URI,
 };
-pub use coordinator::AuthCoordinator;
 #[cfg(test)]
 pub(crate) use coordinator::test_state_manager;
+pub use coordinator::AuthCoordinator;
 pub use credentials::{
     ClientSecret, KeyringClientSecretStore, KeyringCredentialStore, KeyringPrivateKeyStore,
     PrivateKey,

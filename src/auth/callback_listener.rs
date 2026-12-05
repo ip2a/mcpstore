@@ -326,7 +326,7 @@ async fn write_browser_response(stream: &mut TcpStream, page: CallbackPage) -> R
 #[cfg(test)]
 mod tests {
     use super::{
-        CallbackPage, LocalCallbackListener, OAuthCallbackOutcome, parse_callback_request,
+        parse_callback_request, CallbackPage, LocalCallbackListener, OAuthCallbackOutcome,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -347,20 +347,16 @@ mod tests {
         assert_eq!(callback.state, "xyz");
         assert_eq!(callback.issuer.as_deref(), Some("https://issuer.example"));
 
-        assert!(
-            parse_callback_request(
-                &callback_uri,
-                "GET /wrong?code=abc&state=xyz HTTP/1.1\r\n\r\n",
-            )
-            .is_err()
-        );
-        assert!(
-            parse_callback_request(
-                &callback_uri,
-                "GET /oauth/callback?code=abc HTTP/1.1\r\n\r\n",
-            )
-            .is_err()
-        );
+        assert!(parse_callback_request(
+            &callback_uri,
+            "GET /wrong?code=abc&state=xyz HTTP/1.1\r\n\r\n",
+        )
+        .is_err());
+        assert!(parse_callback_request(
+            &callback_uri,
+            "GET /oauth/callback?code=abc HTTP/1.1\r\n\r\n",
+        )
+        .is_err());
     }
 
     #[test]
@@ -379,10 +375,11 @@ mod tests {
             OAuthCallbackOutcome::Authorized(_) => panic!("expected denial"),
         }
 
-        assert!(
-            parse_callback_request(&callback_uri, "GET /oauth/callback?error= HTTP/1.1\r\n\r\n",)
-                .is_err()
-        );
+        assert!(parse_callback_request(
+            &callback_uri,
+            "GET /oauth/callback?error= HTTP/1.1\r\n\r\n",
+        )
+        .is_err());
     }
 
     #[tokio::test]

@@ -114,8 +114,10 @@ pub fn enable(id: &str) -> Result<()> {
 pub fn disable(id: &str, ledger: &Path) -> Result<()> {
     let active = crate::client_wire::load_wired_state(ledger)?;
     if active.entries.iter().any(|entry| entry.client_id == id) {
-        return Err(Error::new(FailureCode::InvalidInput,
-            format!("plugin {id} is active; deactivate it before disabling")));
+        return Err(Error::new(
+            FailureCode::InvalidInput,
+            format!("plugin {id} is active; deactivate it before disabling"),
+        ));
     }
     let mut enabled = current_enabled();
     let before = enabled.len();
@@ -326,7 +328,6 @@ candidates = ["~/alpha.json"]
   id = "user"
   table = ["mcpServers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"
@@ -364,7 +365,6 @@ candidates = ["~/.beta/config.toml"]
   id = "user"
   table = ["mcp_servers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"
@@ -402,7 +402,6 @@ candidates = ["~/gamma.json"]
   id = "user"
   table = ["mcp"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"
@@ -440,7 +439,6 @@ candidates = ["~/delta.json"]
   id = "user"
   table = ["mcpServers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"
@@ -454,9 +452,8 @@ config_dirs = ["~/.delta"]
 "#,
         ),
         (
-            // Claude-shaped: one file, two scopes — a writable user table
-            // plus a read-only capture over per-project tables, and a
-            // workspace document this host skips.
+            // Claude-shaped: one file, two scopes — a user table plus a
+            // capture over per-project tables, and a workspace document.
             "scoped",
             r#"
 [plugin]
@@ -475,7 +472,6 @@ candidates = ["~/scoped.json"]
   id = "user"
   table = ["mcpServers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"
@@ -485,8 +481,6 @@ candidates = ["~/scoped.json"]
   id = "project_local"
   table = ["projects", { capture = "project" }, "mcpServers"]
   scope = "project_local"
-  access = "read_only"
-
 [[documents]]
 id = "shared"
 format = "json"
@@ -496,8 +490,6 @@ workspace_file = ".mcp.json"
   id = "shared"
   table = ["mcpServers"]
   scope = "project_shared"
-  access = "read_only"
-
 [import_profiles.default]
 supported_fields = ["type", "command", "args", "env", "url", "headers"]
 
@@ -510,7 +502,7 @@ config_paths = ["~/scoped.json"]
 "#,
         ),
         (
-            // Read_write without creation allowances — add must refuse.
+            // No creation allowances — add must refuse.
             "no-create",
             r#"
 [plugin]
@@ -529,7 +521,6 @@ candidates = ["~/no-create.json"]
   id = "user"
   table = ["mcpServers"]
   scope = "user"
-  access = "read_write"
   import_profile = "default"
 
 [import_profiles.default]
@@ -539,7 +530,9 @@ supported_fields = ["command"]
 config_paths = ["~/no-create.json"]
 "#,
         ),
-        ("scoped-reader", r#"
+        (
+            "scoped-reader",
+            r#"
 [plugin]
 id = "scoped-reader"
 label = "Scoped Reader"
@@ -555,8 +548,11 @@ candidates = ["~/scoped.json"]
   scope = "user"
 [discover]
 config_paths = ["~/scoped-reader-marker"]
-"#),
-        ("detected-only", r#"
+"#,
+        ),
+        (
+            "detected-only",
+            r#"
 [plugin]
 id = "detected-only"
 label = "Detected Only"
@@ -565,7 +561,8 @@ plugin_version = "1.0.0"
 [discover]
 config_paths = ["~/detect-marker"]
 cli_commands = ["example-detected-only"]
-"#),
+"#,
+        ),
     ];
     let setups: Vec<Arc<dyn ClientSetup>> = synthetic
         .iter()
@@ -601,7 +598,6 @@ candidates = ["~/{id}.json"]
   id = "user"
   table = ["mcpServers"]
   scope = "user"
-  access = "read_write"
   create_file = true
   create_container = true
   import_profile = "default"

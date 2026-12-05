@@ -161,9 +161,8 @@ impl MCPStore {
                     .get_mut("tools")
                     .and_then(|item| item.as_table_mut())
                 {
-                    if let Some(overrides) = tools
-                        .get_mut("routes")
-                        .and_then(|item| item.as_table_mut())
+                    if let Some(overrides) =
+                        tools.get_mut("routes").and_then(|item| item.as_table_mut())
                     {
                         overrides.remove(tool_name);
                     }
@@ -386,10 +385,7 @@ fn scope_services_table_mut<'a>(
 /// Apply the writeback-owned fields of a service route onto its
 /// route.toml table. Owned fields follow patch semantics — Some/non-empty
 /// sets the key, None/empty leaves any existing key as-is.
-fn apply_service_route_fields(
-    table: &mut toml_edit::Table,
-    common: &crate::routing::RouteFields,
-) {
+fn apply_service_route_fields(table: &mut toml_edit::Table, common: &crate::routing::RouteFields) {
     if let Some(ref name) = common.display_name {
         table.insert("display_name", toml_edit::value(name.clone()));
     }

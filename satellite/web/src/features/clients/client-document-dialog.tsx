@@ -170,7 +170,14 @@ export function ClientDocumentDialog({
       action === "edit" && !isEntry(value) && doc.format === "json"
         ? JSON.stringify(value, null, 2)
         : serialize(isEntry(value) ? value : {}, doc.format)
-    setDraft({ action, name, text, revision: doc.revision, entry_id: entryId })
+    const item = entryId ? doc.items.find((row) => row.id === entryId) : undefined
+    setDraft({
+      action,
+      name,
+      text,
+      revision: item?.revision ?? doc.revision,
+      entry_id: entryId,
+    })
     setError("")
   }
 
@@ -193,7 +200,7 @@ export function ClientDocumentDialog({
       void cache.invalidateQueries({ queryKey: ["client-document"] })
       setDraft(null)
       if (change.action === "add" || change.action === "edit") {
-        setSelectedId(updated.items.find((item) => item.writable && item.name === change.name)?.id ?? null)
+        setSelectedId(updated.items.find((item) => item.name === change.name)?.id ?? null)
       }
       toast.success(t("clientDocumentSaved"))
     } catch (err) {
@@ -209,7 +216,7 @@ export function ClientDocumentDialog({
   function saveDraft() {
     if (!draft || !doc?.format) return
     const name = draft.action === "add" ? draft.name.trim() : draft.name
-    if (!name || (draft.action === "add" && doc.items.some((item) => item.writable && item.name === name))) {
+    if (!name || (draft.action === "add" && doc.items.some((item) => item.name === name))) {
       setError(t(name ? "clientDocumentDuplicate" : "clientDocumentNameRequired"))
       return
     }
@@ -236,7 +243,7 @@ export function ClientDocumentDialog({
     selectedEntry && isEntry(selectedEntry.value)
       ? { name: selectedEntry.name, value: selectedEntry.value }
       : null
-  const native = previewEntry && (selectedEntry?.writable && key
+  const native = previewEntry && (key
     ? { [key]: { [previewEntry.name]: previewEntry.value } }
     : { [previewEntry.name]: previewEntry.value })
   const tomlPreviewText = native ? serialize(native, "toml") : null
@@ -429,7 +436,7 @@ export function ClientDocumentDialog({
                           size="icon-sm"
                           variant="ghost"
                           aria-label={t("clientDocumentEdit", { name: item.name })}
-                          disabled={busy || stale || !item.writable}
+                          disabled={busy || stale}
                           onClick={() => startDraft("edit", item.name, item.value, item.id)}
                         >
                           <PencilIcon />
@@ -438,8 +445,14 @@ export function ClientDocumentDialog({
                           size="icon-sm"
                           variant="ghost"
                           aria-label={t("clientDocumentDelete", { name: item.name })}
-                          disabled={busy || stale || !item.writable}
-                          onClick={() => setDeleting({ name: item.name, revision: doc.revision, entry_id: item.id })}
+                          disabled={busy || stale}
+                          onClick={() =>
+                            setDeleting({
+                              name: item.name,
+                              revision: item.revision ?? doc.revision,
+                              entry_id: item.id,
+                            })
+                          }
                         >
                           <Trash2Icon />
                         </Button>

@@ -86,10 +86,7 @@ impl ComponentKind {
     }
 }
 
-pub(crate) fn apply_route_meta(
-    value: &mut serde_json::Map<String, Value>,
-    common: &RouteFields,
-) {
+pub(crate) fn apply_route_meta(value: &mut serde_json::Map<String, Value>, common: &RouteFields) {
     if let Some(name) = &common.display_name {
         value.insert("name".into(), name.clone().into());
     }
@@ -320,12 +317,8 @@ impl MCPStore {
     ) -> Result<()> {
         match kind {
             ComponentKind::Tool => {
-                self.set_tool_route(
-                    instance_id,
-                    key,
-                    ToolRoutePatch::default().enabled(enabled),
-                )
-                .await?;
+                self.set_tool_route(instance_id, key, ToolRoutePatch::default().enabled(enabled))
+                    .await?;
             }
             ComponentKind::Prompt => {
                 self.set_prompt_route(
@@ -404,10 +397,7 @@ pub mod tools;
 
 pub use prompts::{PromptRoutePatch, PromptRouteRule};
 pub use resources::{
-    ResourceRoutePatch, ResourceRouteRule, ResourceTemplateRoutePatch,
-    ResourceTemplateRouteRule,
+    ResourceRoutePatch, ResourceRouteRule, ResourceTemplateRoutePatch, ResourceTemplateRouteRule,
 };
 pub use services::{ServiceRoutePatch, ServiceRouteRule};
-pub use tools::{
-    ToolArgumentRoute, ToolRoutePatch, ToolRouteRule, ToolRouteSafetyPolicy,
-};
+pub use tools::{ToolArgumentRoute, ToolRoutePatch, ToolRouteRule, ToolRouteSafetyPolicy};

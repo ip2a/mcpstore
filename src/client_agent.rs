@@ -62,7 +62,11 @@ pub fn save_client_agent_registry(path: &Path, registry: &ClientAgentRegistry) -
 pub fn ensure_client_agent_binding(registry_path: &Path, client_id: &str) -> Result<String> {
     let mut registry = load_client_agent_registry(registry_path)?;
 
-    if registry.bindings.get(client_id).is_some_and(|binding| binding.agent_id == client_id) {
+    if registry
+        .bindings
+        .get(client_id)
+        .is_some_and(|binding| binding.agent_id == client_id)
+    {
         return Ok(client_id.to_owned());
     }
 
@@ -83,11 +87,18 @@ pub fn ensure_client_agent_binding(registry_path: &Path, client_id: &str) -> Res
 /// target from an old ledger. Without a binding, a coincidentally named user
 /// scope is not evidence of ownership. Drop the binding last for retryability.
 pub(crate) async fn delete_client_scope(store: &crate::MCPStore, id: &str) -> Result<()> {
-    let path = store.config_manager().app_config_path().with_file_name("client-agents.json");
+    let path = store
+        .config_manager()
+        .app_config_path()
+        .with_file_name("client-agents.json");
     let mut registry = load_client_agent_registry(&path)?;
-    let Some(binding) = registry.bindings.remove(id) else { return Ok(()); };
+    let Some(binding) = registry.bindings.remove(id) else {
+        return Ok(());
+    };
     if binding.agent_id == id && !registry.bindings.values().any(|other| other.agent_id == id) {
-        let scope = crate::ScopeRef::Agent { agent_id: id.to_owned() };
+        let scope = crate::ScopeRef::Agent {
+            agent_id: id.to_owned(),
+        };
         store.reset_scope(&scope).await?;
         store.remove_agent_shell(id).await?;
     }
@@ -107,7 +118,8 @@ mod tests {
             store: Some(crate::JsonStoreConfig::memory()),
             namespace: Some(uuid::Uuid::new_v4().to_string()),
             ..Default::default()
-        }).unwrap();
+        })
+        .unwrap();
         let bindings = dir.join("client-agents.json");
         ensure_client_agent_binding(&bindings, "alpha").unwrap();
         store.add_service("shared", serde_json::from_value(serde_json::json!({

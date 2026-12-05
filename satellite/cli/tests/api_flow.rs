@@ -63,7 +63,7 @@ async fn panel_inventory_and_editor_resolve_the_same_workspace_entries(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let home = unique_temp_dir().canonicalize()?;
     let plugins = home.join(".mcpstore/plugins");
-    for (id, permission) in [("writer", "read_write"), ("reader", "read_only")] {
+    for id in ["writer", "reader"] {
         let dir = plugins.join(id);
         std::fs::create_dir_all(&dir)?;
         std::fs::write(
@@ -85,12 +85,10 @@ candidates = ["~/client.json"]
 id = "global"
 table = ["servers"]
 scope = "user"
-access = "{permission}"
 [[documents.locators]]
 id = "private"
 table = ["projects", {{capture = "project"}}, "servers"]
 scope = "project_local"
-access = "read_only"
 [[documents]]
 id = "project"
 format = "json"
@@ -99,7 +97,6 @@ workspace_file = ".example.json"
 id = "project"
 table = ["servers"]
 scope = "project_shared"
-access = "read_only"
 "#
             ),
         )?;
@@ -112,7 +109,10 @@ access = "read_only"
     let other = home.join("project B");
     for path in [&project, &other] {
         std::fs::create_dir(path)?;
-        std::fs::write(path.join(".example.json"), r#"{"servers":{"same":{"url":"shared"}}}"#)?;
+        std::fs::write(
+            path.join(".example.json"),
+            r#"{"servers":{"same":{"url":"shared"}}}"#,
+        )?;
     }
     let file = home.join("client.json");
     let original = serde_json::to_vec(&json!({
@@ -135,14 +135,25 @@ access = "read_only"
     let client = reqwest::Client::builder().no_proxy().build()?;
     wait_until_ready(&client, &base).await?;
     let scope = [("workspace", &project)];
-    let inventory = client.get(format!("{base}/clients")).query(&scope)
-        .send().await?.error_for_status()?.json::<Value>().await?;
+    let inventory = client
+        .get(format!("{base}/clients"))
+        .query(&scope)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
     assert!(!inventory.to_string().contains("private-test-value"));
     assert!(!inventory.to_string().contains("project B"));
     let rows = inventory["data"]["clients"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     let url = format!("{base}/clients/writer/document");
-    let response = client.get(&url).query(&scope).send().await?.error_for_status()?;
+    let response = client
+        .get(&url)
+        .query(&scope)
+        .send()
+        .await?
+        .error_for_status()?;
     assert_eq!(response.headers()["cache-control"], "no-store");
     let doc = response.json::<Value>().await?;
     let doc = &doc["data"];
@@ -152,35 +163,90 @@ access = "read_only"
         let listed = row["items"].as_array().unwrap();
         assert_eq!(listed.len(), items.len());
         for item in items {
-            let summary = listed.iter().find(|entry| entry["id"] == item["id"]).unwrap();
+            let summary = listed
+                .iter()
+                .find(|entry| entry["id"] == item["id"])
+                .unwrap();
             assert_eq!(summary["name"], "same");
             assert_eq!(summary["readers"], json!(["reader", "writer"]));
             assert!(summary.get("value").is_none());
-            assert_eq!(summary["writable"], row["id"] == "writer" && item["scope"] == "user");
+            assert_eq!(summary["writable"], true);
         }
     }
-    let change = |item: &Value| json!({
-        "action": "edit", "name": "same", "entry_id": item["id"],
-        "revision": doc["revision"], "value": {"url": "updated"},
-    });
-    let readonly = items.iter().find(|item| item["scope"] == "project_local").unwrap();
+    let change = |item: &Value| {
+        json!({
+            "action": "edit", "name": "same", "entry_id": item["id"],
+            "revision": item.get("revision").unwrap_or(&doc["revision"]),
+            "value": {"url": "updated"},
+        })
+    };
+    let project_local = items
+        .iter()
+        .find(|item| item["scope"] == "project_local")
+        .unwrap();
     let writable = items.iter().find(|item| item["scope"] == "user").unwrap();
-    let forbidden = client.post(&url).query(&scope).json(&change(readonly)).send().await?;
-    assert!(forbidden.status().is_client_error());
-    let invalid_root = client.post(&url).query(&[("workspace", "relative")])
-        .json(&change(writable)).send().await?;
+    let invalid_root = client
+        .post(&url)
+        .query(&[("workspace", "relative")])
+        .json(&change(writable))
+        .send()
+        .await?;
     assert!(invalid_root.status().is_client_error());
-    let foreign = client.get(format!("{base}/clients")).query(&scope)
-        .header("sec-fetch-site", "cross-site").send().await?;
+    let foreign = client
+        .get(format!("{base}/clients"))
+        .query(&scope)
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await?;
     assert_eq!(foreign.status(), reqwest::StatusCode::FORBIDDEN);
     assert_eq!(std::fs::read(&file)?, original);
-    let updated = client.post(&url).query(&scope).json(&change(writable)).send().await?
-        .error_for_status()?.json::<Value>().await?;
+    let local_edit = client
+        .post(&url)
+        .query(&scope)
+        .json(&change(project_local))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(local_edit["data"]["items"].as_array().unwrap().len(), 3);
+    let after_local: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    assert_eq!(
+        after_local["projects"][project.to_str().unwrap()]["servers"]["same"]["url"],
+        "updated"
+    );
+    let doc_after = client
+        .get(&url)
+        .query(&scope)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let user = doc_after["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["scope"] == "user")
+        .unwrap();
+    let updated = client
+        .post(&url)
+        .query(&scope)
+        .json(&change(user))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
     assert_eq!(updated["data"]["items"].as_array().unwrap().len(), 3);
     let after: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
     assert_eq!(after["servers"]["same"]["url"], "updated");
-    assert_eq!(after["projects"], serde_json::from_slice::<Value>(&original)?["projects"]);
-    let stale = client.post(&url).query(&scope).json(&change(writable)).send().await?;
+    let stale = client
+        .post(&url)
+        .query(&scope)
+        .json(&change(user))
+        .send()
+        .await?;
     assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
     panel.kill().await?;
     std::fs::remove_dir_all(home)?;

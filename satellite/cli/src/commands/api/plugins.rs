@@ -79,8 +79,7 @@ pub(super) async fn plugins_market_refresh<T: PanelCtx>(State(state): State<Arc<
 /// Detect uninstalled clients on this machine using the catalog's discovery
 /// rules. Reports only; nothing is installed.
 pub(super) async fn plugins_detect<T: PanelCtx>(State(_state): State<Arc<T>>) -> ApiResult {
-    let hits = mcpstore::agents::market::detect()
-        .map_err(ApiError::from_store)?;
+    let hits = mcpstore::agents::market::detect().map_err(ApiError::from_store)?;
     Ok(success(
         "Client detection completed",
         json!({ "detected": hits }),
@@ -120,10 +119,16 @@ pub(super) async fn plugin_uninstall<T: PanelCtx>(
     Path(id): Path<String>,
 ) -> ApiResult {
     if let Some(daemon) = state.daemon_state() {
-        super::client::uninstall_client(daemon, &id).await.map_err(ApiError::from_store)?;
+        super::client::uninstall_client(daemon, &id)
+            .await
+            .map_err(ApiError::from_store)?;
     } else {
-        crate::daemon::client::connect_admin(None).await.map_err(ApiError::from_store)?
-            .plugin_uninstall(&id).await.map_err(ApiError::from_store)?;
+        crate::daemon::client::connect_admin(None)
+            .await
+            .map_err(ApiError::from_store)?
+            .plugin_uninstall(&id)
+            .await
+            .map_err(ApiError::from_store)?;
         mcpstore::agents::reload();
     }
     Ok(success(
@@ -139,8 +144,12 @@ pub(super) async fn plugin_enable<T: PanelCtx>(
     if state.daemon_state().is_some() {
         mcpstore::agents::registry::enable(&id).map_err(ApiError::from_store)?;
     } else {
-        crate::daemon::client::connect_admin(None).await.map_err(ApiError::from_store)?
-            .plugin_enable(&id).await.map_err(ApiError::from_store)?;
+        crate::daemon::client::connect_admin(None)
+            .await
+            .map_err(ApiError::from_store)?
+            .plugin_enable(&id)
+            .await
+            .map_err(ApiError::from_store)?;
         mcpstore::agents::reload();
     }
     Ok(success(
@@ -154,10 +163,16 @@ pub(super) async fn plugin_disable<T: PanelCtx>(
     Path(id): Path<String>,
 ) -> ApiResult {
     if let Some(daemon) = state.daemon_state() {
-        super::client::disable_client(daemon, &id).await.map_err(ApiError::from_store)?;
+        super::client::disable_client(daemon, &id)
+            .await
+            .map_err(ApiError::from_store)?;
     } else {
-        crate::daemon::client::connect_admin(None).await.map_err(ApiError::from_store)?
-            .plugin_disable(&id).await.map_err(ApiError::from_store)?;
+        crate::daemon::client::connect_admin(None)
+            .await
+            .map_err(ApiError::from_store)?
+            .plugin_disable(&id)
+            .await
+            .map_err(ApiError::from_store)?;
         mcpstore::agents::reload();
     }
     Ok(success(

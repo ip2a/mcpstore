@@ -2,15 +2,14 @@ use super::catalog::{
     apply_service_routes, project_catalog_uris, project_prompt_names,
     resolve_projected_catalog_uri, resolve_projected_prompt, service_route_map,
 };
-use super::tools::{
-    build_kv_tools, build_openapi_tools, build_prompt_route_tools,
-    build_resource_route_tools, build_resource_template_route_tools, build_search_helpers,
-    build_service_tools, build_session_state_tools, build_tool_route_tools, deserialize_item,
-    deserialize_items,
-};
 use super::search::{
     entries_from_prompts, entries_from_resources, entries_from_templates, parse_search_arguments,
     rank, resource_view, search_payload, search_text, Entry, EntryKind,
+};
+use super::tools::{
+    build_kv_tools, build_openapi_tools, build_prompt_route_tools, build_resource_route_tools,
+    build_resource_template_route_tools, build_search_helpers, build_service_tools,
+    build_session_state_tools, build_tool_route_tools, deserialize_item, deserialize_items,
 };
 use super::tools::{
     call_kv_tool, call_openapi_tool, call_prompt_route_tool, call_resource_route_tool,
@@ -248,8 +247,8 @@ impl GatewayServer {
                 None,
             ));
         };
-        let request =
-            parse_search_arguments(&args).map_err(|error| ErrorData::invalid_params(error, None))?;
+        let request = parse_search_arguments(&args)
+            .map_err(|error| ErrorData::invalid_params(error, None))?;
         let snapshot = self.catalog.ensure().await;
         let tool_entries = snapshot.tool_entries.clone();
         match helper {
@@ -260,7 +259,11 @@ impl GatewayServer {
                 Ok(self.search_answer(&hits, &[]))
             }
             SEARCH_PROMPT_HELPER => {
-                if !self.catalog.verify_discovery_rows(&[EntryKind::Prompt]).await {
+                if !self
+                    .catalog
+                    .verify_discovery_rows(&[EntryKind::Prompt])
+                    .await
+                {
                     return Ok(self.search_answer(&[], &["prompt"]));
                 }
                 let rows = self.catalog.search_rows();
@@ -417,29 +420,27 @@ impl ServerHandler for GatewayServer {
             } else {
                 None
             };
-            let (resources, skipped_instances) = if let Some(session_key) = session_key.as_deref()
-            {
-                store
-                    .list_resources_in_session(session_key)
-                    .await
-                    .map(|entries| (entries, 0usize))
-            } else if let Some(instance_id) = instance_id {
-                store
-                    .list_resources_for_instance(instance_id)
-                    .await
-                    .map(|entries| (entries, 0usize))
-            } else {
-                store
-                    .list_resources_scoped_page(&scope)
-                    .await
-                    .map(|page| (page.entries, page.skipped_instances))
-            }
-            .map_err(map_store_error)?;
+            let (resources, skipped_instances) =
+                if let Some(session_key) = session_key.as_deref() {
+                    store
+                        .list_resources_in_session(session_key)
+                        .await
+                        .map(|entries| (entries, 0usize))
+                } else if let Some(instance_id) = instance_id {
+                    store
+                        .list_resources_for_instance(instance_id)
+                        .await
+                        .map(|entries| (entries, 0usize))
+                } else {
+                    store
+                        .list_resources_scoped_page(&scope)
+                        .await
+                        .map(|page| (page.entries, page.skipped_instances))
+                }
+                .map_err(map_store_error)?;
             let resources = apply_service_routes(
                 resources,
-                &service_route_map(&store)
-                    .await
-                    .map_err(map_store_error)?,
+                &service_route_map(&store).await.map_err(map_store_error)?,
             )?;
             let resources = project_catalog_uris(resources, "uri", false)?;
             let resources = deserialize_items::<Resource>(resources, "resource")?;
@@ -472,29 +473,27 @@ impl ServerHandler for GatewayServer {
             } else {
                 None
             };
-            let (templates, skipped_instances) = if let Some(session_key) = session_key.as_deref()
-            {
-                store
-                    .list_resource_templates_in_session(session_key)
-                    .await
-                    .map(|entries| (entries, 0usize))
-            } else if let Some(instance_id) = instance_id {
-                store
-                    .list_resource_templates_for_instance(instance_id)
-                    .await
-                    .map(|entries| (entries, 0usize))
-            } else {
-                store
-                    .list_resource_templates_scoped_page(&scope)
-                    .await
-                    .map(|page| (page.entries, page.skipped_instances))
-            }
-            .map_err(map_store_error)?;
+            let (templates, skipped_instances) =
+                if let Some(session_key) = session_key.as_deref() {
+                    store
+                        .list_resource_templates_in_session(session_key)
+                        .await
+                        .map(|entries| (entries, 0usize))
+                } else if let Some(instance_id) = instance_id {
+                    store
+                        .list_resource_templates_for_instance(instance_id)
+                        .await
+                        .map(|entries| (entries, 0usize))
+                } else {
+                    store
+                        .list_resource_templates_scoped_page(&scope)
+                        .await
+                        .map(|page| (page.entries, page.skipped_instances))
+                }
+                .map_err(map_store_error)?;
             let templates = apply_service_routes(
                 templates,
-                &service_route_map(&store)
-                    .await
-                    .map_err(map_store_error)?,
+                &service_route_map(&store).await.map_err(map_store_error)?,
             )?;
             let templates = project_catalog_uris(templates, "uriTemplate", true)?;
             let templates = deserialize_items::<ResourceTemplate>(templates, "resource template")?;
@@ -539,9 +538,7 @@ impl ServerHandler for GatewayServer {
             .map_err(map_store_error)?;
             let resources = apply_service_routes(
                 resources,
-                &service_route_map(&store)
-                    .await
-                    .map_err(map_store_error)?,
+                &service_route_map(&store).await.map_err(map_store_error)?,
             )?;
             let (instance_id, original_uri, service_name) =
                 resolve_projected_catalog_uri(&resources, "uri", false, &request.uri)?;
@@ -603,9 +600,7 @@ impl ServerHandler for GatewayServer {
             .map_err(map_store_error)?;
             let prompts = apply_service_routes(
                 prompts,
-                &service_route_map(&store)
-                    .await
-                    .map_err(map_store_error)?,
+                &service_route_map(&store).await.map_err(map_store_error)?,
             )?;
             let prompts = project_prompt_names(prompts)?;
             let prompts = deserialize_items::<Prompt>(prompts, "prompt")?;
@@ -651,9 +646,7 @@ impl ServerHandler for GatewayServer {
             .map_err(map_store_error)?;
             let prompts = apply_service_routes(
                 prompts,
-                &service_route_map(&store)
-                    .await
-                    .map_err(map_store_error)?,
+                &service_route_map(&store).await.map_err(map_store_error)?,
             )?;
             let (instance_id, original_name, service_name) =
                 resolve_projected_prompt(&prompts, &request.name)?;
@@ -760,15 +753,9 @@ impl ServerHandler for GatewayServer {
                     .map(Into::into);
             }
             if is_prompt_override_tool {
-                return call_prompt_route_tool(
-                    &store,
-                    &tool_name,
-                    &scope,
-                    instance_id,
-                    arguments,
-                )
-                .await
-                .map(Into::into);
+                return call_prompt_route_tool(&store, &tool_name, &scope, instance_id, arguments)
+                    .await
+                    .map(Into::into);
             }
             if is_resource_override_tool {
                 if tool_name.starts_with("mcpstore_resource_template_route_") {
@@ -868,8 +855,8 @@ impl ServerHandler for GatewayServer {
             call.record.routing_ms = Some(call.started.elapsed().as_millis() as u64);
             call.publish();
             call.set_phase(super::GatewayCallPhase::CallingUpstream);
-            let mut execution_options = McpExecutionOptions::default()
-                .with_call_trace(Arc::clone(&call.trace));
+            let mut execution_options =
+                McpExecutionOptions::default().with_call_trace(Arc::clone(&call.trace));
             if let Some(caller) = self.caller.clone() {
                 execution_options = execution_options.with_caller(caller);
             }

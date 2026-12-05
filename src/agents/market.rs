@@ -284,7 +284,10 @@ fn validate_index(index: &MarketIndex, source: &str) -> Result<()> {
         if entry.id.is_empty() || entry.download.is_empty() || entry.digest.is_empty() {
             return Err(Error::new(
                 FailureCode::Internal,
-                format!("{source}: entry {:?} is missing id, download, or digest", entry.id),
+                format!(
+                    "{source}: entry {:?} is missing id, download, or digest",
+                    entry.id
+                ),
             ));
         }
         if entry.spec_version != SPEC_VERSION {
@@ -432,7 +435,11 @@ fn resolve_market_url(base: &str, relative_or_absolute: &str) -> String {
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return trimmed.to_string();
     }
-    format!("{}{}", normalize_base(base), trimmed.trim_start_matches('/'))
+    format!(
+        "{}{}",
+        normalize_base(base),
+        trimmed.trim_start_matches('/')
+    )
 }
 
 pub fn listings_from(catalog: &Catalog) -> Vec<CatalogListing> {
@@ -524,7 +531,12 @@ pub async fn bootstrap_detected(urls: &[String]) -> BootstrapReport {
         if load_trace().uninstalled.contains_key(&hit.id) {
             continue;
         }
-        let Some(entry) = catalog.index.plugins.iter().find(|entry| entry.id == hit.id) else {
+        let Some(entry) = catalog
+            .index
+            .plugins
+            .iter()
+            .find(|entry| entry.id == hit.id)
+        else {
             continue;
         };
         match install_entry(&hit.id, entry, &catalog.base_url).await {
@@ -749,12 +761,9 @@ pub fn icon_path(id: &str) -> Result<(PathBuf, String)> {
         )
     })?;
     let setup = ManifestSetup::from_toml(&source)?;
-    let icon = setup.icon_file().ok_or_else(|| {
-        Error::new(
-            FailureCode::Internal,
-            format!("plugin {id} ships no icon"),
-        )
-    })?;
+    let icon = setup
+        .icon_file()
+        .ok_or_else(|| Error::new(FailureCode::Internal, format!("plugin {id} ships no icon")))?;
     // The declared icon is a file name inside the plugin directory; nothing
     // that escapes it is served.
     if icon.contains('/') || icon.contains('\\') || icon.starts_with('.') {
@@ -847,10 +856,7 @@ mod tests {
             "https://example.com/m/clients/claude/icon.svg"
         );
         assert_eq!(
-            resolve_market_url(
-                "https://example.com/m/",
-                "https://cdn.example/claude.svg"
-            ),
+            resolve_market_url("https://example.com/m/", "https://cdn.example/claude.svg"),
             "https://cdn.example/claude.svg"
         );
     }

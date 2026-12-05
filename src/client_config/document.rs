@@ -1,15 +1,11 @@
 //! Entry-level document management for one client's MCP configuration.
 //!
-//! Both operations resolve the writable file the same way wiring does: the
-//! client manifest's primary locator (first `read_write`) declares which
-//! document the engine may touch; the first existing candidate wins, and
-//! when none exists yet the first declared candidate is the creation target.
-//! Nothing here accepts a caller-supplied path, and neither discovery
-//! evidence nor activation widens access.
-//!
 //! Reads return source-qualified items across all declared documents. The
 //! compatibility `entries` projection keeps its captured project prefixes.
-//! Mutations use only the primary writer and its whole-document revision.
+//!
+//! Mutations are host-owned. An `entry_id` selects the concrete file + table address
+//! that produced the row; without one, `add` still lands on the primary
+//! document (first existing candidate, else first declared path).
 //!
 //! Writes are atomic (same-directory temp file + rename, original mode
 //! preserved) and hold an internal lock so panel operations on one document
@@ -25,9 +21,9 @@ use serde_json::{Map, Value};
 
 #[path = "sources.rs"]
 mod sources;
-pub use sources::{client_inventory_documents, read_document_in_workspace};
 use crate::agents::ClientSetup;
 use crate::{Error, FailureCode, Result};
+pub use sources::{client_inventory_documents, read_document_in_workspace};
 
 use super::{content_hash, ConfigFormat};
 
@@ -51,7 +47,8 @@ pub fn mutate_document(
     mutate_document_in_workspace(client_id, url, action, name, value, revision, None, None)
 }
 
-/// Bind an optional entry selection to the currently authorized primary writer.
+/// Apply one entry mutation. With `entry_id`, write the source table that
+/// produced that row; otherwise `add` uses the primary document.
 #[allow(clippy::too_many_arguments)]
 pub fn mutate_document_in_workspace(
     client_id: &str,
@@ -71,20 +68,37 @@ pub fn mutate_document_in_workspace(
         return Err(invalid("entry name must not be empty"));
     }
     let value = entry_value(action, value)?;
-    let path = writable_target(setup.as_ref())?.ok_or_else(|| no_writable_error(setup.as_ref()))?;
+
+    let (path, address, format, allow_create_container, allow_create_file) =
+        if let Some(selected) = entry_id {
+            if action == Action::Add {
+                return Err(invalid("add cannot target an existing entry ID"));
+            }
+            let target =
+                sources::resolve_entry_mutation(client_id, workspace.as_deref(), selected, name)?;
+            (
+                target.path,
+                target.address,
+                target.format,
+                target.create_container,
+                target.create_file,
+            )
+        } else {
+            let path = writable_target(setup.as_ref())?
+                .ok_or_else(|| no_writable_error(setup.as_ref()))?;
+            (
+                path,
+                vec![setup.servers_key().to_owned()],
+                match setup.format() {
+                    ConfigFormat::Json => "json".to_owned(),
+                    ConfigFormat::Toml => "toml".to_owned(),
+                },
+                setup.allows_create_container(),
+                setup.allows_create_file(),
+            )
+        };
 
     let _lock = document_lock(&path)?;
-    if let Some(selected) = entry_id {
-        if action == Action::Add {
-            return Err(invalid("add cannot target an existing entry ID"));
-        }
-        let identity = fs::canonicalize(&path)
-            .map_err(|e| invalid(io_message(&path, &e)))?;
-        let expected = sources::entry_id(&identity, &[setup.servers_key().to_owned()], name);
-        if expected != selected {
-            return Err(invalid("the selected entry does not belong to the writable table"));
-        }
-    }
     let stored = read_stored(&path)?;
     // An absent or zero-byte document is creatable: the view reported
     // revision "", and only `add` has something to create.
@@ -100,33 +114,33 @@ pub fn mutate_document_in_workspace(
             ),
         ));
     }
-    if stored.is_none() && !setup.allows_create_file() {
+    if stored.is_none() && !allow_create_file {
         return Err(invalid(format!(
             "{} does not allow creating its document file",
             setup.label()
         )));
     }
-    let fresh: &[u8] = match setup.format() {
-        ConfigFormat::Json => b"{}",
-        ConfigFormat::Toml => b"",
+    let fresh: &[u8] = match format.as_str() {
+        "toml" => b"",
+        _ => b"{}",
     };
     let source = stored
         .as_deref()
         .filter(|bytes| !bytes.is_empty())
         .unwrap_or(fresh);
-    let updated = match setup.format() {
-        ConfigFormat::Json => edit_json(
+    let updated = match format.as_str() {
+        "toml" => edit_toml(
             source,
-            setup.servers_key(),
-            setup.allows_create_container(),
+            &address,
+            allow_create_container,
             action,
             name,
             value.as_ref(),
         )?,
-        ConfigFormat::Toml => edit_toml(
+        _ => edit_json(
             source,
-            setup.servers_key(),
-            setup.allows_create_container(),
+            &address,
+            allow_create_container,
             action,
             name,
             value.as_ref(),
@@ -178,8 +192,15 @@ fn writable_target(setup: &dyn ClientSetup) -> Result<Option<PathBuf>> {
 }
 
 fn no_writable_error(setup: &dyn ClientSetup) -> Error {
-    let capability = if setup.document_sections().is_empty() { "detect-only" } else { "read-only" };
-    invalid(format!("{} is {capability}: no writable MCP config declared", setup.label()))
+    let capability = if setup.document_sections().is_empty() {
+        "detect-only"
+    } else {
+        "read-only"
+    };
+    invalid(format!(
+        "{} is {capability}: no writable MCP config declared",
+        setup.label()
+    ))
 }
 
 /// The document body, or `None` when the declared path has no file yet;
@@ -310,7 +331,10 @@ fn write_atomic(path: &Path, body: &[u8], create: bool) -> Result<()> {
     if create {
         return temp.persist_noclobber(path).map(|_| ()).map_err(|err| {
             if err.error.kind() == std::io::ErrorKind::AlreadyExists {
-                Error::new(FailureCode::ConfigConflict, "The configuration file was created by another writer; reload it")
+                Error::new(
+                    FailureCode::ConfigConflict,
+                    "The configuration file was created by another writer; reload it",
+                )
             } else {
                 Error::new(FailureCode::Internal, io_message(path, &err.error))
             }
@@ -346,8 +370,7 @@ fn parse_document(format: &str, label: &str, bytes: &[u8]) -> Result<Value> {
                 .map_err(|error| parse_error(label, &error.to_string()))?;
             Ok(normalize_toml_datetimes(converted))
         }
-        _ => serde_json::from_slice(bytes)
-            .map_err(|error| parse_error(label, &error.to_string())),
+        _ => serde_json::from_slice(bytes).map_err(|error| parse_error(label, &error.to_string())),
     }
 }
 
@@ -362,25 +385,21 @@ fn normalize_toml_datetimes(value: Value) -> Value {
                 .map(|(key, value)| (key, normalize_toml_datetimes(value)))
                 .collect(),
         ),
-        Value::Array(items) => Value::Array(
-            items
-                .into_iter()
-                .map(normalize_toml_datetimes)
-                .collect(),
-        ),
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(normalize_toml_datetimes).collect())
+        }
         other => other,
     }
 }
 
 // ---- JSON mutation ----
 
-/// Parse, swap one entry in the servers map, pretty-print. Unrelated
-/// content survives semantically; byte layout is the writer's own,
-/// matching the wire's JSON writer. Creating the entry table needs the
-/// manifest's `create_container` allowance.
+/// Parse, swap one entry in the addressed servers map, pretty-print.
+/// Unrelated content survives semantically; byte layout is the writer's
+/// own. Creating missing literal containers needs `create_container`.
 fn edit_json(
     bytes: &[u8],
-    servers_key: &str,
+    address: &[String],
     allow_create_container: bool,
     action: Action,
     name: &str,
@@ -388,44 +407,31 @@ fn edit_json(
 ) -> Result<Vec<u8>> {
     let mut document: Value = serde_json::from_slice(bytes)
         .map_err(|error| parse_error("client document", &error.to_string()))?;
-    let root = document.as_object_mut().ok_or_else(|| {
-        Error::new(
+    if !document.is_object() {
+        return Err(Error::new(
             FailureCode::ConfigInvalid,
             "client document root must be an object".to_string(),
-        )
-    })?;
-    if !root.contains_key(servers_key) {
-        if action != Action::Add {
-            return Err(entry_missing(name));
-        }
-        if !allow_create_container {
-            return Err(invalid(format!(
-                "creating the {servers_key} table is not allowed by the manifest"
-            )));
-        }
-        root.insert(servers_key.to_string(), Value::Object(Map::new()));
+        ));
     }
-    let servers = root
-        .get_mut(servers_key)
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| {
-            Error::new(
-                FailureCode::ConfigInvalid,
-                format!("Configuration field {servers_key} must be an object"),
-            )
-        })?;
+    let servers = json_table_mut(&mut document, address, allow_create_container, action, name)?;
     match action {
         Action::Add => {
             if servers.contains_key(name) {
                 return Err(invalid(format!("Entry {name} already exists")));
             }
-            servers.insert(name.to_string(), value.expect("add carries a value").clone());
+            servers.insert(
+                name.to_string(),
+                value.expect("add carries a value").clone(),
+            );
         }
         Action::Edit => {
             if !servers.contains_key(name) {
                 return Err(entry_missing(name));
             }
-            servers.insert(name.to_string(), value.expect("edit carries a value").clone());
+            servers.insert(
+                name.to_string(),
+                value.expect("edit carries a value").clone(),
+            );
         }
         Action::Delete => {
             servers.remove(name).ok_or_else(|| entry_missing(name))?;
@@ -433,6 +439,51 @@ fn edit_json(
     }
     serde_json::to_vec_pretty(&document)
         .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))
+}
+
+fn json_table_mut<'a>(
+    document: &'a mut Value,
+    address: &[String],
+    allow_create_container: bool,
+    action: Action,
+    name: &str,
+) -> Result<&'a mut Map<String, Value>> {
+    let mut cursor = document;
+    for (index, key) in address.iter().enumerate() {
+        let path = address[..=index].join(".");
+        if cursor.get(key).is_none() {
+            if action != Action::Add {
+                return Err(entry_missing(name));
+            }
+            if !allow_create_container {
+                return Err(invalid(format!(
+                    "creating the {path} table is not allowed by the manifest"
+                )));
+            }
+            cursor
+                .as_object_mut()
+                .ok_or_else(|| {
+                    Error::new(
+                        FailureCode::ConfigInvalid,
+                        format!("Configuration field {path} must be an object"),
+                    )
+                })?
+                .insert(key.clone(), Value::Object(Map::new()));
+        }
+        cursor = cursor.get_mut(key).ok_or_else(|| {
+            Error::new(
+                FailureCode::ConfigInvalid,
+                format!("Configuration field {path} must be an object"),
+            )
+        })?;
+    }
+    cursor.as_object_mut().ok_or_else(|| {
+        let path = address.join(".");
+        Error::new(
+            FailureCode::ConfigInvalid,
+            format!("Configuration field {path} must be an object"),
+        )
+    })
 }
 
 fn entry_missing(name: &str) -> Error {
@@ -452,42 +503,76 @@ fn scrub(message: &str) -> String {
 
 fn edit_toml(
     bytes: &[u8],
-    servers_key: &str,
+    address: &[String],
     allow_create_container: bool,
     action: Action,
     name: &str,
     value: Option<&Value>,
 ) -> Result<Vec<u8>> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| Error::new(FailureCode::ConfigInvalid, "client document is not UTF-8".to_string()))?;
-    let mut document: toml_edit::DocumentMut = std::str::FromStr::from_str(text)
-        .map_err(|error: toml_edit::TomlError| parse_error("client document", &error.to_string()))?;
-    let root = document.as_table_mut();
-    if !root.contains_key(servers_key) {
-        if action != Action::Add {
-            return Err(entry_missing(name));
-        }
-        if !allow_create_container {
-            return Err(invalid(format!(
-                "creating the {servers_key} table is not allowed by the manifest"
-            )));
-        }
-        root.insert(servers_key, toml_edit::Item::Table(toml_edit::Table::new()));
-    }
-    let servers = root
-        .get_mut(servers_key)
-        .expect("servers key just inserted or found");
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        Error::new(
+            FailureCode::ConfigInvalid,
+            "client document is not UTF-8".to_string(),
+        )
+    })?;
+    let mut document: toml_edit::DocumentMut =
+        std::str::FromStr::from_str(text).map_err(|error: toml_edit::TomlError| {
+            parse_error("client document", &error.to_string())
+        })?;
+    let servers = toml_table_item_mut(
+        document.as_table_mut(),
+        address,
+        allow_create_container,
+        action,
+        name,
+    )?;
     if let Some(inline) = servers.as_inline_table_mut() {
         edit_toml_inline(inline, action, name, value)?;
     } else if let Some(table) = servers.as_table_mut() {
         edit_toml_table(table, action, name, value)?;
     } else {
+        let path = address.join(".");
         return Err(Error::new(
             FailureCode::ConfigInvalid,
-            format!("Configuration field {servers_key} must be a table"),
+            format!("Configuration field {path} must be a table"),
         ));
     }
     Ok(document.to_string().into_bytes())
+}
+
+fn toml_table_item_mut<'a>(
+    root: &'a mut toml_edit::Table,
+    address: &[String],
+    allow_create_container: bool,
+    action: Action,
+    name: &str,
+) -> Result<&'a mut toml_edit::Item> {
+    let Some((key, rest)) = address.split_first() else {
+        return Err(invalid("mutation address must not be empty"));
+    };
+    let path = address[..address.len() - rest.len()].join(".");
+    if !root.contains_key(key) {
+        if action != Action::Add {
+            return Err(entry_missing(name));
+        }
+        if !allow_create_container {
+            return Err(invalid(format!(
+                "creating the {path} table is not allowed by the manifest"
+            )));
+        }
+        root.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let item = root.get_mut(key).expect("key just inserted or found");
+    if rest.is_empty() {
+        return Ok(item);
+    }
+    let next = item.as_table_mut().ok_or_else(|| {
+        Error::new(
+            FailureCode::ConfigInvalid,
+            format!("Configuration field {path} must be a table"),
+        )
+    })?;
+    toml_table_item_mut(next, rest, allow_create_container, action, name)
 }
 
 fn edit_toml_table(
@@ -568,7 +653,10 @@ fn toml_value(value: &Value) -> Result<toml_edit::Value> {
         .clone()
         .serialize(toml_edit::ser::ValueSerializer::new())
         .map_err(|error| {
-            invalid(format!("entry value rejected: {}", scrub(&error.to_string())))
+            invalid(format!(
+                "entry value rejected: {}",
+                scrub(&error.to_string())
+            ))
         })
 }
 
@@ -659,8 +747,7 @@ mod tests {
     }
 
     fn read_revision(client_id: &str) -> String {
-        read_document(client_id, URL)
-            .unwrap()["revision"]
+        read_document(client_id, URL).unwrap()["revision"]
             .as_str()
             .unwrap()
             .to_string()
@@ -689,7 +776,10 @@ mod tests {
             serde_json::json!({"url": URL, "type": "http"})
         );
         assert_eq!(view["url"], URL);
-        assert_eq!(view["revision"], content_hash(&fs::read(home.alpha()).unwrap()));
+        assert_eq!(
+            view["revision"],
+            content_hash(&fs::read(home.alpha()).unwrap())
+        );
     }
 
     #[test]
@@ -757,12 +847,16 @@ mod tests {
             diagnostics[0].as_str().unwrap().contains("workspace"),
             "{diagnostics:?}"
         );
-        // Captured tables are read-only: deleting one fails loudly, the
-        // user table stays editable.
+        // A bare mutation without entry_id stays on the primary user table;
+        // source-selected project rows use mutate_document_in_workspace.
         let revision = view["revision"].as_str().unwrap();
-        let error = mutate_document("scoped", URL, "delete", "/work/a::alpha", None, revision)
-            .unwrap_err();
-        assert!(error.message().contains("does not exist"), "{}", error.message());
+        let error =
+            mutate_document("scoped", URL, "delete", "/work/a::alpha", None, revision).unwrap_err();
+        assert!(
+            error.message().contains("does not exist"),
+            "{}",
+            error.message()
+        );
         let edited = mutate_document(
             "scoped",
             URL,
@@ -783,15 +877,23 @@ mod tests {
         let b = home.root.join("project b");
         let value = json!({"url": "https://example.invalid"});
         for dir in [&a, &b] {
-            write_document(&dir.join(".mcp.json"), &json!({"mcpServers": {"same": value}}).to_string());
+            write_document(
+                &dir.join(".mcp.json"),
+                &json!({"mcpServers": {"same": value}}).to_string(),
+            );
         }
-        write_document(&home.scoped(), &json!({
-            "mcpServers": {"same": value}, "projects": {
-                a.to_str().unwrap(): {"mcpServers": {"same": value}},
-                b.to_str().unwrap(): {"mcpServers": {"same": value}}
-            }
-        }).to_string());
-        let query = |workspace: &Path| read_document_in_workspace("scoped", URL, Some(workspace)).unwrap();
+        write_document(
+            &home.scoped(),
+            &json!({
+                "mcpServers": {"same": value}, "projects": {
+                    a.to_str().unwrap(): {"mcpServers": {"same": value}},
+                    b.to_str().unwrap(): {"mcpServers": {"same": value}}
+                }
+            })
+            .to_string(),
+        );
+        let query =
+            |workspace: &Path| read_document_in_workspace("scoped", URL, Some(workspace)).unwrap();
         let view = query(&a);
         let rows = view["items"].as_array().unwrap();
         assert_eq!(rows.len(), 3, "{view}");
@@ -800,14 +902,17 @@ mod tests {
         assert_eq!(row("user")["writable"], true);
         assert_eq!(row("project_local")["project"], a.to_str().unwrap());
         assert_eq!(row("project_local")["readers"], json!(["scoped"]));
-        assert_eq!(row("project_shared")["writable"], false);
+        assert_eq!(row("project_shared")["writable"], true);
         assert_ne!(row("user")["id"], row("project_local")["id"]);
         assert_ne!(row("project_local")["id"], row("project_shared")["id"]);
-        assert!(query(&b)["items"].as_array().unwrap().iter().any(|item| item["project"] == b.to_str().unwrap()));
+        assert!(query(&b)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["project"] == b.to_str().unwrap()));
         let reader = read_document_in_workspace("scoped-reader", URL, Some(&a)).unwrap();
         assert_eq!(reader["items"][0]["id"], row("user")["id"]);
-        assert_eq!(reader["items"][0]["writable"], false);
-        assert!(mutate_document("scoped-reader", URL, "delete", "same", None, "").is_err());
+        assert_eq!(reader["items"][0]["writable"], true);
         let inventory = client_inventory_documents(&crate::agents::all(), Some(&a)).unwrap();
         let summary = inventory["scoped"]["items"].as_array().unwrap();
         assert_eq!(summary.len(), 3);
@@ -816,9 +921,38 @@ mod tests {
             assert_eq!(item["readers"], brief["readers"]);
             assert!(brief.get("value").is_none());
         }
-        let edit = |id: &str| mutate_document_in_workspace("scoped", URL, "edit", "same", Some(json!({"command":"updated"})), view["revision"].as_str().unwrap(), Some(&a), Some(id));
-        assert!(edit(row("project_shared")["id"].as_str().unwrap()).is_err());
-        let edited = edit(row("user")["id"].as_str().unwrap()).unwrap();
+        let shared_rev = row("project_shared")["revision"].as_str().unwrap();
+        let edit_shared = mutate_document_in_workspace(
+            "scoped",
+            URL,
+            "edit",
+            "same",
+            Some(json!({"command": "shared"})),
+            shared_rev,
+            Some(&a),
+            Some(row("project_shared")["id"].as_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            edit_shared["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["scope"] == "project_shared")
+                .unwrap()["value"]["command"],
+            "shared"
+        );
+        let edited = mutate_document_in_workspace(
+            "scoped",
+            URL,
+            "edit",
+            "same",
+            Some(json!({"command": "updated"})),
+            view["revision"].as_str().unwrap(),
+            Some(&a),
+            Some(row("user")["id"].as_str().unwrap()),
+        )
+        .unwrap();
         assert_eq!(edited["items"].as_array().unwrap().len(), 3);
         assert_eq!(query(&a)["entries"]["same"]["command"], "updated");
     }
@@ -835,8 +969,16 @@ mod tests {
         assert_eq!(inventory["alpha"]["mcp_servers"], Value::Null);
         assert_eq!(inventory["detected-only"]["mcp_servers"], Value::Null);
         assert_eq!(inventory["detected-only"]["items"], json!([]));
-        assert_eq!(read_document("detected-only", URL).unwrap()["items"], json!([]));
-        assert!(crate::client_config::inspect_client_config("detected-only", &marker).unwrap_err().message().contains("detect-only"));
+        assert_eq!(
+            read_document("detected-only", URL).unwrap()["items"],
+            json!([])
+        );
+        assert!(
+            crate::client_config::inspect_client_config("detected-only", &marker)
+                .unwrap_err()
+                .message()
+                .contains("detect-only")
+        );
         assert!(read_document_in_workspace("scoped", URL, Some(Path::new("."))).is_err());
         assert!(read_document_in_workspace("scoped", URL, Some(&marker)).is_err());
     }
@@ -854,7 +996,11 @@ mod tests {
         let view = read_document_in_workspace("scoped", URL, Some(&project)).unwrap();
         assert_eq!(view["items"].as_array().unwrap().len(), 1);
         assert_eq!(view["items"][0]["name"], "legit");
-        assert!(view["diagnostics"].as_array().unwrap().iter().any(|d| d.as_str().unwrap().contains("escapes")));
+        assert!(view["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d.as_str().unwrap().contains("escapes")));
     }
 
     #[test]
@@ -871,7 +1017,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            error.message().contains("does not allow creating its document file"),
+            error
+                .message()
+                .contains("does not allow creating its document file"),
             "{}",
             error.message()
         );
@@ -899,11 +1047,19 @@ mod tests {
         let home = home_guard("read-malformed");
         write_document(&home.alpha(), "{oops");
         let error = read_document("alpha", URL).unwrap_err();
-        assert!(error.message().contains("format error"), "{}", error.message());
+        assert!(
+            error.message().contains("format error"),
+            "{}",
+            error.message()
+        );
         assert!(!error.message().contains("oops"));
         write_document(&home.beta(), "[mcp_servers\nbroken =");
         let error = read_document("beta", URL).unwrap_err();
-        assert!(error.message().contains("format error"), "{}", error.message());
+        assert!(
+            error.message().contains("format error"),
+            "{}",
+            error.message()
+        );
         assert!(!error.message().contains("broken ="));
     }
 
@@ -930,21 +1086,37 @@ mod tests {
     fn mutate_add_creates_missing_declared_file() {
         let home = home_guard("add-create-json");
         assert_eq!(read_revision("alpha"), "");
-        let updated =
-            mutate_document("alpha", URL, "add", "demo", Some(serde_json::json!({"command": "bun"})), "")
-                .unwrap();
+        let updated = mutate_document(
+            "alpha",
+            URL,
+            "add",
+            "demo",
+            Some(serde_json::json!({"command": "bun"})),
+            "",
+        )
+        .unwrap();
         assert_eq!(
             updated["path"].as_str().unwrap(),
             home.alpha().display().to_string()
         );
-        assert_eq!(read_document("alpha", URL).unwrap()["entries"]["demo"]["command"], "bun");
+        assert_eq!(
+            read_document("alpha", URL).unwrap()["entries"]["demo"]["command"],
+            "bun"
+        );
     }
 
     #[test]
     fn mutate_add_creates_missing_declared_toml_file() {
         let home = home_guard("add-create-toml");
-        mutate_document("beta", URL, "add", "demo", Some(serde_json::json!({"command": "node"})), "")
-            .unwrap();
+        mutate_document(
+            "beta",
+            URL,
+            "add",
+            "demo",
+            Some(serde_json::json!({"command": "node"})),
+            "",
+        )
+        .unwrap();
         let body = fs::read_to_string(home.beta()).unwrap();
         assert!(body.contains("[mcp_servers.demo]"), "{body}");
         assert!(body.contains("command"));
@@ -953,7 +1125,10 @@ mod tests {
     #[test]
     fn mutate_rejects_duplicates_and_stale_revisions() {
         let home = home_guard("add-conflicts");
-        write_document(&home.alpha(), r#"{"mcpServers": {"demo": {"command": "node"}}}"#);
+        write_document(
+            &home.alpha(),
+            r#"{"mcpServers": {"demo": {"command": "node"}}}"#,
+        );
         let revision = read_revision("alpha");
         let error = mutate_document(
             "alpha",
@@ -964,7 +1139,11 @@ mod tests {
             &revision,
         )
         .unwrap_err();
-        assert!(error.message().contains("already exists"), "{}", error.message());
+        assert!(
+            error.message().contains("already exists"),
+            "{}",
+            error.message()
+        );
         let error = mutate_document(
             "alpha",
             URL,
@@ -974,7 +1153,11 @@ mod tests {
             "stale",
         )
         .unwrap_err();
-        assert!(error.message().contains("stale revision"), "{}", error.message());
+        assert!(
+            error.message().contains("stale revision"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
@@ -1004,9 +1187,15 @@ mod tests {
         assert_eq!(after_edit_body["unrelated"]["keep"], true);
         assert_eq!(after_edit_body["mcpServers"]["demo"]["command"], "bun");
         assert_eq!(after_edit["revision"], edited["revision"]);
-        let deleted =
-            mutate_document("alpha", URL, "delete", "demo", None, &after_edit["revision"].as_str().unwrap())
-                .unwrap();
+        let deleted = mutate_document(
+            "alpha",
+            URL,
+            "delete",
+            "demo",
+            None,
+            &after_edit["revision"].as_str().unwrap(),
+        )
+        .unwrap();
         assert_eq!(deleted["entries"], serde_json::json!({}));
         let body: Value = serde_json::from_slice(&fs::read(home.alpha()).unwrap()).unwrap();
         assert_eq!(body["unrelated"]["keep"], true);
@@ -1019,21 +1208,53 @@ mod tests {
         write_document(&home.alpha(), r#"{"mcpServers": {}}"#);
         let revision = read_revision("alpha");
         let cases = [
-            ("upsert", "demo", Some(serde_json::json!({})), "unknown action"),
-            ("add", "", Some(serde_json::json!({})), "name must not be empty"),
-            ("add", "demo", Some(serde_json::json!([])), "must be a JSON object"),
+            (
+                "upsert",
+                "demo",
+                Some(serde_json::json!({})),
+                "unknown action",
+            ),
+            (
+                "add",
+                "",
+                Some(serde_json::json!({})),
+                "name must not be empty",
+            ),
+            (
+                "add",
+                "demo",
+                Some(serde_json::json!([])),
+                "must be a JSON object",
+            ),
             ("add", "demo", None, "add requires an entry value"),
-            ("delete", "demo", Some(serde_json::json!({})), "delete takes no entry value"),
-            ("edit", "ghost", Some(serde_json::json!({})), "does not exist"),
+            (
+                "delete",
+                "demo",
+                Some(serde_json::json!({})),
+                "delete takes no entry value",
+            ),
+            (
+                "edit",
+                "ghost",
+                Some(serde_json::json!({})),
+                "does not exist",
+            ),
             ("delete", "ghost", None, "does not exist"),
         ];
         for (action, name, value, needle) in cases {
-            let error =
-                mutate_document("alpha", URL, action, name, value, &revision).unwrap_err();
-            assert!(error.message().contains(needle), "{action}: {}", error.message());
+            let error = mutate_document("alpha", URL, action, name, value, &revision).unwrap_err();
+            assert!(
+                error.message().contains(needle),
+                "{action}: {}",
+                error.message()
+            );
         }
         let error = read_document("nope", URL).unwrap_err();
-        assert!(error.message().contains("Unknown client plugin"), "{}", error.message());
+        assert!(
+            error.message().contains("Unknown client plugin"),
+            "{}",
+            error.message()
+        );
         let error = read_document("alpha", " ").unwrap_err();
         assert!(error.message().contains("non-empty"), "{}", error.message());
     }
@@ -1050,7 +1271,11 @@ mod tests {
             "",
         )
         .unwrap_err();
-        assert!(error.message().contains("detect-only"), "{}", error.message());
+        assert!(
+            error.message().contains("detect-only"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
@@ -1059,10 +1284,18 @@ mod tests {
         let home = home_guard("symlink");
         std::os::unix::fs::symlink(home.root.join("elsewhere.json"), home.alpha()).unwrap();
         let error = read_document("alpha", URL).unwrap_err();
-        assert!(error.message().contains("not a regular file"), "{}", error.message());
-        let error =
-            mutate_document("alpha", URL, "add", "demo", Some(serde_json::json!({})), "").unwrap_err();
-        assert!(error.message().contains("not a regular file"), "{}", error.message());
+        assert!(
+            error.message().contains("not a regular file"),
+            "{}",
+            error.message()
+        );
+        let error = mutate_document("alpha", URL, "add", "demo", Some(serde_json::json!({})), "")
+            .unwrap_err();
+        assert!(
+            error.message().contains("not a regular file"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
@@ -1109,8 +1342,15 @@ args = ['a'] # trailing comment
         assert!(body.contains("# user comment"));
         assert!(body.contains("[mcp_servers.fresh]"), "{body}");
         assert!(body.contains("deno"));
-        let deleted = mutate_document("beta", URL, "delete", "demo", None, &added["revision"].as_str().unwrap())
-            .unwrap();
+        let deleted = mutate_document(
+            "beta",
+            URL,
+            "delete",
+            "demo",
+            None,
+            &added["revision"].as_str().unwrap(),
+        )
+        .unwrap();
         assert_eq!(deleted["entries"]["fresh"]["command"], "deno");
         let body = fs::read_to_string(home.beta()).unwrap();
         assert!(body.contains("# user comment"));
@@ -1120,7 +1360,10 @@ args = ['a'] # trailing comment
     #[test]
     fn toml_inline_servers_round_trip() {
         let home = home_guard("toml-inline");
-        write_document(&home.beta(), "# inline\nmcp_servers = { demo = { command = 'node' } }\n");
+        write_document(
+            &home.beta(),
+            "# inline\nmcp_servers = { demo = { command = 'node' } }\n",
+        );
         let view = read_document("beta", URL).unwrap();
         let edited = mutate_document(
             "beta",
