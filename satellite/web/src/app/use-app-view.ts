@@ -2,6 +2,7 @@ import { useCallback } from "react"
 import { useLocation, useNavigate } from "react-router-dom"
 
 import { type AppView, type InstanceOrigin, useViewTitle } from "@/app/app-view"
+import { readClientsWorkspace } from "@/features/clients/clients-workspace-cache"
 import { useServiceDetailQuery } from "@/features/services/queries"
 import type { ScopeRef, ServiceAddress, ServiceInstance } from "@/lib/api"
 
@@ -134,7 +135,7 @@ function viewFromPath(pathname: string, search: string): AppView {
     const params = new URLSearchParams(search)
     const clientId = params.get("id")?.trim()
     const entryName = params.get("entry")?.trim()
-    const workspace = params.get("workspace") || undefined
+    const workspace = params.get("workspace")?.trim() || readClientsWorkspace()
     return { name: "clients", clientId, entryName: clientId ? entryName : undefined, workspace }
   }
   if (pathname === "/plugins") {
@@ -274,7 +275,8 @@ function pathForView(view: AppView): string {
     const params = new URLSearchParams()
     if (view.clientId) params.set("id", view.clientId)
     if (view.entryName) params.set("entry", view.entryName)
-    if (view.workspace) params.set("workspace", view.workspace)
+    const workspace = view.workspace?.trim() || readClientsWorkspace()
+    if (workspace) params.set("workspace", workspace)
     return params.size ? `/clients?${params.toString()}` : "/clients"
   }
   return `/${view.name}`

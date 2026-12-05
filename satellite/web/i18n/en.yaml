@@ -1228,8 +1228,8 @@ clientMcpApply: Apply
 clientMcpWorkspaceTitle: Project-level MCP
 clientMcpWorkspaceEmptyTitle: No project-level MCP yet
 clientMcpWorkspaceHint: Select a project directory to scan and show its MCP servers.
-clientMcpSelectDirectory: Select project
+clientMcpSelectDirectory: Browse
 clientMcpChangeDirectory: Change project
 clientMcpWorkspaceDialogTitle: Select project directory
 clientMcpProjectEmpty: This project has no MCP entries yet.
-clientsServersGlobal: Global MCP
+clientsServersGlobal: Global

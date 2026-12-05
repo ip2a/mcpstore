@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react"
 
 import {
   ChevronDownIcon,
-  FolderIcon,
   PencilIcon,
   PlusIcon,
   SlidersHorizontalIcon,
@@ -26,7 +25,6 @@ import {
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
-  DialogClose,
   DialogContent,
   DialogFooter,
   DialogHeader,
@@ -36,17 +34,16 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
-import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { Textarea } from "@/components/ui/textarea"
 import {
   useClientPluginMarketQuery,
   useClientPluginsQuery,
 } from "@/features/clients/client-plugins-panel"
+import { writeClientsWorkspace } from "@/features/clients/clients-workspace-cache"
 import { useClientLifecycle, useClientsQuery } from "@/features/clients/queries"
 import { ClientDocumentDialog } from "@/features/clients/client-document-dialog"
+import { ClientMcpEntryDialog } from "@/features/clients/client-mcp-entry-dialog"
 import { sourceLabel } from "@/features/clients/mcp-source"
 import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
 import { useStickyListOrder } from "@/hooks/use-sticky-list-order"
@@ -68,41 +65,6 @@ function isEntry(value: unknown): value is Record<string, unknown> {
 function entryEnabled(value: unknown): boolean {
   if (!isEntry(value)) return true
   return value.enabled !== false
-}
-
-function fieldLabel(key: string, t: (key: string) => string): string {
-  if (key === "url") return t("clientDocumentMcpUrl")
-  if (key === "type") return t("clientDocumentMcpType")
-  return key
-}
-
-function fieldText(value: unknown): string {
-  if (value == null) return ""
-  if (typeof value === "string") return value
-  if (typeof value === "number" || typeof value === "boolean") return String(value)
-  try {
-    return JSON.stringify(value, null, 2)
-  } catch {
-    return String(value)
-  }
-}
-
-function parseFieldText(raw: string, original: unknown): unknown {
-  if (typeof original === "number") {
-    if (!raw.trim()) throw new Error("Empty number")
-    const next = Number(raw)
-    if (!Number.isFinite(next) || (Number.isInteger(next) && !Number.isSafeInteger(next))) {
-      throw new Error("Invalid number")
-    }
-    return next
-  }
-  if (typeof original === "string") return raw
-  if (typeof original === "boolean") return raw === "true"
-  const parsed: unknown = JSON.parse(raw)
-  if (original != null && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed) !== Array.isArray(original))) {
-    throw new Error("Invalid value type")
-  }
-  return parsed
 }
 
 type ClientsNavigate = (next: { clientId?: string; entryName?: string; workspace?: string }) => void
@@ -127,9 +89,6 @@ function projectFolderName(path: string): string {
 function projectEntryHint(item: ClientMcpItem): string {
   return item.path
 }
-
-const FIELD_EDIT_DIALOG_SIZE =
-  "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]"
 
 const EMPTY_CLIENTS: ClientInventory[] = []
 
@@ -173,9 +132,14 @@ export function ClientsView({
   const [query, setQuery] = useState("")
   const [showRemaining, setShowRemaining] = useState(false)
   const [cardClientId, setCardClientId] = useState<string | null>(null)
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false)
   const [deletingClient, setDeletingClient] = useState<ClientInventory | null>(null)
+
+  useEffect(() => {
+    if (workspace.trim()) writeClientsWorkspace(workspace)
+  }, [workspace])
 
   const clients = data ?? EMPTY_CLIENTS
   const refreshing = isFetching || pluginsQuery.isFetching || marketQuery.isFetching
@@ -226,8 +190,24 @@ export function ClientsView({
     () => (workspace.trim() ? items.filter(isProjectScope) : []),
     [items, workspace],
   )
-  const named = items.filter((item) => item.name === entryName)
-  const selected = items.find((item) => item.id === entryName) ?? (named.length === 1 ? named[0] : null)
+  const selectedEntryId = useMemo(() => {
+    if (!entryName) return null
+    const byId = items.find((item) => item.id === entryName)
+    if (byId) return byId.id
+    const named = items.filter((item) => item.name === entryName)
+    return named.length === 1 ? named[0]!.id : null
+  }, [entryName, items])
+
+  useEffect(() => {
+    if (!selectedClient || !entryName || !selectedEntryId) return
+    setEditingEntryId(selectedEntryId)
+    onNavigate?.({ clientId: selectedClient.id })
+  }, [selectedClient, entryName, selectedEntryId, onNavigate])
+
+  const editingEntry =
+    editingEntryId && documentQuery.data
+      ? (documentQuery.data.items.find((item) => item.id === editingEntryId) ?? null)
+      : null
   const shared = new Map<string, ClientMcpItem>()
   for (const client of clients) {
     for (const item of client.items ?? []) {
@@ -306,11 +286,7 @@ export function ClientsView({
   const breadcrumb = selectedClient ? (
     <WorkspaceBreadcrumb
       ariaLabel={t("clientsWorkspaceTitle")}
-      subtitle={
-        entryName
-          ? (selected ? sourceLabel(selected, t) : "")
-          : t("clientsMcpCount", { count: items.length })
-      }
+      subtitle={t("clientsMcpCount", { count: items.length })}
       crumbs={[
         {
           label: t("clientsWorkspaceTitle"),
@@ -318,11 +294,7 @@ export function ClientsView({
         },
         {
           label: selectedClient.label || selectedClient.id,
-          onClick: entryName
-            ? () => onNavigate?.({ clientId: selectedClient.id })
-            : undefined,
         },
-        ...(entryName ? [{ label: selected?.name ?? t("clientsServers") }] : []),
       ]}
     />
   ) : (
@@ -362,31 +334,6 @@ export function ClientsView({
           />
         ) : isPending ? (
           <PageSkeleton />
-        ) : selectedClient && entryName ? (
-          documentQuery.isPending ? (
-            <PageSkeleton />
-          ) : selected && isEntry(selected.value) && documentQuery.data ? (
-            <ClientMcpEntryDetail
-              key={selected.id}
-              busy={saveEntry.isPending}
-              name={selected.name}
-              value={selected.value}
-              onSave={(next) => {
-                saveEntry.mutate({
-                  client: selectedClient,
-                  doc: documentQuery.data,
-                  item: selected,
-                  value: next,
-                })
-              }}
-            />
-          ) : (
-            <PageError
-              title={t("clientDocumentLoadError")}
-              message={t("clientDocumentEmpty")}
-              onRefresh={() => onNavigate?.({ clientId: selectedClient.id })}
-            />
-          )
         ) : selectedClient ? (
           <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-4">
             <section className="flex flex-col gap-6">
@@ -411,9 +358,7 @@ export function ClientsView({
                       description={item.path}
                       name={item.name}
                       value={item.value}
-                      onEdit={() =>
-                        onNavigate?.({ clientId: selectedClient.id, entryName: item.id })
-                      }
+                      onEdit={() => setEditingEntryId(item.id)}
                       onToggle={(enabled) => {
                         if (!documentQuery.data || !isEntry(item.value)) return
                         saveEntry.mutate({
@@ -428,22 +373,10 @@ export function ClientsView({
                 )}
               </SettingsSection>
 
-              {!workspace.trim() ? (
-                <SettingsSection title={t("clientMcpWorkspaceTitle")}>
-                  <SettingsRow
-                    title={t("clientMcpWorkspaceEmptyTitle")}
-                    description={t("clientMcpWorkspaceHint")}
-                  >
-                    <Button size="sm" onClick={() => setWorkspacePickerOpen(true)}>
-                      <FolderIcon data-icon="inline-start" />
-                      {t("clientMcpSelectDirectory")}
-                    </Button>
-                  </SettingsRow>
-                </SettingsSection>
-              ) : (
+              {workspace.trim() ? (
                 <SettingsSection
                   title={projectFolderName(workspace)}
-                  description={workspace}
+                  titleTooltip={workspace}
                 >
                   {documentQuery.isPending ? (
                     <div className="px-4 py-3.5">
@@ -465,9 +398,7 @@ export function ClientsView({
                         description={projectEntryHint(item)}
                         name={item.name}
                         value={item.value}
-                        onEdit={() =>
-                          onNavigate?.({ clientId: selectedClient.id, entryName: item.id })
-                        }
+                        onEdit={() => setEditingEntryId(item.id)}
                         onToggle={(enabled) => {
                           if (!documentQuery.data || !isEntry(item.value)) return
                           saveEntry.mutate({
@@ -480,19 +411,19 @@ export function ClientsView({
                       />
                     ))
                   )}
-                  <SettingsRow
-                    title={t("clientMcpChangeDirectory")}
-                    description={t("clientMcpWorkspaceHint")}
-                  >
-                    <Button size="sm" variant="outline" onClick={() => setWorkspacePickerOpen(true)}>
-                      <FolderIcon data-icon="inline-start" />
-                      {t("clientMcpSelectDirectory")}
-                    </Button>
-                  </SettingsRow>
                 </SettingsSection>
-              )}
+              ) : null}
 
-              {documentQuery.data?.diagnostics.map((message) => <p key={message} className="text-sm text-muted-foreground">{message}</p>)}
+              <SettingsSection title={t("clientMcpSelectDirectory")}>
+                <SettingsRow
+                  title={t("clientMcpSelectDirectory")}
+                  description={t("clientMcpWorkspaceHint")}
+                >
+                  <Button size="sm" onClick={() => setWorkspacePickerOpen(true)}>
+                    {t("clientMcpSelectDirectory")}
+                  </Button>
+                </SettingsRow>
+              </SettingsSection>
             </section>
           </ScrollPane>
         ) : clientId ? (
@@ -567,7 +498,24 @@ export function ClientsView({
       </PanelCard>
 
       {cardClient ? (
-        <ClientDocumentDialog key={`${cardClient.id}:${workspace}`} workspace={workspace} client={cardClient} onClose={() => setCardClientId(null)} />
+        <ClientDocumentDialog
+          key={`${cardClient.id}:${workspace}`}
+          workspace={workspace}
+          client={cardClient}
+          onClose={() => setCardClientId(null)}
+        />
+      ) : null}
+
+      {selectedClient && documentQuery.data && editingEntry ? (
+        <ClientMcpEntryDialog
+          key={`${selectedClient.id}:${editingEntry.id}:${workspace}`}
+          client={selectedClient}
+          doc={documentQuery.data}
+          item={editingEntry}
+          workspace={workspace}
+          initialTab="edit"
+          onClose={() => setEditingEntryId(null)}
+        />
       ) : null}
 
       <AddAgentDialog
@@ -585,6 +533,7 @@ export function ClientsView({
         onOpenChange={setWorkspacePickerOpen}
         onConfirm={(path) => {
           setWorkspacePickerOpen(false)
+          writeClientsWorkspace(path)
           onNavigate?.({ clientId: selectedClient?.id, workspace: path })
         }}
       />
@@ -659,205 +608,6 @@ function ClientMcpEntryRow({
         />
       </div>
     </div>
-  )
-}
-
-function ClientMcpEntryDetail({
-  busy,
-  name,
-  onSave,
-  value,
-}: {
-  busy: boolean
-  name: string
-  onSave: (value: Record<string, unknown>) => void
-  value: Record<string, unknown>
-}) {
-  const { t } = useI18n()
-  const fieldKeys = Object.keys(value)
-
-  return (
-    <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-4">
-      <section className="flex flex-col gap-6">
-        {fieldKeys.length === 0 ? (
-          <SettingsSection title={name}>
-            <div className="px-4 py-3.5 text-sm text-muted-foreground">
-              {t("clientDocumentMcpEmpty")}
-            </div>
-          </SettingsSection>
-        ) : (
-          fieldKeys.map((key) => (
-            <ClientMcpFieldSection
-              key={key}
-              busy={busy}
-              fieldKey={key}
-              label={fieldLabel(key, t)}
-              value={value[key]}
-              onSave={(next) => onSave({ ...value, [key]: next })}
-            />
-          ))
-        )}
-      </section>
-    </ScrollPane>
-  )
-}
-
-function ClientMcpFieldSection({
-  busy,
-  fieldKey,
-  label,
-  onSave,
-  value,
-}: {
-  busy: boolean
-  fieldKey: string
-  label: string
-  onSave: (value: unknown) => void
-  value: unknown
-}) {
-  const { t } = useI18n()
-  const [open, setOpen] = useState(false)
-  const [draft, setDraft] = useState(() => fieldText(value))
-  const multiline = value !== null && typeof value === "object"
-  const isBoolean = typeof value === "boolean"
-  const display = isBoolean ? String(value) : fieldText(value).trim() || "—"
-
-  useEffect(() => {
-    if (!open) return
-    setDraft(fieldText(value))
-  }, [open, value])
-
-  function submit() {
-    if (isBoolean) {
-      onSave(draft === "true")
-    } else {
-      try {
-        onSave(parseFieldText(draft, value))
-      } catch {
-        toast.error(t("clientDocumentUnsupportedValue"))
-        return
-      }
-    }
-    setOpen(false)
-  }
-
-  return (
-    <SettingsSection title={label} description={fieldKey === label ? undefined : fieldKey}>
-      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-        <p
-          className={cn(
-            "min-w-0 flex-1 truncate text-sm leading-snug",
-            multiline ? "font-mono text-xs" : "font-mono",
-            display === "—" && "italic text-muted-foreground",
-          )}
-          title={display}
-        >
-          {display}
-        </p>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          disabled={busy}
-          aria-label={t("edit")}
-          onClick={() => setOpen(true)}
-        >
-          <PencilIcon />
-        </Button>
-      </div>
-
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className={FIELD_EDIT_DIALOG_SIZE}>
-          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[480px]:px-5">
-            <DialogTitle>{label}</DialogTitle>
-          </DialogHeader>
-
-          <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden px-4 py-4 @min-[480px]:grid-cols-2 @min-[480px]:gap-5 @min-[480px]:px-5">
-            <div
-              className={cn(
-                "flex min-w-0 flex-col gap-2",
-                multiline ? "min-h-0 overflow-hidden" : "",
-              )}
-            >
-              <Label className="shrink-0 text-muted-foreground">{t("routeOriginalValue")}</Label>
-              <div
-                className={cn(
-                  "overflow-auto rounded-md border bg-muted/30 px-3",
-                  multiline ? "min-h-0 flex-1 py-2" : "flex h-9 items-center py-1",
-                )}
-              >
-                <p
-                  className={cn(
-                    "break-words text-sm text-muted-foreground",
-                    multiline ? "whitespace-pre-wrap font-mono text-xs" : "truncate font-mono",
-                    display === "—" && "italic",
-                  )}
-                >
-                  {display}
-                </p>
-              </div>
-            </div>
-
-            <div
-              className={cn(
-                "flex min-w-0 flex-col gap-2",
-                multiline ? "min-h-0 overflow-hidden" : "",
-              )}
-            >
-              <Label htmlFor={`client-mcp-field-draft-${fieldKey}`} className="shrink-0">
-                {t("routeNewValue")}
-              </Label>
-              {isBoolean ? (
-                <div className="flex h-9 items-center justify-between gap-3 rounded-md border px-3">
-                  <span className="text-sm">{draft === "true" ? "true" : "false"}</span>
-                  <Switch
-                    checked={draft === "true"}
-                    disabled={busy}
-                    onCheckedChange={(checked) => setDraft(checked ? "true" : "false")}
-                  />
-                </div>
-              ) : multiline ? (
-                <Textarea
-                  id={`client-mcp-field-draft-${fieldKey}`}
-                  value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
-                  className="min-h-0 flex-1 resize-none font-mono text-xs"
-                  spellCheck={false}
-                  autoFocus
-                />
-              ) : (
-                <Input
-                  id={`client-mcp-field-draft-${fieldKey}`}
-                  value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
-                  className="font-mono"
-                  autoFocus
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault()
-                      submit()
-                    }
-                  }}
-                />
-              )}
-            </div>
-          </div>
-
-          <div className="shrink-0 border-t px-5 py-3.5">
-            <DialogFooter className="sm:justify-end">
-              <DialogClose asChild>
-                <Button type="button" variant="outline" disabled={busy}>
-                  {t("cancel")}
-                </Button>
-              </DialogClose>
-              <Button type="button" disabled={busy} onClick={submit}>
-                {t("save")}
-              </Button>
-            </DialogFooter>
-          </div>
-        </DialogContent>
-      </Dialog>
-    </SettingsSection>
   )
 }
 
