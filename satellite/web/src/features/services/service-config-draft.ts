@@ -455,8 +455,12 @@ export function serializeConfigFields(
 
 export function serviceInstanceToFields(service: ServiceInstance): ServiceConfigFields {
   const transportRaw = getServiceTransport(service)
+  // The backend reports "http" (ServerConfig.transport); the historical UI
+  // name for the same transport is "streamable-http". Anything else is stdio.
   const transport: ServiceConfigTransport =
-    transportRaw === "streamable-http" ? "streamable-http" : "stdio"
+    transportRaw === "streamable-http" || transportRaw === "http"
+      ? "streamable-http"
+      : "stdio"
 
   const fields = configToFields({
     ...(service.effective_config || {}),
