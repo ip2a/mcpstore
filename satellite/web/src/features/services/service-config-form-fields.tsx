@@ -266,10 +266,10 @@ function OAuthAdvancedFields({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="auto">{t("oauthStrategyAuto")}</SelectItem>
-            <SelectItem value="prereg">{t("oauthStrategyPrereg")}</SelectItem>
-            <SelectItem value="cimd">{t("oauthStrategyCimd")}</SelectItem>
-            <SelectItem value="dcr">{t("oauthStrategyDcr")}</SelectItem>
+            <SelectItem value="auto">{t("oauthStrategy_auto")}</SelectItem>
+            <SelectItem value="prereg">{t("oauthStrategy_prereg")}</SelectItem>
+            <SelectItem value="cimd">{t("oauthStrategy_cimd")}</SelectItem>
+            <SelectItem value="dcr">{t("oauthStrategy_dcr")}</SelectItem>
           </SelectContent>
         </Select>
         <span className="text-xs text-muted-foreground">
