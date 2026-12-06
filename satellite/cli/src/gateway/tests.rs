@@ -32,30 +32,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_server_forwards_scoped_tool_list_changes() {
+    async fn gateway_server_notifies_only_when_its_published_tool_list_changes() {
         let store = MCPStore::setup_with_options(StoreOptions {
             store: Some(JsonStoreConfig::memory()),
             ..StoreOptions::default()
         })
         .unwrap();
-        let instance_id = ServiceInstanceKey::new("aggregate", ScopeRef::Store).instance_id();
-        let other_instance_id = ServiceInstanceKey::new("other", ScopeRef::Store).instance_id();
         let server = GatewayServer {
             store: Arc::clone(&store),
             scope: ScopeRef::Store,
-            instance_id: Some(instance_id),
+            instance_id: None,
             session_key: None,
             scope_label: "store".to_string(),
             catalog: GatewayCatalog::blank(
                 Arc::clone(&store),
                 ScopeRef::Store,
-                Some(instance_id),
+                None,
                 None,
             ),
             management: Arc::new(GatewayManagementTools::default()),
             caller: None,
             call_log: GatewayCallLog::new(),
         };
+        let catalog = server.catalog_handle();
+        Arc::make_mut(&mut catalog.snapshot.write().unwrap()).tools.push(Tool::new(
+            "stale", "stale tool", Arc::new(Map::new()),
+        ));
         let client_handler = NotificationClient::default();
         let (server_transport, client_transport) = tokio::io::duplex(16 * 1024);
         let server_start =
@@ -76,16 +78,7 @@ mod tests {
             .unwrap();
         let server = server_start.await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        store
-            .event_bus()
-            .publish(
-                Event::new(
-                    EventKind::McpToolsChanged.as_str(),
-                    serde_json::json!({"instanceId": instance_id}),
-                ),
-                true,
-            )
-            .await;
+        catalog.refresh_projection().await;
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(1), subscription.next())
                 .await
@@ -94,16 +87,7 @@ mod tests {
             Some(ServerNotification::ToolListChangedNotification(_))
         ));
 
-        store
-            .event_bus()
-            .publish(
-                Event::new(
-                    EventKind::McpToolsChanged.as_str(),
-                    serde_json::json!({"instanceId": other_instance_id}),
-                ),
-                true,
-            )
-            .await;
+        catalog.refresh_projection().await;
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), subscription.next())
                 .await
@@ -113,16 +97,6 @@ mod tests {
         subscription.cancel().await.unwrap();
         client.cancel().await.unwrap();
         server.cancel().await.unwrap();
-        store
-            .event_bus()
-            .publish(
-                Event::new(
-                    EventKind::McpToolsChanged.as_str(),
-                    serde_json::json!({"instanceId": instance_id}),
-                ),
-                true,
-            )
-            .await;
     }
 
     #[test]

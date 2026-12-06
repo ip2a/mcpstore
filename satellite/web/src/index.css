@@ -3,7 +3,9 @@
 
 @custom-variant dark (&:is(.dark *));
 
-:root {
+:root,
+[data-palette-swatch="light-classic"] {
+  --workspace: var(--muted);
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);
   --card: oklch(1 0 0);
@@ -40,7 +42,9 @@
   --sidebar-ring: oklch(0.708 0 0);
 }
 
-.dark {
+.dark,
+[data-palette-swatch="dark-classic"] {
+  --workspace: var(--muted);
   --background: oklch(0.145 0 0);
   --foreground: oklch(0.985 0 0);
   --card: oklch(0.205 0 0);
@@ -76,7 +80,67 @@
   --sidebar-ring: oklch(0.556 0 0);
 }
 
+:root:not(.dark):not([data-light-palette="classic"]),
+[data-palette-swatch="light-soft"] {
+  --workspace: #f6f6f5;
+  --background: #fff;
+  --card: #fff;
+  --popover: #fff;
+  --foreground: #202020;
+  --primary-foreground: #fff;
+  --secondary: #f8f8f7;
+  --muted: #f8f8f7;
+  --muted-foreground: #646462;
+  --accent: #efefed;
+  --border: #e6e6e4;
+  --input: #d4d4d1;
+  --ring: #797977;
+  --destructive: #b73236;
+  --sidebar: #f8f8f7;
+  --color-emerald-500: #17734e;
+  --color-emerald-600: #17734e;
+  --color-emerald-700: #17734e;
+}
+
+:root.dark[data-dark-palette="soft"],
+[data-palette-swatch="dark-soft"] {
+  --workspace: #171717;
+  --background: #171717;
+  --card: #222;
+  --popover: #222;
+  --foreground: #f3f3f2;
+  --primary-foreground: #222;
+  --secondary: #282828;
+  --muted: #282828;
+  --muted-foreground: #b6b6b2;
+  --accent: #343433;
+  --border: #3b3b39;
+  --input: #50504f;
+  --ring: #aaa;
+  --destructive: #ffa1a1;
+  --sidebar: #222;
+  --color-emerald-400: #85d9a8;
+  --color-emerald-500: #85d9a8;
+}
+
+:root:not(.dark):not([data-light-palette="classic"]),
+:root.dark[data-dark-palette="soft"] {
+  --card-foreground: var(--foreground);
+  --popover-foreground: var(--foreground);
+  --primary: var(--foreground);
+  --secondary-foreground: var(--foreground);
+  --accent-foreground: var(--foreground);
+  --sidebar-foreground: var(--foreground);
+  --sidebar-primary: var(--primary);
+  --sidebar-primary-foreground: var(--primary-foreground);
+  --sidebar-accent: var(--accent);
+  --sidebar-accent-foreground: var(--foreground);
+  --sidebar-border: var(--border);
+  --sidebar-ring: var(--ring);
+}
+
 @theme inline {
+  --color-workspace: var(--workspace);
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);

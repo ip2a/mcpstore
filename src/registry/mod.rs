@@ -23,8 +23,24 @@ pub use models::{
 impl ServiceRegistry {
     pub async fn clear(&self) {
         self.definitions.write().await.clear();
-        self.instances.write().await.clear();
+        let had_members = {
+            let mut instances = self.instances.write().await;
+            let had_members = !instances.is_empty();
+            instances.clear();
+            had_members
+        };
         self.instance_index.write().await.clear();
         self.agent_index.write().await.clear();
+        if had_members {
+            self.bump_membership();
+        }
+    }
+
+    /// Subscribe to registry membership changes (the instance-id set).
+    /// Positioned at the current epoch; `changed().await` fires only when the
+    /// membership set actually changed — not on in-place instance updates
+    /// (tool refreshes, config revisions, mark_applied).
+    pub fn subscribe_membership(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.membership_epoch.subscribe()
     }
 }

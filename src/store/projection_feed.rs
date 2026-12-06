@@ -1,7 +1,5 @@
-//! Cross-process tool projection feed: every projection-relevant KV mutation
-//! becomes a shared-store change, and the gateway bridge turns it into a local
-//! MCP_TOOLS_CHANGED — reusing the existing catalog invalidation chain instead
-//! of a second invalidation mechanism.
+//! Committed inputs to the gateway tool catalog, independent of which API,
+//! transport, or process performed the write.
 
 use openkeyv::{AsyncChangeFeed, ChangeFeedRequest, ChangeFilter, ChangeOperation, ChangeStart};
 
@@ -9,11 +7,12 @@ use crate::kv::KvLayerManager;
 use crate::store::prelude::*;
 
 /// Projection-relevant collections, by layer. This one list drives the shared
-/// ChangeFeed filter; the gateway bridge owns the instance-id parsing per type.
+/// ChangeFeed filter used by the daemon-owned gateway runtime.
 const PROJECTION_TYPES: &[(&str, &str)] = &[
     ("entity", "tools"),
     ("entity", "service_instances"),
     ("entity", "service_definitions"),
+    ("state", "service_state"), // Running gates the gateway even when tool metadata is unchanged.
     ("state", "service_routes"),
     ("state", "tool_routes"),
     ("state", "context_tool_visibility"),

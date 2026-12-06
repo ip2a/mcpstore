@@ -66,6 +66,7 @@ import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 import { queryKeys } from "@/lib/query-keys"
 import { useUiStore } from "@/stores/ui-store"
+import { type ColorMode, paletteChoices, setPalette, useThemePalettes } from "@/stores/theme-palettes"
 
 const compactInputGroupClass = "w-20 shrink-0"
 
@@ -236,7 +237,11 @@ export function SettingsView() {
                         </SelectContent>
                       </Select>
                     </SettingsRow>
+                  </SettingsSection>
+                  <SettingsSection title={t("appearance")}>
                     <ThemeSettingsRow />
+                    <PaletteSettingsRow mode="light" />
+                    <PaletteSettingsRow mode="dark" />
                     {isDesktopShell ? (
                       <SettingsRow
                         title={t("resetDefaultWindowSize")}
@@ -483,6 +488,44 @@ function ThemeSettingsRow() {
       ) : (
         <div className="h-9 w-[calc(3rem*1.6439)]" aria-hidden />
       )}
+    </SettingsRow>
+  )
+}
+
+function PaletteSettingsRow({ mode }: { mode: ColorMode }) {
+  const { t } = useI18n()
+  const selection = useThemePalettes((palettes) => palettes[mode])
+  const title = t(mode === "light" ? "lightPalette" : "darkPalette")
+  const softLabel = mode === "light" ? "paletteWarmGray" : "paletteGraphite"
+
+  return (
+    <SettingsRow title={title}>
+      <Select
+        value={selection}
+        onValueChange={(value) => {
+          if (value === "soft" || value === "classic") setPalette(mode, value)
+        }}
+      >
+        <SelectTrigger className="w-44" aria-label={title}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {paletteChoices.map((choice) => (
+            <SelectItem key={choice} value={choice}>
+              <span
+                aria-hidden
+                data-palette-swatch={`${mode}-${choice}`}
+                className="inline-flex h-3 w-6 overflow-hidden rounded-xs border border-border"
+              >
+                <span className="flex-1 bg-workspace" />
+                <span className="flex-1 bg-card" />
+                <span className="flex-1 bg-foreground" />
+              </span>
+              {t(choice === "classic" ? "paletteClassic" : softLabel)}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
     </SettingsRow>
   )
 }

@@ -8,7 +8,10 @@ import { queryClient } from "@/app/query-client"
 import { ErrorBoundary } from "@/components/shared/error-boundary"
 import { PanelTokenGate } from "@/components/shared/panel-token-gate"
 import { I18nProvider } from "@/lib/i18n-provider"
+import { initializeThemePalettes } from "@/stores/theme-palettes"
 import { App } from "./App"
+
+initializeThemePalettes()
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

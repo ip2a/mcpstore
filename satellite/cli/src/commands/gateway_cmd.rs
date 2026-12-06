@@ -18,6 +18,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
+mod projection_watch;
+
 use crate::BoxErr;
 
 /// `mcpstore gateway`: a fault-isolated HTTP proxy. The daemon owns the MCP
@@ -202,6 +204,7 @@ pub(crate) struct GatewayRuntime {
     router: axum::Router,
     mounts: Arc<MountReconciler>,
     reconcile: tokio::task::JoinHandle<()>,
+    projection_watch: tokio::task::JoinHandle<()>,
 }
 
 impl GatewayRuntime {
@@ -219,6 +222,9 @@ impl GatewayRuntime {
         if let Some(report) = &report {
             report(GatewayBoot::new(GatewayBootPhase::Mounting));
         }
+        // Subscribe before the first snapshot, including every mount built below.
+        let membership = store.subscribe_scope_membership_changes();
+        let feed = store.subscribe_tool_projection_changes().await?;
         let mount_set = build_mounts(&store, &options, Arc::clone(&call_log), &wired_path).await?;
         let generic_path = normalize_http_path(&options.path);
         let mounts = Arc::new(std::sync::RwLock::new(mount_set.routers));
@@ -252,12 +258,14 @@ impl GatewayRuntime {
             generic_path,
             update: tokio::sync::Mutex::new(()),
         });
+        let projection_watch = tokio::spawn(projection_watch::run(Arc::clone(&mounts), feed, membership));
         let reconcile = tokio::spawn(reconcile_loop(Arc::clone(&mounts)));
         Ok(Arc::new(Self {
             options,
             router,
             mounts,
             reconcile,
+            projection_watch,
         }))
     }
 
@@ -306,6 +314,7 @@ impl GatewayRuntime {
 impl Drop for GatewayRuntime {
     fn drop(&mut self) {
         self.reconcile.abort();
+        self.projection_watch.abort();
     }
 }
 

@@ -199,12 +199,16 @@ export function AppSidebar({
     >
       <div
         className={cn(
-          "flex shrink-0 items-center border-b border-border/40 text-muted-foreground",
-          rail ? "h-12 justify-center" : "h-8 gap-2 px-3",
+          "flex shrink-0 items-center border-b border-border/40",
+          rail ? "h-12 justify-center" : "h-14 gap-[0.35em] px-3",
         )}
       >
-        <MarkIcon className={rail ? "size-5 text-foreground" : "size-3.5"} />
-        {!rail ? <span className="truncate font-mono text-xs">mcpstore</span> : null}
+        <MarkIcon className={cn("shrink-0 text-foreground", rail ? "size-5" : "size-6")} />
+        {!rail ? (
+          <span className="min-w-0 truncate text-xl font-semibold tracking-tight text-muted-foreground">
+            mcpstore
+          </span>
+        ) : null}
       </div>
       <nav
         className={cn(

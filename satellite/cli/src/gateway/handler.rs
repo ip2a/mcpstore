@@ -326,33 +326,17 @@ impl ServerHandler for GatewayServer {
     }
 
     async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
-        let active = Arc::new(AtomicBool::new(true));
-        self.store
-            .event_bus()
-            .subscribe(
-                mcpstore::events::types::EventKind::McpToolsChanged.as_str(),
-                0,
-                Arc::new(GatewayToolsChangedNotification {
-                    sink: context.sink().clone(),
-                    active: Arc::clone(&active),
-                    instance_id: self.instance_id,
-                }),
-            )
-            .await;
-        let mut helper_changes = self.catalog.subscribe_search_changes();
+        let mut changes = self.catalog.subscribe_tool_list_changes();
         loop {
             tokio::select! {
                 _ = context.cancelled() => break,
-                changed = helper_changes.changed() => {
-                    // The published helper set moved: the tools surface
-                    // changed for this client too.
+                changed = changes.changed() => {
                     if changed.is_err() || context.sink().notify_tool_list_changed().await.is_err() {
                         break;
                     }
                 }
             }
         }
-        active.store(false, Ordering::Release);
         Ok(())
     }
 
