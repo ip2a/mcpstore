@@ -1,4 +1,4 @@
-import { BadgeCheckIcon } from "lucide-react"
+import { CircleCheckBigIcon } from "lucide-react"
 
 import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
 import { DefaultToolIcon } from "@/components/shared/default-tool-icon"
@@ -39,7 +39,7 @@ export function ToolListCard({
       title={displayName}
       subtitle={
         <>
-          <BadgeCheckIcon className="size-3.5 shrink-0" />
+          <CircleCheckBigIcon className="size-3.5 shrink-0" />
           <span className="truncate">{instance.service_name}</span>
         </>
       }

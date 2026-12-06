@@ -23,7 +23,7 @@ export type AppView =
   | { name: "home" }
   | { name: "services"; cardInstanceId?: string; cardTab?: "sessions" }
   | { name: "scope"; scopeId?: string }
-  | { name: "clients" }
+  | { name: "clients"; clientId?: string; entryName?: string; workspace?: string }
   | { name: "plugins"; tab?: "services" | "agents" }
   | { name: "tools"; instanceId?: string }
   | { name: "tool"; instanceId: string; toolName: string }

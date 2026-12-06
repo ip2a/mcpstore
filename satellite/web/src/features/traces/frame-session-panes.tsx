@@ -119,10 +119,13 @@ export function FrameDetailPane({
               {t("gatewayTruncated")}
             </Badge>
           ) : null}
+          <p
+            className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground"
+            title={fullTime}
+          >
+            {fullTime}
+          </p>
         </div>
-        <p className="text-xs tabular-nums text-muted-foreground" title={fullTime}>
-          {fullTime}
-        </p>
         <p className="truncate font-mono text-xs text-muted-foreground" title={meta}>
           {meta}
         </p>

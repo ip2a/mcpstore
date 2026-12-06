@@ -333,7 +333,7 @@ export type ServiceTabsSettingsPayload = {
 }
 
 export type PluginsSettingsPayload = {
-  market_url?: string
+  market_urls?: string[]
   /** Plugin-market-only HTTP(S)/SOCKS proxy; empty clears. */
   proxy?: string | null
 }
@@ -567,11 +567,16 @@ export {
   getClientVersion,
   wireClient,
   unwireClient,
+  getClientDocument,
+  saveClientDocument,
+  type ClientDocument,
+  type ClientDocumentChange,
   getGatewayStatus,
   getGatewayRequests,
   getGatewayProjection,
   getWiredClients,
   type ClientInventory,
+  type ClientMcpItem,
   type DetectedBy,
   type ExposeConfig,
   type GatewayBoot,
@@ -582,8 +587,6 @@ export {
   type GatewayProjectionMount,
   type GatewayRequestRecord,
   type GatewayRequestsPage,
-  type WireOptions,
-  type WireResult,
   type WiredEntry,
 } from "./api/clients"
 export {

@@ -90,6 +90,15 @@ impl MCPStore {
             .await
     }
 
+    /// Subscribe to registry membership changes (the instance-id read view:
+    /// scope declarations, connect-driven registrations, config reloads,
+    /// reconcile swaps). The epoch advances only when the membership set
+    /// changes — not on in-place instance updates (tool refreshes, config
+    /// revisions) — so consumers can cheaply re-read the read view.
+    pub fn subscribe_scope_membership_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.kernel.control.registry.subscribe_membership()
+    }
+
     pub async fn connect_service(&self, instance_id: InstanceId) -> Result<()> {
         self.kernel.control.connect_service(self, instance_id).await
     }

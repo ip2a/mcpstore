@@ -17,6 +17,8 @@ import { ScrollPane } from "@/components/shared/scroll-pane"
 import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import { PaginationControls } from "@/components/shared/pagination-controls"
 import { Button } from "@/components/ui/button"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { TriangleAlertIcon } from "lucide-react"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
 import {
   useClientPluginMarketQuery,
@@ -24,6 +26,7 @@ import {
   usePluginAction,
   usePluginCatalogRefresh,
   usePluginUpdate,
+  isMarketUnreachableError,
 } from "@/features/clients/client-plugins-panel"
 import { AgentsFilterDialog } from "@/features/plugins/agents-filter-dialog"
 import { ServicesMarketTab } from "@/features/plugins/services-market-tab"
@@ -135,7 +138,13 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
 
   const agentsLoading =
     (marketQuery.isPending && !marketQuery.data) || (pluginsQuery.isPending && !pluginsQuery.data)
-  const agentsErrored = marketQuery.isError || pluginsQuery.isError
+  const marketUnreachable = Boolean(
+    marketQuery.isError && isMarketUnreachableError(marketQuery.error),
+  )
+  const agentsErrored =
+    pluginsQuery.isError ||
+    (marketQuery.isError && !marketUnreachable) ||
+    (!marketQuery.data && marketQuery.isError)
 
   // The agents tab refreshes the catalog itself (the only fetcher); the
   // services tab just refetches. The featured key is a prefix of every
@@ -200,13 +209,61 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
 
           <TabsContent value="agents" className={tabContentClassName}>
             {tab !== "agents" ? null : agentsErrored ? (
-              <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-                <PageError onRefresh={refresh} />
-              </div>
+              <PageError onRefresh={refresh} />
             ) : agentsLoading ? (
-              <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-                <PageSkeleton />
-              </div>
+              <PageSkeleton />
+            ) : tab === "agents" && marketUnreachable ? (
+              <>
+                <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
+                  <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400">
+                    <TriangleAlertIcon />
+                    <AlertTitle>{t("clientPluginMarketUnreachable")}</AlertTitle>
+                    <AlertDescription>
+                      {t("clientPluginMarketUnreachableHint")}
+                    </AlertDescription>
+                  </Alert>
+                </div>
+                {visiblePlugins.length ? (
+                  <>
+                    <ScrollPane
+                      className="min-h-0 flex-1"
+                      innerClassName={WORKSPACE_LIST_INSET_CLASSNAME}
+                    >
+                      <FluidCardGrid>
+                        {paginatedPlugins.map((plugin) => (
+                          <PluginListCard
+                            key={`${plugin.kind}:${plugin.id}`}
+                            busy={pluginBusy}
+                            plugin={plugin}
+                            onInstall={(id) => pluginAction.mutate({ action: "install", id })}
+                            onUpdate={(id) => pluginUpdate.mutate(id)}
+                          />
+                        ))}
+                      </FluidCardGrid>
+                    </ScrollPane>
+                    <PaginationControls
+                      from={from}
+                      to={to}
+                      total={visiblePlugins.length}
+                      pageSize={pagination.pageSize}
+                      pageSizes={pagination.pageSizes}
+                      page={pagination.page}
+                      pageCount={pageCount}
+                      onPageSizeChange={pagination.changePageSize}
+                      onPrevPage={pagination.prevPage}
+                      onNextPage={pagination.nextPage}
+                    />
+                  </>
+                ) : (
+                  <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
+                    <PageEmpty
+                      title={t("noPlugins")}
+                      description={t("noPluginsDescription")}
+                      onRefresh={refresh}
+                    />
+                  </div>
+                )}
+              </>
             ) : visiblePlugins.length ? (
               <>
                 <ScrollPane

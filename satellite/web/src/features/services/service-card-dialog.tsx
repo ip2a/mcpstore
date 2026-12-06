@@ -285,7 +285,7 @@ function ServiceCardDialogBody({
       <DialogContent
         className={cn(
           "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "h-[68dvh] w-[min(90vw,calc(68dvh*1.618))]",
+          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
         )}
       >
         <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">

@@ -304,30 +304,22 @@ function ServicesScopeContent({
 
   if (scopeError) {
     return (
-      <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-        <PageError
-          title={t("agentScopeFailedToLoad")}
-          message={scopeErrorMessage}
-          onRefresh={loadAgentScope}
-        />
-      </div>
+      <PageError
+        title={t("agentScopeFailedToLoad")}
+        message={scopeErrorMessage}
+        onRefresh={loadAgentScope}
+      />
     )
   }
 
   if (error && services.length === 0) {
     return (
-      <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-        <PageError title={t("dashboardFailedToLoad")} message={error} onRefresh={onRefresh} />
-      </div>
+      <PageError title={t("dashboardFailedToLoad")} message={error} onRefresh={onRefresh} />
     )
   }
 
   if (loading && filteredServices.length === 0) {
-    return (
-      <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-        <PageSkeleton />
-      </div>
-    )
+    return <PageSkeleton />
   }
 
   return (

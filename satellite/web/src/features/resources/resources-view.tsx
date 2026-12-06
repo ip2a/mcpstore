@@ -199,33 +199,25 @@ function ResourcesTabContent({
 
   if (error) {
     return (
-      <div className="px-4 py-2">
-        <PageError
-          title={t("resourcesFailedToLoad")}
-          message={errorMessage}
-          onRefresh={loadResources}
-        />
-      </div>
+      <PageError
+        title={t("resourcesFailedToLoad")}
+        message={errorMessage}
+        onRefresh={loadResources}
+      />
     )
   }
 
   if (loading && !resources.length) {
-    return (
-      <div className="px-4 py-2">
-        <PageSkeleton />
-      </div>
-    )
+    return <PageSkeleton />
   }
 
   if (!resources.length) {
     return (
-      <div className="px-4 py-2">
-        <PageEmpty
-          title={t("noResourcesFound")}
-          description={t("noResourcesScopeDescription")}
-          onRefresh={loadResources}
-        />
-      </div>
+      <PageEmpty
+        title={t("noResourcesFound")}
+        description={t("noResourcesScopeDescription")}
+        onRefresh={loadResources}
+      />
     )
   }
 

@@ -113,6 +113,10 @@ pub struct ServiceRegistry {
     pub(in crate::registry) instances: Arc<RwLock<HashMap<InstanceId, ServiceInstance>>>,
     pub(in crate::registry) instance_index: Arc<RwLock<HashMap<ServiceInstanceKey, InstanceId>>>,
     pub(in crate::registry) agent_index: Arc<RwLock<HashMap<String, Vec<InstanceId>>>>,
+    /// Monotonic epoch bumped on every membership change (instance set
+    /// added/removed). Subscribers (`subscribe_membership`) wake to re-read
+    /// the read view; watch coalesces bursts to the latest epoch.
+    pub(in crate::registry) membership_epoch: tokio::sync::watch::Sender<u64>,
 }
 
 impl ServiceRegistry {
@@ -122,6 +126,7 @@ impl ServiceRegistry {
             instances: Arc::new(RwLock::new(HashMap::new())),
             instance_index: Arc::new(RwLock::new(HashMap::new())),
             agent_index: Arc::new(RwLock::new(HashMap::new())),
+            membership_epoch: tokio::sync::watch::channel(0u64).0,
         }
     }
 }

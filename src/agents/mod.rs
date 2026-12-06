@@ -1,20 +1,17 @@
-//! Per coding-client setup: where its MCP configuration lives, what shape its
-//! gateway entry takes, and how to wire and unwire it. Every client is a
-//! declarative manifest (`plugin.toml`) driven by
-//! [`manifest_setup::ManifestSetup`]; `client_config` and `client_wire`
-//! dispatch through [`all`] and [`by_id`], which read the disk-backed
-//! registry in [`registry`].
+//! Manifest-driven client discovery, import and external document schema.
+//! Client configuration management is independent of gateway activation.
 
 pub mod manifest_setup;
 pub mod market;
 pub mod registry;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use self::manifest_setup::DocumentSection;
 use crate::{Error, FailureCode, Result, ServerConfig};
 
 pub use registry::{
@@ -35,43 +32,10 @@ pub trait ClientSetup: Send + Sync {
     /// Entry fields this client's MCP schema accepts; anything else is
     /// reported as unsupported and blocks import.
     fn supported_fields(&self) -> &'static [&'static str];
-    /// The gateway entry as this client's document stores it. Clients whose
-    /// wiring is not a JSON value (Codex's TOML table) return an error here
-    /// and write through [`ClientSetup::wire_entry`] instead.
+    /// The recommended gateway entry, in the client's native schema.
     fn entry_value(&self, url: &str) -> Result<Value>;
     /// Convert one of the client's MCP entries into a store service config.
     fn import_service(&self, name: &str, value: &Value) -> Result<ServerConfig>;
-    // ---- gateway wiring ----
-    /// Insert the gateway entry into the client's document. JSON documents
-    /// write a JSON object; TOML documents append a dotted-header table.
-    /// An identical prior entry is adopted (recording it without touching the
-    /// file); a differing one is reported as [`EntryWrite::Diverged`] unless
-    /// `force` replaces it.
-    fn wire_entry(
-        &self,
-        path: &Path,
-        url: &str,
-        force: bool,
-    ) -> Result<crate::client_wire::EntryWrite> {
-        match self.format() {
-            ConfigFormat::Json => crate::client_wire::wire_json_entry(self, path, url, force),
-            ConfigFormat::Toml => crate::client_wire::wire_toml_entry(self, path, url, force),
-        }
-    }
-    /// Remove the recorded gateway entry; refuse a hand-edited one.
-    fn unwire_entry(&self, entry: &crate::client_wire::WiredEntry) -> Result<()> {
-        match self.format() {
-            ConfigFormat::Json => crate::client_wire::unwire_json_entry(self, entry),
-            ConfigFormat::Toml => crate::client_wire::unwire_toml_entry(self, entry),
-        }
-    }
-    /// Point the recorded gateway entry at a new URL; refuse a hand-edited one.
-    fn refresh_entry_url(&self, entry: &crate::client_wire::WiredEntry, url: &str) -> Result<()> {
-        match self.format() {
-            ConfigFormat::Json => crate::client_wire::refresh_json_entry(self, entry, url),
-            ConfigFormat::Toml => crate::client_wire::refresh_toml_entry(self, entry, url),
-        }
-    }
     // ---- discovery ----
     /// Detection evidence: config files whose presence means this client is
     /// installed (`~` expanded). Distinct from [`ClientSetup::writable_paths`]
@@ -84,10 +48,27 @@ pub trait ClientSetup: Send + Sync {
         &[]
     }
     // ---- writable MCP document ----
-    /// The MCP document(s) the engine may read and write, in priority order.
-    /// Empty when the manifest is detect-only: import and wiring then refuse.
+    /// The primary locator's document candidates, in priority order. Empty
+    /// for a detect-only client, which has no document to manage.
     fn writable_paths(&self) -> Vec<PathBuf> {
         Vec::new()
+    }
+    /// Every declared v3 document, for multi-scope enumeration.
+    fn document_sections(&self) -> &[DocumentSection] {
+        &[]
+    }
+    /// Index into [`ClientSetup::document_sections`] of the writable
+    /// (primary) document.
+    fn primary_document_index(&self) -> Option<usize> {
+        None
+    }
+    /// Whether an explicit add may create the missing document file.
+    fn allows_create_file(&self) -> bool {
+        false
+    }
+    /// Whether an explicit add may create missing literal containers.
+    fn allows_create_container(&self) -> bool {
+        false
     }
 }
 
@@ -161,7 +142,7 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn expand_tilde(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn expand_tilde(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let Some(home) = home_dir() else {
         return paths;
     };
@@ -206,10 +187,8 @@ pub fn cli_executable(setup: &dyn ClientSetup) -> Option<PathBuf> {
     find_command(setup.cli_commands())
 }
 
-/// The client's first writable MCP document that exists on disk (`~`
-/// expanded). Wiring defaults to this: discovery evidence only finds the
-/// client — `[config]` declares what the engine may write, and the two can
-/// diverge after an update.
+/// First existing manifest-declared MCP document. Discovery evidence only
+/// identifies the client and may point to a different file.
 pub fn first_writable_document(setup: &dyn ClientSetup) -> Option<PathBuf> {
     expand_tilde(setup.writable_paths())
         .into_iter()

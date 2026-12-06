@@ -658,6 +658,25 @@ fn fixture_add_args(
     args
 }
 
+fn fixture_add_agent_args(
+    config_path: &Path,
+    service_name: &str,
+    agent_id: &str,
+    extra_env: &[(&str, String)],
+) -> Vec<String> {
+    let mut args = fixture_add_args(config_path, service_name, extra_env);
+    args.splice(
+        2..2,
+        [
+            "--scope".to_string(),
+            "agent".to_string(),
+            "--agent".to_string(),
+            agent_id.to_string(),
+        ],
+    );
+    args
+}
+
 fn call_args(arguments: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
     arguments.as_object().cloned().unwrap()
 }
@@ -1527,6 +1546,168 @@ async fn gateway_command_exposes_store_tools_over_streamable_http_inner() -> Tes
         .map(|text| text.text.as_str())
         .expect("expected text result");
     assert_eq!(text, "Hello, Rust!");
+
+    client.cancel().await?;
+    let _ = gateway_child.shutdown().await;
+    Ok(())
+}
+
+/// Tool names currently served by a gateway mount, as an MCP client sees them.
+async fn mount_tool_names(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let tools = client
+        .list_all_tools()
+        .await?
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    Ok(tools)
+}
+
+/// Poll until the mount's tool set equals `expected`, returning the last seen
+/// set once the deadline passes (so a failed assert shows the actual tools).
+async fn wait_for_mount_tools(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    expected: &[String],
+    seconds: u64,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    loop {
+        let tools = mount_tool_names(client).await?;
+        if tools.as_slice() == expected || tokio::time::Instant::now() >= deadline {
+            return Ok(tools);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test]
+async fn gateway_client_mount_scope_isolation_and_live_lifecycle() -> TestResult {
+    run_test_with_timeout(
+        "gateway_client_mount_scope_isolation_and_live_lifecycle",
+        gateway_client_mount_scope_isolation_and_live_lifecycle_inner(),
+    )
+    .await
+}
+
+/// User contract for a wired `/mcp/claude` client mount on an isolated daemon:
+/// it starts empty; a store-scoped instance of the same service name never
+/// leaks into it; connecting the agent:claude instance publishes its tools
+/// live; disconnecting that instance empties the mount again — all without
+/// restarting the gateway or daemon.
+async fn gateway_client_mount_scope_isolation_and_live_lifecycle_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+
+    // Both scopes register the same service name with distinct tool sets:
+    // the store instance carries one extra tool, so a cross-scope leak would
+    // change the mount's tool set, not just its size.
+    assert_success(
+        &run_cli(&fixture_add_args(
+            &config_path,
+            "demo",
+            &[("MCPSTORE_FIXTURE_EXTRA_TOOLS", "1".to_string())],
+        )),
+        "add store demo",
+    );
+    assert_success(
+        &run_cli(&fixture_add_agent_args(&config_path, "demo", "claude", &[("MCPSTORE_FIXTURE_EXTRA_TOOLS", "0".to_string())])),
+        "add agent demo",
+    );
+
+    let store_args = vec![
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ];
+    let daemon = TestDaemon::start(&store_args).await?;
+
+    // Wired ledger beside the app config. Only client_id and the timestamp
+    // are real ledger fields: the mount scope is always agent:<client_id>
+    // and expose defaults to all-off.
+    let ledger = serde_json::json!({
+        "entries": [{ "client_id": "claude", "applied_at_unix_ms": 0 }]
+    });
+    std::fs::write(
+        temp_dir.join("gateway-wired.json"),
+        serde_json::to_vec_pretty(&ledger)?,
+    )?;
+
+    let gateway_child = spawn_gateway(&daemon, &[]).await?;
+    let mount_url = format!("http://127.0.0.1:{}/mcp/claude", gateway_child.port);
+    let client = match connect_http_client(&mount_url).await {
+        Ok(client) => client,
+        Err(error) => {
+            let stderr_output = gateway_child.shutdown().await;
+            return Err(format!(
+                "client mount handshake failed: {error}; stderr:\n{stderr_output}"
+            )
+            .into());
+        }
+    };
+
+    // Isolated daemon, nothing connected: the wired mount serves an empty
+    // catalog (it exists — the handshake succeeded — and lists nothing).
+    assert_eq!(
+        mount_tool_names(&client).await?,
+        Vec::<String>::new(),
+        "wired /mcp/claude must start empty on an isolated daemon"
+    );
+
+    // Connecting the same-named store instance must not leak into the mount.
+    daemon.connect_service("demo", "scope=store").await?;
+    assert_eq!(
+        mount_tool_names(&client).await?,
+        Vec::<String>::new(),
+        "store-scoped demo must not leak into agent mount /mcp/claude"
+    );
+
+    // agent:claude connect publishes exactly greet — live. extra_tool_0 from
+    // the same-named store instance must stay hidden.
+    daemon
+        .connect_service("demo", "scope=agent&agent_id=claude")
+        .await?;
+    let tools = wait_for_mount_tools(&client, &["greet".to_string()], 15).await?;
+    assert_eq!(
+        tools,
+        vec!["greet".to_string()],
+        "agent:claude connect must publish exactly greet on /mcp/claude; the mount catalog is \
+         event-driven, so connect's tool sync must invalidate the snapshot built before the connect"
+    );
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("greet")
+                .with_arguments(call_args(serde_json::json!({"name": "Mount"}))),
+        )
+        .await?;
+    assert_eq!(
+        result
+            .content
+            .first()
+            .and_then(ContentBlock::as_text)
+            .map(|text| text.text.as_str()),
+        Some("Hello, Mount!")
+    );
+
+    // Disconnect empties the mount live: same gateway process, same daemon.
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/services/demo/disconnect?scope=agent&agent_id=claude",
+            daemon.core_url
+        ))
+        .send()
+        .await?;
+    assert!(
+        response.status().is_success(),
+        "disconnect rejected: {}",
+        response.text().await.unwrap_or_default()
+    );
+    let tools = wait_for_mount_tools(&client, &[], 20).await?;
+    assert_eq!(
+        tools,
+        Vec::<String>::new(),
+        "disconnect must remove agent:claude tools from /mcp/claude without a restart"
+    );
 
     client.cancel().await?;
     let _ = gateway_child.shutdown().await;

@@ -110,31 +110,15 @@ pub fn enable(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuse to act on a plugin whose client still carries gateway entries.
-/// Those files belong to the wire ledger; mutating the plugin behind its
-/// back would corrupt them. A corrupt ledger is a hard stop, never a pass.
-/// Shared by disable and market uninstall.
-pub(crate) fn refuse_while_wired(id: &str, action: &str) -> Result<()> {
-    let wired =
-        crate::client_wire::load_wired_state(&crate::client_wire::wired_state_default_path())
-            .map_err(|error| {
-                Error::new(
-                    FailureCode::Internal,
-                    format!("cannot verify wiring for plugin {id}: {error}"),
-                )
-            })?;
-    if wired.entries.iter().any(|entry| entry.client_id == id) {
+/// Disable a plugin: remove it from the enabled list only, folder untouched.
+pub fn disable(id: &str, ledger: &Path) -> Result<()> {
+    let active = crate::client_wire::load_wired_state(ledger)?;
+    if active.entries.iter().any(|entry| entry.client_id == id) {
         return Err(Error::new(
             FailureCode::InvalidInput,
-            format!("plugin {id} still has gateway entries; unwire it before {action}"),
+            format!("plugin {id} is active; deactivate it before disabling"),
         ));
     }
-    Ok(())
-}
-
-/// Disable a plugin: remove it from the enabled list only, folder untouched.
-pub fn disable(id: &str) -> Result<()> {
-    refuse_while_wired(id, "disabling")?;
     let mut enabled = current_enabled();
     let before = enabled.len();
     enabled.retain(|enabled_id| enabled_id != id);
@@ -316,9 +300,10 @@ fn save_trace_at(path: &Path, trace: &DetectionTrace) -> Result<()> {
 
 /// Test-only: replace the registry with setups parsed from synthetic
 /// manifests, so client-config tests never depend on a real plugin directory
-/// or the market. Three shapes cover the JSON and TOML surfaces the wire and
-/// import code dispatches on; ids are synthetic (alpha..delta), never real
-/// client names.
+/// or the market. The shapes cover the JSON and TOML surfaces the wire and
+/// import code dispatches on, plus a claude-shaped two-scope document; ids
+/// are synthetic (alpha..delta, scoped, detected-only), never real client
+/// names.
 #[cfg(any(test, feature = "test-agent-fixtures"))]
 #[doc(hidden)]
 pub fn install_for_tests() {
@@ -330,17 +315,28 @@ pub fn install_for_tests() {
 [plugin]
 id = "alpha"
 label = "Alpha"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 description = "Synthetic JSON test client (mcpServers)."
 
-[config]
-paths = ["~/alpha.json"]
+[[documents]]
+id = "user"
 format = "json"
-servers_key = "mcpServers"
+candidates = ["~/alpha.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+  gateway_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["command", "args", "env", "url", "headers"]
 
-[gateway]
+[gateway_profiles.default]
 url_key = "url"
 extra = { type = "http" }
 
@@ -356,17 +352,28 @@ config_dirs = ["~/.alpha"]
 [plugin]
 id = "beta"
 label = "Beta"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 description = "Synthetic TOML test client (mcp_servers)."
 
-[config]
-paths = ["~/.beta/config.toml"]
+[[documents]]
+id = "user"
 format = "toml"
-servers_key = "mcp_servers"
+candidates = ["~/.beta/config.toml"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcp_servers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+  gateway_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["command", "args", "env", "url", "headers"]
 
-[gateway]
+[gateway_profiles.default]
 url_key = "url"
 
 [discover]
@@ -382,19 +389,29 @@ config_dirs = ["~/.beta"]
 [plugin]
 id = "gamma"
 label = "Gamma"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 description = "Synthetic JSON test client (mcp, array commands)."
 
-[config]
-paths = ["~/gamma.json"]
+[[documents]]
+id = "user"
 format = "json"
-servers_key = "mcp"
+candidates = ["~/gamma.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcp"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["type", "command", "args", "environment", "url", "headers"]
 command_shape = "array"
 env_key = "environment"
 
-[config.type_map]
+[import_profiles.default.type_map]
 local = "command"
 remote = "url"
 
@@ -403,25 +420,147 @@ config_paths = ["~/gamma.json"]
 "#,
         ),
         (
-            // JSON mcpServers without a gateway section.
+            // JSON mcpServers without a gateway profile.
             "delta",
             r#"
 [plugin]
 id = "delta"
 label = "Delta"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 description = "Synthetic JSON test client (no gateway)."
 
-[config]
-paths = ["~/delta.json"]
+[[documents]]
+id = "user"
 format = "json"
-servers_key = "mcpServers"
+candidates = ["~/delta.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["command", "args", "env", "url"]
 
 [discover]
 config_paths = ["~/delta.json"]
 config_dirs = ["~/.delta"]
+"#,
+        ),
+        (
+            // Claude-shaped: one file, two scopes — a user table plus a
+            // capture over per-project tables, and a workspace document.
+            "scoped",
+            r#"
+[plugin]
+id = "scoped"
+label = "Scoped"
+spec_version = 3
+plugin_version = "1.0.0"
+description = "Synthetic two-scope test client (capture locator)."
+
+[[documents]]
+id = "user_state"
+format = "json"
+candidates = ["~/scoped.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+  gateway_profile = "default"
+
+  [[documents.locators]]
+  id = "project_local"
+  table = ["projects", { capture = "project" }, "mcpServers"]
+  scope = "project_local"
+[[documents]]
+id = "shared"
+format = "json"
+workspace_file = ".mcp.json"
+
+  [[documents.locators]]
+  id = "shared"
+  table = ["mcpServers"]
+  scope = "project_shared"
+[import_profiles.default]
+supported_fields = ["type", "command", "args", "env", "url", "headers"]
+
+[gateway_profiles.default]
+url_key = "url"
+extra = { type = "http" }
+
+[discover]
+config_paths = ["~/scoped.json"]
+"#,
+        ),
+        (
+            // No creation allowances — add must refuse.
+            "no-create",
+            r#"
+[plugin]
+id = "no-create"
+label = "No Create"
+spec_version = 3
+plugin_version = "1.0.0"
+description = "Synthetic test client (writable but non-creating)."
+
+[[documents]]
+id = "user"
+format = "json"
+candidates = ["~/no-create.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  import_profile = "default"
+
+[import_profiles.default]
+supported_fields = ["command"]
+
+[discover]
+config_paths = ["~/no-create.json"]
+"#,
+        ),
+        (
+            "scoped-reader",
+            r#"
+[plugin]
+id = "scoped-reader"
+label = "Scoped Reader"
+spec_version = 3
+plugin_version = "1.0.0"
+[[documents]]
+id = "shared-user"
+format = "json"
+candidates = ["~/scoped.json"]
+  [[documents.locators]]
+  id = "shared-table"
+  table = ["mcpServers"]
+  scope = "user"
+[discover]
+config_paths = ["~/scoped-reader-marker"]
+"#,
+        ),
+        (
+            "detected-only",
+            r#"
+[plugin]
+id = "detected-only"
+label = "Detected Only"
+spec_version = 3
+plugin_version = "1.0.0"
+[discover]
+config_paths = ["~/detect-marker"]
+cli_commands = ["example-detected-only"]
 "#,
         ),
     ];
@@ -447,13 +586,23 @@ mod tests {
 [plugin]
 id = "{id}"
 label = "Test {id}"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 
-[config]
-paths = ["~/{id}.json"]
+[[documents]]
+id = "user"
 format = "json"
-servers_key = "mcpServers"
+candidates = ["~/{id}.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["command"]
 
 [discover]

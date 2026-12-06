@@ -247,29 +247,21 @@ function ToolsTabContent({
 
   if (error) {
     return (
-      <div className="px-4 py-2">
-        <PageError title={t("toolsFailedToLoad")} message={errorMessage} onRefresh={loadTools} />
-      </div>
+      <PageError title={t("toolsFailedToLoad")} message={errorMessage} onRefresh={loadTools} />
     )
   }
 
   if (loading && !tools.length) {
-    return (
-      <div className="px-4 py-2">
-        <PageSkeleton />
-      </div>
-    )
+    return <PageSkeleton />
   }
 
   if (!tools.length) {
     return (
-      <div className="px-4 py-2">
-        <PageEmpty
-          title={t("noTools")}
-          description={t("noToolsScopeDescription")}
-          onRefresh={loadTools}
-        />
-      </div>
+      <PageEmpty
+        title={t("noTools")}
+        description={t("noToolsScopeDescription")}
+        onRefresh={loadTools}
+      />
     )
   }
 

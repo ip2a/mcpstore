@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
+import { ApiError } from "@/lib/api"
 import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { PluginListCard } from "@/components/shared/plugin-list-card"
-import { Button } from "@/components/ui/button"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { TriangleAlertIcon } from "lucide-react"
 import {
   detectMarketClients,
   disableClientPlugin,
@@ -15,11 +17,14 @@ import {
   refreshMarketCatalog,
   uninstallClientPlugin,
   updateClientPlugin,
-  type ClientPlugin,
-  type MarketPlugin,
 } from "@/lib/api/plugins"
 import { useI18n } from "@/lib/i18n-context"
 import { queryKeys } from "@/lib/query-keys"
+
+/** The market-unreachable failure code is deliberately separate from generic internal errors. */
+export function isMarketUnreachableError(error: unknown): boolean {
+  return error instanceof ApiError && error.code === "market_unreachable"
+}
 
 function usePluginRefresh() {
   const queryClient = useQueryClient()
@@ -81,11 +86,21 @@ export function usePluginUpdate() {
 /** Fetch, validate, and cache the catalog from the configured market source. */
 export function usePluginCatalogRefresh() {
   const queryClient = useQueryClient()
+  const { t } = useI18n()
   return useMutation({
     mutationFn: refreshMarketCatalog,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.clientPlugins })
       void queryClient.invalidateQueries({ queryKey: queryKeys.clientPluginMarket })
+    },
+    onError: (error) => {
+      if (isMarketUnreachableError(error)) {
+        toast.warning(t("clientPluginMarketUnreachable"), {
+          description: t("clientPluginMarketUnreachableHint"),
+        })
+        return
+      }
+      toast.error(error instanceof Error ? error.message : String(error))
     },
   })
 }
@@ -102,52 +117,6 @@ export function useClientPluginMarketQuery() {
     queryKey: queryKeys.clientPluginMarket,
     queryFn: listMarketPlugins,
   })
-}
-
-/** Install / Update / Uninstall controls for one client row, left of the Connect switch. */
-export function ClientPluginRowActions({
-  clientId,
-  busy,
-  installed,
-  marketEntry,
-  onInstall,
-  onUninstall,
-  onUpdate,
-}: {
-  clientId: string
-  busy: boolean
-  installed: ClientPlugin | undefined
-  marketEntry: MarketPlugin | undefined
-  onInstall: (id: string) => void
-  onUninstall: (id: string) => void
-  onUpdate: (id: string) => void
-}) {
-  const { t } = useI18n()
-
-  if (installed) {
-    return (
-      <div className="flex shrink-0 items-center gap-1">
-        {marketEntry?.update_available ? (
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => onUpdate(clientId)}>
-            {t("clientPluginUpdate")}
-          </Button>
-        ) : null}
-        <Button size="sm" variant="ghost" disabled={busy} onClick={() => onUninstall(clientId)}>
-          {t("clientPluginUninstall")}
-        </Button>
-      </div>
-    )
-  }
-
-  if (marketEntry && !marketEntry.installed) {
-    return (
-      <Button size="sm" variant="outline" disabled={busy} onClick={() => onInstall(clientId)}>
-        {t("clientPluginInstall")}
-      </Button>
-    )
-  }
-
-  return null
 }
 
 export function useDetectMarketClients() {
@@ -181,6 +150,17 @@ export function ClientPluginMarketPanel({
   const marketPlugins = market.data?.plugins ?? []
 
   if (market.isError) {
+    if (isMarketUnreachableError(market.error)) {
+      return (
+        <div className="px-4 py-2">
+          <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400">
+            <TriangleAlertIcon />
+            <AlertTitle>{t("clientPluginMarketUnreachable")}</AlertTitle>
+            <AlertDescription>{t("clientPluginMarketUnreachableHint")}</AlertDescription>
+          </Alert>
+        </div>
+      )
+    }
     return (
       <div className="px-4 py-2">
         <p className="text-sm text-destructive">

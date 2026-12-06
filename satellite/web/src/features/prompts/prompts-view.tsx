@@ -199,33 +199,25 @@ function PromptsTabContent({
 
   if (error) {
     return (
-      <div className="px-4 py-2">
-        <PageError
-          title={t("promptsFailedToLoad")}
-          message={errorMessage}
-          onRefresh={loadPrompts}
-        />
-      </div>
+      <PageError
+        title={t("promptsFailedToLoad")}
+        message={errorMessage}
+        onRefresh={loadPrompts}
+      />
     )
   }
 
   if (loading && !prompts.length) {
-    return (
-      <div className="px-4 py-2">
-        <PageSkeleton />
-      </div>
-    )
+    return <PageSkeleton />
   }
 
   if (!prompts.length) {
     return (
-      <div className="px-4 py-2">
-        <PageEmpty
-          title={t("noPromptsFound")}
-          description={t("noPromptsScopeDescription")}
-          onRefresh={loadPrompts}
-        />
-      </div>
+      <PageEmpty
+        title={t("noPromptsFound")}
+        description={t("noPromptsScopeDescription")}
+        onRefresh={loadPrompts}
+      />
     )
   }
 

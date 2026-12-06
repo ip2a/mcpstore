@@ -1,9 +1,19 @@
 //! Manifest-based client setup: a declarative `plugin.toml` drives everything
-//! the store needs to detect, inspect, import, and wire one coding client.
+//! the store needs to detect a coding client and manage its MCP configuration.
 //! No per-client Rust code: adding a client is adding a manifest.
+//!
+//! This host speaks spec 3 only: `[[documents]]` with `[[documents.locators]]`
+//! plus named `[import_profiles.*]` / `[gateway_profiles.*]`. A v2 `[config]` /
+//! `[gateway]` manifest is an unknown-field error, never a compatibility path.
+//!
+//! Legacy call points that still need one writer (import, wiring, bare add)
+//! are served by the manifest's **primary locator**: the first locator whose
+//! document has file candidates. Its document supplies format, candidates and
+//! the entry table key; its profiles supply import and gateway-entry
+//! semantics. The host owns editability; plugins describe positions only.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -12,21 +22,17 @@ use crate::agents::{as_object, build_service, reject_unsupported, ClientSetup};
 use crate::client_config::{string_map, ConfigFormat};
 use crate::{Error, FailureCode, Result, ServerConfig};
 
-/// Plugin manifest parsed from `plugin.toml`, protocol version 2.
-///
-/// The two path roles are distinct: `[discover]` is recognition evidence
-/// (where this client leaves traces — it may match files nobody can write),
-/// while `[config]` declares the MCP document the engine may actually read
-/// and write. A manifest without `[config]` is detect-only: the client shows
-/// up in listings but cannot be imported or wired.
+/// Plugin manifest parsed from `plugin.toml`, protocol version 3.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginManifest {
     pub plugin: PluginMetadata,
     #[serde(default)]
-    pub config: Option<ConfigSection>,
+    pub documents: Vec<DocumentSection>,
     #[serde(default)]
-    pub gateway: Option<GatewaySection>,
+    pub import_profiles: HashMap<String, ImportProfile>,
+    #[serde(default)]
+    pub gateway_profiles: HashMap<String, GatewayProfile>,
     pub discover: DiscoverSection,
 }
 
@@ -50,23 +56,72 @@ pub struct PluginMetadata {
     pub icon_source: Option<String>,
 }
 
+/// One MCP document: a file (ordered candidates, `~` expanded, first existing
+/// wins) or a workspace file (one instance per selected workspace root),
+/// plus the locators that name entry tables inside it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ConfigSection {
-    /// The MCP document(s) the engine may read and write, in priority order
-    /// (`~` expanded). Detection uses `[discover]`; these paths are only for
-    /// import and wiring. Defaulted so an empty (or old, spec-1) section
-    /// reaches the explicit validations rather than failing deserialization.
+pub struct DocumentSection {
+    pub id: String,
+    /// Strict codec for the whole document: "json" or "toml".
+    pub format: String,
     #[serde(default)]
-    pub paths: Vec<String>,
+    pub candidates: Vec<String>,
     #[serde(default)]
-    pub paths_macos: Vec<String>,
+    pub candidates_macos: Vec<String>,
     #[serde(default)]
-    pub paths_linux: Vec<String>,
+    pub candidates_linux: Vec<String>,
     #[serde(default)]
-    pub paths_windows: Vec<String>,
-    pub format: String, // "json" | "toml"
-    pub servers_key: String,
+    pub candidates_windows: Vec<String>,
+    /// Fixed path relative to each workspace root (e.g. `.mcp.json`).
+    /// Exclusive with `candidates`.
+    #[serde(default)]
+    pub workspace_file: Option<String>,
+    pub locators: Vec<Locator>,
+}
+
+/// One path segment inside a document: a literal key, or a capture that
+/// traverses one level of object members (e.g. `projects.<each>.mcpServers`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum TableSegment {
+    Literal(String),
+    Capture { capture: String },
+}
+
+/// Identity of each resolved entry-table instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    User,
+    ProjectLocal,
+    ProjectShared,
+}
+
+/// Names one entry table inside a document.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Locator {
+    pub id: String,
+    pub table: Vec<TableSegment>,
+    pub scope: Scope,
+    /// Allow creating the missing document file on explicit add.
+    #[serde(default)]
+    pub create_file: bool,
+    /// Allow creating missing literal containers along the table path on
+    /// explicit add; never creates captured keys.
+    #[serde(default)]
+    pub create_container: bool,
+    #[serde(default)]
+    pub import_profile: Option<String>,
+    #[serde(default)]
+    pub gateway_profile: Option<String>,
+}
+
+/// Named reusable import-mapping rule, referenced by locators.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportProfile {
     pub supported_fields: Vec<String>,
     /// How the `command` field is written: a single string, or an array whose
     /// first element is the executable.
@@ -85,34 +140,22 @@ pub struct ConfigSection {
     pub reject_disabled: bool,
 }
 
+/// Named reusable gateway-entry shape, referenced by locators. Declaring one
+/// means the client supports remote entries; there is no separate flag.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayProfile {
+    pub url_key: String,
+    #[serde(default)]
+    pub extra: HashMap<String, Value>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CommandShape {
     #[default]
     String,
     Array,
-}
-
-/// Explicit gateway capability: how a remote entry is written into the
-/// client's document. Requires `[config]` — a gateway entry goes into the
-/// writable document, so declaring one without it is a manifest error.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GatewaySection {
-    #[serde(default = "default_url_key")]
-    pub url_key: String,
-    #[serde(default)]
-    pub extra: HashMap<String, Value>,
-    #[serde(default = "default_supports_remote")]
-    pub supports_remote: bool,
-}
-
-fn default_url_key() -> String {
-    "url".to_string()
-}
-
-fn default_supports_remote() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -136,6 +179,19 @@ pub struct DiscoverSection {
     pub config_dirs_windows: Vec<String>,
     #[serde(default)]
     pub cli_commands: Vec<String>,
+}
+
+impl DocumentSection {
+    /// File candidates for the current platform: the per-OS override list
+    /// when set, else the base list.
+    pub fn platform_candidates(&self) -> Vec<PathBuf> {
+        ManifestSetup::platform_paths(
+            &self.candidates,
+            &self.candidates_macos,
+            &self.candidates_linux,
+            &self.candidates_windows,
+        )
+    }
 }
 
 impl DiscoverSection {
@@ -172,6 +228,8 @@ pub struct ManifestSetup {
     supported_fields: &'static [&'static str],
     cli_commands: &'static [&'static str],
     manifest: PluginManifest,
+    /// (document index, locator index) of the primary file-based locator.
+    primary: Option<(usize, usize)>,
 }
 
 fn leak_str(value: &str) -> &'static str {
@@ -211,11 +269,11 @@ impl ManifestSetup {
         })?;
 
         let id = &manifest.plugin.id;
-        if manifest.plugin.spec_version != 2 {
+        if manifest.plugin.spec_version != 3 {
             return Err(Error::new(
                 FailureCode::Internal,
                 format!(
-                    "plugin {id}: unsupported spec_version {}, want 2",
+                    "plugin {id}: unsupported spec_version {}, want 3",
                     manifest.plugin.spec_version
                 ),
             ));
@@ -235,56 +293,7 @@ impl ManifestSetup {
                 format!("plugin {id}: icon and icon_source must appear together"),
             ));
         }
-        if manifest.gateway.is_some() && manifest.config.is_none() {
-            return Err(Error::new(
-                FailureCode::Internal,
-                format!("plugin {id}: [gateway] requires a [config] section"),
-            ));
-        }
-        if let Some(config) = &manifest.config {
-            match config.format.as_str() {
-                "json" | "toml" => {}
-                other => {
-                    return Err(Error::new(
-                        FailureCode::Internal,
-                        format!("plugin {id}: unknown config format {other:?}"),
-                    ))
-                }
-            }
-            if let Some(type_map) = &config.type_map {
-                for (value, field) in type_map {
-                    if field != "command" && field != "url" {
-                        return Err(Error::new(
-                            FailureCode::Internal,
-                            format!(
-                                "plugin {id}: type_map {value:?} must map to \"command\" or \"url\""
-                            ),
-                        ));
-                    }
-                }
-            }
-            if config.paths.is_empty()
-                && config.paths_macos.is_empty()
-                && config.paths_linux.is_empty()
-                && config.paths_windows.is_empty()
-            {
-                return Err(Error::new(
-                    FailureCode::Internal,
-                    format!("plugin {id}: [config] must declare at least one writable path"),
-                ));
-            }
-        }
-        let discover = &manifest.discover;
-        if discover.config_paths.is_empty()
-            && discover.config_paths_macos.is_empty()
-            && discover.config_paths_linux.is_empty()
-            && discover.config_paths_windows.is_empty()
-            && discover.config_dirs.is_empty()
-            && discover.config_dirs_macos.is_empty()
-            && discover.config_dirs_linux.is_empty()
-            && discover.config_dirs_windows.is_empty()
-            && discover.cli_commands.is_empty()
-        {
+        if manifest.discover.discover_is_empty() {
             return Err(Error::new(
                 FailureCode::Internal,
                 format!(
@@ -293,42 +302,188 @@ impl ManifestSetup {
             ));
         }
 
-        let empty: &[String] = &[];
+        let mut document_ids = std::collections::HashSet::new();
+        for document in manifest.documents.iter() {
+            match document.format.as_str() {
+                "json" | "toml" => {}
+                other => {
+                    return Err(Error::new(
+                        FailureCode::Internal,
+                        format!(
+                            "plugin {id}: document {}: unknown format {other:?}",
+                            document.id
+                        ),
+                    ))
+                }
+            }
+            if !document_ids.insert(document.id.as_str()) {
+                return Err(Error::new(
+                    FailureCode::Internal,
+                    format!("plugin {id}: duplicate document id {}", document.id),
+                ));
+            }
+            let has_candidates = !document.candidates.is_empty()
+                || !document.candidates_macos.is_empty()
+                || !document.candidates_linux.is_empty()
+                || !document.candidates_windows.is_empty();
+            if document.workspace_file.is_some() {
+                if has_candidates {
+                    return Err(Error::new(
+                        FailureCode::Internal,
+                        format!(
+                            "plugin {id}: document {}: workspace_file is exclusive with candidates",
+                            document.id
+                        ),
+                    ));
+                }
+            } else if !has_candidates {
+                return Err(Error::new(
+                    FailureCode::Internal,
+                    format!(
+                        "plugin {id}: document {} must declare candidates or a workspace_file",
+                        document.id
+                    ),
+                ));
+            }
+            if document.locators.is_empty() {
+                return Err(Error::new(
+                    FailureCode::Internal,
+                    format!(
+                        "plugin {id}: document {} must declare at least one locator",
+                        document.id
+                    ),
+                ));
+            }
+            let mut locator_ids = std::collections::HashSet::new();
+            for locator in &document.locators {
+                if !locator_ids.insert(locator.id.as_str()) {
+                    return Err(Error::new(
+                        FailureCode::Internal,
+                        format!(
+                            "plugin {id}: duplicate locator id {} in document {}",
+                            locator.id, document.id
+                        ),
+                    ));
+                }
+                if locator.scope == Scope::ProjectLocal
+                    && !locator
+                        .table
+                        .iter()
+                        .any(|segment| matches!(segment, TableSegment::Capture { .. }))
+                {
+                    return Err(Error::new(
+                        FailureCode::Internal,
+                        format!(
+                            "plugin {id}: locator {} has scope project_local and needs a {{ capture = ... }} table segment",
+                            locator.id
+                        ),
+                    ));
+                }
+                if locator.scope == Scope::ProjectShared && document.workspace_file.is_none() {
+                    return Err(Error::new(
+                        FailureCode::Internal,
+                        format!(
+                            "plugin {id}: locator {} has scope project_shared but document {} has no workspace_file",
+                            locator.id, document.id
+                        ),
+                    ));
+                }
+                if let Some(name) = &locator.import_profile {
+                    if !manifest.import_profiles.contains_key(name) {
+                        return Err(Error::new(
+                            FailureCode::Internal,
+                            format!(
+                                "plugin {id}: locator {} references unknown import_profile {name:?}",
+                                locator.id
+                            ),
+                        ));
+                    }
+                }
+                if let Some(name) = &locator.gateway_profile {
+                    if !manifest.gateway_profiles.contains_key(name) {
+                        return Err(Error::new(
+                            FailureCode::Internal,
+                            format!(
+                                "plugin {id}: locator {} references unknown gateway_profile {name:?}",
+                                locator.id
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        for (name, profile) in &manifest.gateway_profiles {
+            if profile.extra.contains_key(&profile.url_key) {
+                return Err(Error::new(
+                    FailureCode::Internal,
+                    format!("plugin {id}: gateway profile {name}: extra repeats url_key"),
+                ));
+            }
+        }
+
+        let primary = manifest
+            .documents
+            .iter()
+            .enumerate()
+            .flat_map(|(di, document)| {
+                document
+                    .locators
+                    .iter()
+                    .enumerate()
+                    .map(move |(li, locator)| (di, li, locator))
+            })
+            .find(|(di, _, locator)| {
+                manifest.documents[*di].workspace_file.is_none()
+                    && matches!(locator.table.first(), Some(TableSegment::Literal(_)))
+            })
+            .map(|(di, li, _)| (di, li));
+        let primary_locator = primary.map(|(di, li)| &manifest.documents[di].locators[li]);
+        let supported_fields = primary_locator
+            .and_then(|locator| locator.import_profile.as_deref())
+            .map(|name| &manifest.import_profiles[name].supported_fields)
+            .map(|fields| leak_strs(fields))
+            .unwrap_or(&[]);
+        let servers_key = primary_locator
+            .map(|locator| match &locator.table[0] {
+                TableSegment::Literal(key) => leak_str(key),
+                TableSegment::Capture { .. } => {
+                    unreachable!("primary locator is selected for a literal first key")
+                }
+            })
+            .unwrap_or_default();
+
         Ok(Self {
             id: leak_str(id),
             label: leak_str(&manifest.plugin.label),
-            servers_key: leak_str(
-                manifest
-                    .config
-                    .as_ref()
-                    .map(|config| config.servers_key.as_str())
-                    .unwrap_or_default(),
-            ),
-            supported_fields: leak_strs(
-                manifest
-                    .config
-                    .as_ref()
-                    .map(|config| config.supported_fields.as_slice())
-                    .unwrap_or(empty),
-            ),
-            cli_commands: leak_strs(&discover.cli_commands),
+            servers_key,
+            supported_fields,
+            cli_commands: leak_strs(&manifest.discover.cli_commands),
             manifest,
+            primary,
         })
     }
 
-    fn config(&self) -> &ConfigSection {
-        self.manifest
-            .config
-            .as_ref()
-            .expect("detect-only manifests never import or extract commands")
+    fn primary_document(&self) -> Option<&DocumentSection> {
+        self.primary.map(|(di, _)| &self.manifest.documents[di])
     }
 
-    fn env_key(&self) -> &str {
-        self.manifest
-            .config
-            .as_ref()
-            .and_then(|config| config.env_key.as_deref())
-            .unwrap_or("env")
+    fn primary_locator(&self) -> Option<&Locator> {
+        self.primary
+            .map(|(di, li)| &self.manifest.documents[di].locators[li])
+    }
+
+    fn primary_import_profile(&self) -> Option<&ImportProfile> {
+        self.primary_locator()?
+            .import_profile
+            .as_deref()
+            .map(|name| &self.manifest.import_profiles[name])
+    }
+
+    fn primary_gateway_profile(&self) -> Option<&GatewayProfile> {
+        self.primary_locator()?
+            .gateway_profile
+            .as_deref()
+            .map(|name| &self.manifest.gateway_profiles[name])
     }
 
     /// Content version from the manifest; shown in UI, compared against market.
@@ -391,12 +546,13 @@ impl ManifestSetup {
 
     fn extract_command(
         &self,
+        profile: &ImportProfile,
         name: &str,
         object: &Map<String, Value>,
     ) -> Result<(Option<String>, Vec<String>)> {
         match object.get("command") {
             None => Ok((None, Vec::new())),
-            Some(value) => match self.config().command_shape {
+            Some(value) => match profile.command_shape {
                 CommandShape::String => {
                     let command = value.as_str().ok_or_else(|| {
                         Error::new(
@@ -423,6 +579,20 @@ impl ManifestSetup {
     }
 }
 
+impl DiscoverSection {
+    fn discover_is_empty(&self) -> bool {
+        self.config_paths.is_empty()
+            && self.config_paths_macos.is_empty()
+            && self.config_paths_linux.is_empty()
+            && self.config_paths_windows.is_empty()
+            && self.config_dirs.is_empty()
+            && self.config_dirs_macos.is_empty()
+            && self.config_dirs_linux.is_empty()
+            && self.config_dirs_windows.is_empty()
+            && self.cli_commands.is_empty()
+    }
+}
+
 impl ClientSetup for ManifestSetup {
     fn id(&self) -> &'static str {
         self.id
@@ -434,10 +604,8 @@ impl ClientSetup for ManifestSetup {
 
     fn format(&self) -> ConfigFormat {
         match self
-            .manifest
-            .config
-            .as_ref()
-            .map(|config| config.format.as_str())
+            .primary_document()
+            .map(|document| document.format.as_str())
         {
             Some("toml") => ConfigFormat::Toml,
             _ => ConfigFormat::Json,
@@ -453,28 +621,22 @@ impl ClientSetup for ManifestSetup {
     }
 
     fn entry_value(&self, url: &str) -> Result<Value> {
-        let Some(gateway) = &self.manifest.gateway else {
+        let Some(profile) = self.primary_gateway_profile() else {
             return Err(Error::new(
                 FailureCode::Internal,
                 format!("{} does not support remote MCP servers", self.label),
             ));
         };
-        if !gateway.supports_remote {
-            return Err(Error::new(
-                FailureCode::Internal,
-                format!("{} does not support remote MCP servers", self.label),
-            ));
-        }
         let mut entry = Map::new();
-        entry.insert(gateway.url_key.clone(), json!(url));
-        for (key, value) in &gateway.extra {
+        entry.insert(profile.url_key.clone(), json!(url));
+        for (key, value) in &profile.extra {
             entry.insert(key.clone(), value.clone());
         }
         Ok(Value::Object(entry))
     }
 
     fn import_service(&self, name: &str, value: &Value) -> Result<ServerConfig> {
-        let Some(config) = &self.manifest.config else {
+        let Some(profile) = self.primary_import_profile() else {
             return Err(Error::new(
                 FailureCode::Internal,
                 format!(
@@ -484,16 +646,21 @@ impl ClientSetup for ManifestSetup {
             ));
         };
         let object = as_object(name, value)?;
-        reject_unsupported(self.supported_fields, name, object)?;
+        let supported = profile
+            .supported_fields
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        reject_unsupported(&supported, name, object)?;
 
-        if config.reject_disabled && object.get("enabled") == Some(&Value::Bool(false)) {
+        if profile.reject_disabled && object.get("enabled") == Some(&Value::Bool(false)) {
             return Err(Error::new(
                 FailureCode::Internal,
                 format!("Service {name} is disabled in {}", self.label),
             ));
         }
 
-        if let Some(type_map) = &config.type_map {
+        if let Some(type_map) = &profile.type_map {
             if let Some(kind) = object.get("type").and_then(Value::as_str) {
                 let Some(required) = type_map.get(kind) else {
                     return Err(Error::new(
@@ -510,44 +677,42 @@ impl ClientSetup for ManifestSetup {
             }
         }
 
-        let (command, args) = self.extract_command(name, object)?;
-        let env = string_map(object.get(self.env_key()), name, self.env_key())?;
+        let (command, args) = self.extract_command(profile, name, object)?;
+        let env_key = profile.env_key.as_deref().unwrap_or("env");
+        let env = string_map(object.get(env_key), name, env_key)?;
         build_service(name, object, command, args, env)
     }
 
-    fn wire_entry(
-        &self,
-        path: &Path,
-        url: &str,
-        force: bool,
-    ) -> Result<crate::client_wire::EntryWrite> {
-        if self.manifest.config.is_none() {
-            return Err(Error::new(
-                FailureCode::Internal,
-                format!(
-                    "{} is detect-only: no writable MCP config declared",
-                    self.label
-                ),
-            ));
-        }
-        match self.format() {
-            ConfigFormat::Json => crate::client_wire::wire_json_entry(self, path, url, force),
-            ConfigFormat::Toml => crate::client_wire::wire_toml_entry(self, path, url, force),
-        }
-    }
-
-    /// Writable MCP documents, from `[config]`. Empty for detect-only
-    /// manifests — import and wiring then refuse rather than guess.
+    /// The primary locator's document candidates, tilde-unexpanded. Empty for
+    /// detect-only manifests, which do not declare a writable document.
     fn writable_paths(&self) -> Vec<PathBuf> {
-        let Some(config) = &self.manifest.config else {
+        let Some(document) = self.primary_document() else {
             return Vec::new();
         };
         Self::platform_paths(
-            &config.paths,
-            &config.paths_macos,
-            &config.paths_linux,
-            &config.paths_windows,
+            &document.candidates,
+            &document.candidates_macos,
+            &document.candidates_linux,
+            &document.candidates_windows,
         )
+    }
+
+    fn document_sections(&self) -> &[DocumentSection] {
+        &self.manifest.documents
+    }
+
+    fn primary_document_index(&self) -> Option<usize> {
+        self.primary.map(|(di, _)| di)
+    }
+
+    fn allows_create_file(&self) -> bool {
+        self.primary_locator()
+            .is_some_and(|locator| locator.create_file)
+    }
+
+    fn allows_create_container(&self) -> bool {
+        self.primary_locator()
+            .is_some_and(|locator| locator.create_container)
     }
 
     /// Detection evidence files, from `[discover]`.
@@ -586,16 +751,27 @@ mod tests {
 [plugin]
 id = "alpha"
 label = "Alpha"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 
-[config]
-paths = ["~/alpha.json"]
+[[documents]]
+id = "user"
 format = "json"
-servers_key = "mcpServers"
+candidates = ["~/alpha.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+  gateway_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["command", "url"]
 
-[gateway]
+[gateway_profiles.default]
 url_key = "url"
 extra = { type = "http" }
 
@@ -607,13 +783,23 @@ config_paths = ["~/.evidence/alpha.json"]
 [plugin]
 id = "beta"
 label = "Beta"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 
-[config]
-paths = ["~/.beta/config.toml"]
+[[documents]]
+id = "user"
 format = "toml"
-servers_key = "mcp_servers"
+candidates = ["~/.beta/config.toml"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcp_servers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["command", "url"]
 
 [discover]
@@ -625,7 +811,7 @@ cli_commands = ["beta-cli"]
 [plugin]
 id = "gamma"
 label = "Gamma"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 
 [discover]
@@ -633,12 +819,62 @@ config_paths = ["~/.evidence/gamma.json"]
 config_dirs = ["~/.gamma"]
 "#;
 
+    /// Claude-shaped: one file, two scopes — a user table and a capture over
+    /// every project's private table.
+    const CAPTURE_AGENT: &str = r#"
+[plugin]
+id = "scoped"
+label = "Scoped"
+spec_version = 3
+plugin_version = "1.0.0"
+
+[[documents]]
+id = "user_state"
+format = "json"
+candidates = ["~/.claude.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+  gateway_profile = "default"
+
+  [[documents.locators]]
+  id = "project_local"
+  table = ["projects", { capture = "project" }, "mcpServers"]
+  scope = "project_local"
+
+[[documents]]
+id = "shared"
+format = "json"
+workspace_file = ".mcp.json"
+
+  [[documents.locators]]
+  id = "shared"
+  table = ["mcpServers"]
+  scope = "project_shared"
+
+[import_profiles.default]
+supported_fields = ["type", "command", "args", "env", "url", "headers"]
+
+[gateway_profiles.default]
+url_key = "url"
+extra = { type = "http" }
+
+[discover]
+config_paths = ["~/.claude.json"]
+"#;
+
     #[test]
     fn parses_json_toml_and_detect_only_manifests() {
         let alpha = ManifestSetup::from_toml(JSON_AGENT).unwrap();
         assert_eq!(alpha.id(), "alpha");
         assert_eq!(alpha.label(), "Alpha");
-        // Writable paths come from [config]; detection evidence from [discover].
+        // Writable paths come from the primary locator's document; detection
+        // evidence from [discover].
         assert_eq!(alpha.writable_paths(), vec![PathBuf::from("~/alpha.json")]);
         assert_eq!(
             alpha.discover_config_paths(),
@@ -653,9 +889,12 @@ config_dirs = ["~/.gamma"]
         assert_eq!(beta.format(), ConfigFormat::Toml);
         assert_eq!(beta.servers_key(), "mcp_servers");
         assert_eq!(beta.cli_commands(), &["beta-cli"]);
+        // No gateway profile: no remote support.
+        assert!(beta.entry_value("http://g/mcp").is_err());
 
         let gamma = ManifestSetup::from_toml(DETECT_ONLY).unwrap();
         assert!(gamma.writable_paths().is_empty());
+        assert!(gamma.document_sections().is_empty());
         assert_eq!(
             gamma.discover_config_paths(),
             vec![PathBuf::from("~/.evidence/gamma.json")]
@@ -664,19 +903,33 @@ config_dirs = ["~/.gamma"]
             .import_service("a", &serde_json::json!({"command": "node"}))
             .is_err());
         assert!(gamma.entry_value("http://g/mcp").is_err());
-        let error = gamma
-            .wire_entry(Path::new("/tmp/x.json"), "http://g/mcp", false)
-            .unwrap_err();
-        assert!(error.to_string().contains("detect-only"), "{error}");
     }
 
     #[test]
-    fn old_protocol_manifests_are_rejected() {
-        let v1 = r#"
+    fn capture_manifest_parses_with_user_primary() {
+        let setup = ManifestSetup::from_toml(CAPTURE_AGENT).unwrap();
+        assert_eq!(setup.servers_key(), "mcpServers");
+        assert_eq!(setup.format(), ConfigFormat::Json);
+        assert_eq!(
+            setup.writable_paths(),
+            vec![PathBuf::from("~/.claude.json")]
+        );
+        assert_eq!(setup.document_sections().len(), 2);
+        assert_eq!(setup.primary_document_index(), Some(0));
+        assert_eq!(
+            setup.document_sections()[1].workspace_file.as_deref(),
+            Some(".mcp.json")
+        );
+    }
+
+    #[test]
+    fn v2_manifests_are_rejected() {
+        // Spec 2 top-level sections are unknown fields in spec 3.
+        let v2 = r#"
 [plugin]
 id = "old"
 label = "Old"
-spec_version = 1
+spec_version = 2
 plugin_version = "1.0.0"
 
 [config]
@@ -687,13 +940,14 @@ supported_fields = ["command"]
 [discover]
 config_paths = ["~/old.json"]
 "#;
-        let err = ManifestSetup::from_toml(v1).unwrap_err();
-        assert!(err.to_string().contains("spec_version 1"), "{err}");
-
-        // The v1 gateway_entry field name is unknown in spec 2.
-        let renamed = JSON_AGENT.replace("[gateway]", "[gateway_entry]");
-        let err = ManifestSetup::from_toml(&renamed).unwrap_err();
+        let err = ManifestSetup::from_toml(v2).unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
+
+        // Even without v2 sections, the version itself is refused.
+        let version_only = DETECT_ONLY.replace("spec_version = 3", "spec_version = 2");
+        let err = ManifestSetup::from_toml(&version_only).unwrap_err();
+        assert!(err.to_string().contains("spec_version 2"), "{err}");
+        assert!(err.to_string().contains("want 3"), "{err}");
     }
 
     #[test]
@@ -735,20 +989,6 @@ config_paths = ["~/old.json"]
     }
 
     #[test]
-    fn gateway_requires_a_config_section() {
-        let source = format!("{DETECT_ONLY}\n[gateway]\nurl_key = \"url\"\n");
-        let err = ManifestSetup::from_toml(&source).unwrap_err();
-        assert!(err.to_string().contains("[gateway] requires"), "{err}");
-    }
-
-    #[test]
-    fn config_section_requires_a_writable_path() {
-        let source = JSON_AGENT.replace("paths = [\"~/alpha.json\"]\n", "");
-        let err = ManifestSetup::from_toml(&source).unwrap_err();
-        assert!(err.to_string().contains("writable path"), "{err}");
-    }
-
-    #[test]
     fn discover_must_not_be_empty() {
         let source = JSON_AGENT.replace(
             "[discover]\nconfig_paths = [\"~/.evidence/alpha.json\"]",
@@ -759,21 +999,93 @@ config_paths = ["~/old.json"]
     }
 
     #[test]
+    fn documents_need_candidates_or_workspace_file() {
+        let source = JSON_AGENT.replace("candidates = [\"~/alpha.json\"]\n", "");
+        let err = ManifestSetup::from_toml(&source).unwrap_err();
+        assert!(
+            err.to_string().contains("candidates or a workspace_file"),
+            "{err}"
+        );
+
+        let both = JSON_AGENT.replace(
+            "candidates = [\"~/alpha.json\"]",
+            "candidates = [\"~/alpha.json\"]\nworkspace_file = \".mcp.json\"",
+        );
+        let err = ManifestSetup::from_toml(&both).unwrap_err();
+        assert!(
+            err.to_string().contains("exclusive with candidates"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn locator_references_must_resolve() {
+        let dangling =
+            JSON_AGENT.replace("import_profile = \"default\"", "import_profile = \"nope\"");
+        let err = ManifestSetup::from_toml(&dangling).unwrap_err();
+        assert!(err.to_string().contains("unknown import_profile"), "{err}");
+
+        let dangling_gateway = JSON_AGENT.replace(
+            "gateway_profile = \"default\"",
+            "gateway_profile = \"nope\"",
+        );
+        let err = ManifestSetup::from_toml(&dangling_gateway).unwrap_err();
+        assert!(err.to_string().contains("unknown gateway_profile"), "{err}");
+    }
+
+    #[test]
+    fn locator_scope_contracts_are_enforced() {
+        let no_capture = CAPTURE_AGENT.replace(
+            "  table = [\"projects\", { capture = \"project\" }, \"mcpServers\"]",
+            "  table = [\"projects\", \"mcpServers\"]",
+        );
+        let err = ManifestSetup::from_toml(&no_capture).unwrap_err();
+        assert!(err.to_string().contains("capture"), "{err}");
+
+        let shared_without_workspace = CAPTURE_AGENT.replace(
+            "workspace_file = \".mcp.json\"",
+            "candidates = [\"~/shared.json\"]",
+        );
+        let err = ManifestSetup::from_toml(&shared_without_workspace).unwrap_err();
+        assert!(err.to_string().contains("project_shared"), "{err}");
+    }
+
+    #[test]
+    fn gateway_extra_must_not_repeat_url_key() {
+        let source = JSON_AGENT.replace(
+            "url_key = \"url\"\nextra = { type = \"http\" }",
+            "url_key = \"url\"\nextra = { type = \"http\", url = \"x\" }",
+        );
+        let err = ManifestSetup::from_toml(&source).unwrap_err();
+        assert!(err.to_string().contains("repeats url_key"), "{err}");
+    }
+
+    #[test]
     fn type_map_rejects_unknown_values_and_missing_fields() {
         let source = r#"
 [plugin]
 id = "x"
 label = "X"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 
-[config]
-paths = ["~/x.json"]
+[[documents]]
+id = "user"
 format = "json"
-servers_key = "mcpServers"
+candidates = ["~/x.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["type", "command", "url"]
 
-[config.type_map]
+[import_profiles.default.type_map]
 stdio = "command"
 http = "url"
 
@@ -818,13 +1130,23 @@ config_paths = ["~/x.json"]
 [plugin]
 id = "x"
 label = "X"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 
-[config]
-paths = ["~/x.json"]
+[[documents]]
+id = "user"
 format = "json"
-servers_key = "mcpServers"
+candidates = ["~/x.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["command", "environment"]
 env_key = "environment"
 
@@ -847,13 +1169,23 @@ config_paths = ["~/x.json"]
 [plugin]
 id = "x"
 label = "X"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 
-[config]
-paths = ["~/x.json"]
+[[documents]]
+id = "user"
 format = "json"
-servers_key = "mcpServers"
+candidates = ["~/x.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["command"]
 command_shape = "array"
 
@@ -874,14 +1206,7 @@ config_paths = ["~/x.json"]
     }
 
     #[test]
-    fn gateway_absent_or_remote_refused() {
-        let no_remote = ManifestSetup::from_toml(&TOML_AGENT.replace(
-            "[discover]",
-            "[gateway]\nsupports_remote = false\n\n[discover]",
-        ))
-        .unwrap();
-        assert!(no_remote.entry_value("http://g/mcp").is_err());
-
+    fn gateway_extra_flows_into_recommended_entries() {
         let extra = ManifestSetup::from_toml(&JSON_AGENT.replace(
             "extra = { type = \"http\" }",
             "extra = { type = \"remote\", enabled = true }",
@@ -899,13 +1224,23 @@ config_paths = ["~/x.json"]
 [plugin]
 id = "x"
 label = "X"
-spec_version = 2
+spec_version = 3
 plugin_version = "1.0.0"
 
-[config]
-paths = ["~/x.json"]
+[[documents]]
+id = "user"
 format = "json"
-servers_key = "mcpServers"
+candidates = ["~/x.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["command", "enabled"]
 reject_disabled = true
 

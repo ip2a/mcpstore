@@ -1,9 +1,12 @@
-//! Read-only inspection of programming-assistant MCP configuration files.
-//!
-//! This module deliberately stops before mutation and keeps unknown fields available
-//! to callers that need to inspect or import existing service definitions. The
-//! per-client knowledge (where the MCP map lives, which entry fields import) lives
-//! in `agents`; this module drives it through the registry.
+//! Inspection, import and explicit entry-level editing of client MCP documents.
+//! Document management resolves the writable file and its schema from the client
+//! manifest; neither activation nor discovery evidence grants access to a file.
+
+mod document;
+pub use document::{
+    client_inventory_documents, mutate_document, mutate_document_in_workspace, read_document,
+    read_document_in_workspace,
+};
 
 use crate::{config::ServerConfig, Error, FailureCode, Result};
 use serde_json::{Map, Value};
@@ -122,6 +125,12 @@ pub fn inspect_client_config(
             format!("Unknown client plugin: {client_id}"),
         )
     })?;
+    if setup.document_sections().is_empty() {
+        return Err(Error::new(
+            FailureCode::InvalidInput,
+            format!("{client_id} is detect-only: no MCP document declared"),
+        ));
+    }
     let path = path.as_ref().to_path_buf();
     let bytes = fs::read(&path).map_err(|error| {
         Error::new(

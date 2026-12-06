@@ -2,6 +2,7 @@ import { useCallback } from "react"
 import { useLocation, useNavigate } from "react-router-dom"
 
 import { type AppView, type InstanceOrigin, useViewTitle } from "@/app/app-view"
+import { readClientsWorkspace } from "@/features/clients/clients-workspace-cache"
 import { useServiceDetailQuery } from "@/features/services/queries"
 import type { ScopeRef, ServiceAddress, ServiceInstance } from "@/lib/api"
 
@@ -64,6 +65,16 @@ export function useAppView(services: ServiceInstance[]) {
       navigate("/traces", { replace: location.key === "default" })
       return
     }
+    if (view.name === "clients" && view.entryName && view.clientId) {
+      navigate(pathForView({ name: "clients", clientId: view.clientId, workspace: view.workspace }), {
+        replace: location.key === "default",
+      })
+      return
+    }
+    if (view.name === "clients" && view.clientId) {
+      navigate(pathForView({ name: "clients", workspace: view.workspace }), { replace: location.key === "default" })
+      return
+    }
     if (view.name === "instance" && view.origin?.kind === "scope") {
       const scopePath = `/scope?id=${encodeURIComponent(view.origin.scopeId)}`
       if (location.key !== "default") navigate(-1)
@@ -120,7 +131,13 @@ function viewFromPath(pathname: string, search: string): AppView {
     const parsed = parseRegistryDetailPath(pathname.slice("/prompts/".length))
     if (parsed) return { name: "prompt", instanceId: parsed.instanceId, promptName: parsed.key }
   }
-  if (pathname === "/clients") return { name: "clients" }
+  if (pathname === "/clients") {
+    const params = new URLSearchParams(search)
+    const clientId = params.get("id")?.trim()
+    const entryName = params.get("entry")?.trim()
+    const workspace = params.get("workspace")?.trim() || readClientsWorkspace()
+    return { name: "clients", clientId, entryName: clientId ? entryName : undefined, workspace }
+  }
   if (pathname === "/plugins") {
     const tab = new URLSearchParams(search).get("tab")
     if (tab === "services" || tab === "agents") {
@@ -253,6 +270,14 @@ function pathForView(view: AppView): string {
   if (view.name === "traces" && view.tab) return `/traces?tab=${encodeURIComponent(view.tab)}`
   if (view.name === "scope" && view.scopeId) {
     return `/scope?id=${encodeURIComponent(view.scopeId)}`
+  }
+  if (view.name === "clients") {
+    const params = new URLSearchParams()
+    if (view.clientId) params.set("id", view.clientId)
+    if (view.entryName) params.set("entry", view.entryName)
+    const workspace = view.workspace?.trim() || readClientsWorkspace()
+    if (workspace) params.set("workspace", workspace)
+    return params.size ? `/clients?${params.toString()}` : "/clients"
   }
   return `/${view.name}`
 }

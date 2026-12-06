@@ -1,13 +1,15 @@
 //! The official plugin catalog and the operations that consume it.
 //!
-//! One source: `config.toml [plugins].market_url` points at the market's
-//! `index.json`. Optional `[plugins].proxy` (HTTP(S)/SOCKS) applies only to
-//! those market fetches and zip downloads — never to gateway, MCP upstreams,
-//! or the MCP services registry. Every successful fetch is validated (spec 2,
-//! versions, digests present) and persisted whole to `.market-catalog.json` —
-//! that file plus its fetch time is the daemon's catalog, and every listing
-//! surface (CLI, RPC, panel, UI) reads it. Nothing fetches on list. Installs
-//! and updates resolve their entry from the catalog, so a round of operations
+//! Official sources: `config.toml [plugins].market_urls` lists market base
+//! URLs in preference order. Optional `[plugins].proxy` (HTTP(S)/SOCKS)
+//! applies only to those market fetches and zip downloads — never to gateway,
+//! MCP upstreams, or the MCP services registry. A refresh tries the cached
+//! `base_url` first (sticky), then the configured sources in order; the first
+//! source whose index fetches and validates (spec 3, versions, digests
+//! present) wins and is persisted whole to `.market-catalog.json` — that file
+//! plus its fetch time is the daemon's catalog, and every listing surface
+//! (CLI, RPC, panel, UI) reads it. Nothing fetches on list. Installs and
+//! updates resolve their entry from the catalog, so a round of operations
 //! cannot mix snapshots. User intent (the enabled list in `config.toml`, the
 //! uninstall tombstones in `.detections`) lives outside the catalog: clearing
 //! the cache changes no intent, and uninstalling never edits the catalog.
@@ -96,7 +98,7 @@ fn market_http_client() -> Result<reqwest::Client> {
 
 /// Protocol version this engine speaks. Anything else is an error, never a
 /// compatibility path.
-pub const SPEC_VERSION: u32 = 2;
+pub const SPEC_VERSION: u32 = 3;
 
 /// One entry of the market index.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -122,7 +124,7 @@ pub struct MarketEntry {
     #[serde(default)]
     pub icon_url: Option<String>,
     /// Detection evidence: where this client leaves traces. The writable MCP
-    /// document is not here — it comes from the manifest's `[config]`.
+    /// documents are not here — they come from the manifest's `documents`.
     #[serde(default)]
     pub discover: Option<super::manifest_setup::DiscoverSection>,
 }
@@ -237,27 +239,29 @@ pub struct DetectHit {
     pub by: DetectedBy,
 }
 
-/// Fetch and parse `index.json` from the single market URL, validating every
-/// entry. The base URL is returned for resolving `download` paths.
+/// Fetch and parse `index.json` from one market base, validating every entry.
+/// The base URL is returned for resolving `download` paths. Validation
+/// failures use the unreachable code: from the caller's perspective an
+/// out-of-date or incompatible source is as unusable as a dead one.
 async fn fetch_index(url: &str) -> Result<(MarketIndex, String)> {
     let base = normalize_base(url);
     let index_url = format!("{base}index.json");
     let client = market_http_client()?;
     let response = client.get(&index_url).send().await.map_err(|error| {
         Error::new(
-            FailureCode::Internal,
+            FailureCode::MarketUnreachable,
             format!("market unreachable: {index_url}: {error}"),
         )
     })?;
     let response = response.error_for_status().map_err(|error| {
         Error::new(
-            FailureCode::Internal,
+            FailureCode::MarketUnreachable,
             format!("market unreachable: {index_url}: {error}"),
         )
     })?;
     let index: MarketIndex = response.json().await.map_err(|error| {
         Error::new(
-            FailureCode::Internal,
+            FailureCode::MarketUnreachable,
             format!("invalid market index from {index_url}: {error}"),
         )
     })?;
@@ -324,15 +328,46 @@ fn normalize_base(url: &str) -> String {
 }
 
 /// Fetch, validate, and persist the catalog. This is the only writer.
-pub async fn refresh_catalog(url: &str) -> Result<Catalog> {
-    let (index, base_url) = fetch_index(url).await?;
-    let catalog = Catalog {
-        fetched_at: now_rfc3339(),
-        base_url,
-        index,
-    };
-    save_catalog(&catalog)?;
-    Ok(catalog)
+/// Source order: the cached `base_url` first (sticky), then every configured
+/// source in preference order, skipping duplicates. A source counts only when
+/// its index fetches AND validates; the winner is recorded for downloads and
+/// icons.
+pub async fn refresh_catalog(urls: &[String]) -> Result<Catalog> {
+    let mut candidates: Vec<String> = load_catalog()
+        .ok()
+        .map(|catalog| vec![catalog.base_url.clone()])
+        .unwrap_or_default();
+    for url in urls {
+        let base = normalize_base(url);
+        if !candidates.contains(&base) {
+            candidates.push(base);
+        }
+    }
+    if candidates.is_empty() {
+        return Err(Error::new(
+            FailureCode::InvalidInput,
+            "plugins.market_urls must not be empty",
+        ));
+    }
+    let mut failures = Vec::new();
+    for base in &candidates {
+        match fetch_index(base).await {
+            Ok((index, base_url)) => {
+                let catalog = Catalog {
+                    fetched_at: now_rfc3339(),
+                    base_url,
+                    index,
+                };
+                save_catalog(&catalog)?;
+                return Ok(catalog);
+            }
+            Err(error) => failures.push(error.to_string()),
+        }
+    }
+    Err(Error::new(
+        FailureCode::MarketUnreachable,
+        failures.join("; "),
+    ))
 }
 
 /// Segment-wise numeric semver compare; callers validate the triplet shape.
@@ -475,13 +510,13 @@ pub struct BootstrapReport {
     pub failed: Vec<(String, String)>,
 }
 
-/// Daemon startup bootstrap: refresh the catalog from the market, then
+/// Daemon startup bootstrap: refresh the catalog from the market sources, then
 /// install and enable every uninstalled hit. One snapshot drives the whole
 /// round: each install uses the entry and digest it was detected with. The
 /// app bundles no plugins; the market is their only source.
-pub async fn bootstrap_detected(url: &str) -> BootstrapReport {
+pub async fn bootstrap_detected(urls: &[String]) -> BootstrapReport {
     let mut report = BootstrapReport::default();
-    let catalog = match refresh_catalog(url).await {
+    let catalog = match refresh_catalog(urls).await {
         Ok(catalog) => catalog,
         Err(error) => {
             report
@@ -637,10 +672,8 @@ async fn install_entry(id: &str, entry: &MarketEntry, base: &str) -> Result<()> 
 /// newer version of the same id; the archive is verified and staged before
 /// anything moves, and the swap restores the previous directory if the rename
 /// fails — a failed update always keeps the old plugin. Enabled/disabled is
-/// user state and is left exactly as it was. Existing wiring is not touched:
-/// the wire ledger still owns its recorded paths.
+/// user state and is left exactly as it was. An active mount is unaffected.
 pub async fn update(id: &str) -> Result<String> {
-    super::registry::refuse_while_wired(id, "updating")?;
     let target = plugins_dir().join(id);
     let Some(installed) = installed_version(id) else {
         return Err(Error::new(
@@ -681,20 +714,27 @@ pub async fn update(id: &str) -> Result<String> {
     Ok(entry.plugin_version.clone())
 }
 
-/// Uninstall one plugin: remove the folder, tombstone the choice so bootstrap
-/// never resurrects it, and drop it from the enabled list. Refuses while the
-/// client still has gateway entries — those files are owned by the wire
-/// ledger. The catalog is not edited: the offline directory keeps listing
-/// what the market offers.
-pub async fn uninstall(id: &str) -> Result<()> {
-    super::registry::refuse_while_wired(id, "uninstalling")?;
+/// Remove the client's dedicated scope and plugin, tombstoning the choice
+/// so bootstrap does not reinstall it. Callers revoke the live mount first.
+pub async fn uninstall(store: &crate::MCPStore, id: &str) -> Result<()> {
+    if Path::new(id).file_name() != Some(std::ffi::OsStr::new(id)) || id.is_empty() {
+        return Err(Error::new(FailureCode::InvalidInput, "Invalid plugin id"));
+    }
     let target = plugins_dir().join(id);
-    if !target.is_dir() {
+    if !target.join("plugin.toml").is_file() {
         return Err(Error::new(
             FailureCode::Internal,
             format!("plugin {id} is not installed"),
         ));
     }
+    crate::client_agent::delete_client_scope(store, id).await?;
+    let mut trace = load_trace();
+    trace.uninstalled.insert(id.to_string(), now_rfc3339());
+    save_trace(&trace)?;
+
+    let mut enabled = current_enabled();
+    enabled.retain(|enabled_id| enabled_id != id);
+    set_enabled(&enabled)?;
     std::fs::remove_dir_all(&target).map_err(|error| {
         Error::new(
             FailureCode::Internal,
@@ -705,13 +745,6 @@ pub async fn uninstall(id: &str) -> Result<()> {
         )
     })?;
 
-    let mut trace = load_trace();
-    trace.uninstalled.insert(id.to_string(), now_rfc3339());
-    save_trace(&trace)?;
-
-    let mut enabled = current_enabled();
-    enabled.retain(|enabled_id| enabled_id != id);
-    set_enabled(&enabled)?;
     reload();
     Ok(())
 }

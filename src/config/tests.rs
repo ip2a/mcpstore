@@ -488,22 +488,22 @@ fn plugins_proxy_validation_accepts_http_socks_and_rejects_other_schemes() {
 }
 
 #[test]
-fn plugins_market_url_validation_requires_http_https_host() {
+fn plugins_market_urls_validation_requires_http_https_host() {
     let mut config = AppConfig::default();
-    config.plugins.market_url = "https://example.com/market/".into();
+    config.plugins.market_urls = vec!["https://example.com/market/".into()];
     super::app_validation::validate_app_config(&config).unwrap();
 
-    config.plugins.market_url = String::new();
+    config.plugins.market_urls = Vec::new();
     let error = super::app_validation::validate_app_config(&config)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("plugins.market_url"));
+    assert!(error.contains("plugins.market_urls"));
 
-    config.plugins.market_url = "ftp://example.com/market/".into();
+    config.plugins.market_urls = vec!["ftp://example.com/market/".into()];
     let error = super::app_validation::validate_app_config(&config)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("plugins.market_url"));
+    assert!(error.contains("plugins.market_urls[0] is invalid"));
 }
 
 #[test]

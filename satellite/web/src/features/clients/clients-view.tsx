@@ -1,17 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 
 import {
   ChevronDownIcon,
-  CircleDashed,
-  FileJsonIcon,
-  FolderIcon,
+  ChevronRightIcon,
   PencilIcon,
   PlusIcon,
-  SlidersHorizontalIcon,
-  TerminalIcon,
   Trash2Icon,
 } from "lucide-react"
-import { useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { toast } from "sonner"
 
@@ -22,7 +18,10 @@ import { PanelCard } from "@/components/shared/panel-card"
 import { WORKSPACE_TOOLBAR_CLASSNAME } from "@/components/shared/workspace-toolbar"
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
 import { ScrollPane } from "@/components/shared/scroll-pane"
-import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
+import {
+  WorkspaceBreadcrumb,
+  WorkspacePageHeader,
+} from "@/components/shared/workspace-page-header"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -31,56 +30,72 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Label } from "@/components/ui/label"
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
-  ClientPluginRowActions,
   useClientPluginMarketQuery,
   useClientPluginsQuery,
-  usePluginAction,
-  usePluginUpdate,
 } from "@/features/clients/client-plugins-panel"
-import {
-  useClientsQuery,
-  useClientToggle,
-  useClientVersionQuery,
-  useWiredClientsQuery,
-} from "@/features/clients/queries"
+import { writeClientsWorkspace } from "@/features/clients/clients-workspace-cache"
+import { useClientLifecycle, useClientsQuery } from "@/features/clients/queries"
+import { ClientMcpEntryDialog } from "@/features/clients/client-mcp-entry-dialog"
+import { sourceLabel } from "@/features/clients/mcp-source"
 import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
 import { useStickyListOrder } from "@/hooks/use-sticky-list-order"
 import { useI18n } from "@/lib/i18n-context"
-import type { ClientInventory, ExposeConfig, WiredEntry, WireOptions, WireResult } from "@/lib/api"
-import type { ClientPlugin, MarketPlugin } from "@/lib/api/plugins"
+import {
+  getClientDocument,
+  saveClientDocument,
+  type ClientDocument,
+  type ClientInventory,
+  type ClientMcpItem,
+} from "@/lib/api"
 import { queryKeys } from "@/lib/query-keys"
 import { cn } from "@/lib/utils"
 
-/**
- * Families that a future standalone "mcpstore management MCP" would expose.
- * Not gateway surface — kept for Settings preview / later wiring. Do not attach
- * these to gateway start or client wire UI.
- */
-export const EXPOSE_KEYS: (keyof ExposeConfig)[] = [
-  "tool",
-  "prompt",
-  "resource",
-  "openapi",
-  "service",
-  "kv",
-  "search",
-  "session_state",
-]
+function isEntry(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
 
-/** All-off; wire always sends this. Per-mount management expose is retired from UI. */
-const DEFAULT_EXPOSE: ExposeConfig = {
-  session_state: false,
-  tool: false,
-  prompt: false,
-  resource: false,
-  openapi: false,
-  service: false,
-  kv: false,
-  search: false,
+function entryEnabled(value: unknown): boolean {
+  if (!isEntry(value)) return true
+  return value.enabled !== false
+}
+
+/** stdio / http (or raw type) for the source path line — no status or tool counts. */
+/** Command+args or URL — the connection config summary under the path. */
+function mcpEntryConfigLine(value: unknown): string | null {
+  if (!isEntry(value)) return null
+  if (typeof value.command === "string" && value.command.trim()) {
+    const args = Array.isArray(value.args)
+      ? value.args.map((item) => String(item ?? "")).filter(Boolean).join(" ")
+      : ""
+    return [value.command.trim(), args].filter(Boolean).join(" ")
+  }
+  if (typeof value.url === "string" && value.url.trim()) return value.url.trim()
+  return null
+}
+
+type ClientsNavigate = (next: { clientId?: string; entryName?: string; workspace?: string }) => void
+
+type ClientDocumentItem = ClientMcpItem & { value: unknown }
+
+function isGlobalScope(item: ClientMcpItem): boolean {
+  return item.scope === "user"
+}
+
+function isProjectScope(item: ClientMcpItem): boolean {
+  return item.scope === "project_local" || item.scope === "project_shared"
+}
+
+function projectFolderName(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "")
+  const parts = trimmed.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] || path
 }
 
 const EMPTY_CLIENTS: ClientInventory[] = []
@@ -104,76 +119,115 @@ function compareClients(a: ClientInventory, b: ClientInventory): number {
   return (a.label || a.id).localeCompare(b.label || b.id, undefined, { sensitivity: "base" })
 }
 
-/** Wire dialog scope toggle only. Management-tool expose is a separate MCP (Settings). */
-export function WireOptionsFields({
-  dedicatedScope,
-  dedicatedScopeLabel,
-  onDedicatedScopeChange,
+export function ClientsView({
+  clientId,
+  entryName,
+  workspace = "",
+  onNavigate,
 }: {
-  dedicatedScope: boolean
-  dedicatedScopeLabel: string
-  onDedicatedScopeChange: (dedicated: boolean) => void
+  clientId?: string
+  entryName?: string
+  workspace?: string
+  onNavigate?: ClientsNavigate
 }) {
-  const { t } = useI18n()
-  return (
-    <div className="flex items-center justify-between gap-3">
-      <div className="flex flex-col gap-0.5">
-        <Label htmlFor="wire-scope">{t("clientsScope")}</Label>
-        <span className="font-mono text-xs text-muted-foreground">
-          {dedicatedScope ? dedicatedScopeLabel : t("gatewayScopeStore")}
-        </span>
-      </div>
-      <Switch id="wire-scope" checked={dedicatedScope} onCheckedChange={onDedicatedScopeChange} />
-    </div>
-  )
-}
-
-export function ClientsView() {
   const { t } = useI18n()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
-  const { data, isPending, isError, error, isFetching } = useClientsQuery()
-  const wiredQuery = useWiredClientsQuery()
-  const { toggle, busy } = useClientToggle()
-  const pluginAction = usePluginAction()
-  const pluginUpdate = usePluginUpdate()
+  const { data, isPending, isError, error, isFetching } = useClientsQuery(workspace)
+  const lifecycle = useClientLifecycle()
   const pluginsQuery = useClientPluginsQuery()
   const marketQuery = useClientPluginMarketQuery()
   const [query, setQuery] = useState("")
   const [showRemaining, setShowRemaining] = useState(false)
-  const [cardClientId, setCardClientId] = useState<string | null>(null)
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
-  const [wireDialog, setWireDialog] = useState<WireDialogState | null>(null)
-  const [wireConflict, setWireConflict] = useState<WireConflictState | null>(null)
+  const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false)
+  const [clearingWorkspace, setClearingWorkspace] = useState(false)
+  const [deletingClient, setDeletingClient] = useState<ClientInventory | null>(null)
+  const workspaceLabel = workspace.trim() ? projectFolderName(workspace) : ""
+
+  useEffect(() => {
+    if (workspace.trim()) writeClientsWorkspace(workspace)
+  }, [workspace])
 
   const clients = data ?? EMPTY_CLIENTS
-  const pluginBusy = busy || pluginAction.isPending || pluginUpdate.isPending
-  const refreshing =
-    isFetching || wiredQuery.isFetching || pluginsQuery.isFetching || marketQuery.isFetching
-  const installedById = useMemo(
-    () =>
-      Object.fromEntries(
-        (pluginsQuery.data?.plugins ?? []).map((plugin) => [plugin.id, plugin]),
-      ) as Record<string, ClientPlugin>,
-    [pluginsQuery.data?.plugins],
-  )
-  const marketById = Object.fromEntries(
-    (marketQuery.data?.plugins ?? []).map((entry) => [entry.id, entry]),
-  ) as Record<string, MarketPlugin>
-  const wiredById = Object.fromEntries(
-    (wiredQuery.data ?? []).map((entry) => [entry.client_id, entry]),
-  ) as Record<string, WiredEntry>
-  const cardClient = cardClientId
-    ? (clients.find((client) => client.id === cardClientId) ?? null)
+  const refreshing = isFetching || pluginsQuery.isFetching || marketQuery.isFetching
+  const installedIds = useMemo(() => new Set(pluginsQuery.data?.plugins.map((plugin) => plugin.id)), [pluginsQuery.data])
+  const selectedClient = clientId
+    ? (clients.find((client) => client.id === clientId) ?? null)
     : null
+  const documentQueryKey = queryKeys.clientDocument(selectedClient?.id ?? "", workspace)
+  const documentQuery = useQuery({
+    queryKey: documentQueryKey,
+    queryFn: () => getClientDocument(selectedClient!.id, workspace),
+    enabled: Boolean(selectedClient),
+    gcTime: 0,
+    retry: false,
+  })
+  const saveEntry = useMutation({
+    mutationFn: async ({
+      client,
+      doc,
+      item,
+      value,
+    }: {
+      client: ClientInventory
+      doc: ClientDocument
+      item: ClientMcpItem
+      value: Record<string, unknown>
+    }) =>
+      saveClientDocument(client.id, {
+        action: "edit",
+        name: item.name,
+        entry_id: item.id,
+        value,
+        revision: item.revision ?? doc.revision,
+      }, workspace),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["client-document"] })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.clients })
+      toast.success(t("clientDocumentSaved"))
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : String(err)),
+  })
+  const items: ClientDocumentItem[] = documentQuery.data?.items ?? []
+  const globalItems = useMemo(() => items.filter(isGlobalScope), [items])
+  const projectItems = useMemo(
+    () => (workspace.trim() ? items.filter(isProjectScope) : []),
+    [items, workspace],
+  )
+  const selectedEntryId = useMemo(() => {
+    if (!entryName) return null
+    const byId = items.find((item) => item.id === entryName)
+    if (byId) return byId.id
+    const named = items.filter((item) => item.name === entryName)
+    return named.length === 1 ? named[0]!.id : null
+  }, [entryName, items])
+
+  useEffect(() => {
+    if (!selectedClient || !entryName || !selectedEntryId) return
+    setEditingEntryId(selectedEntryId)
+    onNavigate?.({ clientId: selectedClient.id })
+  }, [selectedClient, entryName, selectedEntryId, onNavigate])
+
+  const editingEntry =
+    editingEntryId && documentQuery.data
+      ? (documentQuery.data.items.find((item) => item.id === editingEntryId) ?? null)
+      : null
+  const shared = new Map<string, ClientMcpItem>()
+  for (const client of clients) {
+    for (const item of client.items ?? []) {
+      if (item.readers.length > 1) shared.set(item.id, item)
+    }
+  }
 
   // Agents only lists installed adapters (active + inactive). not_installed lives in Plugins.
   const installedClients = useMemo(
     () =>
       clients.filter(
-        (client) => client.wired || client.detected_by != null || Boolean(installedById[client.id]),
+        (client) => client.wired || client.detected_by != null || installedIds.has(client.id),
       ),
-    [clients, installedById],
+    [clients, installedIds],
   )
 
   // Sticky list order: activate/deactivate keeps position until next enter.
@@ -232,39 +286,45 @@ export function ClientsView() {
 
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.clients })
-    void queryClient.invalidateQueries({ queryKey: queryKeys.wiredClients })
-    void queryClient.invalidateQueries({ queryKey: queryKeys.clientPlugins })
-    void queryClient.invalidateQueries({ queryKey: queryKeys.clientPluginMarket })
+    void queryClient.invalidateQueries({ queryKey: documentQueryKey })
   }
 
-  async function handleDelete(client: ClientInventory) {
-    if (client.wired) {
-      await toggle(client, true)
-    }
-    if (installedById[client.id]) {
-      pluginAction.mutate({ action: "uninstall", id: client.id })
-      return
-    }
-    // Detected-only entries leave the list once unwired / after refresh.
-    refresh()
-  }
+  const breadcrumb = selectedClient ? (
+    <WorkspaceBreadcrumb
+      ariaLabel={t("clientsWorkspaceTitle")}
+      subtitle={t("clientsMcpCount", { count: items.length })}
+      crumbs={[
+        {
+          label: t("clientsWorkspaceTitle"),
+          onClick: () => onNavigate?.({}),
+        },
+        {
+          label: selectedClient.label || selectedClient.id,
+        },
+      ]}
+    />
+  ) : (
+    <WorkspacePageHeader
+      title={<h1 className="text-lg font-semibold">{t("clientsWorkspaceTitle")}</h1>}
+      subtitle={t("clientsWorkspaceDescription", { count: filteredClients.length })}
+    />
+  )
 
   return (
     <>
-      <WorkspacePageHeader
-        title={<h1 className="text-lg font-semibold">{t("clientsWorkspaceTitle")}</h1>}
-        subtitle={t("clientsWorkspaceDescription", { count: filteredClients.length })}
-      />
+      {breadcrumb}
 
       <PanelCard className="@container flex h-full min-h-0 flex-1 flex-col gap-0 overflow-hidden p-0">
         <div className={WORKSPACE_TOOLBAR_CLASSNAME}>
           <div className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2">
-            <UiverseSearchInput
-              id="client-list-search"
-              placeholder={t("searchClients")}
-              value={query}
-              onChange={setQuery}
-            />
+            {selectedClient ? null : (
+              <UiverseSearchInput
+                id="client-list-search"
+                placeholder={t("searchClients")}
+                value={query}
+                onChange={setQuery}
+              />
+            )}
             <Button size="sm" variant="outline" onClick={refresh} disabled={refreshing}>
               <RefreshCwSpinIcon data-icon="inline-start" spinning={refreshing} />
               {t("refresh")}
@@ -273,17 +333,123 @@ export function ClientsView() {
         </div>
 
         {isError ? (
-          <div className="px-4 py-2">
-            <PageError
-              title={t("clientsLoadFailed")}
-              message={error instanceof Error ? error.message : String(error)}
-              onRefresh={refresh}
-            />
-          </div>
+          <PageError
+            title={t("clientsLoadFailed")}
+            message={error instanceof Error ? error.message : String(error)}
+            onRefresh={refresh}
+          />
         ) : isPending ? (
-          <div className="px-4 py-2">
-            <PageSkeleton />
-          </div>
+          <PageSkeleton />
+        ) : selectedClient ? (
+          <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-4">
+            <section className="flex flex-col gap-6">
+              <SettingsSection title={t("clientsServersGlobal")}>
+                {documentQuery.isPending ? (
+                  <div className="px-4 py-3.5">
+                    <PageSkeleton />
+                  </div>
+                ) : documentQuery.isError ? (
+                  <div className="px-4 py-3.5 text-sm text-muted-foreground">
+                    {documentQuery.error.message}
+                  </div>
+                ) : globalItems.length === 0 ? (
+                  <div className="px-4 py-3.5 text-sm text-muted-foreground">
+                    {t("clientDocumentEmpty")}
+                  </div>
+                ) : (
+                  globalItems.map((item) => (
+                    <ClientMcpEntryRow
+                      key={item.id}
+                      busy={saveEntry.isPending}
+                      name={item.name}
+                      value={item.value}
+                      onEdit={() => setEditingEntryId(item.id)}
+                      onToggle={(enabled) => {
+                        if (!documentQuery.data || !isEntry(item.value)) return
+                        saveEntry.mutate({
+                          client: selectedClient,
+                          doc: documentQuery.data,
+                          item,
+                          value: { ...item.value, enabled },
+                        })
+                      }}
+                    />
+                  ))
+                )}
+                <SettingsCardAddRow />
+              </SettingsSection>
+
+              {workspace.trim() ? (
+                <SettingsSection
+                  title={workspaceLabel}
+                  titleAction={
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      className="text-muted-foreground hover:text-destructive"
+                      aria-label={t("clientMcpClearWorkspace")}
+                      title={t("clientMcpClearWorkspace")}
+                      onClick={() => setClearingWorkspace(true)}
+                    >
+                      <Trash2Icon />
+                    </Button>
+                  }
+                >
+                  {documentQuery.isPending ? (
+                    <div className="px-4 py-3.5">
+                      <PageSkeleton />
+                    </div>
+                  ) : documentQuery.isError ? (
+                    <div className="px-4 py-3.5 text-sm text-muted-foreground">
+                      {documentQuery.error.message}
+                    </div>
+                  ) : projectItems.length === 0 ? (
+                    <div className="px-4 py-3.5 text-sm text-muted-foreground">
+                      {t("clientMcpProjectEmpty")}
+                    </div>
+                  ) : (
+                    projectItems.map((item) => (
+                      <ClientMcpEntryRow
+                        key={item.id}
+                        busy={saveEntry.isPending}
+                        name={item.name}
+                        value={item.value}
+                        onEdit={() => setEditingEntryId(item.id)}
+                        onToggle={(enabled) => {
+                          if (!documentQuery.data || !isEntry(item.value)) return
+                          saveEntry.mutate({
+                            client: selectedClient,
+                            doc: documentQuery.data,
+                            item,
+                            value: { ...item.value, enabled },
+                          })
+                        }}
+                      />
+                    ))
+                  )}
+                  <SettingsCardAddRow />
+                </SettingsSection>
+              ) : null}
+
+              <SettingsSection title={t("clientMcpSelectDirectory")}>
+                <SettingsRow
+                  title={t("clientMcpSelectDirectory")}
+                  description={t("clientMcpWorkspaceHint")}
+                >
+                  <Button size="sm" onClick={() => setWorkspacePickerOpen(true)}>
+                    {t("clientMcpSelectDirectory")}
+                  </Button>
+                </SettingsRow>
+              </SettingsSection>
+            </section>
+          </ScrollPane>
+        ) : clientId ? (
+          <PageError
+            title={t("clientsLoadFailed")}
+            message={t("noClients")}
+            onRefresh={() => onNavigate?.({})}
+          />
         ) : (
           <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-4">
             <section className="flex flex-col gap-6">
@@ -293,12 +459,11 @@ export function ClientsView() {
                     {listedClients.map((client) => (
                       <ClientSettingsRow
                         key={client.id}
-                        busy={pluginBusy}
+                        busy={lifecycle.isPending}
                         client={client}
-                        onDelete={() => void handleDelete(client)}
-                        onSettings={() => setCardClientId(client.id)}
-                        onWire={() => setWireDialog({ mode: "wire", client })}
-                        onUnwire={() => void toggle(client, true)}
+                        onOpen={() => onNavigate?.({ clientId: client.id })}
+                        onDelete={() => setDeletingClient(client)}
+                        onToggle={(enabled) => lifecycle.mutate({ client, action: enabled ? "activate" : "deactivate" })}
                       />
                     ))}
                     {remainingClients.length > 0 ? (
@@ -324,17 +489,19 @@ export function ClientsView() {
                 )}
               </SettingsSection>
 
+              {shared.size > 0 && <SettingsSection title={t("clientMcpCommon")}>
+                {Array.from(shared.values()).map((item) => <SettingsRow key={item.id} title={item.name}
+                  description={sourceLabel(item, t)}>
+                  <Button size="sm" variant="outline" onClick={() =>
+                    onNavigate?.({ clientId: item.readers[0], entryName: item.id })}>{t("clientsServers")}</Button>
+                </SettingsRow>)}
+              </SettingsSection>}
               <SettingsSection title={t("clientsAddCardLabel")}>
                 <SettingsRow
                   title={t("clientsAddCardLabel")}
-                  description={
-                    <>
-                      <p>{t("clientsAddDescription")}</p>
-                      <p className="mt-0.5">
-                        {t("clientsDetectedNotInstalled", { count: detectedNotInstalledCount })}
-                      </p>
-                    </>
-                  }
+                  description={t("clientsDetectedNotInstalled", {
+                    count: detectedNotInstalledCount,
+                  })}
                 >
                   <Button size="sm" onClick={() => setAddOpen(true)}>
                     <PlusIcon data-icon="inline-start" />
@@ -347,35 +514,15 @@ export function ClientsView() {
         )}
       </PanelCard>
 
-      {cardClient ? (
-        <ClientDetailDialog
-          client={cardClient}
-          open
-          onOpenChange={(open) => {
-            if (!open) setCardClientId(null)
-          }}
-          actions={
-            <ClientCardActions
-              busy={pluginBusy}
-              client={cardClient}
-              installed={installedById[cardClient.id]}
-              marketEntry={marketById[cardClient.id]}
-              onWire={() => {
-                setCardClientId(null)
-                setWireDialog({ mode: "wire", client: cardClient })
-              }}
-              onEditWire={() => {
-                const entry = wiredById[cardClient.id]
-                if (!entry) return
-                setCardClientId(null)
-                setWireDialog({ mode: "edit", client: cardClient, entry })
-              }}
-              onUnwire={() => void toggle(cardClient, true)}
-              onInstall={(id) => pluginAction.mutate({ action: "install", id })}
-              onUninstall={(id) => pluginAction.mutate({ action: "uninstall", id })}
-              onUpdate={(id) => pluginUpdate.mutate(id)}
-            />
-          }
+      {selectedClient && documentQuery.data && editingEntry ? (
+        <ClientMcpEntryDialog
+          key={`${selectedClient.id}:${editingEntry.id}:${workspace}`}
+          client={selectedClient}
+          doc={documentQuery.data}
+          item={editingEntry}
+          workspace={workspace}
+          initialTab="edit"
+          onClose={() => setEditingEntryId(null)}
         />
       ) : null}
 
@@ -388,264 +535,125 @@ export function ClientsView() {
         }}
       />
 
-      <WireDialog
-        state={wireDialog}
-        busy={busy}
-        onClose={() => setWireDialog(null)}
-        onConfirm={async (client, options) => {
-          const editing = wireDialog?.mode === "edit"
-          setWireDialog(null)
-          const result = await toggle(client, false, options)
-          if (!editing && result?.outcome === "conflict") {
-            setWireConflict({ client, options, result })
-          }
+      <WorkspacePathDialog
+        open={workspacePickerOpen}
+        initialPath={workspace || null}
+        onOpenChange={setWorkspacePickerOpen}
+        onConfirm={(path) => {
+          setWorkspacePickerOpen(false)
+          writeClientsWorkspace(path)
+          onNavigate?.({ clientId: selectedClient?.id, workspace: path })
         }}
       />
 
-      <WireConflictDialog
-        state={wireConflict}
-        busy={busy}
-        onClose={() => setWireConflict(null)}
-        onReplace={async (client, options) => {
-          setWireConflict(null)
-          await toggle(client, false, options, true)
-        }}
-      />
+      <AlertDialog open={clearingWorkspace} onOpenChange={setClearingWorkspace}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t("clientMcpClearWorkspaceTitle", { name: workspaceLabel })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>{t("clientMcpClearWorkspaceHint")}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                writeClientsWorkspace("")
+                setClearingWorkspace(false)
+                onNavigate?.({ clientId: selectedClient?.id, workspace: "" })
+              }}
+            >
+              {t("clientMcpClearWorkspace")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={deletingClient !== null} onOpenChange={(open) => { if (!open) setDeletingClient(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("clientsDeleteTitle", { client: deletingClient?.label })}</AlertDialogTitle>
+            <AlertDialogDescription>{t("clientsDeleteHint")}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={() => {
+              if (deletingClient) lifecycle.mutate({ client: deletingClient, action: "delete" })
+            }}>{t("delete")}</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   )
 }
 
-type WireDialogState =
-  | { mode: "wire"; client: ClientInventory }
-  | { mode: "edit"; client: ClientInventory; entry: WiredEntry }
-
-/** Wire conflict: the target file already contains an mcpstore entry with different content; waiting for the user to confirm replacement. */
-type WireConflictState = {
-  client: ClientInventory
-  options: WireOptions
-  result: Extract<WireResult, { outcome: "conflict" }>
-}
-
-/** Wire / edit an existing wiring: scope only. Management expose is not a gateway concern. */
-function WireDialog({
-  state,
-  busy,
-  onClose,
-  onConfirm,
-}: {
-  state: WireDialogState | null
-  busy: boolean
-  onClose: () => void
-  onConfirm: (client: ClientInventory, options: WireOptions) => void
-}) {
-  const { t } = useI18n()
-  const [dedicatedScope, setDedicatedScope] = useState(true)
-  const client = state?.client ?? null
-  const editing = state?.mode === "edit"
-
-  useEffect(() => {
-    if (!state) return
-    if (state.mode === "edit") {
-      setDedicatedScope(state.entry.scope.type === "agent")
-      return
-    }
-    setDedicatedScope(true)
-  }, [state])
-
-  if (!client || !state) return null
-  const agentId =
-    state.mode === "edit" && state.entry.scope.type === "agent"
-      ? state.entry.scope.agent_id
-      : client.id
+/** Footer row matching clients "Show remaining" height; action TBD. */
+function SettingsCardAddRow() {
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose()
-      }}
+    <button
+      type="button"
+      className="flex w-full items-center justify-center gap-1 px-4 py-3 text-sm text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
+      aria-label="Add"
     >
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>
-            {editing
-              ? t("gatewayEditWireTitle", { client: client.label })
-              : t("clientsWireDialogTitle", { client: client.label })}
-          </DialogTitle>
-        </DialogHeader>
-        <div className="flex flex-col gap-4">
-          <WireOptionsFields
-            dedicatedScope={dedicatedScope}
-            dedicatedScopeLabel={`Agent:${agentId}`}
-            onDedicatedScopeChange={setDedicatedScope}
-          />
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            {t("cancel")}
-          </Button>
-          <Button
-            disabled={busy}
-            onClick={() =>
-              onConfirm(client, {
-                scope: dedicatedScope ? "agent" : "store",
-                agentId: dedicatedScope ? agentId : undefined,
-                // Always all-off: management tools are a future separate MCP, not wire/gateway.
-                expose: DEFAULT_EXPOSE,
-              })
-            }
-          >
-            {editing ? t("save") : t("clientsWire")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+      <PlusIcon className="size-4" />
+    </button>
   )
 }
 
-/** Conflict confirmation: shows the existing entry and the values to be written side by side; on confirm re-sends with force to replace. */
-function WireConflictDialog({
-  state,
+function ClientMcpEntryRow({
   busy,
-  onClose,
-  onReplace,
-}: {
-  state: WireConflictState | null
-  busy: boolean
-  onClose: () => void
-  onReplace: (client: ClientInventory, options: WireOptions) => void
-}) {
-  const { t } = useI18n()
-  if (!state) return null
-  return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose()
-      }}
-    >
-      <DialogContent className="sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>{t("clientsWireConflictTitle", { client: state.client.label })}</DialogTitle>
-        </DialogHeader>
-        <p className="text-sm text-muted-foreground">
-          {t("clientsWireConflictMessage", { path: state.result.path })}
-        </p>
-        <div className="grid grid-cols-2 gap-3">
-          <div className="min-w-0">
-            <Label>{t("clientsWireConflictCurrent")}</Label>
-            <pre className="mt-1 max-h-36 overflow-auto rounded-md bg-muted p-2 font-mono text-xs break-all whitespace-pre-wrap">
-              {JSON.stringify(state.result.current, null, 2)}
-            </pre>
-          </div>
-          <div className="min-w-0">
-            <Label>{t("clientsWireConflictExpected")}</Label>
-            <pre className="mt-1 max-h-36 overflow-auto rounded-md bg-muted p-2 font-mono text-xs break-all whitespace-pre-wrap">
-              {JSON.stringify(state.result.expected, null, 2)}
-            </pre>
-          </div>
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            {t("cancel")}
-          </Button>
-          <Button disabled={busy} onClick={() => onReplace(state.client, state.options)}>
-            {t("clientsWireConflictReplace")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function clientStatusText(
-  client: ClientInventory,
-  t: (key: string, vars?: Record<string, string | number | null | undefined>) => string,
-) {
-  return client.wired ? t("clientsStatusActive") : t("clientsStatusInactive")
-}
-
-function StatusDot({ active }: { active: boolean }) {
-  return (
-    <span
-      className={cn(
-        "size-1.5 shrink-0 rounded-full",
-        active ? "bg-emerald-500" : "bg-muted-foreground/40",
-      )}
-    />
-  )
-}
-
-/** Plugin install/update actions + edit-wire pencil + wire toggle for the card detail dialog. */
-function ClientWireActions({
-  busy,
-  client,
-  installed,
-  marketEntry,
-  onInstall,
-  onUninstall,
-  onUpdate,
-  onWire,
-  onEditWire,
-  onUnwire,
-  showWireLabel,
+  name,
+  onEdit,
+  onToggle,
+  value,
 }: {
   busy: boolean
-  client: ClientInventory
-  installed: ClientPlugin | undefined
-  marketEntry: MarketPlugin | undefined
-  onInstall: (id: string) => void
-  onUninstall: (id: string) => void
-  onUpdate: (id: string) => void
-  onWire: () => void
-  onEditWire: () => void
-  onUnwire: () => void
-  showWireLabel?: boolean
+  name: string
+  onEdit: () => void
+  onToggle: (enabled: boolean) => void
+  value: unknown
 }) {
   const { t } = useI18n()
-  const wireSwitch = (
-    <Switch
-      checked={client.wired}
-      disabled={busy}
-      aria-label={client.wired ? t("clientsUnwire") : t("clientsWire")}
-      onCheckedChange={(checked) => {
-        if (checked) onWire()
-        else onUnwire()
-      }}
-    />
-  )
+  const title = name
+  const enabled = entryEnabled(value)
+  const configLine = mcpEntryConfigLine(value)
+
   return (
-    <>
-      <ClientPluginRowActions
-        clientId={client.id}
-        busy={busy}
-        installed={installed}
-        marketEntry={marketEntry}
-        onInstall={onInstall}
-        onUninstall={onUninstall}
-        onUpdate={onUpdate}
-      />
-      {client.wired ? (
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          disabled={busy}
-          aria-label={t("gatewayEditWire")}
-          onClick={onEditWire}
+    <div className="flex items-center justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-muted/40">
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <button
+          type="button"
+          className="block max-w-full truncate text-left text-sm leading-snug font-medium underline-offset-4 hover:underline"
+          onClick={onEdit}
         >
-          <PencilIcon className="size-3.5" />
+          {title}
+        </button>
+        {configLine ? (
+          <p className="truncate text-xs leading-normal text-muted-foreground" title={configLine}>
+            {configLine}
+          </p>
+        ) : null}
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          disabled={busy || !isEntry(value)}
+          aria-label={t("clientDocumentEdit", { name: title })}
+          onClick={onEdit}
+        >
+          <PencilIcon />
         </Button>
-      ) : null}
-      {showWireLabel ? (
-        <div className="flex items-center gap-2">
-          <span className="text-xs text-muted-foreground">
-            {client.wired ? t("clientsUnwire") : t("clientsWire")}
-          </span>
-          {wireSwitch}
-        </div>
-      ) : (
-        wireSwitch
-      )}
-    </>
+        <Switch
+          checked={enabled}
+          disabled={busy || !isEntry(value)}
+          aria-label={title}
+          onCheckedChange={onToggle}
+        />
+      </div>
+    </div>
   )
 }
 
@@ -653,60 +661,116 @@ function ClientSettingsRow({
   busy,
   client,
   onDelete,
-  onSettings,
-  onWire,
-  onUnwire,
+  onOpen,
+  onToggle,
 }: {
   busy: boolean
   client: ClientInventory
   onDelete: () => void
-  onSettings: () => void
-  onWire: () => void
-  onUnwire: () => void
+  onOpen: () => void
+  onToggle: (enabled: boolean) => void
 }) {
   const { t } = useI18n()
   const path = client.executable_path?.trim() || client.config_path?.trim() || ""
   const description = path || client.id
+  const title = client.label || client.id
 
   return (
-    <div className="flex items-center justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-muted/40">
+    <div
+      role="button"
+      tabIndex={0}
+      className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/40"
+      onClick={onOpen}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault()
+          onOpen()
+        }
+      }}
+    >
       <div className="min-w-0 flex-1 space-y-0.5">
-        <div className="truncate text-sm leading-snug font-medium">{client.label || client.id}</div>
+        <div className="truncate text-sm leading-snug font-medium">{title}</div>
         <p className="truncate text-xs leading-normal text-muted-foreground" title={description}>
           {description}
         </p>
       </div>
-      <div className="flex shrink-0 items-center gap-1">
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          disabled={busy}
-          aria-label={t("clientPluginUninstall")}
-          onClick={onDelete}
+      <div className="flex shrink-0 items-center gap-2">
+        <div
+          className="flex items-center gap-2"
+          onClick={(event) => event.stopPropagation()}
+          onKeyDown={(event) => event.stopPropagation()}
         >
-          <Trash2Icon />
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label={t("settings")}
-          onClick={onSettings}
-        >
-          <SlidersHorizontalIcon />
-        </Button>
-        <Switch
-          checked={client.wired}
-          disabled={busy}
-          aria-label={client.wired ? t("clientsUnwire") : t("clientsWire")}
-          onCheckedChange={(checked) => {
-            if (checked) onWire()
-            else onUnwire()
-          }}
-        />
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            disabled={busy}
+            aria-label={t("clientsDeleteTitle", { client: client.label })}
+            onClick={onDelete}
+          >
+            <Trash2Icon />
+          </Button>
+          <Switch
+            checked={client.wired}
+            disabled={busy}
+            aria-label={client.wired ? t("clientsUnwire") : t("clientsWire")}
+            onCheckedChange={onToggle}
+          />
+        </div>
+        <ChevronRightIcon className="size-4 text-muted-foreground" aria-hidden />
       </div>
     </div>
+  )
+}
+
+function WorkspacePathDialog({
+  open,
+  onOpenChange,
+  initialPath,
+  onConfirm,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  initialPath: string | null
+  onConfirm: (path: string) => void
+}) {
+  const { t } = useI18n()
+  const [path, setPath] = useState<string | null>(initialPath)
+  useEffect(() => {
+    if (open) setPath(initialPath)
+  }, [open, initialPath])
+  const canConfirm = Boolean(path?.trim())
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-3xl" aria-describedby={undefined}>
+        <DialogHeader>
+          <DialogTitle>{t("clientMcpWorkspaceDialogTitle")}</DialogTitle>
+        </DialogHeader>
+        <div className="flex h-[min(60vh,28rem)] min-h-0 flex-col overflow-hidden">
+          <PathBrowser
+            active={open}
+            initialPath={path}
+            onPathChange={setPath}
+          />
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            {t("cancel")}
+          </Button>
+          <Button
+            disabled={!canConfirm}
+            onClick={() => {
+              const next = path?.trim()
+              if (!next) return
+              onConfirm(next)
+            }}
+          >
+            {t("confirm")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -777,162 +841,5 @@ function AddAgentDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
-  )
-}
-
-function ClientCardActions({
-  busy,
-  client,
-  installed,
-  marketEntry,
-  onWire,
-  onEditWire,
-  onUnwire,
-  onInstall,
-  onUninstall,
-  onUpdate,
-}: {
-  busy: boolean
-  client: ClientInventory
-  installed: ClientPlugin | undefined
-  marketEntry: MarketPlugin | undefined
-  onWire: () => void
-  onEditWire: () => void
-  onUnwire: () => void
-  onInstall: (id: string) => void
-  onUninstall: (id: string) => void
-  onUpdate: (id: string) => void
-}) {
-  return (
-    <div className="flex w-full flex-wrap items-center justify-end gap-2">
-      <ClientWireActions
-        busy={busy}
-        client={client}
-        installed={installed}
-        marketEntry={marketEntry}
-        onInstall={onInstall}
-        onUninstall={onUninstall}
-        onUpdate={onUpdate}
-        onWire={onWire}
-        onEditWire={onEditWire}
-        onUnwire={onUnwire}
-        showWireLabel
-      />
-    </div>
-  )
-}
-
-function ClientDetailDialog({
-  actions,
-  client,
-  version: versionProp,
-  open,
-  onOpenChange,
-}: {
-  actions?: ReactNode
-  client: ClientInventory
-  version?: string | null
-  open: boolean
-  onOpenChange: (open: boolean) => void
-}) {
-  const { t } = useI18n()
-  const detected = client.detected_by != null
-  const versionQuery = useClientVersionQuery(client.id, open && detected && versionProp == null)
-  const version = versionProp ?? versionQuery.data ?? client.version ?? null
-  const statusText = clientStatusText(client, t)
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle className="sr-only">
-            {t("clientsDetailTitle", { client: client.label })}
-          </DialogTitle>
-          <div className="flex items-center gap-3 pr-6">
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-base font-semibold">{client.label || client.id}</p>
-              <p className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-                <StatusDot active={client.wired} />
-                <span className="truncate">{statusText}</span>
-                {version ? (
-                  <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
-                    · {version}
-                  </span>
-                ) : null}
-              </p>
-            </div>
-          </div>
-        </DialogHeader>
-        <dl className="flex flex-col gap-3 text-sm">
-          <DetailRow label={t("clientsConfigPath")}>
-            <span className="font-mono text-xs break-all">
-              {client.config_path}
-              {client.config_exists ? "" : ` (${t("clientsConfigMissing")})`}
-            </span>
-          </DetailRow>
-          {client.wired_url ? (
-            <DetailRow label={t("clientsWiredUrl")}>
-              <span className="font-mono text-xs break-all">{client.wired_url}</span>
-            </DetailRow>
-          ) : null}
-          <DetailRow label={t("clientsDetected")}>
-            <DetectedDetail client={client} />
-          </DetailRow>
-          {client.mcp_servers != null ? (
-            <DetailRow label={t("clientsServers")}>
-              {client.mcp_servers.length > 0 ? (
-                <ul className="flex flex-col gap-1 font-mono text-xs">
-                  {client.mcp_servers.map((name) => (
-                    <li key={name}>{name}</li>
-                  ))}
-                </ul>
-              ) : (
-                <span className="text-muted-foreground">—</span>
-              )}
-            </DetailRow>
-          ) : null}
-          {client.unsupported_fields.length > 0 ? (
-            <DetailRow label={t("clientsUnsupported")}>
-              <ul className="flex flex-col gap-1 font-mono text-xs text-amber-600 dark:text-amber-400">
-                {client.unsupported_fields.map((field) => (
-                  <li key={field}>{field}</li>
-                ))}
-              </ul>
-            </DetailRow>
-          ) : null}
-        </dl>
-        {actions ? <DialogFooter>{actions}</DialogFooter> : null}
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function DetailRow({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="flex flex-col gap-1">
-      <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
-      <dd>{children}</dd>
-    </div>
-  )
-}
-
-function DetectedDetail({ client }: { client: ClientInventory }) {
-  const { t } = useI18n()
-  const icon =
-    client.detected_by === "config_file" ? (
-      <FileJsonIcon className="size-3.5 shrink-0" />
-    ) : client.detected_by === "config_dir" ? (
-      <FolderIcon className="size-3.5 shrink-0" />
-    ) : client.detected_by === "command" ? (
-      <TerminalIcon className="size-3.5 shrink-0" />
-    ) : (
-      <CircleDashed className="size-3.5 shrink-0" />
-    )
-
-  return (
-    <span className="inline-flex items-center gap-1.5 text-muted-foreground">
-      {icon}
-      {client.detected_by ? t("clientsDetected") : t("clientsNotDetected")}
-    </span>
   )
 }
