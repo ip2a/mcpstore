@@ -7,7 +7,7 @@ use crate::gateway::{GatewayBoot, GatewayLaunchDescriptor, GatewayOptions};
 use axum::{
     extract::State,
     http::{Method, Uri},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Router,
 };
 use mcpstore::{
@@ -626,6 +626,10 @@ fn core_routes(state: Arc<ApiState>) -> Router {
         .route(
             "/services/:service_name/auth/client-secret",
             post(auth::service_auth_save_client_secret),
+        )
+        .route(
+            "/services/:service_name/auth/client-secret",
+            delete(auth::service_auth_clear_client_secret),
         )
         .route(
             "/services/:service_name/auth/private-key",

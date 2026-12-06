@@ -26,7 +26,7 @@ impl ControlPlane {
             .kernel
             .control
             .auth
-            .initialize_status(instance_id, &config.auth)
+            .initialize_status(instance_id, &config.auth, config.auth_method)
             .await;
         Ok(store
             .kernel
@@ -173,6 +173,26 @@ impl ControlPlane {
                 &config.auth,
                 ClientSecret::new(secret),
             )
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Removes a previously saved client secret (the form's "clear saved
+    /// secret" action). Only explicit identities carry user-supplied secrets.
+    pub async fn clear_oauth_client_secret(
+        &self,
+        store: &MCPStore,
+        instance_id: InstanceId,
+    ) -> Result<()> {
+        let config = self
+            .instance_auth_transport_config(store, instance_id)
+            .await?;
+        let base_url = required_auth_base_url(instance_id, &config)?;
+        store
+            .kernel
+            .control
+            .auth
+            .clear_client_secret(instance_id, base_url, &config.auth)
             .await
             .map_err(Into::into)
     }

@@ -4,14 +4,74 @@ import { StringListEditor } from "@/components/shared/string-list-editor"
 import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
-import { Switch } from "@/components/ui/switch"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useI18n } from "@/lib/i18n-context"
 import {
+  getAuthPlan,
   getUiTransportMode,
+  OAUTH_CLIENT_AUTH_METHODS,
+  type OAuthClientAuthMethod,
+  type OAuthRegistrationStrategy,
+  type AuthMethodSelection,
   type ServiceConfigFields,
 } from "@/features/services/service-config-draft"
+import { AlertCircleIcon, ShieldCheckIcon, TriangleAlertIcon } from "lucide-react"
 import { cn } from "@/lib/utils"
+
+const AUTH_METHOD_OPTIONS: AuthMethodSelection[] = [
+  "auto",
+  "none",
+  "bearer",
+  "oauth",
+  "client_credentials",
+]
+
+/** Transitions that move the Authorization header between the generic headers
+ * editor and the dedicated bearer field keep a single source of truth: the
+ * bearer method owns the header, every other method hands it back. */
+function switchAuthMethod(
+  fields: ServiceConfigFields,
+  method: AuthMethodSelection,
+): Partial<ServiceConfigFields> {
+  if (method === fields.authMethod) return {}
+  if (method === "bearer" && fields.authMethod !== "bearer") {
+    // Pull an existing Authorization header into the bearer field so it is
+    // edited in one place and "clear token" removes it.
+    const headerMatch = fields.headersText
+      .split("\n")
+      .map((line) => line.trim())
+      .find((line) => /^authorization\s*=/i.test(line))
+    if (!headerMatch) return { authMethod: method }
+    const rawValue = headerMatch.slice(headerMatch.indexOf("=") + 1)
+    const token = rawValue.trim().replace(/^Bearer\s+/i, "")
+    const remaining = fields.headersText
+      .split("\n")
+      .filter((line) => line.trim() && !/^authorization\s*=/i.test(line.trim()))
+      .join("\n")
+    return { authMethod: method, bearerToken: token, headersText: remaining }
+  }
+  if (method !== "bearer" && fields.authMethod === "bearer") {
+    // Hand the header back to the generic editor so switching methods never
+    // silently drops a configured token.
+    const token = fields.bearerToken.trim()
+    const restored = token
+      ? fields.headersText
+          .split("\n")
+          .filter((line) => line.trim())
+          .concat([`Authorization=Bearer ${token}`])
+          .join("\n")
+      : fields.headersText
+    return { authMethod: method, bearerToken: "", headersText: restored }
+  }
+  return { authMethod: method }
+}
 
 export function ServiceConfigFormFields({
   className,
@@ -97,104 +157,277 @@ export function ServiceConfigFormFields({
             </InputGroup>
           </Field>
 
-          <FieldCollapsible title={t("headers")} defaultOpen>
+          <Field>
+            <FieldLabel htmlFor="config-auth-method">{t("authMethodLabel")}</FieldLabel>
+            <Select
+              value={fields.authMethod}
+              onValueChange={(value) => updateFields(switchAuthMethod(fields, value as AuthMethodSelection))}
+            >
+              <SelectTrigger id="config-auth-method" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {AUTH_METHOD_OPTIONS.map((method) => (
+                  <SelectItem key={method} value={method}>
+                    {t(`authMethod_${method}`)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <span className="text-xs text-muted-foreground">
+              {t(`authMethodHint_${fields.authMethod}`)}
+            </span>
+          </Field>
+
+          {fields.authMethod === "bearer" ? (
+            <Field>
+              <FieldLabel htmlFor="config-bearer-token">{t("bearerTokenLabel")}</FieldLabel>
+              <InputGroup>
+                <InputGroupAddon align="inline-start">Authorization</InputGroupAddon>
+                <InputGroupInput
+                  id="config-bearer-token"
+                  type="password"
+                  autoComplete="off"
+                  value={fields.bearerToken}
+                  placeholder={t("bearerTokenPlaceholder")}
+                  onChange={(event) => updateFields({ bearerToken: event.target.value })}
+                />
+              </InputGroup>
+              <span className="text-xs text-muted-foreground">{t("bearerTokenHint")}</span>
+            </Field>
+          ) : null}
+
+          {fields.authMethod === "auto" && fields.resolvedGrant ? (
+            <div className="rounded-md border p-3 text-sm">
+              <p className="flex items-center gap-2 text-muted-foreground">
+                <ShieldCheckIcon className="size-4 shrink-0" />
+                {t("authResolvedGrantPresent")}
+              </p>
+            </div>
+          ) : null}
+
+          {fields.authMethod === "client_credentials" ? (
+            <MachineCredentialsFields fields={fields} onFieldsChange={updateFields} />
+          ) : null}
+
+          {showOauth && (fields.authMethod === "oauth" || fields.authMethod === "auto") ? (
+            <FieldCollapsible
+              title={t("authAdvancedSettings")}
+              defaultOpen={fields.authMethod === "oauth"}
+            >
+              <OAuthAdvancedFields fields={fields} onFieldsChange={updateFields} />
+            </FieldCollapsible>
+          ) : null}
+
+          <FieldCollapsible title={t("headers")} defaultOpen={false}>
             <KeyValuePairsEditor
               idPrefix="config-headers"
               defaultEmptyRow
               valueField="textarea"
               value={fields.headersText}
-              keyPlaceholder="Authorization"
-              valuePlaceholder="Bearer ..."
+              keyPlaceholder="X-Custom-Header"
+              valuePlaceholder="..."
               onChange={(headersText) => updateFields({ headersText })}
             />
           </FieldCollapsible>
 
-          {showOauth ? (
-            <FieldCollapsible title={t("oauthEnabled")}>
-              <div className="flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="text-sm text-muted-foreground">{t("oauthEnabledHint")}</span>
-                  <Switch
-                    id="config-oauth-enabled"
-                    checked={fields.oauthEnabled}
-                    onCheckedChange={(oauthEnabled) => updateFields({ oauthEnabled })}
-                    aria-label={t("oauthEnabled")}
-                  />
-                </div>
-                {fields.oauthEnabled && fields.oauthMode === "client_credentials" ? (
-                  <span className="text-xs text-muted-foreground">
-                    {t("oauthClientCredentialsPreserved")}
-                  </span>
-                ) : null}
-                {fields.oauthEnabled && fields.oauthMode === "authorization_code" ? (
-                  <>
-                    <Field>
-                      <FieldLabel>{t("oauthRegistration")}</FieldLabel>
-                      <Tabs
-                        value={fields.oauthRegistration}
-                        onValueChange={(value) =>
-                          updateFields({
-                            oauthRegistration: value as ServiceConfigFields["oauthRegistration"],
-                          })
-                        }
-                      >
-                        <TabsList className="grid h-9 w-full grid-cols-3">
-                          <TabsTrigger value="dynamic">{t("oauthRegistrationDynamic")}</TabsTrigger>
-                          <TabsTrigger value="explicit_client_id">
-                            {t("oauthRegistrationClientId")}
-                          </TabsTrigger>
-                          <TabsTrigger value="explicit_metadata">
-                            {t("oauthRegistrationMetadataUrl")}
-                          </TabsTrigger>
-                        </TabsList>
-                      </Tabs>
-                      {fields.oauthRegistration === "dynamic" ? (
-                        <span className="text-xs text-muted-foreground">
-                          {t("oauthRegistrationDynamicHint")}
-                        </span>
-                      ) : null}
-                    </Field>
-                    {fields.oauthRegistration === "explicit_client_id" ? (
-                      <Field>
-                        <FieldLabel htmlFor="config-oauth-client-id">
-                          {t("oauthClientId")}
-                        </FieldLabel>
-                        <Input
-                          id="config-oauth-client-id"
-                          value={fields.oauthClientId}
-                          placeholder={t("oauthClientIdHint")}
-                          required
-                          onChange={(event) => updateFields({ oauthClientId: event.target.value })}
-                        />
-                      </Field>
-                    ) : null}
-                    {fields.oauthRegistration === "explicit_metadata" ? (
-                      <Field>
-                        <FieldLabel htmlFor="config-oauth-client-metadata-url">
-                          {t("oauthClientMetadataUrl")}
-                        </FieldLabel>
-                        <Input
-                          id="config-oauth-client-metadata-url"
-                          type="url"
-                          value={fields.oauthClientMetadataUrl}
-                          placeholder="https://client.example/mcpstore.json"
-                          required
-                          onChange={(event) =>
-                            updateFields({ oauthClientMetadataUrl: event.target.value })
-                          }
-                        />
-                        <span className="text-xs text-muted-foreground">
-                          {t("oauthClientMetadataUrlHint")}
-                        </span>
-                      </Field>
-                    ) : null}
-                  </>
-                ) : null}
-              </div>
-            </FieldCollapsible>
-          ) : null}
+          <AuthPlanPreview fields={fields} />
         </>
       )}
+    </div>
+  )
+}
+
+/** Registration strategy + identity + scopes override for the interactive
+ * OAuth flow (also shown under Auto as login planning). */
+function OAuthAdvancedFields({
+  fields,
+  onFieldsChange,
+}: {
+  fields: ServiceConfigFields
+  onFieldsChange: (partial: Partial<ServiceConfigFields>) => void
+}) {
+  const { t } = useI18n()
+
+  return (
+    <div className="flex flex-col gap-3">
+      {fields.authMethod === "auto" ? (
+        <p className="text-xs text-muted-foreground">{t("authAdvancedAutoNote")}</p>
+      ) : null}
+      <Field>
+        <FieldLabel htmlFor="config-oauth-strategy">{t("oauthStrategyLabel")}</FieldLabel>
+        <Select
+          value={fields.oauthStrategy}
+          onValueChange={(value) =>
+            onFieldsChange({ oauthStrategy: value as OAuthRegistrationStrategy })
+          }
+        >
+          <SelectTrigger id="config-oauth-strategy" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="auto">{t("oauthStrategyAuto")}</SelectItem>
+            <SelectItem value="prereg">{t("oauthStrategyPrereg")}</SelectItem>
+            <SelectItem value="cimd">{t("oauthStrategyCimd")}</SelectItem>
+            <SelectItem value="dcr">{t("oauthStrategyDcr")}</SelectItem>
+          </SelectContent>
+        </Select>
+        <span className="text-xs text-muted-foreground">
+          {t(`oauthStrategyHint_${fields.oauthStrategy}`)}
+        </span>
+      </Field>
+
+      {fields.oauthStrategy === "prereg" || fields.oauthStrategy === "auto" ? (
+        <Field>
+          <FieldLabel htmlFor="config-oauth-client-id">{t("oauthClientId")}</FieldLabel>
+          <Input
+            id="config-oauth-client-id"
+            value={fields.oauthClientId}
+            placeholder="client-id-from-provider"
+            required={fields.oauthStrategy === "prereg"}
+            onChange={(event) => onFieldsChange({ oauthClientId: event.target.value })}
+          />
+        </Field>
+      ) : null}
+
+      {fields.oauthStrategy === "prereg" ? (
+        <Field>
+          <FieldLabel htmlFor="config-oauth-client-auth">
+            {t("oauthClientAuthMethodLabel")}
+          </FieldLabel>
+          <Select
+            value={fields.oauthClientAuthMethod}
+            onValueChange={(value) =>
+              onFieldsChange({ oauthClientAuthMethod: value as OAuthClientAuthMethod })
+            }
+          >
+            <SelectTrigger id="config-oauth-client-auth" className="w-full">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {OAUTH_CLIENT_AUTH_METHODS.map((method) => (
+                <SelectItem key={method} value={method}>
+                  {t(`oauthClientAuthMethod_${method}`)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+      ) : null}
+
+      {fields.oauthStrategy === "prereg" ? (
+        <Field>
+          <FieldLabel htmlFor="config-oauth-client-secret">{t("oauthClientSecretLabel")}</FieldLabel>
+          <Input
+            id="config-oauth-client-secret"
+            type="password"
+            autoComplete="new-password"
+            value={fields.oauthClientSecret}
+            placeholder={
+              fields.oauthClientAuthMethod === "none"
+                ? t("oauthClientSecretPlaceholderPublic")
+                : t("oauthClientSecretPlaceholderReplace")
+            }
+            onChange={(event) => onFieldsChange({ oauthClientSecret: event.target.value })}
+          />
+          <span className="text-xs text-muted-foreground">{t("oauthClientSecretHint")}</span>
+        </Field>
+      ) : null}
+
+      {fields.oauthStrategy === "cimd" || fields.oauthStrategy === "auto" ? (
+        <Field>
+          <FieldLabel htmlFor="config-oauth-client-metadata-url">
+            {t("oauthClientMetadataUrl")}
+          </FieldLabel>
+          <Input
+            id="config-oauth-client-metadata-url"
+            type="url"
+            value={fields.oauthClientMetadataUrl}
+            placeholder="https://client.example/mcpstore.json"
+            onChange={(event) =>
+              onFieldsChange({ oauthClientMetadataUrl: event.target.value })
+            }
+          />
+          <span className="text-xs text-muted-foreground">{t("oauthClientMetadataUrlHint")}</span>
+        </Field>
+      ) : null}
+
+      <Field>
+        <FieldLabel htmlFor="config-oauth-scopes">{t("oauthScopeOverrideLabel")}</FieldLabel>
+        <Input
+          id="config-oauth-scopes"
+          value={fields.oauthScopes}
+          placeholder="read:data write:data"
+          onChange={(event) => onFieldsChange({ oauthScopes: event.target.value })}
+        />
+        <span className="text-xs text-muted-foreground">{t("oauthScopeOverrideHint")}</span>
+      </Field>
+    </div>
+  )
+}
+
+/** Machine-to-machine grant: client_id editable, the rest of the configured
+ * grant (auth method, JWT algorithm, resource/audience) is preserved. The
+ * secret or private key lives in the system keyring and is managed from the
+ * service's authorization panel. */
+function MachineCredentialsFields({
+  fields,
+  onFieldsChange,
+}: {
+  fields: ServiceConfigFields
+  onFieldsChange: (partial: Partial<ServiceConfigFields>) => void
+}) {
+  const { t } = useI18n()
+
+  return (
+    <div className="flex flex-col gap-3">
+      <Field>
+        <FieldLabel htmlFor="config-machine-client-id">{t("oauthClientId")}</FieldLabel>
+        <Input
+          id="config-machine-client-id"
+          value={fields.oauthClientId}
+          placeholder="service-client-id"
+          required
+          onChange={(event) => onFieldsChange({ oauthClientId: event.target.value })}
+        />
+      </Field>
+      <p className="text-xs text-muted-foreground">{t("machineCredentialsHint")}</p>
+    </div>
+  )
+}
+
+/** Plan preview: at most the first blocker (destructive) + first warning
+ * (amber), then the step list. Plans only — it never claims remote results. */
+function AuthPlanPreview({ fields }: { fields: ServiceConfigFields }) {
+  const { t } = useI18n()
+  const { entries } = getAuthPlan(fields)
+  const blocker = entries.find((entry) => entry.kind === "blocker")
+  const warning = entries.find((entry) => entry.kind === "warning")
+  const steps = entries.filter((entry) => entry.kind === "step")
+  if (entries.length === 0) return null
+
+  return (
+    <div className="flex flex-col gap-1.5 rounded-md border bg-muted/30 p-3 text-xs">
+      {blocker ? (
+        <p className="flex items-start gap-2 font-medium text-destructive">
+          <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
+          {t(blocker.key, blocker.values)}
+        </p>
+      ) : null}
+      {warning ? (
+        <p className="flex items-start gap-2 text-amber-600 dark:text-amber-400">
+          <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
+          {t(warning.key, warning.values)}
+        </p>
+      ) : null}
+      <ol className="flex flex-col gap-1">
+        {steps.map((step) => (
+          <li key={step.key} className="flex items-start gap-2 text-muted-foreground">
+            <span aria-hidden className="mt-[0.15rem] size-1 shrink-0 rounded-full bg-current" />
+            {t(step.key, step.values)}
+          </li>
+        ))}
+      </ol>
     </div>
   )
 }

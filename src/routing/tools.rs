@@ -301,15 +301,10 @@ impl MCPStore {
         let (_, original_tool_name) = self
             .resolve_tool_route_target(instance_id, tool_name)
             .await?;
-        self.load_tool_route(instance_id, &original_tool_name)
-            .await
+        self.load_tool_route(instance_id, &original_tool_name).await
     }
 
-    pub async fn remove_tool_route(
-        &self,
-        instance_id: InstanceId,
-        tool_name: &str,
-    ) -> Result<()> {
+    pub async fn remove_tool_route(&self, instance_id: InstanceId, tool_name: &str) -> Result<()> {
         let (_, original_tool_name) = self
             .resolve_tool_route_target(instance_id, tool_name)
             .await?;
@@ -445,8 +440,7 @@ impl MCPStore {
     pub(crate) async fn tool_routes_by_instance(
         &self,
     ) -> Result<HashMap<InstanceId, HashMap<String, ToolRouteRule>>> {
-        let mut by_instance: HashMap<InstanceId, HashMap<String, ToolRouteRule>> =
-            HashMap::new();
+        let mut by_instance: HashMap<InstanceId, HashMap<String, ToolRouteRule>> = HashMap::new();
         for (key, value) in self
             .kernel
             .persistence

@@ -935,9 +935,9 @@ fn from_registry(r: &RegistryServer) -> Option<MarketService> {
         .icons
         .iter()
         .find_map(|icon| {
-            icon.src.as_deref().filter(|src| {
-                src.starts_with("https://") || src.starts_with("data:image/")
-            })
+            icon.src
+                .as_deref()
+                .filter(|src| src.starts_with("https://") || src.starts_with("data:image/"))
         })
         .unwrap_or("")
         .to_string();

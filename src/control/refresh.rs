@@ -296,7 +296,11 @@ impl MCPStore {
             self.kernel
                 .control
                 .auth
-                .initialize_status(instance_id, &transport_config.auth)
+                .initialize_status(
+                    instance_id,
+                    &transport_config.auth,
+                    transport_config.auth_method,
+                )
                 .await;
             // Rebuild pool entries only when config actually changed or the instance is first registered
             if instance.restart_required()

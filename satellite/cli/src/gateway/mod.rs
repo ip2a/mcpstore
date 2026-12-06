@@ -543,8 +543,8 @@ const KV_INSPECT_TOOL: &str = "mcpstore_kv_inspect";
 const KV_SWITCH_TOOL: &str = "mcpstore_kv_switch";
 
 use search::{
-    active_helper_names, entries_from_tools, DiscoveryRows, Entry, EntryKind,
-    SEARCH_PROMPT_HELPER, SEARCH_RESOURCE_HELPER, SEARCH_TOOLS_HELPER,
+    active_helper_names, entries_from_tools, DiscoveryRows, Entry, EntryKind, SEARCH_PROMPT_HELPER,
+    SEARCH_RESOURCE_HELPER, SEARCH_TOOLS_HELPER,
 };
 
 /// One upstream route behind an exposed gateway tool name.
@@ -649,8 +649,15 @@ mod tool_binding_tests {
             &issues[0],
             ProjectionIssue::SearchHelperSuppressed { helper } if helper == SEARCH_TOOLS_HELPER
         ));
-        assert_eq!(kept.iter().map(|tool| tool.name.as_ref()).collect::<Vec<_>>(), [SEARCH_PROMPT_HELPER]);
-        assert!(tools.iter().any(|tool| tool.name.as_ref() == SEARCH_TOOLS_HELPER));
+        assert_eq!(
+            kept.iter()
+                .map(|tool| tool.name.as_ref())
+                .collect::<Vec<_>>(),
+            [SEARCH_PROMPT_HELPER]
+        );
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name.as_ref() == SEARCH_TOOLS_HELPER));
     }
 }
 
@@ -1123,25 +1130,24 @@ impl GatewayCatalog {
             self.scope, self.instance_id, self.session_key
         )
         .hash(&mut hasher);
-        let members: Vec<(InstanceId, String)> = if let Some(session_key) =
-            self.session_key.as_deref()
-        {
-            self.store
-                .session_instance_ids(session_key)
-                .await?
-                .into_iter()
-                .map(|instance_id| (instance_id, String::new()))
-                .collect()
-        } else if let Some(instance_id) = self.instance_id {
-            vec![(instance_id, String::new())]
-        } else {
-            self.store
-                .list_scope_instances(&self.scope)
-                .await?
-                .into_iter()
-                .map(|instance| (instance.instance_id, instance.service_name))
-                .collect()
-        };
+        let members: Vec<(InstanceId, String)> =
+            if let Some(session_key) = self.session_key.as_deref() {
+                self.store
+                    .session_instance_ids(session_key)
+                    .await?
+                    .into_iter()
+                    .map(|instance_id| (instance_id, String::new()))
+                    .collect()
+            } else if let Some(instance_id) = self.instance_id {
+                vec![(instance_id, String::new())]
+            } else {
+                self.store
+                    .list_scope_instances(&self.scope)
+                    .await?
+                    .into_iter()
+                    .map(|instance| (instance.instance_id, instance.service_name))
+                    .collect()
+            };
         members.hash(&mut hasher);
         // Serialization is the stable projection of each rule set; owned
         // values never fail it, so an encode error can only mean a poisoned
@@ -1245,7 +1251,9 @@ impl GatewayCatalog {
         let rows = self.search.rows();
         let valid = match kinds {
             [EntryKind::Prompt] => rows.prompt_fingerprint == fingerprint,
-            [EntryKind::Resource] | [EntryKind::ResourceTemplate] | [EntryKind::Resource, EntryKind::ResourceTemplate] => {
+            [EntryKind::Resource]
+            | [EntryKind::ResourceTemplate]
+            | [EntryKind::Resource, EntryKind::ResourceTemplate] => {
                 rows.resource_fingerprint == fingerprint
             }
             _ => unreachable!("search execution verifies prompt or resource columns only"),
@@ -1312,10 +1320,7 @@ impl GatewayCatalog {
                 report.extend(issues);
             }
         }
-        let kept: Vec<&str> = helpers
-            .iter()
-            .map(|tool| tool.name.as_ref())
-            .collect();
+        let kept: Vec<&str> = helpers.iter().map(|tool| tool.name.as_ref()).collect();
         let current: Vec<&str> = snapshot
             .search_helpers
             .iter()

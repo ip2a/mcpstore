@@ -1095,6 +1095,7 @@ mod tests {
             flow: Some(AuthFlow::AuthorizationCode),
             scopes: vec!["read".to_string()],
             required_scope: None,
+            last_identity_rejected: false,
         };
         let value = serde_json::to_value(AuthOutputEvent::Status { auth: &auth }).unwrap();
 

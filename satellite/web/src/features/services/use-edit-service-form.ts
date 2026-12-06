@@ -7,7 +7,11 @@ import {
   type ServiceConfigFields,
   type ServiceConfigFormat,
 } from "@/features/services/service-config-draft"
-import { getServiceScopeDescriptor, updateServiceScope } from "@/lib/api"
+import {
+  getServiceScopeDescriptor,
+  saveServiceClientSecret,
+  updateServiceScope,
+} from "@/lib/api"
 import type { ServiceInstance } from "@/lib/api"
 
 export function useEditServiceForm({
@@ -56,6 +60,26 @@ export function useEditServiceForm({
         ...(descriptor?.lifecycle ? { lifecycle: descriptor.lifecycle } : {}),
       })
       toast.success("Service updated")
+
+      // The client secret is transient (never serializes into the config):
+      // persist it to the keyring after the descriptor save. Best-effort —
+      // a keyring failure must not undo the saved service.
+      const clientSecret = configFields.oauthClientSecret?.trim()
+      if (clientSecret) {
+        try {
+          await saveServiceClientSecret({
+            serviceName: service.service_name,
+            scope: service.scope,
+            clientSecret,
+          })
+          setConfigFields((fields) => ({ ...fields, oauthClientSecret: "" }))
+        } catch (err) {
+          toast.warning(
+            err instanceof Error ? err.message : "Saving the client secret failed",
+          )
+        }
+      }
+
       await onUpdated()
       onCancel()
     } catch (err) {

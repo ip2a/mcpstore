@@ -156,7 +156,10 @@ pub async fn connect_endpoint() -> Result<HostStream, Error> {
         let address = std::fs::read_to_string(&path).map_err(|error| {
             Error::new(
                 FailureCode::ConnectionRefused,
-                format!("failed to read KernelHost endpoint {}: {error}", path.display()),
+                format!(
+                    "failed to read KernelHost endpoint {}: {error}",
+                    path.display()
+                ),
             )
         })?;
         let address = local_socket_address(address.trim())?;

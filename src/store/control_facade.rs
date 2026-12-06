@@ -55,17 +55,19 @@ impl MCPStore {
             .await
     }
 
-    /// First-login write path: replace only the scope's `auth` config member,
-    /// preserving every other scope setting and the definition.
+    /// First-login write path: replace only the scope's `auth` config member
+    /// and `auth_method` intent, preserving every other scope setting and the
+    /// definition. `None` auth removes the grant.
     pub async fn patch_service_scope_auth(
         &self,
         service_name: &str,
         scope: &ScopeRef,
-        auth: Value,
+        auth: Option<Value>,
+        auth_method: Option<crate::auth::AuthMethod>,
     ) -> Result<InstanceId> {
         self.kernel
             .control
-            .patch_service_scope_auth(self, service_name, scope, auth)
+            .patch_service_scope_auth(self, service_name, scope, auth, auth_method)
             .await
     }
 
@@ -226,6 +228,14 @@ impl MCPStore {
         self.kernel
             .control
             .save_oauth_client_secret(self, instance_id, secret)
+            .await
+    }
+
+    /// Removes a previously saved OAuth client secret from the keyring.
+    pub async fn clear_oauth_client_secret(&self, instance_id: InstanceId) -> Result<()> {
+        self.kernel
+            .control
+            .clear_oauth_client_secret(self, instance_id)
             .await
     }
 

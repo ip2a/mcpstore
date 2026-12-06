@@ -1,9 +1,6 @@
 use serde_json::{Map, Value};
 
-pub fn merge_config(
-    base: &Map<String, Value>,
-    overlay: &Map<String, Value>,
-) -> Map<String, Value> {
+pub fn merge_config(base: &Map<String, Value>, overlay: &Map<String, Value>) -> Map<String, Value> {
     let mut merged = base.clone();
     merge_object(&mut merged, overlay);
     merged

@@ -12,13 +12,13 @@ pub use callback_listener::{
     CallbackPage, LocalCallbackListener, OAuthCallback, OAuthCallbackOutcome, PendingOAuthCallback,
 };
 pub use config::{
-    default_oauth_redirect_uri, AuthConfig, AuthorizationCodeClientAuthMethod,
+    default_oauth_redirect_uri, AuthConfig, AuthMethod, AuthorizationCodeClientAuthMethod,
     ClientCredentialsAuthMethod, ClientRegistrationMode, JwtSigningAlgorithm,
     OAuthAuthorizationCodeConfig, OAuthClientCredentialsConfig, DEFAULT_OAUTH_REDIRECT_URI,
 };
-pub use coordinator::AuthCoordinator;
 #[cfg(test)]
 pub(crate) use coordinator::test_state_manager;
+pub use coordinator::AuthCoordinator;
 pub use credentials::{
     ClientSecret, KeyringClientSecretStore, KeyringCredentialStore, KeyringPrivateKeyStore,
     PrivateKey,

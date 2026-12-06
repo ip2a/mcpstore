@@ -477,7 +477,10 @@ impl ClientSetup for ManifestSetup {
         let Some(config) = &self.manifest.config else {
             return Err(Error::new(
                 FailureCode::Internal,
-                format!("{} is detect-only: no writable MCP config declared", self.label),
+                format!(
+                    "{} is detect-only: no writable MCP config declared",
+                    self.label
+                ),
             ));
         };
         let object = as_object(name, value)?;
@@ -521,7 +524,10 @@ impl ClientSetup for ManifestSetup {
         if self.manifest.config.is_none() {
             return Err(Error::new(
                 FailureCode::Internal,
-                format!("{} is detect-only: no writable MCP config declared", self.label),
+                format!(
+                    "{} is detect-only: no writable MCP config declared",
+                    self.label
+                ),
             ));
         }
         match self.format() {
@@ -638,7 +644,10 @@ config_dirs = ["~/.gamma"]
             alpha.discover_config_paths(),
             vec![PathBuf::from("~/.evidence/alpha.json")]
         );
-        assert_eq!(alpha.entry_value("http://g/mcp").unwrap(), serde_json::json!({"url": "http://g/mcp", "type": "http"}));
+        assert_eq!(
+            alpha.entry_value("http://g/mcp").unwrap(),
+            serde_json::json!({"url": "http://g/mcp", "type": "http"})
+        );
 
         let beta = ManifestSetup::from_toml(TOML_AGENT).unwrap();
         assert_eq!(beta.format(), ConfigFormat::Toml);
@@ -651,9 +660,13 @@ config_dirs = ["~/.gamma"]
             gamma.discover_config_paths(),
             vec![PathBuf::from("~/.evidence/gamma.json")]
         );
-        assert!(gamma.import_service("a", &serde_json::json!({"command": "node"})).is_err());
+        assert!(gamma
+            .import_service("a", &serde_json::json!({"command": "node"}))
+            .is_err());
         assert!(gamma.entry_value("http://g/mcp").is_err());
-        let error = gamma.wire_entry(Path::new("/tmp/x.json"), "http://g/mcp", false).unwrap_err();
+        let error = gamma
+            .wire_entry(Path::new("/tmp/x.json"), "http://g/mcp", false)
+            .unwrap_err();
         assert!(error.to_string().contains("detect-only"), "{error}");
     }
 
@@ -695,9 +708,7 @@ config_paths = ["~/old.json"]
 
     #[test]
     fn plugin_version_must_be_semver_triplet() {
-        let source = |version: &str| {
-            JSON_AGENT.replace("1.0.0\"", &format!("{version}\""))
-        };
+        let source = |version: &str| JSON_AGENT.replace("1.0.0\"", &format!("{version}\""));
         let err = ManifestSetup::from_toml(&source("1.0")).unwrap_err();
         assert!(err.to_string().contains("plugin_version"), "{err}");
         let err = ManifestSetup::from_toml(&source("1.0.0.0")).unwrap_err();

@@ -4,6 +4,7 @@ import { toast } from "sonner"
 import {
   addServiceFromConfig,
   connectInstance,
+  saveServiceClientSecret,
   type ScopeView,
   type ServiceRestartPolicy,
   type ServiceStartupPolicy,
@@ -106,6 +107,25 @@ export function useAddServiceForm({
       } else {
         toast.success("Service added")
       }
+
+      // The client secret is transient (never serializes into the config):
+      // persist it to the keyring after the service exists. Best-effort.
+      const clientSecret = configFields.oauthClientSecret?.trim()
+      if (clientSecret) {
+        try {
+          await saveServiceClientSecret({
+            serviceName: name,
+            scope: scopeRef,
+            clientSecret,
+          })
+          setConfigFields((fields) => ({ ...fields, oauthClientSecret: "" }))
+        } catch (err) {
+          toast.warning(
+            err instanceof Error ? err.message : "Saving the client secret failed",
+          )
+        }
+      }
+
       await onAdded()
       onBack()
     } catch (err) {

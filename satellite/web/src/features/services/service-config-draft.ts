@@ -9,6 +9,36 @@ export type HandshakeMode = "auto" | "discover" | "initialize"
 
 export const HANDSHAKE_MODES: HandshakeMode[] = ["auto", "discover", "initialize"]
 
+/** Authentication method intent (mirrors the backend `AuthMethod` enum).
+ * `auto` stays `auto` after a login materializes an OAuth grant — the grant
+ * is the resolved artifact, not a rewrite of the method. */
+export type AuthMethodSelection =
+  | "auto"
+  | "none"
+  | "bearer"
+  | "oauth"
+  | "client_credentials"
+
+/** Registration strategy for the interactive OAuth flow (mirrors the backend
+ * `ClientRegistrationMode` plus the identity it pairs with). */
+export type OAuthRegistrationStrategy = "auto" | "prereg" | "cimd" | "dcr"
+
+export type OAuthClientAuthMethod = "none" | "client_secret_basic" | "client_secret_post"
+
+export const OAUTH_CLIENT_AUTH_METHODS: OAuthClientAuthMethod[] = [
+  "none",
+  "client_secret_basic",
+  "client_secret_post",
+]
+
+const AUTH_METHODS: Set<string> = new Set([
+  "auto",
+  "none",
+  "bearer",
+  "oauth",
+  "client_credentials",
+])
+
 export type ServiceConfigFields = {
   transport: ServiceConfigTransport
   command: string
@@ -18,16 +48,26 @@ export type ServiceConfigFields = {
   workingDir: string
   envText: string
   headersText: string
-  oauthEnabled: boolean
-  /** Which OAuth flow the saved auth config uses (preserved from config). */
-  oauthMode: "authorization_code" | "client_credentials"
+  authMethod: AuthMethodSelection
+  /** Bearer token for the bearer method (the `Authorization` header value is
+   * carved out of `headersText` while the bearer method is selected). */
+  bearerToken: string
+  oauthStrategy: OAuthRegistrationStrategy
   oauthClientId: string
   oauthClientMetadataUrl: string
-  /** How the OAuth client identity is obtained (authorization_code flow only). */
-  oauthRegistration: "dynamic" | "explicit_client_id" | "explicit_metadata"
-  /** Preserved advanced authorization_code fields (redirect_uri, scopes, resource, audience, credential_profile, client_auth_method). */
+  oauthClientAuthMethod: OAuthClientAuthMethod
+  /** Space-separated scope override; empty = server-declared scopes. */
+  oauthScopes: string
+  /** Transient client secret — saved to the system keyring through the auth
+   * API after the service exists, never serialized into the config. */
+  oauthClientSecret: string
+  /** Preserved advanced authorization_code fields (redirect_uri, resource, audience, credential_profile). */
   oauthAdvanced: Record<string, unknown>
-  /** Preserved full oauth_client_credentials config; round-tripped untouched. */
+  /** OAuth grant materialized by an earlier login while the method stayed
+   * Auto; preserved verbatim so token reuse keeps working. */
+  resolvedGrant: Record<string, unknown> | null
+  /** Preserved full oauth_client_credentials config; client_id and scopes are
+   * editable, every other member round-trips untouched. */
   oauthClientCredentials: Record<string, unknown> | null
   handshakeMode: HandshakeMode
 }
@@ -41,12 +81,16 @@ export const DEFAULT_SERVICE_CONFIG_FIELDS: ServiceConfigFields = {
   workingDir: "",
   envText: "",
   headersText: "",
-  oauthEnabled: false,
-  oauthMode: "authorization_code",
+  authMethod: "auto",
+  bearerToken: "",
+  oauthStrategy: "auto",
   oauthClientId: "",
   oauthClientMetadataUrl: "",
-  oauthRegistration: "dynamic",
+  oauthClientAuthMethod: "none",
+  oauthScopes: "",
+  oauthClientSecret: "",
   oauthAdvanced: {},
+  resolvedGrant: null,
   oauthClientCredentials: null,
   handshakeMode: "initialize",
 }
@@ -90,12 +134,113 @@ function normalizeHandshakeMode(value: unknown): HandshakeMode {
     : "auto"
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function isDynamicRegistration(value: unknown): boolean {
-  return value === "dynamic"
+function headerRecord(value: unknown): Record<string, string> {
+  if (!isRecord(value)) return {}
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, String(item ?? "")]),
+  )
+}
+
+/** Case-insensitive lookup of a header name in a header record. */
+export function findHeader(
+  headers: Record<string, string>,
+  name: string,
+): string | null {
+  const lower = name.toLowerCase()
+  for (const key of Object.keys(headers)) {
+    if (key.trim().toLowerCase() === lower) return key
+  }
+  return null
+}
+
+function stripBearerPrefix(value: string): string {
+  return value.trim().replace(/^Bearer\s+/i, "")
+}
+
+function parseScopeList(text: string): string[] {
+  return text.trim().split(/\s+/).filter(Boolean)
+}
+
+function normalizeAuthMethod(
+  value: unknown,
+  authType: unknown,
+): AuthMethodSelection {
+  if (typeof value === "string" && AUTH_METHODS.has(value)) {
+    return value as AuthMethodSelection
+  }
+  if (authType === "oauth_client_credentials") return "client_credentials"
+  if (authType === "oauth_authorization_code") return "oauth"
+  return "auto"
+}
+
+function normalizeStrategy(value: unknown): OAuthRegistrationStrategy {
+  return value === "prereg" || value === "cimd" || value === "dcr" || value === "auto"
+    ? value
+    : "auto"
+}
+
+function normalizeClientAuthMethod(value: unknown): OAuthClientAuthMethod {
+  return value === "client_secret_basic" || value === "client_secret_post" ? value : "none"
+}
+
+function fieldsHaveGrantIdentity(fields: ServiceConfigFields): boolean {
+  return (
+    fields.oauthStrategy === "dcr" ||
+    fields.oauthStrategy === "prereg" ||
+    fields.oauthStrategy === "cimd" ||
+    Boolean(fields.oauthClientId.trim()) ||
+    Boolean(fields.oauthClientMetadataUrl.trim())
+  )
+}
+
+/** Build the authorization-code grant from the form fields. Advanced members
+ * (redirect_uri, resource, audience, credential_profile) are preserved from
+ * `oauthAdvanced`; identity, scopes, and client auth method come from the
+ * dedicated fields. */
+function buildAuthorizationCodeAuth(fields: ServiceConfigFields): Record<string, unknown> {
+  const auth: Record<string, unknown> = { type: "oauth_authorization_code", ...fields.oauthAdvanced }
+  delete auth.client_id
+  delete auth.client_metadata_url
+  delete auth.client_registration
+  delete auth.client_auth_method
+  delete auth.scopes
+
+  const scopes = parseScopeList(fields.oauthScopes)
+  if (scopes.length) auth.scopes = scopes
+  if (fields.oauthClientAuthMethod !== "none") {
+    auth.client_auth_method = fields.oauthClientAuthMethod
+  }
+
+  const clientId = fields.oauthClientId.trim()
+  const metadataUrl = fields.oauthClientMetadataUrl.trim()
+  if (fields.oauthStrategy === "dcr") {
+    auth.client_registration = "dynamic"
+  } else if (fields.oauthStrategy === "prereg" || clientId) {
+    auth.client_registration = "explicit"
+    if (clientId) auth.client_id = clientId
+  } else if (fields.oauthStrategy === "cimd" || metadataUrl) {
+    auth.client_registration = "explicit"
+    if (metadataUrl) auth.client_metadata_url = metadataUrl
+  }
+  return auth
+}
+
+/** Build the machine-grant from the preserved client-credentials config plus
+ * the editable client_id and scopes. */
+function buildClientCredentialsAuth(fields: ServiceConfigFields): Record<string, unknown> {
+  const auth: Record<string, unknown> = {
+    ...(fields.oauthClientCredentials ?? {}),
+    type: "oauth_client_credentials",
+  }
+  const clientId = fields.oauthClientId.trim()
+  if (clientId) auth.client_id = clientId
+  const scopes = parseScopeList(fields.oauthScopes)
+  if (scopes.length) auth.scopes = scopes
+  return auth
 }
 
 export function fieldsToConfig(fields: ServiceConfigFields): Record<string, unknown> {
@@ -118,48 +263,68 @@ export function fieldsToConfig(fields: ServiceConfigFields): Record<string, unkn
   } else {
     const headers = parseKvLines(fields.headersText)
     if (fields.url.trim()) config.url = fields.url.trim()
-    if (Object.keys(headers).length) config.headers = headers
-    if (fields.oauthEnabled) {
-      if (fields.oauthMode === "client_credentials" && fields.oauthClientCredentials) {
-        // Client credentials config is preserved verbatim; it is edited in the
-        // raw config preview, not in this form.
-        config.auth = { ...fields.oauthClientCredentials }
-      } else if (fields.oauthMode === "authorization_code") {
-        const auth: Record<string, unknown> = {
-          type: "oauth_authorization_code",
-          ...fields.oauthAdvanced,
-        }
-        if (fields.oauthRegistration === "dynamic") {
-          auth.client_registration = "dynamic"
-          delete auth.client_id
-          delete auth.client_metadata_url
-        } else if (fields.oauthRegistration === "explicit_client_id") {
-          const clientId = fields.oauthClientId.trim()
-          if (clientId) {
-            auth.client_id = clientId
-            delete auth.client_metadata_url
-          }
-        } else {
-          const metadataUrl = fields.oauthClientMetadataUrl.trim()
-          if (metadataUrl) {
-            auth.client_metadata_url = metadataUrl
-            delete auth.client_id
-          }
-        }
-        config.auth = auth
-      }
+
+    if (fields.authMethod === "bearer") {
+      // The bearer token owns the Authorization header while selected:
+      // empty token removes it, a value (re)writes it.
+      const authorizationKey = findHeader(headers, "authorization")
+      if (authorizationKey) delete headers[authorizationKey]
+      const token = fields.bearerToken.trim()
+      if (token) headers.Authorization = `Bearer ${token}`
     }
+    if (Object.keys(headers).length) config.headers = headers
+
+    // Auto never materializes a grant by itself: anonymous-first connect, and
+    // the login click (auth panel) writes the grant it resolved. An already
+    // materialized grant is rebuilt from the fields so edits round-trip.
+    if (
+      fields.authMethod === "oauth" ||
+      fields.authMethod === "client_credentials" ||
+      (fields.authMethod === "auto" && fieldsHaveGrantIdentity(fields))
+    ) {
+      config.auth =
+        fields.authMethod === "client_credentials"
+          ? buildClientCredentialsAuth(fields)
+          : buildAuthorizationCodeAuth(fields)
+    } else if (fields.authMethod === "auto" && fields.resolvedGrant) {
+      config.auth = { ...fields.resolvedGrant }
+    }
+    if (fields.authMethod !== "auto") config.auth_method = fields.authMethod
   }
 
   return config
 }
 
+const AUTH_CODE_PRESERVED_KEYS = new Set([
+  "type",
+  "client_id",
+  "client_metadata_url",
+  "client_registration",
+  "scopes",
+  "client_auth_method",
+])
+
 export function configToFields(config: Record<string, unknown>): ServiceConfigFields {
   const auth = isRecord(config.auth) ? config.auth : undefined
   const authType = auth?.type
-  const oauthEnabled = authType === "oauth_authorization_code" || authType === "oauth_client_credentials"
+  const authMethod = normalizeAuthMethod(config.auth_method, authType)
+  const headers = headerRecord(config.headers)
   const mcpstore =
     config._mcpstore && isRecord(config._mcpstore) ? config._mcpstore : undefined
+
+  // The bearer method owns the Authorization header: carve it out of the
+  // generic headers editor so the dedicated token field is the single source.
+  let headersText = formatKvText(headers)
+  let bearerToken = ""
+  if (authMethod === "bearer") {
+    const remaining = { ...headers }
+    const authorizationKey = findHeader(remaining, "authorization")
+    if (authorizationKey) {
+      bearerToken = stripBearerPrefix(remaining[authorizationKey])
+      delete remaining[authorizationKey]
+      headersText = formatKvText(remaining)
+    }
+  }
 
   const base: ServiceConfigFields = {
     transport: normalizeTransport(config.transport),
@@ -169,37 +334,55 @@ export function configToFields(config: Record<string, unknown>): ServiceConfigFi
     description: String(config.description || ""),
     workingDir: String(config.workingDir || ""),
     envText: formatKvText(config.env as Record<string, unknown> | undefined),
-    headersText: formatKvText(config.headers as Record<string, unknown> | undefined),
-    oauthEnabled,
-    oauthMode: authType === "oauth_client_credentials" ? "client_credentials" : "authorization_code",
+    headersText,
+    authMethod,
+    bearerToken,
+    oauthStrategy: "auto",
     oauthClientId: "",
     oauthClientMetadataUrl: "",
-    oauthRegistration: "dynamic",
+    oauthClientAuthMethod: "none",
+    oauthScopes: "",
+    oauthClientSecret: "",
     oauthAdvanced: {},
+    resolvedGrant: null,
     oauthClientCredentials: null,
     handshakeMode: normalizeHandshakeMode(mcpstore?.handshake_mode),
   }
 
-  if (authType === "oauth_client_credentials") {
-    return { ...base, oauthClientCredentials: { ...auth } }
+  if (authType === "oauth_client_credentials" && auth) {
+    const scopes = Array.isArray(auth.scopes) ? auth.scopes.map(String) : []
+    return {
+      ...base,
+      oauthClientId: String(auth.client_id || ""),
+      oauthScopes: scopes.join(" "),
+      oauthClientCredentials: { ...auth },
+    }
   }
   if (authType === "oauth_authorization_code" && auth) {
     const advanced: Record<string, unknown> = {}
     for (const [key, value] of Object.entries(auth)) {
-      if (!["type", "client_id", "client_metadata_url", "client_registration"].includes(key)) {
-        advanced[key] = value
-      }
+      if (!AUTH_CODE_PRESERVED_KEYS.has(key)) advanced[key] = value
     }
+    const scopes = Array.isArray(auth.scopes) ? auth.scopes.map(String) : []
+    const registration = auth.client_registration
     return {
       ...base,
       oauthClientId: String(auth.client_id || ""),
       oauthClientMetadataUrl: String(auth.client_metadata_url || ""),
-      oauthRegistration: isDynamicRegistration(auth.client_registration)
-        ? "dynamic"
-        : auth.client_id
-          ? "explicit_client_id"
-          : "explicit_metadata",
+      oauthClientAuthMethod: normalizeClientAuthMethod(auth.client_auth_method),
+      oauthScopes: scopes.join(" "),
+      oauthStrategy:
+        registration === "dynamic"
+          ? "dcr"
+          : auth.client_id
+            ? "prereg"
+            : auth.client_metadata_url
+              ? "cimd"
+              : "auto",
       oauthAdvanced: advanced,
+      // A grant under the Auto method was materialized by a login; preserved
+      // verbatim so a no-op save keeps token reuse intact.
+      resolvedGrant: authMethod === "auto" ? { ...auth } : null,
     }
   }
   return base
@@ -287,4 +470,154 @@ export function serviceInstanceToFields(service: ServiceInstance): ServiceConfig
 
   const url = String(service.url || fields.url || "").trim()
   return url ? { ...fields, url } : fields
+}
+
+export type AuthPlanEntry = {
+  kind: "blocker" | "warning" | "step"
+  /** i18n key for the entry text. */
+  key: string
+  /** Substitution values for the i18n template. */
+  values?: Record<string, string>
+}
+
+/** Honest plan preview for the selected authentication method: what will
+ * happen on connect / first sign-in, plus local blockers (mirroring the
+ * backend's own validation rules) and warnings. The preview never claims
+ * remote discovery results — it plans, it does not probe. */
+export function getAuthPlan(
+  fields: ServiceConfigFields,
+): { entries: AuthPlanEntry[]; hasBlocker: boolean } {
+  const entries: AuthPlanEntry[] = []
+  const headers = parseKvLines(fields.headersText)
+  const authorizationKey = findHeader(headers, "authorization")
+  const hasCredentialHeader =
+    Boolean(authorizationKey) ||
+    Object.keys(headers).some((name) =>
+      ["proxy-authorization", "cookie", "x-api-key", "x-auth-token"].includes(
+        name.trim().toLowerCase(),
+      ),
+    )
+
+  switch (fields.authMethod) {
+    case "auto": {
+      entries.push({ kind: "step", key: "authPlanAutoStep1" })
+      if (
+        fields.resolvedGrant ||
+        fieldsHaveGrantIdentity(fields) ||
+        fields.oauthScopes.trim()
+      ) {
+        entries.push({ kind: "step", key: "authPlanAutoStep2" })
+      }
+      entries.push({ kind: "step", key: "authPlanAutoStep3" })
+      if (hasCredentialHeader) {
+        entries.push({ kind: "warning", key: "authPlanHeaderConflict" })
+      }
+      break
+    }
+    case "none": {
+      entries.push({ kind: "step", key: "authPlanNoneStep1" })
+      entries.push({ kind: "step", key: "authPlanNoneStep2" })
+      if (hasCredentialHeader) {
+        entries.push({ kind: "warning", key: "authPlanNoneHeaderNote" })
+      }
+      break
+    }
+    case "bearer": {
+      entries.push({
+        kind: fields.bearerToken.trim() ? "step" : "warning",
+        key: fields.bearerToken.trim() ? "authPlanBearerStep1" : "authPlanBearerEmpty",
+      })
+      entries.push({ kind: "step", key: "authPlanBearerStep2" })
+      if (hasCredentialHeader) {
+        entries.push({ kind: "warning", key: "authPlanHeaderConflict" })
+      }
+      break
+    }
+    case "oauth": {
+      const clientId = fields.oauthClientId.trim()
+      const metadataUrl = fields.oauthClientMetadataUrl.trim()
+      switch (fields.oauthStrategy) {
+        case "prereg":
+          if (!clientId) {
+            entries.push({ kind: "blocker", key: "authPlanPreregNeedsClientId" })
+          }
+          if (fields.oauthClientAuthMethod !== "none") {
+            entries.push({
+              kind: "step",
+              key: "authPlanSecretRequired",
+            })
+          }
+          break
+        case "cimd":
+          if (!isPlausibleCimdUrl(metadataUrl)) {
+            entries.push({ kind: "blocker", key: "authPlanCimdUrlInvalid" })
+          }
+          if (fields.oauthClientAuthMethod !== "none") {
+            entries.push({ kind: "blocker", key: "authPlanCimdPublicClient" })
+          }
+          break
+        case "dcr":
+          if (clientId || metadataUrl) {
+            entries.push({ kind: "blocker", key: "authPlanDcrIdentityConflict" })
+          }
+          break
+        case "auto":
+          break
+      }
+      entries.push({ kind: "step", key: "authPlanOauthStep1" })
+      entries.push({
+        kind: "step",
+        key: `authPlanOauthIdentity${
+          fields.oauthStrategy === "prereg"
+            ? "Prereg"
+            : fields.oauthStrategy === "cimd"
+              ? "Cimd"
+              : fields.oauthStrategy === "dcr"
+                ? "Dcr"
+                : "Auto"
+        }`,
+        values: clientId ? { clientId } : metadataUrl ? { metadataUrl } : undefined,
+      })
+      if (fields.oauthScopes.trim()) {
+        entries.push({
+          kind: "step",
+          key: "authPlanOauthScopes",
+          values: { scopes: fields.oauthScopes.trim() },
+        })
+      } else {
+        entries.push({ kind: "step", key: "authPlanOauthServerScopes" })
+      }
+      entries.push({ kind: "step", key: "authPlanOauthStep2" })
+      if (authorizationKey) {
+        entries.push({ kind: "warning", key: "authPlanHeaderConflict" })
+      }
+      break
+    }
+    case "client_credentials": {
+      if (!fields.oauthClientId.trim() && !fields.oauthClientCredentials?.client_id) {
+        entries.push({ kind: "blocker", key: "authPlanMachineNeedsClientId" })
+      }
+      entries.push({ kind: "step", key: "authPlanMachineStep1" })
+      entries.push({ kind: "step", key: "authPlanMachineStep2" })
+      if (authorizationKey) {
+        entries.push({ kind: "warning", key: "authPlanHeaderConflict" })
+      }
+      break
+    }
+  }
+
+  return {
+    entries,
+    hasBlocker: entries.some((entry) => entry.kind === "blocker"),
+  }
+}
+
+/** Same rule as the backend: HTTPS with a host and a non-root path. */
+function isPlausibleCimdUrl(value: string): boolean {
+  try {
+    const url = new URL(value)
+    return url.protocol === "https:" && url.hostname.length > 0 && url.pathname !== "/"
+  } catch {
+    return false
+  }
 }

@@ -38,6 +38,7 @@ fn stdio_config() -> ServerConfig {
         env: HashMap::new(),
         headers: HashMap::new(),
         auth: Default::default(),
+        auth_method: Default::default(),
         transport: Some("stdio".to_string()),
         working_dir: None,
         description: Some("fixture".to_string()),

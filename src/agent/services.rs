@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use crate::routing::ServiceRouteRule;
 use crate::registry::ServiceListProjection;
+use crate::routing::ServiceRouteRule;
 use crate::store::prelude::*;
 
 impl MCPStore {
@@ -139,12 +139,8 @@ impl MCPStore {
             .await
             .ok_or_else(|| Error::new(FailureCode::ServiceNotFound, instance_id.to_string()))?;
         let route_rule = self.get_service_route(instance_id).await?;
-        self.enrich_service(
-            instance,
-            route_rule.as_ref(),
-            ServiceListProjection::FULL,
-        )
-        .await
+        self.enrich_service(instance, route_rule.as_ref(), ServiceListProjection::FULL)
+            .await
     }
 
     /// List services by read view: All aggregates all (`list_services`); Store/Agent pass through to `list_services_scoped`.

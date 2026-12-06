@@ -819,11 +819,16 @@ pub(super) async fn remove_store_scope(
     Ok(success("Store scope removed", json!({ "status": "ok" })))
 }
 
-/// Body of `PUT /services/{name}/scopes/auth`: only the `auth` member is
-/// required; every other scope setting is preserved by the patch.
+/// Body of `PUT /services/{name}/scopes/auth`: `auth` is the OAuth grant
+/// (`null` removes it, e.g. when switching to a header-based method);
+/// `auth_method` is the user's method intent. Every other scope setting is
+/// preserved by the patch.
 #[derive(Deserialize)]
 pub(super) struct ScopeAuthPatch {
-    auth: Value,
+    #[serde(default)]
+    auth: Option<Value>,
+    #[serde(default)]
+    auth_method: Option<String>,
 }
 
 /// `GET /services/{name}/scopes/descriptor?scope=store|agent&agent_id=` —
@@ -857,9 +862,24 @@ pub(super) async fn patch_service_scope_auth(
     Json(body): Json<ScopeAuthPatch>,
 ) -> ApiResult {
     let scope = query.into_scope_ref()?;
+    let auth_method = body
+        .auth_method
+        .as_deref()
+        .map(|method| {
+            serde_json::from_value::<mcpstore::auth::AuthMethod>(serde_json::Value::String(
+                method.to_string(),
+            ))
+            .map_err(|_| {
+                ApiError::from_store(mcpstore::Error::new(
+                    mcpstore::error::FailureCode::ConfigInvalid,
+                    format!("unknown auth_method '{method}'"),
+                ))
+            })
+        })
+        .transpose()?;
     state
         .store
-        .patch_service_scope_auth(&service_name, &scope, body.auth)
+        .patch_service_scope_auth(&service_name, &scope, body.auth, auth_method)
         .await
         .map_err(ApiError::from_store)?;
     Ok(success("Scope auth updated", json!({ "status": "ok" })))

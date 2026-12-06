@@ -1,8 +1,6 @@
 use crate::config::{ComponentRoute as ConfigComponentRoute, RouteConfig};
 use crate::kv::models::ToolArgumentRoute;
-use crate::routing::{
-    PromptRoutePatch, ResourceRoutePatch, ServiceRoutePatch, ToolRoutePatch,
-};
+use crate::routing::{PromptRoutePatch, ResourceRoutePatch, ServiceRoutePatch, ToolRoutePatch};
 use crate::store::prelude::*;
 
 const APPLIED_JOURNAL_STATE_TYPE: &str = "route_loader";
@@ -196,9 +194,7 @@ impl MCPStore {
                     .delete_state(&entry.0, &entry.1)
                     .await
                 {
-                    tracing::warn!(
-                        "failed to delete stale route.toml rule {entry:?}: {error}"
-                    );
+                    tracing::warn!("failed to delete stale route.toml rule {entry:?}: {error}");
                 }
             }
         }
@@ -295,9 +291,7 @@ impl MCPStore {
         // Apply tool routes
         for (tool_name, override_cfg) in &cfg.tools.routes {
             let patch = self.config_to_tool_route_patch(override_cfg);
-            let rule = self
-                .set_tool_route(instance_id, tool_name, patch)
-                .await?;
+            let rule = self.set_tool_route(instance_id, tool_name, patch).await?;
             applied.push((
                 crate::routing::tools::TOOL_ROUTES_STATE_TYPE.to_string(),
                 Self::component_route_key(rule.instance_id, &rule.tool_name),
@@ -385,10 +379,7 @@ impl MCPStore {
         patch
     }
 
-    fn config_to_prompt_route_patch(
-        &self,
-        cfg: &ConfigComponentRoute,
-    ) -> PromptRoutePatch {
+    fn config_to_prompt_route_patch(&self, cfg: &ConfigComponentRoute) -> PromptRoutePatch {
         let mut patch = PromptRoutePatch::default();
 
         if let Some(ref name) = cfg.display_name {
@@ -413,10 +404,7 @@ impl MCPStore {
         patch
     }
 
-    fn config_to_resource_route_patch(
-        &self,
-        cfg: &ConfigComponentRoute,
-    ) -> ResourceRoutePatch {
+    fn config_to_resource_route_patch(&self, cfg: &ConfigComponentRoute) -> ResourceRoutePatch {
         let mut patch = ResourceRoutePatch::default();
 
         if let Some(ref name) = cfg.display_name {

@@ -11,9 +11,19 @@ export type AuthHandoffEntry = {
   url: string | null
   /** Durable inline error from the latest failed auth/start call. */
   error: string | null
+  /** Epoch ms when a login last completed successfully (token exchanged).
+   * Used to detect "signed in but the server still rejects the connection". */
+  settledAt: number | null
+  /** Epoch ms when the user dismissed the sign-in prompt for this session. */
+  dismissedAt: number | null
 }
 
-const EMPTY: AuthHandoffEntry = { url: null, error: null }
+const EMPTY: AuthHandoffEntry = {
+  url: null,
+  error: null,
+  settledAt: null,
+  dismissedAt: null,
+}
 
 const entries = new Map<string, AuthHandoffEntry>()
 const listeners = new Set<() => void>()
@@ -43,10 +53,20 @@ export function clearAuthHandoffError(key: string) {
   update(key, { error: null })
 }
 
+export function markAuthHandoffSettled(key: string) {
+  update(key, { settledAt: Date.now() })
+}
+
+export function dismissAuthHandoffPrompt(key: string) {
+  update(key, { dismissedAt: Date.now() })
+}
+
 export function clearAuthHandoff(key: string) {
-  if (entries.delete(key)) {
-    for (const listener of listeners) listener()
-  }
+  // The entry (with settledAt) is kept: "signed in but still rejected"
+  // detection needs the last successful login time even after the handoff
+  // card is gone. Only the flow artifacts are reset; a fresh dismissal is
+  // also cleared so a new prompt can appear.
+  update(key, { url: null, error: null, dismissedAt: null })
 }
 
 export function subscribeAuthHandoff(listener: () => void): () => void {

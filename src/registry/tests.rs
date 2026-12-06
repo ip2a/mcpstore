@@ -199,17 +199,18 @@ async fn swap_all_is_atomic_for_concurrent_readers() {
                 // observes the previous or the next complete view — every snapshot
                 // is non-empty and all its instances come from one generation.
                 assert!(!instances.is_empty());
-                let mut generations = instances.iter().map(|instance| {
-                    instance.service_name.split('-').nth(1).unwrap().to_string()
-                });
+                let mut generations = instances
+                    .iter()
+                    .map(|instance| instance.service_name.split('-').nth(1).unwrap().to_string());
                 let view = generations.next().unwrap();
-                assert!(generations.all(|gen| gen == view), "torn view: {instances:?}");
+                assert!(
+                    generations.all(|gen| gen == view),
+                    "torn view: {instances:?}"
+                );
                 for instance in &instances {
-                    let expected_id = ServiceInstanceKey::new(
-                        &instance.service_name,
-                        instance.scope.clone(),
-                    )
-                    .instance_id();
+                    let expected_id =
+                        ServiceInstanceKey::new(&instance.service_name, instance.scope.clone())
+                            .instance_id();
                     assert_eq!(expected_id, instance.instance_id);
                 }
             }

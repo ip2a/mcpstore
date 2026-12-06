@@ -103,10 +103,30 @@ impl AuthConfig {
                     &config.client_metadata_url,
                     config.client_registration,
                 ) {
-                    (Some(client_id), None, ClientRegistrationMode::Explicit) => {
-                        require_non_empty("auth.client_id", client_id)?
+                    (
+                        None,
+                        None,
+                        ClientRegistrationMode::Dynamic | ClientRegistrationMode::Auto,
+                    ) => {
+                        if !matches!(
+                            config.client_auth_method,
+                            AuthorizationCodeClientAuthMethod::None
+                        ) {
+                            return Err(
+                                "dynamic client registration creates a public client; auth.client_auth_method requires a pre-registered auth.client_id"
+                                    .to_string(),
+                            );
+                        }
                     }
-                    (None, Some(client_metadata_url), ClientRegistrationMode::Explicit) => {
+                    (_, Some(_), ClientRegistrationMode::Dynamic)
+                    | (Some(_), _, ClientRegistrationMode::Dynamic) => {
+                        return Err(
+                            "dynamic registration is mutually exclusive with auth.client_id and auth.client_metadata_url"
+                                .to_string(),
+                        );
+                    }
+                    (Some(client_id), None, _) => require_non_empty("auth.client_id", client_id)?,
+                    (None, Some(client_metadata_url), _) => {
                         validate_client_metadata_url(client_metadata_url)?;
                         if !matches!(
                             config.client_auth_method,
@@ -118,26 +138,9 @@ impl AuthConfig {
                             );
                         }
                     }
-                    (None, None, ClientRegistrationMode::Dynamic) => {
-                        if !matches!(
-                            config.client_auth_method,
-                            AuthorizationCodeClientAuthMethod::None
-                        ) {
-                            return Err(
-                                "dynamic client registration creates a public client; auth.client_auth_method requires a pre-registered auth.client_id"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                    (Some(_), Some(_), ClientRegistrationMode::Explicit) => {
+                    (Some(_), Some(_), _) => {
                         return Err(
                             "configure exactly one of auth.client_id or auth.client_metadata_url"
-                                .to_string(),
-                        );
-                    }
-                    (_, _, ClientRegistrationMode::Dynamic) => {
-                        return Err(
-                            "dynamic registration is mutually exclusive with auth.client_id and auth.client_metadata_url"
                                 .to_string(),
                         );
                     }
@@ -214,12 +217,12 @@ pub struct OAuthAuthorizationCodeConfig {
     pub client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_metadata_url: Option<String>,
-    /// How the OAuth client identity is obtained. Defaults to an explicitly
-    /// configured client; `dynamic` registers a public client at the
-    /// authorization server's `registration_endpoint` when the user starts a
-    /// browser login. Registration only ever happens through the explicit
-    /// login action, never while connecting.
-    #[serde(default, skip_serializing_if = "ClientRegistrationMode::is_explicit")]
+    /// How the OAuth client identity is obtained. Defaults to the Automatic
+    /// strategy: pre-registered client when configured, else CIMD when a
+    /// metadata document URL is configured, else dynamic registration at the
+    /// authorization server. Registration only ever happens through the
+    /// explicit login action, never while connecting.
+    #[serde(default, skip_serializing_if = "ClientRegistrationMode::is_auto")]
     pub client_registration: ClientRegistrationMode,
     #[serde(default = "default_oauth_redirect_uri")]
     pub redirect_uri: String,
@@ -241,6 +244,51 @@ impl OAuthAuthorizationCodeConfig {
             self.redirect_uri = default_oauth_redirect_uri();
         }
     }
+
+    /// True when the client identity is registered at the authorization
+    /// server (DCR): either an explicit `dynamic` mode or the Automatic
+    /// strategy with no out-of-band identity. Such identities use the
+    /// issuer-namespaced dynamic credential slots.
+    pub fn uses_dynamic_identity(&self) -> bool {
+        self.client_id.is_none() && self.client_metadata_url.is_none()
+    }
+}
+
+/// The authentication method the user intends for a service. Persisted user
+/// intent: `Auto` stays `Auto` after a login materializes an OAuth grant in
+/// `auth` — the grant is the resolved artifact of that login, not a rewrite
+/// of the method.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    /// Anonymous first; sign in only when the server challenges, reusing any
+    /// stored identity. The effective grant lives in `auth`.
+    #[default]
+    Auto,
+    /// No authentication intended, even if the server challenges.
+    None,
+    /// Static bearer token in the `Authorization` header (plain config).
+    Bearer,
+    /// Interactive OAuth (authorization code) is required to connect.
+    OAuth,
+    /// Machine-to-machine OAuth (client credentials / private key JWT).
+    ClientCredentials,
+}
+
+impl AuthMethod {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    /// The method implied by a concrete grant, used when `auth_method` is
+    /// left at the Auto default but a grant is configured.
+    pub fn of_grant(grant: &AuthConfig) -> Self {
+        match grant {
+            AuthConfig::None => Self::Auto,
+            AuthConfig::OAuthAuthorizationCode(_) => Self::OAuth,
+            AuthConfig::OAuthClientCredentials(_) => Self::ClientCredentials,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -256,9 +304,13 @@ pub enum AuthorizationCodeClientAuthMethod {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientRegistrationMode {
+    /// Automatic strategy: use the pre-registered client when one is
+    /// configured, else CIMD when a metadata document URL is configured,
+    /// else dynamic registration at the authorization server.
+    #[default]
+    Auto,
     /// A client identity configured out of band (`client_id` or
     /// `client_metadata_url`). Never registers anything.
-    #[default]
     Explicit,
     /// Dynamic Client Registration at the authorization server, started only
     /// by an explicit user login. The registered client id and tokens persist
@@ -273,6 +325,10 @@ impl ClientRegistrationMode {
 
     pub fn is_dynamic(&self) -> bool {
         matches!(self, Self::Dynamic)
+    }
+
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
     }
 }
 

@@ -1363,11 +1363,11 @@ pub(super) async fn call_resource_route_tool(
             let uri = required_argument_string(&arguments, "uri")?.to_string();
             let patch = serde_json::from_value::<ResourceRoutePatch>(Value::Object(arguments))
                 .map_err(|error| {
-                ErrorData::invalid_params(
-                    format!("Resource route arguments failed to deserialize: {error}"),
-                    None,
-                )
-            })?;
+                    ErrorData::invalid_params(
+                        format!("Resource route arguments failed to deserialize: {error}"),
+                        None,
+                    )
+                })?;
             let rule = store
                 .set_resource_route(instance_id, &uri, patch)
                 .await
@@ -1432,13 +1432,13 @@ pub(super) async fn call_resource_template_override_tool(
             let patch =
                 serde_json::from_value::<ResourceTemplateRoutePatch>(Value::Object(arguments))
                     .map_err(|error| {
-                    ErrorData::invalid_params(
-                        format!(
+                        ErrorData::invalid_params(
+                            format!(
                             "Resource-template override arguments failed to deserialize: {error}"
                         ),
-                        None,
-                    )
-                })?;
+                            None,
+                        )
+                    })?;
             let rule = store
                 .set_resource_template_route(instance_id, &uri, patch)
                 .await

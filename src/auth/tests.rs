@@ -146,9 +146,7 @@ fn auth_config_rejects_incomplete_or_empty_declarations() {
             "dynamic_client_registration": true,
             "scopes": [""]
         }),
-        serde_json::json!({
-            "type": "oauth_authorization_code"
-        }),
+        // A bare authorization-code grant is now legal (Auto registration).
         serde_json::json!({
             "type": "oauth_authorization_code",
             "client_id": "client-1",
@@ -430,6 +428,7 @@ async fn insufficient_scope_status_preserves_required_scope_until_lifecycle_chan
             flow: Some(AuthFlow::AuthorizationCode),
             scopes: vec!["tools.read".to_string()],
             required_scope: Some("resources.read tools.call".to_string()),
+            last_identity_rejected: false,
         }
     );
 
@@ -1284,7 +1283,8 @@ async fn url_only_401_surfaces_the_panel_login_pathway() {
         .patch_service_scope_auth(
             "protected",
             &ScopeRef::Store,
-            serde_json::json!({"type": "oauth_authorization_code", "client_registration": "dynamic"}),
+            Some(serde_json::json!({"type": "oauth_authorization_code", "client_registration": "dynamic"})),
+            None,
         )
         .await
         .unwrap();
@@ -1384,22 +1384,34 @@ fn dynamic_registration_config_validation() {
         assert!(!error.is_empty());
     }
 
-    // The unconfigured explicit error now mentions the dynamic option.
-    let error = serde_json::from_value::<AuthConfig>(serde_json::json!({
+    // The default mode is Automatic: a bare authorization-code config (no
+    // identity, no mode) falls through to dynamic registration and is legal.
+    let automatic: AuthConfig = serde_json::from_value(serde_json::json!({
         "type": "oauth_authorization_code"
+    }))
+    .unwrap();
+    assert!(automatic.validate().is_ok());
+    let serialized = serde_json::to_value(&automatic).unwrap();
+    assert!(serialized.get("client_registration").is_none());
+
+    // A forced explicit mode with no identity is the only rejected shape.
+    let error = serde_json::from_value::<AuthConfig>(serde_json::json!({
+        "type": "oauth_authorization_code",
+        "client_registration": "explicit"
     }))
     .err()
     .map(|error| error.to_string())
     .unwrap_or_else(|| {
         serde_json::from_value::<AuthConfig>(serde_json::json!({
             "type": "oauth_authorization_code",
+            "client_registration": "explicit",
             "redirect_uri": "http://127.0.0.1:8787/oauth/callback"
         }))
         .unwrap()
         .validate()
         .expect_err("empty explicit config must be rejected")
     });
-    assert!(error.contains("dynamic"));
+    assert!(error.contains("client_id"));
 
     // An explicit client_id equal to the dynamic sentinel stays fully legal in
     // both explicit flows: real deserialization must succeed unchanged. Slots

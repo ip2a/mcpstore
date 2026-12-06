@@ -2,10 +2,12 @@ import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react
 import {
   CopyIcon,
   ExternalLinkIcon,
+  KeyRoundIcon,
   LogInIcon,
   LogOutIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
+  ShieldXIcon,
   XIcon,
 } from "lucide-react"
 
@@ -17,6 +19,7 @@ import {
   authHandoffKey,
   clearAuthHandoff,
   clearAuthHandoffError,
+  dismissAuthHandoffPrompt,
   getAuthHandoff,
   setAuthHandoffError,
   setAuthHandoffUrl,
@@ -43,8 +46,36 @@ import { queryKeys } from "@/lib/query-keys"
 import { useI18n } from "@/lib/i18n-context"
 import { hasExplicitCredentials } from "@/features/services/credential-headers"
 import { useQueryClient } from "@tanstack/react-query"
+import { isRecord } from "@/features/services/service-config-draft"
 
 type Translate = ReturnType<typeof useI18n>["t"]
+
+/** The user's authentication method intent, derived from the effective
+ * config (`auth_method` field + grant type). Mirrors the backend
+ * `AuthMethod` enum; absent field = Auto. */
+export type EffectiveAuthMethod =
+  | "auto"
+  | "none"
+  | "bearer"
+  | "oauth"
+  | "client_credentials"
+
+export function effectiveAuthMethod(effectiveConfig: unknown): EffectiveAuthMethod {
+  if (!isRecord(effectiveConfig)) return "auto"
+  const method = effectiveConfig.auth_method
+  if (
+    method === "none" ||
+    method === "bearer" ||
+    method === "oauth" ||
+    method === "client_credentials"
+  ) {
+    return method
+  }
+  const authType = isRecord(effectiveConfig.auth) ? effectiveConfig.auth.type : undefined
+  if (authType === "oauth_authorization_code") return "oauth"
+  if (authType === "oauth_client_credentials") return "client_credentials"
+  return "auto"
+}
 
 function authStatusLabel(status: AuthStatus, t: Translate) {
   const labels: Record<AuthStatus, string> = {
@@ -77,9 +108,9 @@ function useServiceAuthController(service: ServiceInstance) {
     return () => window.clearInterval(timer)
   }, [auth?.status, authQuery.refetch])
 
-  // Flow finished: drop the stale handoff entry. Only "authenticated" clears —
-  // "not_required" can still be reported while a just-started flow is settling,
-  // and clearing there would race away a freshly stored URL.
+  // Flow finished: drop the stale handoff flow artifacts and record the
+  // settlement time. "Signed in but the connection was still rejected"
+  // guidance reads `last_identity_rejected` (backend) plus this settlement.
   useEffect(() => {
     if (auth?.status === "authenticated") {
       clearAuthHandoff(handoffKey)
@@ -285,10 +316,10 @@ function ServiceAuthActionsView({
   }
 
   // The endpoint rejected the connection with a Bearer challenge but no auth
-  // is configured yet: surface the protected state and let the user opt in to
-  // a browser login (dynamic registration). This is the first-login entry.
+  // is configured yet: surface the protected state with method-aware
+  // guidance (first-login entry lives there).
   if (auth.status === "not_required") {
-    return <ProtectedServiceLogin service={service} controller={controller} />
+    return <ProtectedServiceGuidance service={service} controller={controller} />
   }
 
   const pending = Boolean(busy) || auth.status === "authorizing" || auth.status === "refreshing"
@@ -296,11 +327,16 @@ function ServiceAuthActionsView({
   const canRefresh = auth.status === "authenticated"
   const canLogout = auth.status === "authenticated" || auth.status === "scope_upgrade_required"
   const canUpgrade = auth.status === "scope_upgrade_required" && Boolean(auth.required_scope)
+  // A 403 insufficient_scope challenge without a scope string still deserves
+  // a next step: re-run the interactive login with the configured scopes.
+  const canReauthorize =
+    auth.status === "scope_upgrade_required" && !Boolean(auth.required_scope)
   const hasMeta =
     Boolean(auth.scopes?.length) ||
     Boolean(auth.required_scope) ||
     canLogin ||
     canUpgrade ||
+    canReauthorize ||
     canRefresh ||
     canLogout ||
     auth.status === "authorizing"
@@ -317,6 +353,12 @@ function ServiceAuthActionsView({
       {auth.required_scope ? (
         <p className="break-words text-sm text-muted-foreground">
           {t("oauthRequiredScope")}: <span className="font-mono">{auth.required_scope}</span>
+        </p>
+      ) : null}
+      {auth.last_identity_rejected && (canLogin || canReauthorize) ? (
+        <p className="flex items-start gap-2 rounded-md border border-destructive/40 p-3 text-sm text-muted-foreground">
+          <ShieldXIcon className="mt-0.5 size-4 shrink-0 text-destructive" />
+          {t("oauthIdentityRejectedAfterLogin")}
         </p>
       ) : null}
       <div className="flex flex-wrap gap-2">
@@ -352,6 +394,20 @@ function ServiceAuthActionsView({
               <ExternalLinkIcon data-icon="inline-start" />
             )}
             {t("oauthUpgradeScope")}
+          </Button>
+        ) : null}
+        {canReauthorize ? (
+          <Button
+            size="sm"
+            onClick={() => run("reauthorize", () => startInstanceAuthorization(service), true)}
+            disabled={pending}
+          >
+            {busy === "reauthorize" ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <ExternalLinkIcon data-icon="inline-start" />
+            )}
+            {t("oauthReauthorize")}
           </Button>
         ) : null}
         {canRefresh ? (
@@ -402,58 +458,138 @@ function ServiceAuthActionsView({
   )
 }
 
-/** Header names whose values are credentials (bearer tokens, cookies, API
- * keys). Matched case-insensitively against configured request headers to
- * decide whether a service already carries explicit credentials. Ordinary
- * business headers (trace ids, content types, ...) are not credentials and
- * never block the first-login pathway. */
-/** First-login entry for URL-only services whose endpoint answered 401 + Bearer challenge. */
-function ProtectedServiceLogin({
+/** Challenge guidance keyed by the user's authentication method intent —
+ * the same challenge gets a different fix per method (MCPJam's triage
+ * matrix): Auto/OAuth can open an interactive sign-in, None must switch
+ * methods, Bearer and machine credentials must be fixed in config, and a
+ * login that already completed but still gets rejected is reported
+ * distinctly. */
+function ProtectedServiceGuidance({
   service,
   controller,
 }: {
   service: ServiceInstance
   controller: ReturnType<typeof useServiceAuthController>
 }) {
-  const { t, busy, run, handoff } = controller
+  const { t, auth, busy, run, handoff } = controller
   const queryClient = useQueryClient()
 
   const failure = service.state?.failure
   if (failure?.code !== "connection_auth_required") return null
 
-  // Explicit credentials (auth config or a credential header) were rejected:
-  // show fix-credentials guidance only — no button, no automatic account.
-  // Exception: the login this panel itself started is still in flight (the
-  // auth patch has landed but the status has not flipped to authorizing
-  // yet) — keep the login view instead of flashing "credentials rejected".
-  if (hasExplicitCredentials(service.effective_config) && busy !== "login" && !handoff.error) {
+  const method = effectiveAuthMethod(service.effective_config)
+
+  if (method === "none") {
     return (
-      <p className="flex items-start gap-2 text-sm text-muted-foreground">
-        <ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />
-        {t("oauthStaticHeaderRejected")}
-      </p>
+      <GuidanceLine icon={<ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />}>
+        {t("authChallengeNone")}
+      </GuidanceLine>
     )
   }
 
-  return (
-    <div className="flex flex-col gap-3">
-      <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
-      <ServiceAuthHandoffError controller={controller} />
-      <div className="flex flex-wrap gap-2">
+  if (method === "client_credentials") {
+    return (
+      <GuidanceLine icon={<KeyRoundIcon className="mt-0.5 size-4 shrink-0" />}>
+        {t("authChallengeMachineCredentials")}
+      </GuidanceLine>
+    )
+  }
+
+  if (method === "bearer") {
+    return (
+      <GuidanceLine icon={<ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />}>
+        {t("authChallengeBearer")}
+      </GuidanceLine>
+    )
+  }
+
+  if (method === "oauth") {
+    const grant = isRecord(service.effective_config) ? service.effective_config.auth : undefined
+    if (!isRecord(grant)) {
+      return (
+        <GuidanceLine icon={<ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />}>
+          {t("authChallengeOauthNoGrant")}
+        </GuidanceLine>
+      )
+    }
+    return (
+      <div className="flex flex-col gap-3">
+        {auth?.last_identity_rejected ? (
+          <GuidanceLine icon={<ShieldXIcon className="mt-0.5 size-4 shrink-0 text-destructive" />}>
+            {t("oauthIdentityRejectedAfterLogin")}
+          </GuidanceLine>
+        ) : (
+          <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
+        )}
+        <ServiceAuthHandoffError controller={controller} />
+        <div className="flex flex-wrap gap-2">
+          <Button
+            size="sm"
+            onClick={() =>
+              run(
+                "login",
+                async () => {
+                  // Reuse the configured grant exactly; the method intent
+                  // stays OAuth. Connect paths never register.
+                  await patchServiceScopeAuth({
+                    serviceName: service.service_name,
+                    scope: service.scope,
+                    auth: grant,
+                    authMethod: "oauth",
+                  })
+                  void queryClient.invalidateQueries({ queryKey: queryKeys.instance(service) })
+                  return startInstanceAuthorization(service)
+                },
+                true,
+              )
+            }
+            disabled={Boolean(busy)}
+          >
+            {busy === "login" ? (
+              <Spinner data-icon="inline-start" />
+            ) : (
+              <LogInIcon data-icon="inline-start" />
+            )}
+            {t("oauthBrowserLogin")}
+          </Button>
+        </div>
+      </div>
+    )
+  }
+
+  // Auto: sign-in is offered unless explicit credential headers were already
+  // rejected (fix them instead) or the user dismissed the prompt.
+  if (hasExplicitCredentials(service.effective_config) && busy !== "login" && !handoff.error) {
+    return (
+      <GuidanceLine icon={<ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />}>
+        {t("oauthStaticHeaderRejected")}
+      </GuidanceLine>
+    )
+  }
+
+  if (handoff.dismissedAt) {
+    return (
+      <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+        <span>{t("authChallengeDismissed")}</span>
         <Button
           size="sm"
+          variant="outline"
           onClick={() =>
             run(
               "login",
               async () => {
-                // The click is the opt-in: persist the dynamic-registration
-                // auth config via the auth-only scope patch (other scope
-                // settings survive), then start the browser login. Connect
-                // paths never register.
+                // The click is the opt-in: persist the Auto-resolved grant
+                // (pre-registered client when configured, else dynamic
+                // registration) via the auth-only scope patch — the method
+                // intent stays Auto — then start the browser login.
                 await patchServiceScopeAuth({
                   serviceName: service.service_name,
                   scope: service.scope,
-                  auth: { type: "oauth_authorization_code", client_registration: "dynamic" },
+                  auth:
+                    isRecord(service.effective_config) && isRecord(service.effective_config.auth)
+                      ? { ...service.effective_config.auth }
+                      : { type: "oauth_authorization_code" },
+                  authMethod: "auto",
                 })
                 void queryClient.invalidateQueries({ queryKey: queryKeys.instance(service) })
                 return startInstanceAuthorization(service)
@@ -471,7 +607,79 @@ function ProtectedServiceLogin({
           {t("oauthBrowserLogin")}
         </Button>
       </div>
+    )
+  }
+
+  return (
+    <div className="flex flex-col gap-3">
+      {auth?.last_identity_rejected ? (
+        <GuidanceLine icon={<ShieldXIcon className="mt-0.5 size-4 shrink-0 text-destructive" />}>
+          {t("oauthIdentityRejectedAfterLogin")}
+        </GuidanceLine>
+      ) : (
+        <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
+      )}
+      <ServiceAuthHandoffError controller={controller} />
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          onClick={() =>
+            run(
+              "login",
+              async () => {
+                // The click is the opt-in: persist the Auto-resolved grant
+                // (pre-registered client when configured, else dynamic
+                // registration) via the auth-only scope patch — the method
+                // intent stays Auto — then start the browser login.
+                await patchServiceScopeAuth({
+                  serviceName: service.service_name,
+                  scope: service.scope,
+                  auth:
+                    isRecord(service.effective_config) && isRecord(service.effective_config.auth)
+                      ? { ...service.effective_config.auth }
+                      : { type: "oauth_authorization_code" },
+                  authMethod: "auto",
+                })
+                void queryClient.invalidateQueries({ queryKey: queryKeys.instance(service) })
+                return startInstanceAuthorization(service)
+              },
+              true,
+            )
+          }
+          disabled={Boolean(busy)}
+        >
+          {busy === "login" ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <LogInIcon data-icon="inline-start" />
+          )}
+          {t("oauthBrowserLogin")}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => dismissAuthHandoffPrompt(controller.handoffKey)}
+          disabled={Boolean(busy)}
+        >
+          {t("authChallengeNotNow")}
+        </Button>
+      </div>
     </div>
+  )
+}
+
+function GuidanceLine({
+  icon,
+  children,
+}: {
+  icon: ReactNode
+  children: ReactNode
+}) {
+  return (
+    <p className="flex items-start gap-2 text-sm text-muted-foreground">
+      {icon}
+      <span className="break-words">{children}</span>
+    </p>
   )
 }
 

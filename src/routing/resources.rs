@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::routing::{
-    apply_route_meta, is_route_visible, ComponentKind, RouteFields,
-};
+use crate::routing::{apply_route_meta, is_route_visible, ComponentKind, RouteFields};
 use crate::store::prelude::*;
 
 pub(crate) const RESOURCE_ROUTES_STATE_TYPE: &str = "resource_routes";
@@ -287,9 +285,7 @@ impl MCPStore {
             .await
             .map_err(Error::from)
     }
-    pub async fn list_resource_template_routes(
-        &self,
-    ) -> Result<Vec<ResourceTemplateRouteRule>> {
+    pub async fn list_resource_template_routes(&self) -> Result<Vec<ResourceTemplateRouteRule>> {
         list_rules::<ResourceTemplateRouteRule, _>(
             &self.kernel.persistence.kv,
             RESOURCE_TEMPLATE_ROUTES_STATE_TYPE,

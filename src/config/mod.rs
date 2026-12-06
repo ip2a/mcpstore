@@ -44,8 +44,8 @@ pub use manager::ConfigManager;
 pub use mcp_schema::McpConfig;
 pub use merge::merge_config;
 pub use route::{
-    ArgumentRoute, ComponentRoute, ComponentsRouteConfig, RouteIcons, RouteConfig,
-    RouteConfigError, RouteScopeConfig, ServiceRouteConfig, ToolsRouteConfig,
+    ArgumentRoute, ComponentRoute, ComponentsRouteConfig, RouteConfig, RouteConfigError,
+    RouteIcons, RouteScopeConfig, ServiceRouteConfig, ToolsRouteConfig,
 };
 pub use service_schema::{
     HandshakeMode, McpStoreExtension, ResolvedServiceLifecycle, RestartPolicy, RestartPolicyKind,

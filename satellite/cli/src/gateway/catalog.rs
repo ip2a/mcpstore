@@ -334,11 +334,7 @@ mod tests {
         })
     }
 
-    fn rule(
-        instance: &str,
-        tool: &str,
-        common: RouteFields,
-    ) -> mcpstore::ToolRouteRule {
+    fn rule(instance: &str, tool: &str, common: RouteFields) -> mcpstore::ToolRouteRule {
         mcpstore::ToolRouteRule {
             instance_id: instance.parse().unwrap(),
             service_name: "filesystem".into(),

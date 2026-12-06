@@ -425,7 +425,9 @@ pub(super) struct SearchRequest {
 /// be 1..=500 Unicode characters after trimming; limit is 1..=20, default 5.
 /// Unknown fields are rejected so a fat-fingered `top_k` fails loudly
 /// instead of being ignored.
-pub(super) fn parse_search_arguments(arguments: &Map<String, Value>) -> Result<SearchRequest, String> {
+pub(super) fn parse_search_arguments(
+    arguments: &Map<String, Value>,
+) -> Result<SearchRequest, String> {
     for field in arguments.keys() {
         if field != "query" && field != "limit" {
             return Err(format!("unexpected field: {field}"));
@@ -446,9 +448,9 @@ pub(super) fn parse_search_arguments(arguments: &Map<String, Value>) -> Result<S
     let limit = match arguments.get("limit") {
         None => SEARCH_DEFAULT_LIMIT,
         Some(value) => {
-            let limit = value.as_u64().ok_or_else(|| {
-                "limit must be an integer between 1 and 20".to_string()
-            })?;
+            let limit = value
+                .as_u64()
+                .ok_or_else(|| "limit must be an integer between 1 and 20".to_string())?;
             if !(1..=20).contains(&limit) {
                 return Err("limit must be an integer between 1 and 20".to_string());
             }
@@ -574,7 +576,11 @@ mod tests {
     #[test]
     fn disabled_never_activates_any_helper() {
         let tool_keys: BTreeSet<String> = (0..12).map(|index| format!("t{index}")).collect();
-        let full = rows(entries(10, EntryKind::Prompt, "p"), entries(10, EntryKind::Resource, "r"), entries(4, EntryKind::ResourceTemplate, "t"));
+        let full = rows(
+            entries(10, EntryKind::Prompt, "p"),
+            entries(10, EntryKind::Resource, "r"),
+            entries(4, EntryKind::ResourceTemplate, "t"),
+        );
         assert!(active_helper_names(false, &tool_keys, &full).is_empty());
     }
 
@@ -673,8 +679,23 @@ mod tests {
         // 10 business keys, one of them named "search_prompt": activation is
         // purely threshold-based; the merge suppresses the colliding helper
         // with a SearchHelperSuppressed issue (covered in mod.rs tests).
-        let tool_keys = keys(&["search_prompt", "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"]);
-        let full = rows(entries(10, EntryKind::Prompt, "p"), entries(6, EntryKind::Resource, "r"), entries(4, EntryKind::ResourceTemplate, "t"));
+        let tool_keys = keys(&[
+            "search_prompt",
+            "t0",
+            "t1",
+            "t2",
+            "t3",
+            "t4",
+            "t5",
+            "t6",
+            "t7",
+            "t8",
+        ]);
+        let full = rows(
+            entries(10, EntryKind::Prompt, "p"),
+            entries(6, EntryKind::Resource, "r"),
+            entries(4, EntryKind::ResourceTemplate, "t"),
+        );
         assert_eq!(
             active_helper_names(true, &tool_keys, &full),
             [
@@ -717,8 +738,14 @@ mod tests {
     #[test]
     fn chinese_metadata_matches_via_bigrams() {
         let prompts: Vec<Prompt> = vec![
-            serde_json::from_value(json!({"name": "release_notes", "description": "生成每周发布规范"})).unwrap(),
-            serde_json::from_value(json!({"name": "db_check", "description": "检查数据库迁移状态"})).unwrap(),
+            serde_json::from_value(
+                json!({"name": "release_notes", "description": "生成每周发布规范"}),
+            )
+            .unwrap(),
+            serde_json::from_value(
+                json!({"name": "db_check", "description": "检查数据库迁移状态"}),
+            )
+            .unwrap(),
         ];
         let entries = entries_from_prompts(&prompts);
         let refs: Vec<&Entry> = entries.iter().collect();
@@ -742,10 +769,7 @@ mod tests {
             description: Some("same words here".to_string()),
             terms: terms.clone(),
         };
-        let entries = vec![
-            make(EntryKind::Prompt, "zzz"),
-            make(EntryKind::Tool, "aaa"),
-        ];
+        let entries = vec![make(EntryKind::Prompt, "zzz"), make(EntryKind::Tool, "aaa")];
         let refs: Vec<&Entry> = entries.iter().collect();
         let hits = rank(&refs, "same words", 5);
         assert_eq!(hits.len(), 2);
@@ -782,14 +806,24 @@ mod tests {
             tokenize("Release-Notes v2"),
             vec!["release".to_string(), "notes".to_string(), "v2".to_string()]
         );
-        assert_eq!(tokenize("发布 release"), vec!["发布".to_string(), "release".to_string()]);
+        assert_eq!(
+            tokenize("发布 release"),
+            vec!["发布".to_string(), "release".to_string()]
+        );
         assert_eq!(
             tokenize("abc发布def"),
             vec!["abc".to_string(), "发布".to_string(), "def".to_string()]
         );
-        assert_eq!(tokenize("数据库"), vec!["数据".to_string(), "据库".to_string()]);
+        assert_eq!(
+            tokenize("数据库"),
+            vec!["数据".to_string(), "据库".to_string()]
+        );
         assert_eq!(tokenize("迁"), vec!["迁".to_string()]);
-        assert_eq!(tokenize("a b"), Vec::<String>::new(), "single ASCII runs are dropped");
+        assert_eq!(
+            tokenize("a b"),
+            Vec::<String>::new(),
+            "single ASCII runs are dropped"
+        );
     }
 
     #[test]
@@ -811,7 +845,10 @@ mod tests {
         args.insert("query".into(), json!("  release notes  "));
         assert_eq!(
             parse_search_arguments(&args).unwrap(),
-            SearchRequest { query: "release notes".into(), limit: 5 }
+            SearchRequest {
+                query: "release notes".into(),
+                limit: 5
+            }
         );
         args.insert("limit".into(), json!(20));
         assert_eq!(parse_search_arguments(&args).unwrap().limit, 20);
@@ -821,7 +858,10 @@ mod tests {
         args.insert("limit".into(), json!(21));
         assert!(parse_search_arguments(&args).is_err());
         args.insert("limit".into(), json!("5"));
-        assert!(parse_search_arguments(&args).is_err(), "string limit rejected");
+        assert!(
+            parse_search_arguments(&args).is_err(),
+            "string limit rejected"
+        );
 
         let mut missing = Map::new();
         assert!(parse_search_arguments(&missing).is_err());
@@ -854,10 +894,17 @@ mod tests {
         };
         let payload = search_payload(&[&entry], &["resource_template"]);
         assert_eq!(payload["items"][0]["kind"], "resource");
-        assert_eq!(payload["items"][0]["uri"], "mcpstore://gateway/docs/release");
+        assert_eq!(
+            payload["items"][0]["uri"],
+            "mcpstore://gateway/docs/release"
+        );
         assert_eq!(payload["items"][0]["title"], "发布规范");
         assert_eq!(
-            payload["items"][0]["description"].as_str().unwrap().chars().count(),
+            payload["items"][0]["description"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
             240
         );
         assert_eq!(payload["unknownKinds"], json!(["resource_template"]));

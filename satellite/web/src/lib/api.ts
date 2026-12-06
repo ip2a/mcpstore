@@ -89,6 +89,9 @@ export type AuthStatusView = {
   flow?: AuthFlow
   scopes?: string[]
   required_scope?: string
+  /** A stored identity was rejected even after a refresh attempt: a login
+   * had completed earlier, so a plain repeat is not the obvious fix. */
+  last_identity_rejected?: boolean
 }
 
 export type AuthorizationStart = {
@@ -552,6 +555,8 @@ export {
   declareAgentServiceScope,
   getServiceScopeDescriptor,
   patchServiceScopeAuth,
+  saveServiceClientSecret,
+  clearServiceClientSecret,
   removeServiceScope,
   updateServiceScope,
   parseKvLines,

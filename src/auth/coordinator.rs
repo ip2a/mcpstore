@@ -5,7 +5,7 @@ use std::time::Duration;
 use rmcp::transport::auth::{
     AuthError as RmcpAuthError, AuthorizationCallback, AuthorizationManager, AuthorizationMetadata,
     AuthorizationRequest, AuthorizationSession, ClientCredentialsConfig, CredentialStore,
-    JwtSigningAlgorithm as RmcpJwtSigningAlgorithm, OAuthState,
+    JwtSigningAlgorithm as RmcpJwtSigningAlgorithm, OAuthClientConfig, OAuthState,
 };
 use tokio::sync::Mutex;
 
@@ -16,7 +16,7 @@ use crate::identity::InstanceId;
 use crate::state::{AuthState, FailureInfo, FailurePhase, ServiceStateEvent, ServiceStateManager};
 
 use super::{
-    AuthConfig, AuthCredentialKey, AuthError, AuthFlow, AuthStatus, AuthStatusView,
+    AuthConfig, AuthCredentialKey, AuthError, AuthFlow, AuthMethod, AuthStatus, AuthStatusView,
     AuthorizationStart, ClientCredentialsAuthMethod, ClientSecret, JwtSigningAlgorithm,
     KeyringClientSecretStore, KeyringCredentialStore, KeyringPrivateKeyStore, KeyringStateStore,
     PrivateKey, SystemKeyring,
@@ -53,6 +53,11 @@ pub struct AuthCoordinator {
     keyring: SystemKeyring,
     state_manager: Arc<ServiceStateManager>,
     refresh_locks: Arc<Mutex<HashMap<InstanceId, Arc<Mutex<()>>>>>,
+    /// Instances whose stored identity was rejected even after a refresh
+    /// attempt: the login itself had completed earlier, so a plain "log in"
+    /// repeat is not the obvious fix and guidance should say so. Cleared
+    /// when a new login starts or completes. In-memory only.
+    identity_rejections: Arc<Mutex<HashSet<InstanceId>>>,
     /// Bearer challenge from the last real handshake, keyed by instance and
     /// the exact resource URL it was issued for. Feeds rmcp's reactive
     /// metadata discovery (the challenge's resource_metadata pointer beats
@@ -84,6 +89,7 @@ impl AuthCoordinator {
             keyring,
             state_manager,
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
+            identity_rejections: Arc::new(Mutex::new(HashSet::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             challenges: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -137,7 +143,19 @@ impl AuthCoordinator {
             flow: auth_flow(auth),
             scopes: auth.scopes().to_vec(),
             required_scope: self.required_scope(instance_id).await,
+            last_identity_rejected: self.identity_rejections.lock().await.contains(&instance_id),
         }
+    }
+
+    /// Records that a stored identity was rejected even after a refresh
+    /// attempt (see the field docs). The next login start/completion clears
+    /// it.
+    pub(crate) async fn note_identity_rejected(&self, instance_id: InstanceId) {
+        self.identity_rejections.lock().await.insert(instance_id);
+    }
+
+    async fn clear_identity_rejection(&self, instance_id: InstanceId) {
+        self.identity_rejections.lock().await.remove(&instance_id);
     }
 
     pub async fn set_status(&self, instance_id: InstanceId, status: AuthStatus) {
@@ -207,9 +225,19 @@ impl AuthCoordinator {
         auth_required(instance_id, auth)
     }
 
-    pub async fn initialize_status(&self, instance_id: InstanceId, auth: &AuthConfig) {
+    pub async fn initialize_status(
+        &self,
+        instance_id: InstanceId,
+        auth: &AuthConfig,
+        method: AuthMethod,
+    ) {
         let current = self.status(instance_id).await;
-        let target = if auth.is_none() {
+        // No grant = nothing to authenticate yet: the connection goes out
+        // anonymous first, and a real challenge flips the status through
+        // record_failure. A present grant (explicit or materialized by the
+        // Auto sign-in click) always starts as "unauthenticated" — a stored
+        // grant means a login is expected, not that the service is open.
+        let target = if auth.is_none() || method == AuthMethod::None {
             AuthStatus::NotRequired
         } else if current == AuthStatus::NotRequired {
             AuthStatus::Unauthenticated
@@ -276,6 +304,19 @@ impl AuthCoordinator {
         self.client_secret_store(&key).save(&secret).await
     }
 
+    /// Removes a previously saved client secret. Only explicit identities
+    /// carry user-supplied secrets, so a dynamic-identity config fails here
+    /// exactly like it does on save.
+    pub async fn clear_client_secret(
+        &self,
+        instance_id: InstanceId,
+        base_url: &str,
+        auth: &AuthConfig,
+    ) -> Result<(), AuthError> {
+        let key = credential_key(instance_id, base_url, auth, None)?;
+        self.client_secret_store(&key).clear().await
+    }
+
     pub async fn save_private_key(
         &self,
         instance_id: InstanceId,
@@ -300,6 +341,7 @@ impl AuthCoordinator {
 
         let flow_lock = self.flow_lock(instance_id).await;
         let _flow_guard = flow_lock.lock().await;
+        self.clear_identity_rejection(instance_id).await;
         // A retry supersedes the old browser flow. Its timeout must restore
         // the original status, not the transient Authorizing status.
         let previous = self.sessions.lock().await.remove(&instance_id);
@@ -336,7 +378,7 @@ impl AuthCoordinator {
                 config.client_auth_method.clone(),
                 &resolution.metadata,
             )?;
-            if config.client_registration.is_dynamic() {
+            if config.uses_dynamic_identity() {
                 validate_dynamic_registration_trust(&resolution)?;
             }
             if config.client_metadata_url.is_some()
@@ -371,7 +413,7 @@ impl AuthCoordinator {
                 }
             } else if let Some(client_metadata_url) = config.client_metadata_url.as_deref() {
                 request = request.with_client_metadata_url(client_metadata_url);
-            } else if config.client_registration.is_dynamic() {
+            } else if config.uses_dynamic_identity() {
                 // No client identity: rmcp falls through to Dynamic Client
                 // Registration at the discovered registration_endpoint.
                 request = request.with_client_name("mcpstore");
@@ -456,6 +498,7 @@ impl AuthCoordinator {
             .await
         {
             Ok(_) => {
+                self.clear_identity_rejection(instance_id).await;
                 self.set_status(instance_id, AuthStatus::Authenticated)
                     .await;
                 Ok(())
@@ -617,6 +660,7 @@ impl AuthCoordinator {
     ) {
         self.clear_tokens(instance_id, base_url, auth).await.ok();
         self.sessions.lock().await.remove(&instance_id);
+        self.note_identity_rejected(instance_id).await;
         self.set_status(instance_id, AuthStatus::Unauthenticated)
             .await;
     }
@@ -658,6 +702,35 @@ impl AuthCoordinator {
         {
             return Err(AuthError::Required(auth_required(instance_id, auth)));
         }
+        // rmcp's configure_client_id (the stored-identity path) rebuilds the
+        // oauth2 client with the base URL as redirect_uri — against a strict
+        // AS the upgrade authorize request would point at the resource URL
+        // and be rejected. Point it back at the registered callback, keeping
+        // a stored confidential-client secret.
+        let (stored_client_id, _) = manager
+            .get_credentials()
+            .await
+            .map_err(|_| AuthError::AuthorizationStartFailed)?;
+        let mut client_config =
+            OAuthClientConfig::new(stored_client_id, config.redirect_uri.clone());
+        // Keep the manager's current application type, matching the engine's
+        // own stored-identity path (configure_client_id).
+        client_config.application_type = None;
+        if !matches!(
+            config.client_auth_method,
+            super::AuthorizationCodeClientAuthMethod::None
+        ) {
+            let secret = self
+                .client_secret_store(&key)
+                .load()
+                .await
+                .map_err(|_| AuthError::AuthorizationStartFailed)?
+                .ok_or(AuthError::MissingClientCredential)?;
+            client_config = client_config.with_client_secret(secret.expose());
+        }
+        manager
+            .configure_client(client_config)
+            .map_err(|_| AuthError::AuthorizationStartFailed)?;
         let authorization_url = manager
             .request_scope_upgrade(required_scope)
             .await
@@ -982,9 +1055,7 @@ impl AuthCoordinator {
         AuthError,
     > {
         let resolution = match auth {
-            AuthConfig::OAuthAuthorizationCode(config)
-                if config.client_registration.is_dynamic() =>
-            {
+            AuthConfig::OAuthAuthorizationCode(config) if config.uses_dynamic_identity() => {
                 let manager = self.bare_manager(base_url).await?;
                 Some(
                     self.resolve_metadata(instance_id, base_url, &manager)
@@ -1145,7 +1216,7 @@ pub(crate) fn credential_key(
     let client_id = match auth {
         AuthConfig::None => return Err(AuthError::UnsupportedFlow),
         AuthConfig::OAuthAuthorizationCode(config) => {
-            if config.client_registration.is_dynamic() {
+            if config.uses_dynamic_identity() {
                 DYNAMIC_CLIENT_KEY_ID.to_string()
             } else {
                 config
@@ -1163,7 +1234,7 @@ pub(crate) fn credential_key(
     };
     if matches!(
         auth,
-        AuthConfig::OAuthAuthorizationCode(config) if config.client_registration.is_dynamic()
+        AuthConfig::OAuthAuthorizationCode(config) if config.uses_dynamic_identity()
     ) {
         // Dynamic slots are issuer-namespaced: every dynamic operation must be
         // keyed by the discovered issuer. There is deliberately no issuer-less

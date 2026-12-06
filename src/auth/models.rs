@@ -24,6 +24,10 @@ pub struct AuthStatusView {
     pub scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required_scope: Option<String>,
+    /// A stored identity was rejected even after a refresh attempt: a login
+    /// had completed earlier, so a plain repeat is not the obvious fix.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_identity_rejected: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]

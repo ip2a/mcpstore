@@ -173,24 +173,29 @@ impl ControlPlane {
             .cloned())
     }
 
-    /// Writes `auth` into one scope descriptor's config without touching
-    /// anything else on that scope (other config keys, lifecycle) or the
-    /// definition. This is the first-login write path: a user click opts a
+    /// Writes the scope's `auth` member and `auth_method` intent without
+    /// touching anything else on that scope (other config keys, lifecycle) or
+    /// the definition. This is the first-login write path: a user click opts a
     /// single scope into OAuth, and every pre-existing scope setting survives.
-    /// The auth payload is validated here so an invalid config fails at the
-    /// trust boundary instead of poisoning the descriptor.
+    /// `None` auth removes the grant (switching to a header-based or
+    /// no-authentication method must not leave a stale OAuth grant behind).
+    /// Payloads are validated here so an invalid config fails at the trust
+    /// boundary instead of poisoning the descriptor.
     pub async fn patch_service_scope_auth(
         &self,
         store: &MCPStore,
         service_name: &str,
         scope: &ScopeRef,
-        auth: serde_json::Value,
+        auth: Option<serde_json::Value>,
+        auth_method: Option<crate::auth::AuthMethod>,
     ) -> Result<InstanceId> {
-        if serde_json::from_value::<crate::config::AuthConfig>(auth.clone()).is_err() {
-            return Err(Error::new(
-                FailureCode::ConfigInvalid,
-                format!("auth config for service '{service_name}' is not a valid AuthConfig"),
-            ));
+        if let Some(auth) = &auth {
+            if serde_json::from_value::<crate::config::AuthConfig>(auth.clone()).is_err() {
+                return Err(Error::new(
+                    FailureCode::ConfigInvalid,
+                    format!("auth config for service '{service_name}' is not a valid AuthConfig"),
+                ));
+            }
         }
         let config = store.show_config_entry().await?;
         let server = config
@@ -203,7 +208,19 @@ impl ControlPlane {
             .and_then(|extension| extension.scopes.descriptor(scope))
             .cloned()
             .unwrap_or_default();
-        descriptor.config.insert("auth".to_string(), auth);
+        match auth {
+            Some(auth) => {
+                descriptor.config.insert("auth".to_string(), auth);
+            }
+            None => {
+                descriptor.config.remove("auth");
+            }
+        }
+        if let Some(method) = auth_method {
+            descriptor
+                .config
+                .insert("auth_method".to_string(), serde_json::json!(method));
+        }
         drop(config);
         self.apply_declare_service_scope(store, service_name, scope, descriptor)
             .await

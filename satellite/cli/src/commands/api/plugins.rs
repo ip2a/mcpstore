@@ -80,8 +80,7 @@ pub(super) async fn plugins_market_refresh<T: PanelCtx>(State(state): State<Arc<
 /// Detect uninstalled clients on this machine using the catalog's discovery
 /// rules. Reports only; nothing is installed.
 pub(super) async fn plugins_detect<T: PanelCtx>(State(_state): State<Arc<T>>) -> ApiResult {
-    let hits = mcpstore::agents::market::detect()
-        .map_err(ApiError::from_store)?;
+    let hits = mcpstore::agents::market::detect().map_err(ApiError::from_store)?;
     Ok(success(
         "Client detection completed",
         json!({ "detected": hits }),

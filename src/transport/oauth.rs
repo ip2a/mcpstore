@@ -323,14 +323,12 @@ fn is_unauthorized<T>(result: &Result<T, StreamableHttpError<reqwest::Error>>) -
     }
 }
 
+/// A bare 403 without a parsed insufficient_scope challenge is a generic
+/// server rejection — never recorded as a scope upgrade. `InsufficientScope`
+/// only arrives from the POST path, which is the one that can verify the
+/// `WWW-Authenticate` error code.
 fn is_forbidden<T>(result: &Result<T, StreamableHttpError<reqwest::Error>>) -> bool {
-    match result {
-        Err(StreamableHttpError::InsufficientScope(_)) => true,
-        Err(StreamableHttpError::Client(error)) => {
-            error.status() == Some(reqwest::StatusCode::FORBIDDEN)
-        }
-        _ => false,
-    }
+    matches!(result, Err(StreamableHttpError::InsufficientScope(_)))
 }
 
 /// The `WWW-Authenticate` challenge of a 401 `AuthRequired` outcome, cloned

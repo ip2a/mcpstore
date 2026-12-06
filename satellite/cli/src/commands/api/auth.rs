@@ -256,6 +256,23 @@ pub(super) async fn service_auth_save_client_secret(
     ))
 }
 
+/// `DELETE /services/{name}/auth/client-secret` — removes the saved client
+/// secret from the system keyring.
+pub(super) async fn service_auth_clear_client_secret(
+    State(state): State<Arc<ApiState>>,
+    Path(service_name): Path<String>,
+    Query(query): Query<ScopeQuery>,
+) -> ApiResult {
+    let scope = query.into_scope_ref()?;
+    let instance_id = resolve_instance(&state, &service_name, &scope).await?;
+    state
+        .store
+        .clear_oauth_client_secret(instance_id)
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(success("Client secret removed", json!({ "stored": false })))
+}
+
 pub(super) async fn service_auth_save_private_key(
     State(state): State<Arc<ApiState>>,
     Path(service_name): Path<String>,

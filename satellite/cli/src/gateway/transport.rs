@@ -2,9 +2,7 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::StreamExt;
 use std::collections::HashMap;
 
-use super::catalog::{
-    apply_service_routes, apply_tool_routes, service_route_map, tool_route_map,
-};
+use super::catalog::{apply_service_routes, apply_tool_routes, service_route_map, tool_route_map};
 use super::tools::{read_required_instance_id, read_required_string};
 use super::*;
 use mcpstore::telemetry::FrameTelemetry;

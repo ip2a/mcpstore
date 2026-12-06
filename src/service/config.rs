@@ -265,10 +265,11 @@ impl MCPStore {
             let effective_config = config
                 .effective_config(&scope)
                 .map_err(|message| Error::new(FailureCode::ConfigInvalid, message))?;
-            let effective_auth =
+            let effective_server_config =
                 serde_json::from_value::<ServerConfig>(Value::Object(effective_config.clone()))
-                    .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?
-                    .auth;
+                    .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?;
+            let effective_auth = effective_server_config.auth;
+            let effective_method = effective_server_config.auth_method;
             let transport = effective_config
                 .get("transport")
                 .and_then(Value::as_str)
@@ -323,7 +324,7 @@ impl MCPStore {
             self.kernel
                 .control
                 .auth
-                .initialize_status(instance_id, &effective_auth)
+                .initialize_status(instance_id, &effective_auth, effective_method)
                 .await;
         }
 
