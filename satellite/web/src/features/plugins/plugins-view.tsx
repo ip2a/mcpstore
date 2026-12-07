@@ -28,6 +28,7 @@ import {
   usePluginUpdate,
   isMarketUnreachableError,
 } from "@/features/clients/client-plugins-panel"
+import { AgentPluginDetailDialog } from "@/features/plugins/agent-plugin-detail-dialog"
 import { AgentsFilterDialog } from "@/features/plugins/agents-filter-dialog"
 import { ServicesMarketTab } from "@/features/plugins/services-market-tab"
 import { usePagination, getPaginationInfo } from "@/hooks/use-pagination"
@@ -52,6 +53,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
   const [tab, setTab] = useState<PluginTab>(initialTab ?? "agents")
   const [query, setQuery] = useState("")
   const [installedOnly, setInstalledOnly] = useState(false)
+  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null)
   const pluginAction = usePluginAction()
   const pluginUpdate = usePluginUpdate()
   const catalogRefresh = usePluginCatalogRefresh()
@@ -82,24 +84,40 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
     const installedById = new Map(
       (pluginsQuery.data?.plugins ?? []).map((plugin) => [plugin.id, plugin]),
     )
+    const catalogFetchedAt = marketQuery.data?.catalog_fetched_at ?? pluginsQuery.data?.catalog_fetched_at
+    const lastDetect = pluginsQuery.data?.last_detect ?? null
     return (marketQuery.data?.plugins ?? []).map((entry) => {
       const installed = installedById.get(entry.id)
+      const installedVersion = installed?.plugin_version || entry.installed || null
       return {
         id: entry.id,
         name: entry.id,
         title: entry.label,
         description: entry.description?.trim() || "",
-        version: installed?.plugin_version || entry.plugin_version,
+        version: installedVersion || entry.plugin_version,
         author: "mcpstore",
         installed: Boolean(entry.installed || installed),
         kind: "agent" as const,
         updateAvailable: entry.update_available,
         detect: entry.detect,
+        discoverPath: entry.discover_path,
         icon: entry.icon,
         iconUrl: entry.icon_url,
+        marketVersion: entry.plugin_version,
+        installedVersion,
+        enabled: installed?.enabled ?? null,
+        error: installed?.error ?? null,
+        specVersion: installed?.spec_version ?? null,
+        catalogFetchedAt: catalogFetchedAt ?? null,
+        lastDetect,
       }
     })
   }, [marketQuery.data, pluginsQuery.data])
+
+  const selectedPlugin = useMemo(
+    () => (selectedPluginId ? agentPlugins.find((plugin) => plugin.id === selectedPluginId) : null),
+    [agentPlugins, selectedPluginId],
+  )
 
   // Installed first on enter; install/uninstall keeps position until tab re-enter.
   const orderedAgentPlugins = useStickyListOrder(
@@ -233,6 +251,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
                             key={`${plugin.kind}:${plugin.id}`}
                             busy={pluginBusy}
                             plugin={plugin}
+                            onOpen={(item) => setSelectedPluginId(item.id)}
                             onInstall={(id) => pluginAction.mutate({ action: "install", id })}
                             onUpdate={(id) => pluginUpdate.mutate(id)}
                           />
@@ -274,6 +293,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
                         key={`${plugin.kind}:${plugin.id}`}
                         busy={pluginBusy}
                         plugin={plugin}
+                        onOpen={(item) => setSelectedPluginId(item.id)}
                         onInstall={(id) => pluginAction.mutate({ action: "install", id })}
                         onUpdate={(id) => pluginUpdate.mutate(id)}
                       />
@@ -305,6 +325,16 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
           </TabsContent>
         </Tabs>
       </PanelCard>
+
+      {selectedPlugin ? (
+        <AgentPluginDetailDialog
+          busy={pluginBusy}
+          plugin={selectedPlugin}
+          onClose={() => setSelectedPluginId(null)}
+          onInstall={(id) => pluginAction.mutate({ action: "install", id })}
+          onUpdate={(id) => pluginUpdate.mutate(id)}
+        />
+      ) : null}
     </>
   )
 }

@@ -27,6 +27,8 @@ export type MarketPlugin = {
   update_available: boolean
   /** Where the entry's discovery rules matched this machine right now — probed for installed entries too. */
   detect?: DetectHit | null
+  /** Unexpanded discover template from plugin rules (e.g. `~/.codex/config.toml`). */
+  discover_path?: string | null
   /** Icon file inside the plugin folder; served from disk once installed. */
   icon?: string | null
   /** Absolute market icon URL when the catalog ships one; usable before install. */

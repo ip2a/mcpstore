@@ -214,6 +214,26 @@ impl DiscoverSection {
             &self.config_dirs_windows,
         )
     }
+
+    /// First discover template for this platform (path, then dir, then CLI).
+    /// Unexpanded (`~/.codex/config.toml`) — for UI when nothing is detected.
+    pub fn primary_template(&self) -> Option<String> {
+        ManifestSetup::platform_path_strings(
+            &self.config_paths,
+            &self.config_paths_macos,
+            &self.config_paths_linux,
+            &self.config_paths_windows,
+        )
+        .into_iter()
+        .chain(ManifestSetup::platform_path_strings(
+            &self.config_dirs,
+            &self.config_dirs_macos,
+            &self.config_dirs_linux,
+            &self.config_dirs_windows,
+        ))
+        .next()
+        .or_else(|| self.cli_commands.first().cloned())
+    }
 }
 
 /// A [`ClientSetup`] built from a manifest. The strings the trait hands out as
@@ -488,12 +508,12 @@ impl ManifestSetup {
     }
 
     /// Paths for the current platform: the per-OS override list when set, else the base list.
-    fn platform_paths(
+    fn platform_path_strings(
         base: &[String],
         macos: &[String],
         linux: &[String],
         windows: &[String],
-    ) -> Vec<PathBuf> {
+    ) -> Vec<String> {
         let paths = if cfg!(target_os = "macos") && !macos.is_empty() {
             macos
         } else if cfg!(target_os = "linux") && !linux.is_empty() {
@@ -503,7 +523,19 @@ impl ManifestSetup {
         } else {
             base
         };
-        paths.iter().map(PathBuf::from).collect()
+        paths.to_vec()
+    }
+
+    fn platform_paths(
+        base: &[String],
+        macos: &[String],
+        linux: &[String],
+        windows: &[String],
+    ) -> Vec<PathBuf> {
+        Self::platform_path_strings(base, macos, linux, windows)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
     }
 
     fn string_parts(&self, value: Option<&Value>, name: &str, field: &str) -> Result<Vec<String>> {

@@ -23,10 +23,21 @@ export type PluginItem = {
   updateAvailable?: boolean
   /** Live agent detection on this machine (discover rules), not plugin install state. */
   detect?: DetectHit | null
+  /** Unexpanded discover template from plugin rules when nothing is detected. */
+  discoverPath?: string | null
   /** Icon file name when the upstream ships one; served from disk once installed. */
   icon?: string | null
   /** Absolute market icon URL when the catalog ships one; usable before install. */
   iconUrl?: string | null
+  /** Catalog plugin_version (may differ from installed). */
+  marketVersion?: string | null
+  /** Installed plugin_version when present on disk. */
+  installedVersion?: string | null
+  enabled?: boolean | null
+  error?: string | null
+  specVersion?: number | null
+  catalogFetchedAt?: string | null
+  lastDetect?: string | null
 }
 
 function AgentPluginIcon({ plugin }: { plugin: PluginItem }) {
@@ -54,12 +65,14 @@ export function PluginListCard({
   busy = false,
   className,
   onInstall,
+  onOpen,
   onUpdate,
   plugin,
 }: {
   busy?: boolean
   className?: string
   onInstall?: (id: string) => void
+  onOpen?: (plugin: PluginItem) => void
   onUpdate?: (id: string) => void
   plugin: PluginItem
 }) {
@@ -67,13 +80,25 @@ export function PluginListCard({
   const displayName = plugin.title.trim() || plugin.name
   const updateAvailable = Boolean(plugin.updateAvailable)
   const description = plugin.description.trim()
+  const detected = Boolean(plugin.detect)
+  const detectPath = plugin.detect?.path?.trim() || ""
+  const templatePath = plugin.discoverPath?.trim() || ""
+  const pathText = detectPath || templatePath
   const publisher = plugin.author.trim() || plugin.name
   const canInstall = Boolean(onInstall) && !plugin.installed
   const canUpdate = Boolean(onUpdate) && plugin.installed && updateAvailable
+  const bodyText =
+    plugin.kind === "agent"
+      ? pathText ||
+        (plugin.detect === null
+          ? t("clientPluginNotDetected")
+          : t("clientPluginDetectUnknown"))
+      : description || t("noDescription")
 
   return (
     <BasicCard
       className={className}
+      onClick={onOpen ? () => onOpen(plugin) : undefined}
       icon={
         plugin.kind === "agent" ? (
           <AgentPluginIcon plugin={plugin} />
@@ -119,7 +144,19 @@ export function PluginListCard({
           </Button>
         )
       }
-      body={<p className="line-clamp-2">{description || t("noDescription")}</p>}
+      body={
+        <p
+          className={cn(
+            "line-clamp-2 break-all",
+            plugin.kind === "agent" && pathText && "font-mono",
+            plugin.kind === "agent" &&
+              detected &&
+              "text-amber-600 dark:text-amber-400",
+          )}
+        >
+          {bodyText}
+        </p>
+      }
       footer={
         <div className="flex min-w-0 items-center gap-2 font-mono text-xs tabular-nums">
           {plugin.version ? (
