@@ -409,17 +409,15 @@ export function ServiceDetailView(props: {
             />
           </ScrollPane>
         ) : (
-          <ScrollPane className="flex-1">
-            <div className="rounded-lg bg-muted/15 p-4">
-              <ServiceOverviewPane
-                service={service}
-                description={description}
-                transport={transport}
-                launchLine={launchLine}
-                configArgs={configArgs}
-                endpoint={String(endpoint)}
-              />
-            </div>
+          <ScrollPane className="flex-1" innerClassName="px-4 py-4">
+            <ServiceOverviewPane
+              service={service}
+              description={description}
+              transport={transport}
+              launchLine={launchLine}
+              configArgs={configArgs}
+              endpoint={String(endpoint)}
+            />
           </ScrollPane>
         )}
       </div>
@@ -428,7 +426,7 @@ export function ServiceDetailView(props: {
 
   function renderCatalogDetail() {
     return (
-      <div className="flex min-h-0 flex-col overflow-hidden">
+      <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
         {error ? (
           <ScrollPane className="flex-1">
             <PageError
@@ -487,39 +485,21 @@ export function ServiceDetailView(props: {
             getting={gettingPrompt}
             content={promptContent}
           />
-        ) : (
+        ) : activeTab === "resources" && resourceSubTab === "templates" && selectedTemplate ? (
           <ScrollPane className="flex-1">
-            {activeTab === "tools" ? (
-              <PageEmpty
-                title={t("noToolSelected")}
-                description={t("serviceToolDetailsWillAppear")}
-                onRefresh={refreshCurrentView}
-              />
-            ) : activeTab === "resources" ? (
-              resourceSubTab === "templates" ? (
-                selectedTemplate ? (
-                  <ServiceResourceTemplateDetailPane
-                    template={selectedTemplate}
-                    service={service}
-                  />
-                ) : (
-                  <PageEmpty
-                    title={t("noTemplateSelected")}
-                    description={t("noTemplateSelectedDescription")}
-                    onRefresh={refreshCurrentView}
-                  />
-                )
-              ) : (
-                <PageEmpty
-                  title={t("noResourceSelected")}
-                  description={t("noResourceSelectedDescription")}
-                  onRefresh={refreshCurrentView}
-                />
-              )
-            ) : (
-              <PageEmpty title={t("noPromptSelected")} onRefresh={refreshCurrentView} />
-            )}
+            <ServiceResourceTemplateDetailPane template={selectedTemplate} service={service} />
           </ScrollPane>
+        ) : activeTab === "tools" ? (
+          <PageEmpty title={t("noToolSelected")} />
+        ) : activeTab === "resources" && resourceSubTab === "templates" ? (
+          <PageEmpty
+            title={t("noTemplateSelected")}
+            description={t("noTemplateSelectedDescription")}
+          />
+        ) : activeTab === "resources" ? (
+          <PageEmpty title={t("noResourceSelected")} />
+        ) : (
+          <PageEmpty title={t("noPromptSelected")} />
         )}
       </div>
     )
@@ -682,9 +662,9 @@ export function ServiceDetailView(props: {
                   </ScrollPane>
                 ) : (
                   <PageEmpty
-                    title={t("noToolsFound")}
-                    description={t("noToolsFoundDescription")}
-                    onRefresh={refreshCurrentView}
+                    className="px-2 md:px-2"
+                    title={t("noFound")}
+                    titleClassName="whitespace-nowrap"
                   />
                 )
               }
@@ -723,7 +703,11 @@ export function ServiceDetailView(props: {
                     })}
                   </ScrollPane>
                 ) : (
-                  <PageEmpty title={t("noPromptsFound")} onRefresh={refreshCurrentView} />
+                  <PageEmpty
+                    className="px-2 md:px-2"
+                    title={t("noFound")}
+                    titleClassName="whitespace-nowrap"
+                  />
                 )
               }
               detail={renderCatalogDetail()}
@@ -791,9 +775,9 @@ export function ServiceDetailView(props: {
                   </ScrollPane>
                 ) : (
                   <PageEmpty
-                    title={t("noResourcesFound")}
-                    description={t("noResourcesFoundDescription")}
-                    onRefresh={refreshCurrentView}
+                    className="px-2 md:px-2"
+                    title={t("noFound")}
+                    titleClassName="whitespace-nowrap"
                   />
                 )
               }

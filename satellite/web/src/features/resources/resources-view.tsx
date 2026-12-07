@@ -213,11 +213,7 @@ function ResourcesTabContent({
 
   if (!resources.length) {
     return (
-      <PageEmpty
-        title={t("noResourcesFound")}
-        description={t("noResourcesScopeDescription")}
-        onRefresh={loadResources}
-      />
+      <PageEmpty title={t("noResourcesFound")} />
     )
   }
 

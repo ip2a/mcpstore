@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useState } from "react"
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { DownloadIcon, GlobeIcon, RefreshCwIcon } from "lucide-react"
+import {
+  BadgeCheckIcon,
+  CheckCheckIcon,
+  DownloadIcon,
+  GlobeIcon,
+  RefreshCwIcon,
+} from "lucide-react"
 import { toast } from "sonner"
 
 import { useScopeServicesQuery } from "@/features/agents/queries"
@@ -299,7 +305,7 @@ function ServiceMarketCard({
   // Market / MCP protocol icon when present; otherwise the panel's default MCP mark.
   const icon = item.icon?.trim() && !iconBroken ? item.icon.trim() : null
 
-  const statusText = installed ? t("clientPluginInstalled") : item.publisher?.trim() || item.id
+  const publisher = item.publisher?.trim() || item.id
 
   return (
     <BasicCard
@@ -321,25 +327,26 @@ function ServiceMarketCard({
       title={item.title}
       subtitle={
         <>
-          <span
-            className={cn(
-              "size-1.5 shrink-0 rounded-full",
-              installed ? "bg-emerald-500" : "bg-muted-foreground/40",
-            )}
-          />
-          <span className="truncate">{statusText}</span>
+          <BadgeCheckIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="truncate">{publisher}</span>
         </>
       }
       action={
         installed ? (
-          <Button size="sm" variant="outline" className="shrink-0" disabled>
-            {t("clientPluginInstalled")}
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            className="pointer-events-none shrink-0 text-muted-foreground hover:bg-transparent hover:text-muted-foreground"
+            tabIndex={-1}
+            aria-label={t("clientPluginInstalled")}
+          >
+            <CheckCheckIcon />
           </Button>
         ) : (
           <Button
             size="icon-sm"
             variant="ghost"
-            className="shrink-0 text-muted-foreground hover:bg-transparent hover:text-foreground"
+            className="shrink-0 cursor-pointer text-muted-foreground hover:bg-transparent hover:text-foreground hover:ring-[3px] hover:ring-ring/25 focus-visible:ring-[3px] focus-visible:ring-ring/30"
             disabled={busy}
             aria-label={t("clientPluginInstall")}
             onClick={onInstall}

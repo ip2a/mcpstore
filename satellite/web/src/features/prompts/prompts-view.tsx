@@ -209,11 +209,7 @@ function PromptsTabContent({
 
   if (!prompts.length) {
     return (
-      <PageEmpty
-        title={t("noPromptsFound")}
-        description={t("noPromptsScopeDescription")}
-        onRefresh={loadPrompts}
-      />
+      <PageEmpty title={t("noPromptsFound")} />
     )
   }
 

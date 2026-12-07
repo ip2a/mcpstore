@@ -255,11 +255,7 @@ function ToolsTabContent({
 
   if (!tools.length) {
     return (
-      <PageEmpty
-        title={t("noTools")}
-        description={t("noToolsScopeDescription")}
-        onRefresh={loadTools}
-      />
+      <PageEmpty title={t("noToolsFound")} />
     )
   }
 

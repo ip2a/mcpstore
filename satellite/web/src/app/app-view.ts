@@ -1,20 +1,20 @@
+import type { ComponentType, SVGProps } from "react"
 import {
   ActivityIcon,
   HouseIcon,
   RobotArmIcon,
   SquareLibraryIcon,
   ScrollTextIcon,
-  ServerIcon,
   SettingsIcon,
   ShipIcon,
   StickyNotesIcon,
   TreePalmIcon,
   WrenchIcon,
-  type LucideIcon,
 } from "lucide-react"
 import type { ServiceAddress } from "@/lib/api"
 import type { I18nKey } from "@/lib/i18n-core"
 import { useI18n } from "@/lib/i18n-context"
+import { McpServiceIcon } from "@/components/shared/default-service-icon"
 
 /** Where the instance detail was opened from — drives breadcrumb root, not the page body. */
 export type InstanceOrigin = { kind: "services" } | { kind: "scope"; scopeId: string }
@@ -54,12 +54,14 @@ export type NavViewName = Exclude<
 >
 export type NavGroupKey = "work" | "extensions" | "primitives" | "observability" | "config"
 
-type NavEntry = { view: NavViewName; labelKey: I18nKey; icon: LucideIcon; group: NavGroupKey }
+type NavIcon = ComponentType<SVGProps<SVGSVGElement>>
+
+type NavEntry = { view: NavViewName; labelKey: I18nKey; icon: NavIcon; group: NavGroupKey }
 
 /** Single source of truth for the sidebar: display order, grouping, labels, icons. */
 const NAV_ENTRIES: NavEntry[] = [
   { view: "home", labelKey: "navHome", icon: HouseIcon, group: "work" },
-  { view: "services", labelKey: "navServices", icon: ServerIcon, group: "work" },
+  { view: "services", labelKey: "navServices", icon: McpServiceIcon, group: "work" },
   { view: "scope", labelKey: "navAgents", icon: SquareLibraryIcon, group: "work" },
   { view: "clients", labelKey: "navClients", icon: RobotArmIcon, group: "work" },
   { view: "gateway", labelKey: "gateway", icon: ShipIcon, group: "work" },
@@ -82,7 +84,7 @@ const NAV_GROUP_ORDER: { key: NavGroupKey; labelKey: I18nKey }[] = [
 export type NavItem = {
   view: Exclude<AppView, { name: "instance" }>
   label: string
-  icon: LucideIcon
+  icon: NavIcon
 }
 
 export type NavSection = { labelKey: I18nKey; items: NavItem[] }

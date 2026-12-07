@@ -683,11 +683,11 @@ export function ServiceAuthConnectionFields({
 
   return render({
     statusField: (
-      <div className="grid gap-1">
-        <dt className="font-mono text-xs uppercase text-muted-foreground">{t("authentication")}</dt>
-        <dd className="text-sm">
+      <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] items-start gap-3 px-4 py-3.5 text-sm">
+        <span className="pt-0.5 text-xs text-muted-foreground">{t("authentication")}</span>
+        <div className="min-w-0 text-sm text-foreground">
           <ServiceAuthStatusView service={service} {...controller} />
-        </dd>
+        </div>
       </div>
     ),
     actions: <ServiceAuthActionsView service={service} controller={controller} />,

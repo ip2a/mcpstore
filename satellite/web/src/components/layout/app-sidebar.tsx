@@ -1,5 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react"
-import type { LucideIcon } from "lucide-react"
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentType,
+  type CSSProperties,
+  type SVGProps,
+} from "react"
 
 import { type AppView, useNavSections } from "@/app/app-view"
 import { MarkIcon } from "@/components/shared/mark-icon"
@@ -9,6 +16,7 @@ import { cn } from "@/lib/utils"
 import { SIDEBAR_MIN_PX, useElasticSidebarWidth } from "./use-elastic-sidebar-width"
 
 type SidebarMode = "full" | "rail"
+type SidebarIcon = ComponentType<SVGProps<SVGSVGElement>>
 
 function modeForWidth(width: number): SidebarMode {
   return width <= SIDEBAR_MIN_PX + 0.5 ? "rail" : "full"
@@ -26,7 +34,7 @@ function SidebarItem({
 }: {
   active: boolean
   ariaLabel?: string
-  icon: LucideIcon
+  icon: SidebarIcon
   label?: string
   mode: SidebarMode
   onSelect: () => void

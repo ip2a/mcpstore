@@ -1,5 +1,11 @@
 import { useState } from "react"
-import { PuzzleIcon, TerminalIcon } from "lucide-react"
+import {
+  BadgeCheckIcon,
+  CheckCheckIcon,
+  DownloadIcon,
+  PuzzleIcon,
+  TerminalIcon,
+} from "lucide-react"
 
 import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
 import { Button } from "@/components/ui/button"
@@ -109,38 +115,34 @@ export function PluginListCard({
       title={displayName}
       subtitle={
         <>
-          <span
-            className={cn(
-              "size-1.5 shrink-0 rounded-full",
-              plugin.installed
-                ? updateAvailable
-                  ? "bg-amber-500"
-                  : "bg-emerald-500"
-                : "bg-muted-foreground/40",
-            )}
-          />
+          <BadgeCheckIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
           <span className="truncate">{publisher}</span>
         </>
       }
       action={
-        plugin.installed ? (
+        plugin.installed && !canUpdate ? (
           <Button
-            size="sm"
-            variant="outline"
-            className="shrink-0"
-            disabled={busy || !canUpdate}
-            onClick={() => onUpdate?.(plugin.id)}
+            size="icon-sm"
+            variant="ghost"
+            className="pointer-events-none shrink-0 text-muted-foreground hover:bg-transparent hover:text-muted-foreground"
+            tabIndex={-1}
+            aria-label={t("clientPluginInstalled")}
           >
-            {updateAvailable ? t("clientPluginUpdate") : t("clientPluginInstalled")}
+            <CheckCheckIcon />
           </Button>
         ) : (
           <Button
-            size="sm"
-            className="shrink-0"
-            disabled={busy || !canInstall}
-            onClick={() => onInstall?.(plugin.id)}
+            size="icon-sm"
+            variant="ghost"
+            className="shrink-0 cursor-pointer text-muted-foreground hover:bg-transparent hover:text-foreground hover:ring-[3px] hover:ring-ring/25 focus-visible:ring-[3px] focus-visible:ring-ring/30"
+            disabled={busy || !(canInstall || canUpdate)}
+            aria-label={canUpdate ? t("clientPluginUpdate") : t("clientPluginInstall")}
+            onClick={() => {
+              if (canUpdate) onUpdate?.(plugin.id)
+              else onInstall?.(plugin.id)
+            }}
           >
-            {t("clientPluginInstall")}
+            <DownloadIcon />
           </Button>
         )
       }

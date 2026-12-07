@@ -64,6 +64,7 @@ import { formatServiceLaunchLine } from "@/lib/service-info"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 import { RouteEditor } from "@/features/routes/route-editor"
+import { SettingsSection } from "@/features/settings/settings-section"
 
 export type CatalogTab = "tools" | "resources" | "prompts"
 export type ServiceDetailTab = "service" | CatalogTab
@@ -219,17 +220,22 @@ export function ServiceDetailField({
   label,
   value,
   mono = true,
-  span = false,
 }: {
   label: string
   value: ReactNode
   mono?: boolean
+  /** @deprecated kept for call-site compatibility; layout is always full-width now. */
   span?: boolean
+  /** @deprecated borders come from SettingsSection divide-y. */
+  last?: boolean
 }) {
+  const empty = value == null || value === ""
   return (
-    <div className={cn("grid gap-1", span && "@min-[32rem]:col-span-2")}>
-      <dt className="font-mono text-xs uppercase text-muted-foreground">{label}</dt>
-      <dd className={cn("break-words text-sm", mono && "font-mono")}>{value}</dd>
+    <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] items-start gap-3 px-4 py-3.5 text-sm">
+      <span className="pt-0.5 text-xs text-muted-foreground">{label}</span>
+      <div className={cn("min-w-0 break-words text-foreground", mono && "font-mono text-[13px]")}>
+        {empty ? <span className="text-muted-foreground">—</span> : value}
+      </div>
     </div>
   )
 }
@@ -265,77 +271,63 @@ export function ServiceOverviewPane({
     service.scope.type === "store" ? t("store") : `${t("agent")} ${service.scope.agent_id}`
 
   return (
-    <div className="@container flex min-w-0 flex-col gap-5">
-      <section className="flex flex-col gap-3">
-        <SectionHeading title={t("serviceDetail")} titleAs="h2" className="border-b-0 pb-0" />
-        <dl className="grid gap-3 @min-[32rem]:grid-cols-2">
-          <ServiceDetailField label={t("name")} value={service.service_name} />
-          <ServiceDetailField label={t("agentScope")} value={scopeLabel} />
-          <ServiceDetailField label="Instance ID" value={service.instance_id} span />
-          {description ? (
-            <ServiceDetailField label={t("description")} value={description} mono={false} span />
-          ) : null}
-        </dl>
-      </section>
+    <div className="@container flex min-w-0 flex-col gap-6">
+      <SettingsSection title={t("serviceDetail")}>
+        <ServiceDetailField label={t("name")} value={service.service_name} />
+        <ServiceDetailField label={t("agentScope")} value={scopeLabel} mono={false} />
+        <ServiceDetailField label="Instance ID" value={service.instance_id} />
+        <ServiceDetailField label={t("description")} value={description || null} mono={false} />
+      </SettingsSection>
 
-      <section className="flex flex-col gap-3 border-t border-border/50 pt-5">
-        <SectionHeading title={t("connection")} titleAs="h2" className="border-b-0 pb-0" />
-        <ServiceAuthConnectionFields
-          service={service}
-          render={({ statusField, actions }) => (
-            <>
-              <dl className="grid gap-3 @min-[32rem]:grid-cols-2">
-                <ServiceDetailField
-                  label={t("transport")}
-                  value={configArgs ? `${transport} · ${configArgs}` : transport}
-                />
-                {statusField}
-                <ServiceDetailField label={t("endpoint")} value={endpoint} span />
-                <ServiceDetailField label={t("launch")} value={launchLine} span />
-              </dl>
-              {actions}
-            </>
-          )}
-        />
-      </section>
+      <ServiceAuthConnectionFields
+        service={service}
+        render={({ statusField, actions }) => (
+          <div className="flex flex-col gap-3">
+            <SettingsSection title={t("connection")}>
+              <ServiceDetailField
+                label={t("transport")}
+                value={configArgs ? `${transport} · ${configArgs}` : transport}
+              />
+              {statusField}
+              <ServiceDetailField label={t("endpoint")} value={endpoint} />
+              <ServiceDetailField label={t("launch")} value={launchLine} />
+            </SettingsSection>
+            {actions}
+          </div>
+        )}
+      />
 
       {service.mcp ? (
-        <section className="flex flex-col gap-3 border-t border-border/50 pt-5">
-          <SectionHeading title={t("mcpServer")} titleAs="h2" className="border-b-0 pb-0" />
-          <dl className="grid gap-3 @min-[32rem]:grid-cols-2">
-            <ServiceDetailField
-              label={t("serverImplementation")}
-              value={`${service.mcp.serverInfo.title || service.mcp.serverInfo.name} · ${service.mcp.serverInfo.version}`}
-            />
-            <ServiceDetailField label={t("protocolVersion")} value={service.mcp.protocolVersion} />
-            {capabilityLabels.length ? (
-              <div className="@min-[32rem]:col-span-2">
-                <dt className="font-mono text-xs uppercase text-muted-foreground">
-                  {t("capabilities")}
-                </dt>
-                <dd className="mt-1 flex flex-wrap gap-2">
-                  {capabilityLabels.map((label) => (
-                    <Badge key={label} variant="outline">
-                      {label}
-                    </Badge>
-                  ))}
-                </dd>
+        <SettingsSection title={t("mcpServer")}>
+          <ServiceDetailField
+            label={t("serverImplementation")}
+            value={`${service.mcp.serverInfo.title || service.mcp.serverInfo.name} · ${service.mcp.serverInfo.version}`}
+          />
+          <ServiceDetailField label={t("protocolVersion")} value={service.mcp.protocolVersion} />
+          {capabilityLabels.length ? (
+            <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] items-start gap-3 px-4 py-3.5 text-sm">
+              <span className="pt-0.5 text-xs text-muted-foreground">{t("capabilities")}</span>
+              <div className="flex min-w-0 flex-wrap gap-1.5">
+                {capabilityLabels.map((label) => (
+                  <Badge key={label} variant="outline">
+                    {label}
+                  </Badge>
+                ))}
               </div>
-            ) : null}
-            {service.mcp.instructions ? (
-              <ServiceDetailField
-                label={t("serverInstructions")}
-                value={
-                  <span className="whitespace-pre-wrap font-sans text-sm">
-                    {service.mcp.instructions}
-                  </span>
-                }
-                mono={false}
-                span
-              />
-            ) : null}
-          </dl>
-        </section>
+            </div>
+          ) : null}
+          {service.mcp.instructions ? (
+            <ServiceDetailField
+              label={t("serverInstructions")}
+              value={
+                <span className="whitespace-pre-wrap font-sans text-sm">
+                  {service.mcp.instructions}
+                </span>
+              }
+              mono={false}
+            />
+          ) : null}
+        </SettingsSection>
       ) : null}
     </div>
   )

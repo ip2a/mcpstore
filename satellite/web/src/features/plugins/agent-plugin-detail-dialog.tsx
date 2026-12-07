@@ -10,7 +10,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Field, FieldLabel } from "@/components/ui/field"
 import type { PluginItem } from "@/components/shared/plugin-list-card"
 import { appApiUrl } from "@/lib/api/client"
 import { useI18n } from "@/lib/i18n-context"
@@ -29,17 +28,65 @@ function QuietScroll({ className, children }: { className?: string; children: Re
   )
 }
 
-function DetailRow({ label, value }: { label: string; value: ReactNode }) {
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="flex flex-col gap-2.5">
+      <h3 className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+        {title}
+      </h3>
+      <div className="overflow-hidden rounded-lg border border-border/60 bg-muted/20">
+        {children}
+      </div>
+    </section>
+  )
+}
+
+function Row({
+  label,
+  value,
+  mono = true,
+  last = false,
+}: {
+  label: string
+  value: ReactNode
+  mono?: boolean
+  last?: boolean
+}) {
   const empty = value == null || value === ""
   return (
-    <Field>
-      <FieldLabel className="font-mono text-[11px] uppercase tracking-wide text-muted-foreground">
-        {label}
-      </FieldLabel>
-      <div className="min-w-0 break-words font-mono text-sm text-foreground">
+    <div
+      className={cn(
+        "grid grid-cols-[7.5rem_minmax(0,1fr)] items-start gap-3 px-3 py-2.5 text-sm",
+        !last && "border-b border-border/50",
+      )}
+    >
+      <span className="pt-0.5 text-xs text-muted-foreground">{label}</span>
+      <div className={cn("min-w-0 break-words text-foreground", mono && "font-mono text-[13px]")}>
         {empty ? <span className="text-muted-foreground">—</span> : value}
       </div>
-    </Field>
+    </div>
+  )
+}
+
+function StatusPill({
+  tone,
+  children,
+}: {
+  tone: "ok" | "warn" | "muted" | "info"
+  children: ReactNode
+}) {
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center rounded-md px-1.5 py-0.5 text-xs font-medium",
+        tone === "ok" && "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
+        tone === "warn" && "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+        tone === "info" && "bg-sky-500/15 text-sky-700 dark:text-sky-400",
+        tone === "muted" && "bg-muted text-muted-foreground",
+      )}
+    >
+      {children}
+    </span>
   )
 }
 
@@ -100,6 +147,10 @@ export function AgentPluginDetailDialog({
     : canUpdate
       ? t("clientPluginUpdate")
       : t("confirm")
+
+  const detected = Boolean(plugin.detect)
+  const pathShown = plugin.detect?.path?.trim() || plugin.discoverPath?.trim() || null
+  const sameId = plugin.id === plugin.name
 
   function onConfirm() {
     if (canInstall) {
@@ -164,49 +215,115 @@ export function AgentPluginDetailDialog({
 
             <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[640px]:h-full @min-[640px]:max-h-none">
               <QuietScroll className="h-full">
-                <div className="flex flex-col gap-4 pr-1">
-                  <DetailRow label="id" value={plugin.id} />
-                  <DetailRow label="name" value={plugin.name} />
-                  <DetailRow label="label" value={plugin.title} />
-                  <DetailRow label="description" value={plugin.description || null} />
-                  <DetailRow label="author" value={plugin.author} />
-                  <DetailRow label="kind" value={plugin.kind} />
-                  <DetailRow label="version" value={plugin.version || null} />
-                  <DetailRow label="market_version" value={plugin.marketVersion || null} />
-                  <DetailRow label="installed_version" value={plugin.installedVersion || null} />
-                  <DetailRow label="installed" value={String(plugin.installed)} />
-                  <DetailRow
-                    label="update_available"
-                    value={plugin.updateAvailable == null ? null : String(plugin.updateAvailable)}
-                  />
-                  <DetailRow
-                    label="enabled"
-                    value={plugin.enabled == null ? null : String(plugin.enabled)}
-                  />
-                  <DetailRow
-                    label="spec_version"
-                    value={plugin.specVersion == null ? null : String(plugin.specVersion)}
-                  />
-                  <DetailRow label="error" value={plugin.error || null} />
-                  <DetailRow label="icon" value={plugin.icon || null} />
-                  <DetailRow label="icon_url" value={plugin.iconUrl || null} />
-                  <DetailRow
-                    label="detect"
-                    value={
-                      plugin.detect === undefined
-                        ? null
-                        : plugin.detect === null
-                          ? "null"
-                          : formatDetectStatus(plugin.detect, t)
-                    }
-                  />
-                  <DetailRow label="detect.id" value={plugin.detect?.id || null} />
-                  <DetailRow label="detect.label" value={plugin.detect?.label || null} />
-                  <DetailRow label="detect.path" value={plugin.detect?.path || null} />
-                  <DetailRow label="detect.by" value={plugin.detect?.by || null} />
-                  <DetailRow label="discover_path" value={plugin.discoverPath || null} />
-                  <DetailRow label="catalog_fetched_at" value={plugin.catalogFetchedAt || null} />
-                  <DetailRow label="last_detect" value={plugin.lastDetect || null} />
+                <div className="flex flex-col gap-4 pr-1 pb-1">
+                  <Section title="Overview">
+                    <Row label="ID" value={plugin.id} />
+                    {!sameId ? <Row label="Name" value={plugin.name} /> : null}
+                    <Row label="Label" value={plugin.title || null} />
+                    <Row label="Author" value={plugin.author || null} mono={false} />
+                    <Row
+                      label="Description"
+                      value={plugin.description || null}
+                      mono={false}
+                      last
+                    />
+                  </Section>
+
+                  <Section title="Version">
+                    <Row label="Market" value={plugin.marketVersion || plugin.version || null} />
+                    <Row label="Installed" value={plugin.installedVersion || null} />
+                    <Row
+                      label="Update"
+                      value={
+                        plugin.updateAvailable ? (
+                          <StatusPill tone="warn">
+                            {t("clientPluginUpdateAvailable", {
+                              version: plugin.marketVersion || plugin.version,
+                            })}
+                          </StatusPill>
+                        ) : (
+                          <StatusPill tone="muted">up to date</StatusPill>
+                        )
+                      }
+                      mono={false}
+                      last
+                    />
+                  </Section>
+
+                  <Section title="Install">
+                    <Row
+                      label="Status"
+                      value={
+                        plugin.installed ? (
+                          <StatusPill tone="ok">{t("clientPluginInstalled")}</StatusPill>
+                        ) : (
+                          <StatusPill tone="muted">not installed</StatusPill>
+                        )
+                      }
+                      mono={false}
+                    />
+                    <Row
+                      label="Enabled"
+                      value={
+                        plugin.enabled == null ? null : plugin.enabled ? (
+                          <StatusPill tone="ok">enabled</StatusPill>
+                        ) : (
+                          <StatusPill tone="muted">disabled</StatusPill>
+                        )
+                      }
+                      mono={false}
+                    />
+                    <Row
+                      label="Spec"
+                      value={plugin.specVersion == null ? null : String(plugin.specVersion)}
+                    />
+                    <Row label="Error" value={plugin.error || null} mono={false} last />
+                  </Section>
+
+                  <Section title="Discovery">
+                    <Row
+                      label="Status"
+                      value={
+                        detected ? (
+                          <StatusPill tone="info">{t("clientPluginDetected")}</StatusPill>
+                        ) : plugin.detect === null ? (
+                          <StatusPill tone="muted">{t("clientPluginNotDetected")}</StatusPill>
+                        ) : (
+                          <StatusPill tone="muted">{t("clientPluginDetectUnknown")}</StatusPill>
+                        )
+                      }
+                      mono={false}
+                    />
+                    <Row
+                      label="Path"
+                      value={
+                        pathShown ? (
+                          <span
+                            className={cn(
+                              detected && "text-amber-600 dark:text-amber-400",
+                            )}
+                          >
+                            {pathShown}
+                          </span>
+                        ) : null
+                      }
+                    />
+                    <Row label="Template" value={plugin.discoverPath || null} />
+                    <Row label="By" value={plugin.detect?.by || null} last={!plugin.detect} />
+                    {plugin.detect ? (
+                      <>
+                        <Row label="Hit ID" value={plugin.detect.id || null} />
+                        <Row label="Hit label" value={plugin.detect.label || null} last />
+                      </>
+                    ) : null}
+                  </Section>
+
+                  <Section title="Catalog">
+                    <Row label="Fetched" value={plugin.catalogFetchedAt || null} />
+                    <Row label="Last detect" value={plugin.lastDetect || null} />
+                    <Row label="Icon" value={plugin.icon || null} />
+                    <Row label="Icon URL" value={plugin.iconUrl || null} last />
+                  </Section>
                 </div>
               </QuietScroll>
             </aside>
