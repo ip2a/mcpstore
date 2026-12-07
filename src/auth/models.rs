@@ -28,6 +28,28 @@ pub struct AuthStatusView {
     /// had completed earlier, so a plain repeat is not the obvious fix.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub last_identity_rejected: bool,
+    /// Ordered steps of the most recent auth operations for this instance,
+    /// newest last. Diagnostic trace only — no provider-controlled error
+    /// text, tokens, or secrets ever enter it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trace: Vec<AuthTraceStep>,
+}
+
+/// One recorded step of an OAuth operation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthTraceStep {
+    pub ts_unix_ms: i64,
+    /// Which operation emitted the step (`prepare` / `authorize` /
+    /// `callback` / `refresh` / `scope_upgrade`).
+    pub operation: String,
+    /// Lifecycle step name, e.g. `discovery`, `metadata`, `token`.
+    pub step: String,
+    /// `"ok"`, `"error"`, or a short fixed diagnostic code (e.g.
+    /// `path_scoped_relaxed`, `missing_issuer`).
+    pub outcome: String,
+    /// Endpoint host or error class only — never a provider error body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,6 +104,10 @@ impl std::fmt::Display for AuthRequired {
 pub enum AuthFlow {
     AuthorizationCode,
     ClientCredentials,
+    /// RFC 7523 jwt-bearer grant: locally minted ID-JAG exchanged at the
+    /// token endpoint. Non-interactive like client credentials; refresh
+    /// re-mints the assertion.
+    JwtBearer,
 }
 
 #[derive(Debug, thiserror::Error)]

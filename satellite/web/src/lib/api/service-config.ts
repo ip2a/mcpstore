@@ -63,6 +63,7 @@ export async function addServiceFromConfig(input: {
   config: Record<string, unknown>
   lifecycle?: ServiceLifecycleConfig
   handshakeMode?: HandshakeMode
+  protocolVersion?: string
 }) {
   const descriptor: ScopeDescriptor = {}
   const scopes =
@@ -81,6 +82,9 @@ export async function addServiceFromConfig(input: {
       ...(input.lifecycle ? { lifecycle: input.lifecycle } : {}),
       ...(input.handshakeMode && input.handshakeMode !== "auto"
         ? { handshake_mode: input.handshakeMode }
+        : {}),
+      ...(input.protocolVersion && input.protocolVersion !== "auto"
+        ? { protocol_version: input.protocolVersion }
         : {}),
     },
   }
@@ -118,6 +122,9 @@ export async function updateServiceScope(input: UpdateServiceScopeInput) {
     ...(input.lifecycle ? { lifecycle: input.lifecycle } : {}),
     ...(input.handshakeMode && input.handshakeMode !== "auto"
       ? { handshake_mode: input.handshakeMode }
+      : {}),
+    ...(input.protocolVersion && input.protocolVersion !== "auto"
+      ? { protocol_version: input.protocolVersion }
       : {}),
   }
   const path =

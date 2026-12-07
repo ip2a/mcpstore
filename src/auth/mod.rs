@@ -3,21 +3,24 @@ mod config;
 mod coordinator;
 mod credentials;
 pub(crate) mod discovery;
+mod jwt_bearer;
 mod key;
 mod keyring;
+mod path_scoped;
 mod models;
 mod state;
 
-pub use callback_listener::{
-    CallbackPage, LocalCallbackListener, OAuthCallback, OAuthCallbackOutcome, PendingOAuthCallback,
-};
 pub use config::{
     default_oauth_redirect_uri, AuthConfig, AuthMethod, AuthorizationCodeClientAuthMethod,
     ClientCredentialsAuthMethod, ClientRegistrationMode, JwtSigningAlgorithm,
-    OAuthAuthorizationCodeConfig, OAuthClientCredentialsConfig, DEFAULT_OAUTH_REDIRECT_URI,
+    OAuthAuthorizationCodeConfig, OAuthClientCredentialsConfig, OAuthJwtBearerConfig,
+    DEFAULT_OAUTH_REDIRECT_URI,
 };
 #[cfg(test)]
 pub(crate) use coordinator::test_state_manager;
+pub use callback_listener::{
+    CallbackPage, LocalCallbackListener, OAuthCallback, OAuthCallbackOutcome, PendingOAuthCallback,
+};
 pub use coordinator::AuthCoordinator;
 pub use credentials::{
     ClientSecret, KeyringClientSecretStore, KeyringCredentialStore, KeyringPrivateKeyStore,
@@ -27,7 +30,8 @@ pub use discovery::http_endpoint_requires_oauth;
 pub use key::AuthCredentialKey;
 pub(crate) use keyring::SystemKeyring;
 pub use models::{
-    AuthError, AuthFlow, AuthRequired, AuthStatus, AuthStatusView, AuthorizationStart,
+    AuthError, AuthFlow, AuthRequired, AuthStatus, AuthStatusView, AuthTraceStep,
+    AuthorizationStart,
 };
 pub use state::KeyringStateStore;
 

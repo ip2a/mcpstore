@@ -429,6 +429,7 @@ async fn insufficient_scope_status_preserves_required_scope_until_lifecycle_chan
             scopes: vec!["tools.read".to_string()],
             required_scope: Some("resources.read tools.call".to_string()),
             last_identity_rejected: false,
+            trace: Vec::new(),
         }
     );
 
@@ -2197,4 +2198,308 @@ async fn abandoned_scope_upgrade_restores_upgrade_required_with_scope() {
         coordinator.required_scope(instance_id).await,
         Some("tools.call".to_string())
     );
+}
+
+/// Metadata-only OAuthHttpClient: serves the discovery chain for the
+/// jwt-bearer fixture. The token exchange itself rides raw reqwest against a
+/// real loopback server, not this client.
+struct JwtBearerMetadataClient;
+
+impl rmcp::transport::auth::OAuthHttpClient for JwtBearerMetadataClient {
+    fn execute(
+        &self,
+        request: rmcp::transport::auth::OAuthHttpRequest,
+    ) -> rmcp::transport::auth::OAuthHttpClientFuture<'_> {
+        let uri = request.request.uri().to_string();
+        let response = if uri == "https://mcp.example/mcp" {
+            http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    http::header::WWW_AUTHENTICATE,
+                    r#"Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource""#,
+                )
+                .body(Vec::new())
+                .unwrap()
+        } else if uri == "https://mcp.example/.well-known/oauth-protected-resource" {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "resource": "https://mcp.example/mcp",
+                        "authorization_servers": ["https://issuer.example"]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+        } else if uri == "https://issuer.example/.well-known/oauth-authorization-server" {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "issuer": "https://issuer.example",
+                        "authorization_endpoint": "https://issuer.example/authorize",
+                        "token_endpoint": "https://issuer.example/token",
+                        "response_types_supported": ["code"]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+        } else {
+            http::Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Vec::new())
+                .unwrap()
+        };
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+/// The jwt-bearer grant end to end: a locally minted ID-JAG is exchanged at
+/// the configured token endpoint over real HTTP, the returned token lands in
+/// the standard credential store, and the trace records assertion + exchange.
+#[tokio::test]
+async fn jwt_bearer_mints_and_exchanges_the_assertion_end_to_end() {
+    use base64::Engine;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token_endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+    let captured = Arc::new(Mutex::new(None::<HashMap<String, String>>));
+    let sink = captured.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = socket.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            let Some(headers_end) = buf
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|position| position + 4)
+            else {
+                continue;
+            };
+            let length = buf[..headers_end]
+                .split(|byte| *byte == b'\n')
+                .find_map(|line| {
+                    if line
+                        .trim_ascii()
+                        .to_ascii_lowercase()
+                        .starts_with(b"content-length")
+                    {
+                        let value = line.split(|byte| *byte == b':').nth(1)?;
+                        return Some(
+                            String::from_utf8_lossy(value)
+                                .trim()
+                                .parse::<usize>()
+                                .unwrap(),
+                        );
+                    }
+                    None
+                })
+                .unwrap_or(0);
+            if buf.len() >= headers_end + length {
+                break;
+            }
+        }
+        let headers_end = buf.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 4;
+        let body = String::from_utf8_lossy(&buf[headers_end..]).to_string();
+        let url = reqwest::Url::parse(&format!("http://fixture.invalid/?{body}")).unwrap();
+        *sink.lock().unwrap() = Some(url.query_pairs().into_owned().collect::<HashMap<_, _>>());
+        let payload = serde_json::json!({
+            "access_token": "jwt-bearer-access-token",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        });
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.to_string().len(),
+            payload
+        );
+        use tokio::io::AsyncWriteExt;
+        let _ = socket.write_all(response.as_bytes()).await;
+    });
+
+    let instance_id = instance_id("jwt-bearer");
+    let state_manager = test_state_manager();
+    state_manager
+        .create(ServiceState::new(
+            instance_id,
+            "test".to_string(),
+            ScopeRef::Store,
+            DesiredState::Stopped,
+            AuthState::NotRequired,
+            0,
+        ))
+        .await
+        .unwrap();
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        Arc::new(JwtBearerMetadataClient),
+        state_manager.clone(),
+    )
+    .unwrap();
+    let mcp_url = "https://mcp.example/mcp";
+    let auth: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_jwt_bearer",
+        "client_id": "cross-app-client",
+        "subject": "alice@example",
+        "token_endpoint": token_endpoint,
+        "scopes": ["tools.call"],
+        "email": "alice@example"
+    }))
+    .unwrap();
+
+    coordinator
+        .save_private_key(
+            instance_id,
+            mcp_url,
+            &auth,
+            PrivateKey::new(TEST_RSA_PRIVATE_KEY.as_bytes().to_vec()),
+        )
+        .await
+        .unwrap();
+    let manager = coordinator
+        .prepare_http_authorization(instance_id, mcp_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.get_access_token().await.unwrap(),
+        "jwt-bearer-access-token"
+    );
+    server.await.unwrap();
+
+    let form = captured.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("urn:ietf:params:oauth:grant-type:jwt-bearer")
+    );
+    assert_eq!(
+        form.get("client_id").map(String::as_str),
+        Some("cross-app-client")
+    );
+    assert_eq!(form.get("scope").map(String::as_str), Some("tools.call"));
+    assert_eq!(form.get("resource").map(String::as_str), Some(mcp_url));
+    assert!(!form.contains_key("client_secret"));
+
+    let assertion = form.get("assertion").unwrap();
+    let segments = assertion.split('.').collect::<Vec<_>>();
+    assert_eq!(segments.len(), 3);
+    let decode = |segment: &str| -> serde_json::Value {
+        serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(segment)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let header = decode(segments[0]);
+    let claims = decode(segments[1]);
+    assert_eq!(header["typ"], "oauth-id-jag+jwt");
+    assert_eq!(header["alg"], "RS256");
+    assert_eq!(claims["iss"], "cross-app-client");
+    assert_eq!(claims["sub"], "alice@example");
+    assert_eq!(claims["aud"], "https://issuer.example");
+    assert_eq!(claims["client_id"], "cross-app-client");
+    assert_eq!(claims["email"], "alice@example");
+    assert_eq!(claims["resource"], mcp_url);
+    assert_eq!(claims["scope"], "tools.call");
+    assert!(claims["exp"].as_u64().unwrap() > claims["iat"].as_u64().unwrap());
+    assert!(!claims["jti"].as_str().unwrap().is_empty());
+
+    let view = coordinator.status_view(instance_id, &auth).await;
+    let steps: Vec<_> = view
+        .trace
+        .iter()
+        .filter(|step| step.operation == "jwt_bearer")
+        .map(|step| (step.step.as_str(), step.outcome.as_str()))
+        .collect();
+    assert!(steps.contains(&("assertion", "ok")));
+    assert!(steps.contains(&("exchange", "ok")));
+}
+
+/// The exchange form body mirrors the MCPJam reference `buildJwtBearerBody`:
+/// populated fields only, Basic auth url-encodes per RFC 6749 §2.3.1.
+#[test]
+fn jwt_bearer_body_and_basic_auth_follow_the_reference_shape() {
+    use base64::Engine;
+
+    let auth: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_jwt_bearer",
+        "client_id": "cross-app-client",
+        "subject": "alice@example",
+        "token_endpoint": "https://issuer.example/token"
+    }))
+    .unwrap();
+    let AuthConfig::OAuthJwtBearer(config) = &auth else {
+        panic!("expected the jwt-bearer grant");
+    };
+    let pairs = super::jwt_bearer::build_jwt_bearer_body(config, "the.assertion", "");
+    assert_eq!(
+        pairs,
+        vec![
+            (
+                "grant_type".to_string(),
+                "urn:ietf:params:oauth:grant-type:jwt-bearer".to_string()
+            ),
+            ("assertion".to_string(), "the.assertion".to_string()),
+            ("client_id".to_string(), "cross-app-client".to_string()),
+        ]
+    );
+
+    assert_eq!(
+        super::jwt_bearer::basic_auth_header("user:one", "pass/word"),
+        // RFC 6749 §2.3.1: url-encode both values before joining and encoding.
+        base64::engine::general_purpose::STANDARD.encode("user%3Aone:pass%2Fword")
+    );
+}
+
+/// The configured token endpoint is mandatory, HTTPS-only (loopback HTTP
+/// excepted), and the grant round-trips through the scoped config.
+#[test]
+fn oauth_jwt_bearer_config_validates_the_token_endpoint() {
+    let good: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_jwt_bearer",
+        "client_id": "cross-app-client",
+        "subject": "alice@example",
+        "token_endpoint": "http://127.0.0.1:9999/token",
+        "issuer": "https://idp.example",
+        "client_auth_method": "client_secret_basic",
+        "jwt_signing_algorithm": "es256"
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&good).unwrap(),
+        serde_json::json!({
+            "type": "oauth_jwt_bearer",
+            "client_id": "cross-app-client",
+            "subject": "alice@example",
+            "token_endpoint": "http://127.0.0.1:9999/token",
+            "issuer": "https://idp.example",
+            "client_auth_method": "client_secret_basic",
+            "jwt_signing_algorithm": "es256"
+        })
+    );
+    for (endpoint, reason) in [
+        ("http://issuer.example/token", "plain HTTP off loopback"),
+        ("", "empty"),
+    ] {
+        let error = serde_json::from_value::<AuthConfig>(serde_json::json!({
+            "type": "oauth_jwt_bearer",
+            "client_id": "cross-app-client",
+            "subject": "alice@example",
+            "token_endpoint": endpoint
+        }))
+        .unwrap_err();
+        assert!(
+            format!("{error}").contains("token_endpoint"),
+            "{reason} should reject with a token_endpoint error, got: {error}"
+        );
+    }
 }

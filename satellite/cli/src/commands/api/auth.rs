@@ -122,6 +122,23 @@ pub(super) async fn service_auth_start(
                 json!({ "auth": auth, "authorization": null }),
             ))
         }
+        Some(AuthFlow::JwtBearer) => {
+            state
+                .store
+                .refresh_authorization(instance_id)
+                .await
+                .map_err(ApiError::from_store)?;
+            reconnect_authorized_service(&state, instance_id).await?;
+            let auth = state
+                .store
+                .auth_status_view(instance_id)
+                .await
+                .map_err(ApiError::from_store)?;
+            Ok(success(
+                "JWT-bearer authorization succeeded",
+                json!({ "auth": auth, "authorization": null }),
+            ))
+        }
         None => Err(ApiError::from_store(mcpstore::Error::from(
             mcpstore::AuthError::UnsupportedFlow,
         ))),

@@ -12,6 +12,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Switch } from "@/components/ui/switch"
 import { useI18n } from "@/lib/i18n-context"
 import {
   getAuthPlan,
@@ -31,6 +32,7 @@ const AUTH_METHOD_OPTIONS: AuthMethodSelection[] = [
   "bearer",
   "oauth",
   "client_credentials",
+  "jwt_bearer",
 ]
 
 /** Transitions that move the Authorization header between the generic headers
@@ -212,6 +214,10 @@ export function ServiceConfigFormFields({
             <MachineCredentialsFields fields={fields} onFieldsChange={updateFields} />
           ) : null}
 
+          {fields.authMethod === "jwt_bearer" ? (
+            <JwtBearerFields fields={fields} onFieldsChange={updateFields} />
+          ) : null}
+
           {showOauth && (fields.authMethod === "oauth" || fields.authMethod === "auto") ? (
             <FieldCollapsible
               title={t("authAdvancedSettings")}
@@ -364,6 +370,27 @@ function OAuthAdvancedFields({
         />
         <span className="text-xs text-muted-foreground">{t("oauthScopeOverrideHint")}</span>
       </Field>
+
+      <Field
+        orientation="horizontal"
+        className="justify-between [&>[data-slot=field-label]]:flex-none"
+      >
+        <FieldLabel htmlFor="config-oauth-path-scoped">{t("oauthPathScopedIssuer")}</FieldLabel>
+        <Switch
+          id="config-oauth-path-scoped"
+          checked={fields.oauthAdvanced.allow_path_scoped_issuer === true}
+          onCheckedChange={(checked) => {
+            const advanced = { ...fields.oauthAdvanced }
+            if (checked) {
+              advanced.allow_path_scoped_issuer = true
+            } else {
+              delete advanced.allow_path_scoped_issuer
+            }
+            onFieldsChange({ oauthAdvanced: advanced })
+          }}
+        />
+      </Field>
+      <span className="text-xs text-muted-foreground">{t("oauthPathScopedIssuerHint")}</span>
     </div>
   )
 }
@@ -394,6 +421,71 @@ function MachineCredentialsFields({
         />
       </Field>
       <p className="text-xs text-muted-foreground">{t("machineCredentialsHint")}</p>
+    </div>
+  )
+}
+
+/** Cross-app access (XAA): the identity fields of the RFC 7523 jwt-bearer
+ * grant. The signing key (and optional client secret) live in the system
+ * keyring and are managed from the service's authorization panel; the rest
+ * of the configured grant (issuer, audience, resource, email, algorithms)
+ * round-trips untouched. */
+function JwtBearerFields({
+  fields,
+  onFieldsChange,
+}: {
+  fields: ServiceConfigFields
+  onFieldsChange: (partial: Partial<ServiceConfigFields>) => void
+}) {
+  const { t } = useI18n()
+
+  return (
+    <div className="flex flex-col gap-3">
+      <Field>
+        <FieldLabel htmlFor="config-jwt-bearer-client-id">{t("oauthClientId")}</FieldLabel>
+        <Input
+          id="config-jwt-bearer-client-id"
+          value={fields.oauthClientId}
+          placeholder="cross-app-client-id"
+          required
+          onChange={(event) => onFieldsChange({ oauthClientId: event.target.value })}
+        />
+      </Field>
+      <Field>
+        <FieldLabel htmlFor="config-jwt-bearer-subject">{t("jwtBearerSubject")}</FieldLabel>
+        <Input
+          id="config-jwt-bearer-subject"
+          value={fields.oauthSubject}
+          placeholder="user@example.com"
+          required
+          onChange={(event) => onFieldsChange({ oauthSubject: event.target.value })}
+        />
+        <span className="text-xs text-muted-foreground">{t("jwtBearerSubjectHint")}</span>
+      </Field>
+      <Field>
+        <FieldLabel htmlFor="config-jwt-bearer-token-endpoint">
+          {t("jwtBearerTokenEndpoint")}
+        </FieldLabel>
+        <Input
+          id="config-jwt-bearer-token-endpoint"
+          type="url"
+          value={fields.oauthTokenEndpoint}
+          placeholder="https://auth.example/token"
+          required
+          onChange={(event) => onFieldsChange({ oauthTokenEndpoint: event.target.value })}
+        />
+        <span className="text-xs text-muted-foreground">{t("jwtBearerTokenEndpointHint")}</span>
+      </Field>
+      <Field>
+        <FieldLabel htmlFor="config-jwt-bearer-scopes">{t("oauthScopeOverrideLabel")}</FieldLabel>
+        <Input
+          id="config-jwt-bearer-scopes"
+          value={fields.oauthScopes}
+          placeholder="read:data write:data"
+          onChange={(event) => onFieldsChange({ oauthScopes: event.target.value })}
+        />
+      </Field>
+      <p className="text-xs text-muted-foreground">{t("jwtBearerHint")}</p>
     </div>
   )
 }

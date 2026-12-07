@@ -66,11 +66,12 @@ impl McpConnection {
         Self {
             instance_id,
             name,
-            config,
+            config: config.clone(),
             client: None,
             stdio_process: None,
             auth_coordinator,
-            handler: McpStoreClientHandler::new(instance_id, registry, event_bus.clone()),
+            handler: McpStoreClientHandler::new(instance_id, registry, event_bus.clone())
+                .with_protocol_version(crate::transport::pinned_protocol_version(&config)),
             event_bus,
             subscription_task: None,
             frame_telemetry,

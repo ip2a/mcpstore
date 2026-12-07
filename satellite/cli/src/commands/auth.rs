@@ -501,8 +501,8 @@ async fn login(
             )
             .await
         }
-        Some(AuthFlow::ClientCredentials) => {
-            // AuthBegin's ClientCredentials branch = refresh + reconnect + status
+        Some(AuthFlow::ClientCredentials | AuthFlow::JwtBearer) => {
+            // AuthBegin's non-interactive branches = refresh + reconnect + status
             access
                 .request(
                     KernelOperation::AuthBegin,
@@ -748,6 +748,7 @@ fn print_auth_status(auth: &AuthStatusView, output: OutputFormat) -> Result<(), 
                     match flow {
                         AuthFlow::AuthorizationCode => "authorization_code",
                         AuthFlow::ClientCredentials => "client_credentials",
+                        AuthFlow::JwtBearer => "jwt_bearer",
                     }
                 );
             }
@@ -1096,6 +1097,7 @@ mod tests {
             scopes: vec!["read".to_string()],
             required_scope: None,
             last_identity_rejected: false,
+            trace: Vec::new(),
         };
         let value = serde_json::to_value(AuthOutputEvent::Status { auth: &auth }).unwrap();
 

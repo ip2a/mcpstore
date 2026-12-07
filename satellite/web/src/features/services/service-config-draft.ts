@@ -12,7 +12,29 @@ export const HANDSHAKE_MODES: HandshakeMode[] = ["auto", "discover", "initialize
 /** Authentication method intent (mirrors the backend `AuthMethod` enum).
  * `auto` stays `auto` after a login materializes an OAuth grant — the grant
  * is the resolved artifact, not a rewrite of the method. */
-export type AuthMethodSelection = "auto" | "none" | "bearer" | "oauth" | "client_credentials"
+export type AuthMethodSelection =
+  | "auto"
+  | "none"
+  | "bearer"
+  | "oauth"
+  | "client_credentials"
+  | "jwt_bearer"
+
+/** MCP protocol versions the daemon can pin for the client handshake; `auto`
+ * lets rmcp negotiate its latest supported version. */
+export const PROTOCOL_VERSIONS = [
+  "2026-07-28",
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+] as const
+
+function normalizeProtocolVersion(value: unknown): string {
+  return typeof value === "string" && (PROTOCOL_VERSIONS as readonly string[]).includes(value)
+    ? value
+    : "auto"
+}
 
 /** Registration strategy for the interactive OAuth flow (mirrors the backend
  * `ClientRegistrationMode` plus the identity it pairs with). */
@@ -26,7 +48,14 @@ export const OAUTH_CLIENT_AUTH_METHODS: OAuthClientAuthMethod[] = [
   "client_secret_post",
 ]
 
-const AUTH_METHODS: Set<string> = new Set(["auto", "none", "bearer", "oauth", "client_credentials"])
+const AUTH_METHODS: Set<string> = new Set([
+  "auto",
+  "none",
+  "bearer",
+  "oauth",
+  "client_credentials",
+  "jwt_bearer",
+])
 
 export type ServiceConfigFields = {
   transport: ServiceConfigTransport
@@ -58,7 +87,16 @@ export type ServiceConfigFields = {
   /** Preserved full oauth_client_credentials config; client_id and scopes are
    * editable, every other member round-trips untouched. */
   oauthClientCredentials: Record<string, unknown> | null
+  /** Preserved full oauth_jwt_bearer config; identity fields are editable,
+   * every other member round-trips untouched. */
+  oauthJwtBearer: Record<string, unknown> | null
+  /** XAA subject: the ID-JAG `sub` claim (the user the assertion represents). */
+  oauthSubject: string
+  /** XAA token endpoint of the resource authorization server. */
+  oauthTokenEndpoint: string
   handshakeMode: HandshakeMode
+  /** Pinned MCP protocol version; `auto` = rmcp negotiates its latest. */
+  protocolVersion: string
 }
 
 export const DEFAULT_SERVICE_CONFIG_FIELDS: ServiceConfigFields = {
@@ -81,7 +119,11 @@ export const DEFAULT_SERVICE_CONFIG_FIELDS: ServiceConfigFields = {
   oauthAdvanced: {},
   resolvedGrant: null,
   oauthClientCredentials: null,
+  oauthJwtBearer: null,
+  oauthSubject: "",
+  oauthTokenEndpoint: "",
   handshakeMode: "initialize",
+  protocolVersion: "auto",
 }
 
 const TRANSPORTS = new Set<ServiceConfigTransport>(["stdio", "streamable-http"])
@@ -154,6 +196,7 @@ function normalizeAuthMethod(value: unknown, authType: unknown): AuthMethodSelec
     return value as AuthMethodSelection
   }
   if (authType === "oauth_client_credentials") return "client_credentials"
+  if (authType === "oauth_jwt_bearer") return "jwt_bearer"
   if (authType === "oauth_authorization_code") return "oauth"
   return "auto"
 }
@@ -227,6 +270,24 @@ function buildClientCredentialsAuth(fields: ServiceConfigFields): Record<string,
   return auth
 }
 
+/** Build the XAA grant from the preserved jwt-bearer config plus the editable
+ * identity fields (client_id, subject, token endpoint, scopes). */
+function buildJwtBearerAuth(fields: ServiceConfigFields): Record<string, unknown> {
+  const auth: Record<string, unknown> = {
+    ...(fields.oauthJwtBearer ?? {}),
+    type: "oauth_jwt_bearer",
+  }
+  const clientId = fields.oauthClientId.trim()
+  if (clientId) auth.client_id = clientId
+  const subject = fields.oauthSubject.trim()
+  if (subject) auth.subject = subject
+  const tokenEndpoint = fields.oauthTokenEndpoint.trim()
+  if (tokenEndpoint) auth.token_endpoint = tokenEndpoint
+  const scopes = parseScopeList(fields.oauthScopes)
+  if (scopes.length) auth.scopes = scopes
+  return auth
+}
+
 export function fieldsToConfig(fields: ServiceConfigFields): Record<string, unknown> {
   const config: Record<string, unknown> = {
     transport: fields.transport,
@@ -264,12 +325,15 @@ export function fieldsToConfig(fields: ServiceConfigFields): Record<string, unkn
     if (
       fields.authMethod === "oauth" ||
       fields.authMethod === "client_credentials" ||
+      fields.authMethod === "jwt_bearer" ||
       (fields.authMethod === "auto" && fieldsHaveGrantIdentity(fields))
     ) {
       config.auth =
         fields.authMethod === "client_credentials"
           ? buildClientCredentialsAuth(fields)
-          : buildAuthorizationCodeAuth(fields)
+          : fields.authMethod === "jwt_bearer"
+            ? buildJwtBearerAuth(fields)
+            : buildAuthorizationCodeAuth(fields)
     } else if (fields.authMethod === "auto" && fields.resolvedGrant) {
       config.auth = { ...fields.resolvedGrant }
     }
@@ -329,7 +393,11 @@ export function configToFields(config: Record<string, unknown>): ServiceConfigFi
     oauthAdvanced: {},
     resolvedGrant: null,
     oauthClientCredentials: null,
+    oauthJwtBearer: null,
+    oauthSubject: "",
+    oauthTokenEndpoint: "",
     handshakeMode: normalizeHandshakeMode(mcpstore?.handshake_mode),
+    protocolVersion: normalizeProtocolVersion(mcpstore?.protocol_version),
   }
 
   if (authType === "oauth_client_credentials" && auth) {
@@ -339,6 +407,17 @@ export function configToFields(config: Record<string, unknown>): ServiceConfigFi
       oauthClientId: String(auth.client_id || ""),
       oauthScopes: scopes.join(" "),
       oauthClientCredentials: { ...auth },
+    }
+  }
+  if (authType === "oauth_jwt_bearer" && auth) {
+    const scopes = Array.isArray(auth.scopes) ? auth.scopes.map(String) : []
+    return {
+      ...base,
+      oauthClientId: String(auth.client_id || ""),
+      oauthSubject: String(auth.subject || ""),
+      oauthTokenEndpoint: String(auth.token_endpoint || ""),
+      oauthScopes: scopes.join(" "),
+      oauthJwtBearer: { ...auth },
     }
   }
   if (authType === "oauth_authorization_code" && auth) {
@@ -581,6 +660,24 @@ export function getAuthPlan(fields: ServiceConfigFields): {
       }
       entries.push({ kind: "step", key: "authPlanMachineStep1" })
       entries.push({ kind: "step", key: "authPlanMachineStep2" })
+      if (authorizationKey) {
+        entries.push({ kind: "warning", key: "authPlanHeaderConflict" })
+      }
+      break
+    }
+    case "jwt_bearer": {
+      if (!fields.oauthClientId.trim() && !fields.oauthJwtBearer?.client_id) {
+        entries.push({ kind: "blocker", key: "authPlanJwtBearerNeedsClientId" })
+      }
+      if (!fields.oauthSubject.trim() && !fields.oauthJwtBearer?.subject) {
+        entries.push({ kind: "blocker", key: "authPlanJwtBearerNeedsSubject" })
+      }
+      if (!fields.oauthTokenEndpoint.trim() && !fields.oauthJwtBearer?.token_endpoint) {
+        entries.push({ kind: "blocker", key: "authPlanJwtBearerNeedsTokenEndpoint" })
+      }
+      entries.push({ kind: "step", key: "authPlanJwtBearerStep1" })
+      entries.push({ kind: "step", key: "authPlanJwtBearerStep2" })
+      entries.push({ kind: "step", key: "authPlanJwtBearerStep3" })
       if (authorizationKey) {
         entries.push({ kind: "warning", key: "authPlanHeaderConflict" })
       }

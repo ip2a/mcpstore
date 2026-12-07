@@ -262,7 +262,8 @@ impl MCPStore {
                 let auth = match transport_config.auth {
                     AuthConfig::None => AuthState::NotRequired,
                     AuthConfig::OAuthAuthorizationCode(_)
-                    | AuthConfig::OAuthClientCredentials(_) => AuthState::Unauthenticated,
+                    | AuthConfig::OAuthClientCredentials(_)
+                    | AuthConfig::OAuthJwtBearer(_) => AuthState::Unauthenticated,
                 };
                 let lifecycle = transport_config.resolved_lifecycle_for_scope(
                     &instance.scope,
