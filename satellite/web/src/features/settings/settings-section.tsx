@@ -1,4 +1,5 @@
 import type { ReactNode } from "react"
+import { PlusIcon } from "lucide-react"
 
 import { cn } from "@/lib/utils"
 
@@ -67,5 +68,25 @@ export function SettingsRow({
       </div>
       <div className="flex shrink-0 items-center">{children}</div>
     </div>
+  )
+}
+
+/** Footer row on a settings card. Same height as the clients "show remaining" row. */
+export function SettingsCardAddRow({
+  label = "Add",
+  onClick,
+}: {
+  label?: string
+  onClick?: () => void
+}) {
+  return (
+    <button
+      type="button"
+      className="flex w-full items-center justify-center gap-1 px-4 py-3 text-sm text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
+      aria-label={label}
+      onClick={onClick}
+    >
+      <PlusIcon className="size-4" />
+    </button>
   )
 }

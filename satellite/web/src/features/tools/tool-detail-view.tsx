@@ -234,7 +234,7 @@ export function ToolDetailView(props: {
             </div>
           ) : (
             <PageEmpty
-              title={t("noTools")}
+              title={t("noToolsFound")}
               description={t("noToolsScopeDescription")}
               onRefresh={loadTools}
             />

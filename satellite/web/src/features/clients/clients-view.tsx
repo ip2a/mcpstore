@@ -41,7 +41,11 @@ import { writeClientsWorkspace } from "@/features/clients/clients-workspace-cach
 import { useClientLifecycle, useClientsQuery } from "@/features/clients/queries"
 import { ClientMcpEntryDialog } from "@/features/clients/client-mcp-entry-dialog"
 import { sourceLabel } from "@/features/clients/mcp-source"
-import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
+import {
+  SettingsCardAddRow,
+  SettingsRow,
+  SettingsSection,
+} from "@/features/settings/settings-section"
 import { useStickyListOrder } from "@/hooks/use-sticky-list-order"
 import { useI18n } from "@/lib/i18n-context"
 import {
@@ -609,19 +613,6 @@ export function ClientsView({
         </AlertDialogContent>
       </AlertDialog>
     </>
-  )
-}
-
-/** Footer row matching clients "Show remaining" height; action TBD. */
-function SettingsCardAddRow() {
-  return (
-    <button
-      type="button"
-      className="flex w-full items-center justify-center gap-1 px-4 py-3 text-sm text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
-      aria-label="Add"
-    >
-      <PlusIcon className="size-4" />
-    </button>
   )
 }
 

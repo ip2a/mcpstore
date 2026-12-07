@@ -34,7 +34,12 @@ import { Spinner } from "@/components/ui/spinner"
 import { useScopeServicesQuery, useScopesQuery } from "@/features/agents/queries"
 import { getAgentId } from "@/features/agents/model"
 import { useGatewayStatusQuery, useWiredClientsQuery } from "@/features/clients/queries"
-import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
+import {
+  SettingsCardAddRow,
+  SettingsRow,
+  SettingsSection,
+} from "@/features/settings/settings-section"
+import { AddServiceDialog } from "@/features/services/add-service-dialog"
 import {
   deriveServiceDisplayStatus,
   type ServiceDisplayStatus,
@@ -128,6 +133,7 @@ export function ScopeView(props: {
   const setSelectedScopeId = props.onScopeIdChange ?? setLocalScopeId
   const [searchQuery, setSearchQuery] = useState("")
   const [addScopeOpen, setAddScopeOpen] = useState(false)
+  const [addServiceOpen, setAddServiceOpen] = useState(false)
   const existingAgentIds = useMemo(
     () => [
       ...new Set([
@@ -291,6 +297,10 @@ export function ScopeView(props: {
                         />
                       ))
                     )}
+                    <SettingsCardAddRow
+                      label={t("add")}
+                      onClick={() => setAddServiceOpen(true)}
+                    />
                   </SettingsSection>
                 </section>
               )}
@@ -339,6 +349,18 @@ export function ScopeView(props: {
         </div>
       </PanelCard>
 
+      <AddServiceDialog
+        initialScope={selectedScope ?? undefined}
+        open={addServiceOpen}
+        showTrigger={false}
+        onOpenChange={setAddServiceOpen}
+        onAdded={async () => {
+          await Promise.all([
+            liveServicesQuery.refetch(),
+            client.invalidateQueries({ queryKey: queryKeys.scopes }),
+          ])
+        }}
+      />
       <AddAgentShellDialog
         agentIds={existingAgentIds}
         open={addScopeOpen}
