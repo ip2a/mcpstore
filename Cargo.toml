@@ -9,8 +9,7 @@ repository = "https://github.com/ip2a/mcpstore"
 description = "MCPStore - unified MCP service management library"
 keywords = ["mcp", "ai", "tools", "registry", "cache"]
 categories = ["api-bindings", "development-tools"]
-# satellite/plugins/ is a compile-time requirement: src/agents embeds manifests via include_str!.
-include = ["src/**", "tests/**", "satellite/plugins/**", "./LICENSE", "./README.md"]
+include = ["src/**", "tests/**", "./LICENSE", "./README.md"]
 
 [dependencies]
 tokio = { version = "1.40", features = ["rt-multi-thread", "sync", "macros", "time", "process", "io-util", "signal", "net"] }
@@ -18,7 +17,9 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml_ng = { workspace = true }
 toml = "0.8"
-toml_edit = "0.22"
+toml_edit = { version = "0.22", features = ["serde"] }
+fs2 = "0.4"
+tempfile = "3"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 thiserror = "2.0"
 tracing = "0.1"
@@ -36,7 +37,7 @@ rmcp = { workspace = true }
 openkeyv = "0.6"
 http = "1"
 iri-string = "0.7.12"
-reqwest = { version = "0.13", default-features = false, features = ["form", "json", "multipart", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "multipart", "rustls", "socks"] }
 url = "2.5"
 futures = "0.3"
 sse-stream = "0.2.4"
@@ -48,8 +49,12 @@ keyring = { version = "=3.6.3", default-features = false, features = ["apple-nat
 zeroize = { version = "1", features = ["derive"] }
 jsonwebtoken = { version = "10.4", features = ["rust_crypto"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [features]
 test-shared-memory = []
+test-agent-fixtures = []
 default = []
 
 [dev-dependencies]

@@ -1,14 +1,14 @@
 import {
   ActivityIcon,
-  CableIcon,
-  FileStackIcon,
   HouseIcon,
-  LayersIcon,
-  PuzzleIcon,
+  RobotArmIcon,
+  SquareLibraryIcon,
   ScrollTextIcon,
   ServerIcon,
   SettingsIcon,
-  WaypointsIcon,
+  ShipIcon,
+  StickyNotesIcon,
+  TreePalmIcon,
   WrenchIcon,
   type LucideIcon,
 } from "lucide-react"
@@ -23,8 +23,8 @@ export type AppView =
   | { name: "home" }
   | { name: "services"; cardInstanceId?: string; cardTab?: "sessions" }
   | { name: "scope"; scopeId?: string }
-  | { name: "clients" }
-  | { name: "plugins"; tab?: "installed" | "services" | "agents" }
+  | { name: "clients"; clientId?: string; entryName?: string; workspace?: string }
+  | { name: "plugins"; tab?: "services" | "agents" }
   | { name: "tools"; instanceId?: string }
   | { name: "tool"; instanceId: string; toolName: string }
   | { name: "resources" }
@@ -60,12 +60,12 @@ type NavEntry = { view: NavViewName; labelKey: I18nKey; icon: LucideIcon; group:
 const NAV_ENTRIES: NavEntry[] = [
   { view: "home", labelKey: "navHome", icon: HouseIcon, group: "work" },
   { view: "services", labelKey: "navServices", icon: ServerIcon, group: "work" },
-  { view: "scope", labelKey: "navAgents", icon: LayersIcon, group: "work" },
-  { view: "clients", labelKey: "navClients", icon: CableIcon, group: "work" },
-  { view: "gateway", labelKey: "gateway", icon: WaypointsIcon, group: "work" },
-  { view: "plugins", labelKey: "navPlugins", icon: PuzzleIcon, group: "extensions" },
+  { view: "scope", labelKey: "navAgents", icon: SquareLibraryIcon, group: "work" },
+  { view: "clients", labelKey: "navClients", icon: RobotArmIcon, group: "work" },
+  { view: "gateway", labelKey: "gateway", icon: ShipIcon, group: "work" },
+  { view: "plugins", labelKey: "navPlugins", icon: TreePalmIcon, group: "extensions" },
   { view: "tools", labelKey: "navTools", icon: WrenchIcon, group: "primitives" },
-  { view: "resources", labelKey: "navResources", icon: FileStackIcon, group: "primitives" },
+  { view: "resources", labelKey: "navResources", icon: StickyNotesIcon, group: "primitives" },
   { view: "prompts", labelKey: "navPrompts", icon: ScrollTextIcon, group: "primitives" },
   { view: "traces", labelKey: "navTraces", icon: ActivityIcon, group: "observability" },
   { view: "settings", labelKey: "settings", icon: SettingsIcon, group: "config" },

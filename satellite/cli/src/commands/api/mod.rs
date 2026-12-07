@@ -7,7 +7,7 @@ use crate::gateway::{GatewayBoot, GatewayLaunchDescriptor, GatewayOptions};
 use axum::{
     extract::State,
     http::{Method, Uri},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Router,
 };
 use mcpstore::{
@@ -25,7 +25,9 @@ use tower_http::cors::CorsLayer;
 
 mod app;
 mod auth;
+mod callback_ports;
 pub(crate) mod client;
+mod client_document;
 mod config_ops;
 mod envelope;
 mod filesystem;
@@ -56,11 +58,15 @@ use parse::{
 pub(crate) trait PanelCtx: Send + Sync + 'static {
     fn config_manager(&self) -> &ConfigManager;
     fn daemon(&self) -> Option<&MCPStore>;
+    fn daemon_state(&self) -> Option<&ApiState> {
+        None
+    }
     fn http_client(&self) -> &reqwest::Client;
 }
 
 #[derive(Clone)]
 pub struct ApiState {
+    callback_ports: Arc<callback_ports::CallbackPorts>,
     store: Arc<MCPStore>,
     gateway: Arc<Mutex<Option<GatewayProcess>>>,
     /// The only MCP backend. Proxy children borrow it through the internal
@@ -102,6 +108,10 @@ impl PanelCtx for ApiState {
 
     fn daemon(&self) -> Option<&MCPStore> {
         Some(&self.store)
+    }
+
+    fn daemon_state(&self) -> Option<&ApiState> {
+        Some(self)
     }
 
     fn http_client(&self) -> &reqwest::Client {
@@ -186,6 +196,7 @@ async fn resolve_instance(
 /// Build the daemon-shared ApiState.
 pub fn state_for_store(store: Arc<MCPStore>) -> Arc<ApiState> {
     Arc::new(ApiState {
+        callback_ports: Default::default(),
         store,
         gateway: Arc::new(Mutex::new(None)),
         gateway_backend: Arc::new(Mutex::new(None)),
@@ -319,6 +330,10 @@ fn app_routes<T: PanelCtx>() -> Router<Arc<T>> {
         .route("/v1/settings", put(app::update_settings::<T>))
         .route("/v1/hosts/:name/status", get(hosts::host_status::<T>))
         .route("/clients/:id/version", get(client::client_version))
+        .route(
+            "/clients/:id/document",
+            get(client_document::read::<T>).post(client_document::mutate::<T>),
+        )
         .route("/clients", get(client::clients_list::<T>))
         .route(
             "/filesystem/directories",
@@ -326,6 +341,10 @@ fn app_routes<T: PanelCtx>() -> Router<Arc<T>> {
         )
         .route("/plugins", get(plugins::plugins_list::<T>))
         .route("/plugins/market", get(plugins::plugins_market::<T>))
+        .route(
+            "/plugins/market/refresh",
+            post(plugins::plugins_market_refresh::<T>),
+        )
         .route(
             "/plugins/market/services",
             get(services_market::services_market_featured),
@@ -336,12 +355,14 @@ fn app_routes<T: PanelCtx>() -> Router<Arc<T>> {
         )
         .route("/plugins/detect", post(plugins::plugins_detect::<T>))
         .route("/plugins/:id/install", post(plugins::plugin_install::<T>))
+        .route("/plugins/:id/update", post(plugins::plugin_update::<T>))
         .route(
             "/plugins/:id/uninstall",
             post(plugins::plugin_uninstall::<T>),
         )
         .route("/plugins/:id/enable", post(plugins::plugin_enable::<T>))
         .route("/plugins/:id/disable", post(plugins::plugin_disable::<T>))
+        .route("/plugins/:id/icon", get(plugins::plugin_icon::<T>))
         .route("/gateway/wired", get(client::gateway_wired::<T>))
         .route("/gateway/wire", post(client::gateway_wire::<T>))
         .route("/gateway/unwire", post(client::gateway_unwire::<T>))
@@ -484,6 +505,14 @@ fn core_routes(state: Arc<ApiState>) -> Router {
             put(service::declare_store_scope).delete(service::remove_store_scope),
         )
         .route(
+            "/services/:service_name/scopes/auth",
+            put(service::patch_service_scope_auth),
+        )
+        .route(
+            "/services/:service_name/scopes/descriptor",
+            get(service::get_service_scope_descriptor),
+        )
+        .route(
             "/services/:service_name/scopes/agents/:agent_id",
             put(service::declare_agent_scope).delete(service::remove_agent_scope),
         )
@@ -543,20 +572,14 @@ fn core_routes(state: Arc<ApiState>) -> Router {
         .route("/config/export", get(config_ops::config_export))
         .route("/config/reload", post(config_ops::config_reload))
         .route("/config/import", post(config_ops::config_import))
-        .route(
-            "/prompt_routes",
-            get(service::store_list_prompt_routes),
-        )
+        .route("/prompt_routes", get(service::store_list_prompt_routes))
         .route(
             "/services/:service_name/prompt_routes/:prompt_name",
             get(service::service_get_prompt_route)
                 .put(service::service_set_prompt_route)
                 .delete(service::service_remove_prompt_route),
         )
-        .route(
-            "/resource_routes",
-            get(service::store_list_resource_routes),
-        )
+        .route("/resource_routes", get(service::store_list_resource_routes))
         .route(
             "/services/:service_name/resource_routes",
             get(service::service_get_resource_route)
@@ -617,6 +640,10 @@ fn core_routes(state: Arc<ApiState>) -> Router {
             post(auth::service_auth_save_client_secret),
         )
         .route(
+            "/services/:service_name/auth/client-secret",
+            delete(auth::service_auth_clear_client_secret),
+        )
+        .route(
             "/services/:service_name/auth/private-key",
             post(auth::service_auth_save_private_key),
         )
@@ -671,9 +698,11 @@ async fn audit_mutations(
     if !request_config.enabled || !request_config.capture_management {
         return next.run(request).await;
     }
-    let capture_payload = request_config.capture_payload;
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
+    // Never persist callback codes, CSRF state, client secrets or private keys.
+    let capture_payload =
+        request_config.capture_payload && !path.split('/').any(|part| part == "auth");
     let query = capture_payload
         .then(|| request.uri().query().map(str::to_string))
         .flatten();

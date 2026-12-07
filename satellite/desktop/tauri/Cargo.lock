@@ -3134,6 +3134,7 @@ dependencies = [
  "chrono",
  "dirs 6.0.0",
  "email_address",
+ "fs2",
  "futures",
  "hostname",
  "http",
@@ -3144,10 +3145,12 @@ dependencies = [
  "regex",
  "reqwest 0.13.4",
  "rmcp",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "sse-stream",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "toml 0.8.2",
@@ -3195,7 +3198,7 @@ dependencies = [
 
 [[package]]
 name = "mcpstore-tauri"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",

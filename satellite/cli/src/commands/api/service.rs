@@ -819,6 +819,72 @@ pub(super) async fn remove_store_scope(
     Ok(success("Store scope removed", json!({ "status": "ok" })))
 }
 
+/// Body of `PUT /services/{name}/scopes/auth`: `auth` is the OAuth grant
+/// (`null` removes it, e.g. when switching to a header-based method);
+/// `auth_method` is the user's method intent. Every other scope setting is
+/// preserved by the patch.
+#[derive(Deserialize)]
+pub(super) struct ScopeAuthPatch {
+    #[serde(default)]
+    auth: Option<Value>,
+    #[serde(default)]
+    auth_method: Option<String>,
+}
+
+/// `GET /services/{name}/scopes/descriptor?scope=store|agent&agent_id=` —
+/// read-only descriptor lookup so clients can echo back settings they must
+/// preserve across a full-descriptor write. `descriptor` is null when the
+/// scope is not declared.
+pub(super) async fn get_service_scope_descriptor(
+    State(state): State<Arc<ApiState>>,
+    Path(service_name): Path<String>,
+    Query(query): Query<ScopeQuery>,
+) -> ApiResult {
+    let scope = query.into_scope_ref()?;
+    let descriptor = state
+        .store
+        .get_service_scope_descriptor(&service_name, &scope)
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(success(
+        "Scope descriptor",
+        json!({ "descriptor": descriptor }),
+    ))
+}
+
+/// `PUT /services/{name}/scopes/auth?scope=store|agent&agent_id=` — first-login
+/// write path. Replaces only the scope's `auth` config member; other config
+/// keys, lifecycle, and the definition stay untouched.
+pub(super) async fn patch_service_scope_auth(
+    State(state): State<Arc<ApiState>>,
+    Path(service_name): Path<String>,
+    Query(query): Query<ScopeQuery>,
+    Json(body): Json<ScopeAuthPatch>,
+) -> ApiResult {
+    let scope = query.into_scope_ref()?;
+    let auth_method = body
+        .auth_method
+        .as_deref()
+        .map(|method| {
+            serde_json::from_value::<mcpstore::auth::AuthMethod>(serde_json::Value::String(
+                method.to_string(),
+            ))
+            .map_err(|_| {
+                ApiError::from_store(mcpstore::Error::new(
+                    mcpstore::error::FailureCode::ConfigInvalid,
+                    format!("unknown auth_method '{method}'"),
+                ))
+            })
+        })
+        .transpose()?;
+    state
+        .store
+        .patch_service_scope_auth(&service_name, &scope, body.auth, auth_method)
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(success("Scope auth updated", json!({ "status": "ok" })))
+}
+
 pub(super) async fn declare_agent_scope(
     State(state): State<Arc<ApiState>>,
     Path((service_name, agent_id)): Path<(String, String)>,

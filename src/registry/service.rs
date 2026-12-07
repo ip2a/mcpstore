@@ -4,6 +4,12 @@ use crate::identity::{InstanceId, ScopeRef, ServiceInstanceKey};
 use crate::registry::{ServiceDefinition, ServiceInstance, ServiceRegistry};
 
 impl ServiceRegistry {
+    /// Advance the membership epoch. Called only after the membership set
+    /// actually changed (never on in-place instance updates).
+    pub(in crate::registry) fn bump_membership(&self) {
+        self.membership_epoch.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
     pub async fn register_definition(&self, definition: ServiceDefinition) {
         self.definitions
             .write()
@@ -40,7 +46,15 @@ impl ServiceRegistry {
         let key = instance.key();
         let scope = instance.scope.clone();
 
-        self.instances.write().await.insert(instance_id, instance);
+        // Replacing an existing instance (same instance_id, e.g. a tool-list
+        // refresh or config update) is not a membership change — only a new
+        // member advances the epoch.
+        let is_new_member = self
+            .instances
+            .write()
+            .await
+            .insert(instance_id, instance)
+            .is_none();
         self.instance_index.write().await.insert(key, instance_id);
 
         if let ScopeRef::Agent { agent_id } = scope {
@@ -49,6 +63,10 @@ impl ServiceRegistry {
             if !instances.contains(&instance_id) {
                 instances.push(instance_id);
             }
+        }
+
+        if is_new_member {
+            self.bump_membership();
         }
     }
 
@@ -66,6 +84,7 @@ impl ServiceRegistry {
                 }
             }
         }
+        self.bump_membership();
     }
 
     pub async fn find_instance(&self, instance_id: InstanceId) -> Option<ServiceInstance> {
@@ -131,9 +150,18 @@ impl ServiceRegistry {
         let mut instances_guard = self.instances.write().await;
         let mut key_index_guard = self.instance_index.write().await;
         let mut agent_guard = self.agent_index.write().await;
+        // Membership = the instance-id set. The reconcile/hydration path runs
+        // periodically, so only a real set change advances the epoch.
+        let membership_changed = instances_guard.len() != instance_map.len()
+            || instances_guard
+                .keys()
+                .any(|id| !instance_map.contains_key(id));
         *definitions_guard = definitions;
         *instances_guard = instance_map;
         *key_index_guard = instance_index;
         *agent_guard = agent_index;
+        if membership_changed {
+            self.bump_membership();
+        }
     }
 }

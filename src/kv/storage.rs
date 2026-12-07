@@ -199,14 +199,8 @@ mod shm_tests {
         let (store, handle) =
             shm_kv_store_with_handle(&shm_config(&path, "create")).expect("create shm store");
         assert!(handle.capabilities.stats);
-        store
-            .put("k1", json!({"v": 1}), "col")
-            .await
-            .expect("put");
-        store
-            .delete("k1", "col")
-            .await
-            .expect("delete");
+        store.put("k1", json!({"v": 1}), "col").await.expect("put");
+        store.delete("k1", "col").await.expect("delete");
 
         let mapped = crate::kv::health::engine_stats_from_handle(&handle)
             .await

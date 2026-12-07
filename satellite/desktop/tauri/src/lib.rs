@@ -149,10 +149,9 @@ fn spawn_sidecar(
 }
 
 fn start_daemon(app: &AppHandle) -> Result<Child> {
-    // Bundled plugins ship as Resources/plugins; the daemon's own first-launch
-    // materialization scans cwd/plugins, so run it from resource_dir().
-    let resource_dir = app.path().resource_dir()?;
-    spawn_sidecar(app, "start", "desktop-daemon.out", Some(resource_dir))
+    // Plugins are not bundled with the app; the daemon bootstraps them from
+    // the market on start. No special cwd needed.
+    spawn_sidecar(app, "start", "desktop-daemon.out", None)
 }
 
 fn start_panel(app: &AppHandle) -> Result<Child> {

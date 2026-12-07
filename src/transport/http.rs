@@ -84,65 +84,53 @@ pub(super) async fn connect(
     }
 
     let transport_config = StreamableHttpClientTransportConfig::with_uri(url.to_string())
-        .custom_headers(custom_headers);
+        .custom_headers(custom_headers.clone());
 
-    if server_config.auth.is_none() {
-        let http_client = reqwest::Client::builder()
-            .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .build()
-            .map_err(|error| {
-                connect_failed(
+    // OAuth is required whenever a grant is configured; Auto without a
+    // grant never enters this branch and connects anonymously, with a
+    // server challenge surfacing the login path instead of failing up
+    // front. A stored grant (explicit config or materialized by the
+    // sign-in click) always means the OAuth path is intended.
+    let mut authorization_manager = None;
+    if !server_config.auth.is_none() {
+        match auth_coordinator
+            .prepare_http_authorization(instance_id, url, &server_config.auth)
+            .await
+        {
+            Ok(manager) => authorization_manager = Some(manager),
+            Err(AuthError::Required(required)) => {
+                return Err(
+                    Error::new(FailureCode::ConnectionAuthRequired, required.to_string())
+                        .with_context(ErrorContext::Auth { required }),
+                );
+            }
+            Err(other) => {
+                return Err(connect_failed(
                     instance_id,
                     name,
                     url,
-                    FailureCode::Internal,
-                    format!("HTTP client initialization failed: {error}"),
-                )
-            })?;
-        let http_client = ObservedHttpClient::new(http_client, instance_id);
-        let transport = StreamableHttpClientTransport::with_client(http_client, transport_config);
-        let transport = TelemetryTransport::wrap(
-            transport,
-            frame_telemetry,
-            capture_frame_payload,
-            instance_id,
-            name.to_string(),
-            "streamable-http",
-        );
-        return rmcp::service::serve_client_with_lifecycle(
-            handler,
-            transport,
-            crate::transport::client_lifecycle_mode(server_config.handshake_mode()),
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(
-                target: "mcpstore::transport::http",
-                service = name,
-                url,
-                error = %error,
-                "http connect failed"
-            );
-            crate::transport::handshake_error(server_config.handshake_mode(), error)
-        });
+                    FailureCode::OauthProviderFailed,
+                    format!("OAuth preparation failed for service {name}: {other}"),
+                ));
+            }
+        }
     }
 
-    let authorization_manager = auth_coordinator
-        .prepare_http_authorization(instance_id, url, &server_config.auth)
-        .await
-        .map_err(|error| match error {
-            AuthError::Required(required) => {
-                Error::new(FailureCode::ConnectionAuthRequired, required.to_string())
-                    .with_context(ErrorContext::Auth { required })
-            }
-            other => connect_failed(
-                instance_id,
-                name,
-                url,
-                FailureCode::OauthProviderFailed,
-                format!("OAuth preparation failed for service {name}: {other}"),
-            ),
-        })?;
+    let Some(authorization_manager) = authorization_manager else {
+        return connect_anonymous(
+            instance_id,
+            name,
+            url,
+            transport_config,
+            auth_coordinator,
+            handler,
+            server_config,
+            frame_telemetry,
+            capture_frame_payload,
+        )
+        .await;
+    };
+
     let http_client = reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .build()
@@ -200,15 +188,15 @@ pub(super) async fn connect(
                     "http connect failed: connection_scope"
                 );
                 Err(Error::new(
-                    FailureCode::ConnectionScope,
-                    format!(
-                        "insufficient OAuth scope for service instance {instance_id}, required: {required_scope:?}"
-                    ),
-                )
-                .with_context(ErrorContext::Scope {
-                    instance_id,
-                    required_scope,
-                }))
+                FailureCode::ConnectionScope,
+                format!(
+                    "insufficient OAuth scope for service instance {instance_id}, required: {required_scope:?}"
+                ),
+            )
+            .with_context(ErrorContext::Scope {
+                instance_id,
+                required_scope,
+            }))
             }
             _ => {
                 tracing::warn!(
@@ -224,5 +212,74 @@ pub(super) async fn connect(
                 ))
             }
         },
+    }
+}
+
+/// Anonymous streamable HTTP connect: no authorization manager, the request
+/// goes out without a bearer token. The handshake's own 401 challenge is the
+/// authoritative discovery hint for the OAuth login that may follow.
+#[allow(clippy::too_many_arguments)]
+async fn connect_anonymous(
+    instance_id: InstanceId,
+    name: &str,
+    url: &str,
+    transport_config: StreamableHttpClientTransportConfig,
+    auth_coordinator: &AuthCoordinator,
+    handler: McpStoreClientHandler,
+    server_config: &ServerConfig,
+    frame_telemetry: Option<std::sync::Arc<dyn FrameTelemetry>>,
+    capture_frame_payload: bool,
+) -> crate::error::Result<McpClient> {
+    let http_client = reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .build()
+        .map_err(|error| {
+            connect_failed(
+                instance_id,
+                name,
+                url,
+                FailureCode::Internal,
+                format!("HTTP client initialization failed: {error}"),
+            )
+        })?;
+    let http_client = ObservedHttpClient::new(http_client, instance_id);
+    let transport = StreamableHttpClientTransport::with_client(http_client, transport_config);
+    let transport = TelemetryTransport::wrap(
+        transport,
+        frame_telemetry,
+        capture_frame_payload,
+        instance_id,
+        name.to_string(),
+        "streamable-http",
+    );
+    match rmcp::service::serve_client_with_lifecycle(
+        handler,
+        transport,
+        crate::transport::client_lifecycle_mode(server_config.handshake_mode()),
+    )
+    .await
+    {
+        Ok(client) => Ok(client),
+        Err(error) => {
+            tracing::warn!(
+                target: "mcpstore::transport::http",
+                service = name,
+                url,
+                error = %error,
+                "http connect failed"
+            );
+            // The handshake's own 401 challenge is the authoritative
+            // discovery hint for this endpoint; keep it for the OAuth
+            // login that usually follows a connect failure here.
+            if let Some(challenge) = error.auth_challenge() {
+                auth_coordinator
+                    .remember_challenge(instance_id, url, challenge)
+                    .await;
+            }
+            Err(crate::transport::handshake_error(
+                server_config.handshake_mode(),
+                error,
+            ))
+        }
     }
 }

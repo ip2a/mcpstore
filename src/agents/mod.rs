@@ -1,20 +1,17 @@
-//! Per coding-client setup: where its MCP configuration lives, what shape its
-//! gateway entry takes, and how to wire and unwire it. Every client is a
-//! declarative manifest (`plugin.toml`) driven by
-//! [`manifest_setup::ManifestSetup`]; `client_config` and `client_wire`
-//! dispatch through [`all`] and [`by_id`], which read the disk-backed
-//! registry in [`registry`].
+//! Manifest-driven client discovery, import and external document schema.
+//! Client configuration management is independent of gateway activation.
 
 pub mod manifest_setup;
 pub mod market;
 pub mod registry;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use self::manifest_setup::DocumentSection;
 use crate::{Error, FailureCode, Result, ServerConfig};
 
 pub use registry::{
@@ -35,51 +32,43 @@ pub trait ClientSetup: Send + Sync {
     /// Entry fields this client's MCP schema accepts; anything else is
     /// reported as unsupported and blocks import.
     fn supported_fields(&self) -> &'static [&'static str];
-    /// The gateway entry as this client's document stores it. Clients whose
-    /// wiring is not a JSON value (Codex's TOML table) return an error here
-    /// and write through [`ClientSetup::wire_entry`] instead.
+    /// The recommended gateway entry, in the client's native schema.
     fn entry_value(&self, url: &str) -> Result<Value>;
     /// Convert one of the client's MCP entries into a store service config.
     fn import_service(&self, name: &str, value: &Value) -> Result<ServerConfig>;
-    // ---- gateway wiring ----
-    /// Insert the gateway entry into the client's document. JSON documents
-    /// write a JSON object; TOML documents append a dotted-header table.
-    /// An identical prior entry is adopted (recording it without touching the
-    /// file); a differing one is reported as [`EntryWrite::Diverged`] unless
-    /// `force` replaces it.
-    fn wire_entry(
-        &self,
-        path: &Path,
-        url: &str,
-        force: bool,
-    ) -> Result<crate::client_wire::EntryWrite> {
-        match self.format() {
-            ConfigFormat::Json => crate::client_wire::wire_json_entry(self, path, url, force),
-            ConfigFormat::Toml => crate::client_wire::wire_toml_entry(self, path, url, force),
-        }
-    }
-    /// Remove the recorded gateway entry; refuse a hand-edited one.
-    fn unwire_entry(&self, entry: &crate::client_wire::WiredEntry) -> Result<()> {
-        match self.format() {
-            ConfigFormat::Json => crate::client_wire::unwire_json_entry(self, entry),
-            ConfigFormat::Toml => crate::client_wire::unwire_toml_entry(self, entry),
-        }
-    }
-    /// Point the recorded gateway entry at a new URL; refuse a hand-edited one.
-    fn refresh_entry_url(&self, entry: &crate::client_wire::WiredEntry, url: &str) -> Result<()> {
-        match self.format() {
-            ConfigFormat::Json => crate::client_wire::refresh_json_entry(self, entry, url),
-            ConfigFormat::Toml => crate::client_wire::refresh_toml_entry(self, entry, url),
-        }
-    }
     // ---- discovery ----
-    /// Config file candidates in priority order (`~` expanded).
-    fn default_config_paths(&self) -> Vec<PathBuf>;
+    /// Detection evidence: config files whose presence means this client is
+    /// installed (`~` expanded). Distinct from [`ClientSetup::writable_paths`]
+    /// — a detect-only client surfaces here but not there.
+    fn discover_config_paths(&self) -> Vec<PathBuf>;
     /// Folders whose presence suggests the client, weaker than a config file.
     fn config_dirs(&self) -> Vec<PathBuf>;
     /// Executables that suggest an install, the last resort.
     fn cli_commands(&self) -> &'static [&'static str] {
         &[]
+    }
+    // ---- writable MCP document ----
+    /// The primary locator's document candidates, in priority order. Empty
+    /// for a detect-only client, which has no document to manage.
+    fn writable_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    /// Every declared v3 document, for multi-scope enumeration.
+    fn document_sections(&self) -> &[DocumentSection] {
+        &[]
+    }
+    /// Index into [`ClientSetup::document_sections`] of the writable
+    /// (primary) document.
+    fn primary_document_index(&self) -> Option<usize> {
+        None
+    }
+    /// Whether an explicit add may create the missing document file.
+    fn allows_create_file(&self) -> bool {
+        false
+    }
+    /// Whether an explicit add may create missing literal containers.
+    fn allows_create_container(&self) -> bool {
+        false
     }
 }
 
@@ -107,7 +96,7 @@ pub struct Detection {
 /// else one of its commands on the (extended) PATH.
 pub fn detect(setup: &dyn ClientSetup) -> Option<Detection> {
     detect_by_discovery(
-        setup.default_config_paths(),
+        setup.discover_config_paths(),
         setup.config_dirs(),
         setup
             .cli_commands()
@@ -153,7 +142,7 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn expand_tilde(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn expand_tilde(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let Some(home) = home_dir() else {
         return paths;
     };
@@ -196,6 +185,14 @@ fn find_command(commands: &[&str]) -> Option<PathBuf> {
 /// Resolved path of the client's first CLI found on the (extended) PATH.
 pub fn cli_executable(setup: &dyn ClientSetup) -> Option<PathBuf> {
     find_command(setup.cli_commands())
+}
+
+/// First existing manifest-declared MCP document. Discovery evidence only
+/// identifies the client and may point to a different file.
+pub fn first_writable_document(setup: &dyn ClientSetup) -> Option<PathBuf> {
+    expand_tilde(setup.writable_paths())
+        .into_iter()
+        .find(|path| path.is_file())
 }
 
 /// Best-effort semver from the client's first CLI on PATH (`--version`, then `-V`).
@@ -364,7 +361,7 @@ mod tests {
         fn import_service(&self, _name: &str, _value: &Value) -> Result<ServerConfig> {
             unreachable!()
         }
-        fn default_config_paths(&self) -> Vec<PathBuf> {
+        fn discover_config_paths(&self) -> Vec<PathBuf> {
             vec![self.file.clone()]
         }
         fn config_dirs(&self) -> Vec<PathBuf> {
@@ -393,6 +390,60 @@ mod tests {
         // Then nothing: command misses and the dir is gone.
         fs::remove_dir(&probe.dir).unwrap();
         assert!(detect(&probe).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn first_writable_document_is_the_first_existing_declared_path() {
+        let root = std::env::temp_dir().join(format!("mcpstore-writable-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let existing = root.join("second.json");
+        fs::write(&existing, "{}").unwrap();
+        let setup = Probe {
+            file: root.join("missing.json"),
+            dir: root.join("unused"),
+        };
+        // Probe's discover paths point at `file`; writable_paths is empty for
+        // it, so nothing is writable → None, never a discovery fallback.
+        assert!(first_writable_document(&setup).is_none());
+
+        struct Writable(PathBuf);
+        impl ClientSetup for Writable {
+            fn id(&self) -> &'static str {
+                "writable"
+            }
+            fn label(&self) -> &'static str {
+                "Writable"
+            }
+            fn format(&self) -> ConfigFormat {
+                ConfigFormat::Json
+            }
+            fn servers_key(&self) -> &'static str {
+                "mcpServers"
+            }
+            fn supported_fields(&self) -> &'static [&'static str] {
+                &[]
+            }
+            fn entry_value(&self, _url: &str) -> Result<Value> {
+                unreachable!()
+            }
+            fn import_service(&self, _name: &str, _value: &Value) -> Result<ServerConfig> {
+                unreachable!()
+            }
+            fn discover_config_paths(&self) -> Vec<PathBuf> {
+                vec![self.0.join("discover.json")]
+            }
+            fn config_dirs(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn writable_paths(&self) -> Vec<PathBuf> {
+                // First path missing, second exists: the existing one wins —
+                // discovery evidence is irrelevant to the choice.
+                vec![self.0.join("first.json"), self.0.join("second.json")]
+            }
+        }
+        let writable = Writable(root.clone());
+        assert_eq!(first_writable_document(&writable), Some(existing));
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -31,6 +31,12 @@ class RustServiceProxy:
     def scope(self) -> Dict[str, Any]:
         return _record_value(self.info()["scope"])
 
+    def begin_authorization(self) -> Dict[str, Any]:
+        return self._backend.begin_authorization(self.instance_id)
+
+    def complete_authorization(self, callback_url: str) -> None:
+        self._backend.complete_authorization(self.instance_id, callback_url)
+
     def connect(self) -> "RustServiceProxy":
         self._backend.connect_service(self.instance_id)
         return self

@@ -24,14 +24,39 @@ pub struct AuthStatusView {
     pub scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required_scope: Option<String>,
+    /// A stored identity was rejected even after a refresh attempt: a login
+    /// had completed earlier, so a plain repeat is not the obvious fix.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_identity_rejected: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuthorizationStart {
     pub instance_id: InstanceId,
     pub authorization_url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
+}
+
+impl AuthorizationStart {
+    /// Identifies this browser flow without adding a field to the public record.
+    pub fn expected_state(&self) -> Option<String> {
+        let url = url::Url::parse(&self.authorization_url).ok()?;
+        url.query_pairs()
+            .find(|(key, value)| key == "state" && !value.is_empty())
+            .map(|(_, value)| value.into_owned())
+    }
+}
+
+impl std::fmt::Debug for AuthorizationStart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AuthorizationStart")
+            .field("instance_id", &self.instance_id)
+            .field("authorization_url", &"[redacted]")
+            .field("scopes", &self.scopes)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

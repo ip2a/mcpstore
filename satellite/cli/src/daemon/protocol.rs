@@ -151,11 +151,15 @@ pub enum KernelOperation {
     ListScopePrompts,
     PluginList,
     PluginMarket,
+    PluginRefresh,
     PluginDetect,
     PluginInstall,
+    PluginUpdate,
     PluginUninstall,
     PluginEnable,
     PluginDisable,
+    ClientActivate,
+    ClientDeactivate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

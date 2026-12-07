@@ -39,22 +39,16 @@ export function KvPanel({ search = "" }: { search?: string }) {
 
   if (error && !hasData) {
     return (
-      <div className="px-4 py-3">
-        <PageError
-          title={t("kvViewFailedToLoad", { view: t("kv") })}
-          message={errorMessage}
-          onRefresh={loadKv}
-        />
-      </div>
+      <PageError
+        title={t("kvViewFailedToLoad", { view: t("kv") })}
+        message={errorMessage}
+        onRefresh={loadKv}
+      />
     )
   }
 
   if ((loading && !hasData) || !tree) {
-    return (
-      <div className="px-4 py-3">
-        <PageSkeleton />
-      </div>
-    )
+    return <PageSkeleton />
   }
 
   return (

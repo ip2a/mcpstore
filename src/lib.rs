@@ -20,9 +20,9 @@ pub mod identity;
 pub mod kv;
 pub mod openapi;
 pub mod openapi_runtime;
-pub mod routing;
 pub mod perspective;
 pub mod registry;
+pub mod routing;
 pub(crate) mod service;
 pub mod session;
 pub mod state;
@@ -33,11 +33,12 @@ pub mod transport;
 // Facade re-exports: configuration
 pub use auth::{
     default_oauth_redirect_uri, http_endpoint_requires_oauth, AuthConfig, AuthCredentialKey,
-    AuthError, AuthFlow, AuthRequired, AuthStatus, AuthStatusView,
-    AuthorizationCodeClientAuthMethod, AuthorizationStart, ClientCredentialsAuthMethod,
-    ClientSecret, JwtSigningAlgorithm, KeyringClientSecretStore, KeyringCredentialStore,
-    KeyringPrivateKeyStore, KeyringStateStore, LocalCallbackListener, OAuthAuthorizationCodeConfig,
-    OAuthCallback, OAuthClientCredentialsConfig, PrivateKey, DEFAULT_OAUTH_REDIRECT_URI,
+    AuthError, AuthFlow, AuthMethod, AuthRequired, AuthStatus, AuthStatusView,
+    AuthorizationCodeClientAuthMethod, AuthorizationStart, CallbackPage,
+    ClientCredentialsAuthMethod, ClientSecret, JwtSigningAlgorithm, KeyringClientSecretStore,
+    KeyringCredentialStore, KeyringPrivateKeyStore, KeyringStateStore, LocalCallbackListener,
+    OAuthAuthorizationCodeConfig, OAuthCallback, OAuthCallbackOutcome,
+    OAuthClientCredentialsConfig, PendingOAuthCallback, PrivateKey, DEFAULT_OAUTH_REDIRECT_URI,
 };
 pub use config::{
     AppConfig, ConfigManager, GatewayConfig, KvConfig, McpConfig, RouteConfig, RouteConfigError,
@@ -112,10 +113,9 @@ pub use error::{Error, ErrorContext, FailureCategory, FailureCode, RecoveryPolic
 // Facade re-exports: core store
 pub use error::Result;
 pub use routing::{
-    ComponentKind, RouteFields, PromptRoutePatch, PromptRouteRule,
-    ResourceRoutePatch, ResourceRouteRule, ResourceTemplateRoutePatch,
-    ResourceTemplateRouteRule, ServiceRoutePatch, ServiceRouteRule, ToolArgumentRoute,
-    ToolRoutePatch, ToolRouteRule, ToolRouteSafetyPolicy,
+    ComponentKind, PromptRoutePatch, PromptRouteRule, ResourceRoutePatch, ResourceRouteRule,
+    ResourceTemplateRoutePatch, ResourceTemplateRouteRule, RouteFields, ServiceRoutePatch,
+    ServiceRouteRule, ToolArgumentRoute, ToolRoutePatch, ToolRouteRule, ToolRouteSafetyPolicy,
 };
 pub use store::swap::SwapResult;
 #[cfg(unix)]

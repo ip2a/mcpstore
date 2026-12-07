@@ -19,13 +19,12 @@ impl MCPStore {
             let routes = overrides_by_instance
                 .get(&instance.instance_id)
                 .unwrap_or(&empty_overrides);
-            let policy =
-                crate::agent::tool_visibility::EffectiveToolPolicy::resolve_with_routes(
-                    self,
-                    instance.instance_id,
-                    routes,
-                )
-                .await?;
+            let policy = crate::agent::tool_visibility::EffectiveToolPolicy::resolve_with_routes(
+                self,
+                instance.instance_id,
+                routes,
+            )
+            .await?;
             policy
                 .available
                 .into_iter()

@@ -7,8 +7,8 @@ use crate::kv::models::{
     ToolPreferenceState,
 };
 use crate::kv::KvError;
-use crate::routing::ToolRouteRule;
 use crate::registry::{ServiceDefinition, ServiceInstance, ToolInfo};
+use crate::routing::ToolRouteRule;
 use crate::state::{AuthState, DesiredState, ServiceState};
 use crate::store::prelude::*;
 
@@ -443,10 +443,7 @@ impl MCPStore {
             ("tool_preferences", Self::tool_preference_matches_instance),
             ("tool_routes", Self::tool_route_matches_instance),
             ("prompt_routes", Self::prompt_override_matches_instance),
-            (
-                "resource_routes",
-                Self::resource_override_matches_instance,
-            ),
+            ("resource_routes", Self::resource_override_matches_instance),
             (
                 "resource_template_routes",
                 Self::resource_template_override_matches_instance,

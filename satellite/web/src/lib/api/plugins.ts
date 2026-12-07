@@ -9,13 +9,12 @@ export type ClientPlugin = {
   enabled: boolean
   /** Parse or spec failure reason; null = usable. */
   error: string | null
-  market_version: string | null
 }
 
 export type ClientPluginList = {
   plugins: ClientPlugin[]
   last_detect: string | null
-  market_fetched_at: string | null
+  catalog_fetched_at: string | null
 }
 
 export type MarketPlugin = {
@@ -26,6 +25,12 @@ export type MarketPlugin = {
   /** Installed plugin_version when the plugin is on disk, else null. */
   installed: string | null
   update_available: boolean
+  /** Where the entry's discovery rules matched this machine right now — probed for installed entries too. */
+  detect?: DetectHit | null
+  /** Icon file inside the plugin folder; served from disk once installed. */
+  icon?: string | null
+  /** Absolute market icon URL when the catalog ships one; usable before install. */
+  icon_url?: string | null
 }
 
 export type DetectHit = {
@@ -39,8 +44,18 @@ export function listClientPlugins() {
   return appApi<ClientPluginList>("/plugins")
 }
 
+export type MarketList = {
+  plugins: MarketPlugin[]
+  catalog_fetched_at: string
+}
+
 export function listMarketPlugins() {
-  return appApi<{ plugins: MarketPlugin[] }>("/plugins/market")
+  return appApi<MarketList>("/plugins/market")
+}
+
+/** Fetch, validate, and cache the catalog from the configured market. */
+export function refreshMarketCatalog() {
+  return appApi<MarketList>("/plugins/market/refresh", { method: "POST" })
 }
 
 export function detectMarketClients() {
@@ -49,6 +64,11 @@ export function detectMarketClients() {
 
 export function installClientPlugin(id: string) {
   return appApi(`/plugins/${id}/install`, { method: "POST" })
+}
+
+/** Replace an installed plugin with the catalog's newer version, keeping its enablement. */
+export function updateClientPlugin(id: string) {
+  return appApi(`/plugins/${id}/update`, { method: "POST" })
 }
 
 export function uninstallClientPlugin(id: string) {

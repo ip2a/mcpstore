@@ -91,4 +91,31 @@ mod tests {
             http_endpoint_requires_oauth(&format!("http://{address}/mcp"), &HashMap::new()).await
         );
     }
+
+    #[tokio::test]
+    async fn stale_static_credentials_still_surface_the_bearer_challenge() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 2048];
+            stream.read(&mut request).await.unwrap();
+            // Server rejects the configured (stale) header credential and
+            // answers with a Bearer challenge: the probe must still report
+            // OAuth, which is what drives the "fix your credentials" guidance.
+            stream
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"mcp\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let mut headers = HashMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer stale-token".to_string(),
+        );
+        assert!(http_endpoint_requires_oauth(&format!("http://{address}/mcp"), &headers).await);
+    }
 }

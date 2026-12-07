@@ -12,31 +12,49 @@ import {
 import { WorkspaceTabsList } from "@/components/shared/workspace-tabs-list"
 import { PluginListCard, type PluginItem } from "@/components/shared/plugin-list-card"
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import { PaginationControls } from "@/components/shared/pagination-controls"
 import { Button } from "@/components/ui/button"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { TriangleAlertIcon } from "lucide-react"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
 import {
   useClientPluginMarketQuery,
   useClientPluginsQuery,
   usePluginAction,
+  usePluginCatalogRefresh,
   usePluginUpdate,
+  isMarketUnreachableError,
 } from "@/features/clients/client-plugins-panel"
+import { AgentsFilterDialog } from "@/features/plugins/agents-filter-dialog"
 import { ServicesMarketTab } from "@/features/plugins/services-market-tab"
 import { usePagination, getPaginationInfo } from "@/hooks/use-pagination"
+import { useStickyListOrder } from "@/hooks/use-sticky-list-order"
 import { queryKeys } from "@/lib/query-keys"
 import { useI18n } from "@/lib/i18n-context"
 
-type PluginTab = "installed" | "services" | "agents"
+type PluginTab = "services" | "agents"
+
+/** Weight: installed > detected > title. Installed-not-detected beats detected-not-installed. */
+function comparePluginsInstalledFirst(a: PluginItem, b: PluginItem): number {
+  if (a.installed !== b.installed) return a.installed ? -1 : 1
+  const aDetected = Boolean(a.detect)
+  const bDetected = Boolean(b.detect)
+  if (aDetected !== bDetected) return aDetected ? -1 : 1
+  return a.title.localeCompare(b.title, undefined, { sensitivity: "base" })
+}
 
 export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
   const { t } = useI18n()
   const queryClient = useQueryClient()
-  const [tab, setTab] = useState<PluginTab>(initialTab ?? "installed")
+  const [tab, setTab] = useState<PluginTab>(initialTab ?? "agents")
   const [query, setQuery] = useState("")
+  const [installedOnly, setInstalledOnly] = useState(false)
   const pluginAction = usePluginAction()
   const pluginUpdate = usePluginUpdate()
+  const catalogRefresh = usePluginCatalogRefresh()
   const pagination = usePagination(20)
 
   useEffect(() => {
@@ -45,15 +63,15 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
 
   useEffect(() => {
     pagination.resetPage()
-  }, [tab, query])
+  }, [tab, query, installedOnly])
 
   const marketQuery = useClientPluginMarketQuery()
   const pluginsQuery = useClientPluginsQuery()
   const pluginBusy = pluginAction.isPending || pluginUpdate.isPending
+  const refreshing = catalogRefresh.isPending || marketQuery.isFetching || pluginsQuery.isFetching
 
   const tabs = useMemo(
     () => [
-      { id: "installed" as const, label: t("pluginInstalled") },
       { id: "services" as const, label: t("services") },
       { id: "agents" as const, label: t("agents") },
     ],
@@ -76,14 +94,25 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
         installed: Boolean(entry.installed || installed),
         kind: "agent" as const,
         updateAvailable: entry.update_available,
+        detect: entry.detect,
+        icon: entry.icon,
+        iconUrl: entry.icon_url,
       }
     })
   }, [marketQuery.data, pluginsQuery.data])
 
+  // Installed first on enter; install/uninstall keeps position until tab re-enter.
+  const orderedAgentPlugins = useStickyListOrder(
+    agentPlugins,
+    (plugin) => plugin.id,
+    comparePluginsInstalledFirst,
+    tab,
+  )
+
   const visiblePlugins = useMemo(() => {
     const normalized = query.trim().toLowerCase()
-    return agentPlugins.filter((plugin) => {
-      if (tab === "installed" && !plugin.installed) return false
+    return orderedAgentPlugins.filter((plugin) => {
+      if (installedOnly && !plugin.installed) return false
       if (!normalized) return true
       return (
         plugin.name.toLowerCase().includes(normalized) ||
@@ -92,7 +121,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
         plugin.author.toLowerCase().includes(normalized)
       )
     })
-  }, [agentPlugins, query, tab])
+  }, [orderedAgentPlugins, query, installedOnly])
 
   const paginatedPlugins = useMemo(() => {
     const start = pagination.offset
@@ -109,14 +138,22 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
 
   const agentsLoading =
     (marketQuery.isPending && !marketQuery.data) || (pluginsQuery.isPending && !pluginsQuery.data)
-  const agentsErrored = marketQuery.isError || pluginsQuery.isError
-  const refreshing = marketQuery.isFetching || pluginsQuery.isFetching
+  const marketUnreachable = Boolean(
+    marketQuery.isError && isMarketUnreachableError(marketQuery.error),
+  )
+  const agentsErrored =
+    pluginsQuery.isError ||
+    (marketQuery.isError && !marketUnreachable) ||
+    (!marketQuery.data && marketQuery.isError)
 
+  // The agents tab refreshes the catalog itself (the only fetcher); the
+  // services tab just refetches. The featured key is a prefix of every
+  // registry page key: one invalidation covers both.
   const refresh = () => {
-    void queryClient.invalidateQueries({ queryKey: queryKeys.clientPluginMarket })
-    void queryClient.invalidateQueries({ queryKey: queryKeys.clientPlugins })
-    // The featured key is a prefix of every registry page key: one invalidation
-    // covers both.
+    if (tab === "agents") {
+      catalogRefresh.mutate()
+      return
+    }
     void queryClient.invalidateQueries({ queryKey: queryKeys.servicesMarketFeatured })
     void queryClient.invalidateQueries({ queryKey: queryKeys.scopeServices({ type: "store" }) })
   }
@@ -127,7 +164,9 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
     <>
       <WorkspacePageHeader
         title={<h1 className="text-lg font-semibold">{t("pluginRegistryTitle")}</h1>}
-        subtitle={t("pluginRegistryDescription", { count: visiblePlugins.length })}
+        subtitle={t("pluginRegistryDescription", {
+          count: tab === "agents" ? visiblePlugins.length : agentPlugins.length,
+        })}
       />
 
       <PanelCard className="h-full min-h-0 flex-1 gap-0 p-0">
@@ -151,6 +190,12 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
                 value={query}
                 onChange={setQuery}
               />
+              {tab === "agents" ? (
+                <AgentsFilterDialog
+                  installedOnly={installedOnly}
+                  onInstalledOnlyChange={setInstalledOnly}
+                />
+              ) : null}
               <Button size="sm" variant="outline" onClick={refresh} disabled={refreshing}>
                 <RefreshCwSpinIcon data-icon="inline-start" spinning={refreshing} />
                 {t("refresh")}
@@ -162,22 +207,68 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
             {tab !== "services" ? null : <ServicesMarketTab query={query} />}
           </TabsContent>
 
-          {(["installed", "agents"] as const).map((item) => (
-            <TabsContent key={item} value={item} className={tabContentClassName}>
-              {tab !== item ? null : agentsErrored ? (
+          <TabsContent value="agents" className={tabContentClassName}>
+            {tab !== "agents" ? null : agentsErrored ? (
+              <PageError onRefresh={refresh} />
+            ) : agentsLoading ? (
+              <PageSkeleton />
+            ) : tab === "agents" && marketUnreachable ? (
+              <>
                 <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-                  <PageError onRefresh={refresh} />
+                  <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400">
+                    <TriangleAlertIcon />
+                    <AlertTitle>{t("clientPluginMarketUnreachable")}</AlertTitle>
+                    <AlertDescription>{t("clientPluginMarketUnreachableHint")}</AlertDescription>
+                  </Alert>
                 </div>
-              ) : agentsLoading ? (
-                <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-                  <PageSkeleton />
-                </div>
-              ) : visiblePlugins.length ? (
-                <>
-                  <ScrollPane
-                    className="min-h-0 flex-1"
-                    innerClassName={`${WORKSPACE_LIST_INSET_CLASSNAME} grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4`}
-                  >
+                {visiblePlugins.length ? (
+                  <>
+                    <ScrollPane
+                      className="min-h-0 flex-1"
+                      innerClassName={WORKSPACE_LIST_INSET_CLASSNAME}
+                    >
+                      <FluidCardGrid>
+                        {paginatedPlugins.map((plugin) => (
+                          <PluginListCard
+                            key={`${plugin.kind}:${plugin.id}`}
+                            busy={pluginBusy}
+                            plugin={plugin}
+                            onInstall={(id) => pluginAction.mutate({ action: "install", id })}
+                            onUpdate={(id) => pluginUpdate.mutate(id)}
+                          />
+                        ))}
+                      </FluidCardGrid>
+                    </ScrollPane>
+                    <PaginationControls
+                      from={from}
+                      to={to}
+                      total={visiblePlugins.length}
+                      pageSize={pagination.pageSize}
+                      pageSizes={pagination.pageSizes}
+                      page={pagination.page}
+                      pageCount={pageCount}
+                      onPageSizeChange={pagination.changePageSize}
+                      onPrevPage={pagination.prevPage}
+                      onNextPage={pagination.nextPage}
+                    />
+                  </>
+                ) : (
+                  <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
+                    <PageEmpty
+                      title={t("noPlugins")}
+                      description={t("noPluginsDescription")}
+                      onRefresh={refresh}
+                    />
+                  </div>
+                )}
+              </>
+            ) : visiblePlugins.length ? (
+              <>
+                <ScrollPane
+                  className="min-h-0 flex-1"
+                  innerClassName={WORKSPACE_LIST_INSET_CLASSNAME}
+                >
+                  <FluidCardGrid>
                     {paginatedPlugins.map((plugin) => (
                       <PluginListCard
                         key={`${plugin.kind}:${plugin.id}`}
@@ -187,31 +278,31 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
                         onUpdate={(id) => pluginUpdate.mutate(id)}
                       />
                     ))}
-                  </ScrollPane>
-                  <PaginationControls
-                    from={from}
-                    to={to}
-                    total={visiblePlugins.length}
-                    pageSize={pagination.pageSize}
-                    pageSizes={pagination.pageSizes}
-                    page={pagination.page}
-                    pageCount={pageCount}
-                    onPageSizeChange={pagination.changePageSize}
-                    onPrevPage={pagination.prevPage}
-                    onNextPage={pagination.nextPage}
-                  />
-                </>
-              ) : (
-                <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
-                  <PageEmpty
-                    title={t("noPlugins")}
-                    description={t("noPluginsDescription")}
-                    onRefresh={refresh}
-                  />
-                </div>
-              )}
-            </TabsContent>
-          ))}
+                  </FluidCardGrid>
+                </ScrollPane>
+                <PaginationControls
+                  from={from}
+                  to={to}
+                  total={visiblePlugins.length}
+                  pageSize={pagination.pageSize}
+                  pageSizes={pagination.pageSizes}
+                  page={pagination.page}
+                  pageCount={pageCount}
+                  onPageSizeChange={pagination.changePageSize}
+                  onPrevPage={pagination.prevPage}
+                  onNextPage={pagination.nextPage}
+                />
+              </>
+            ) : (
+              <div className={WORKSPACE_LIST_INSET_CLASSNAME}>
+                <PageEmpty
+                  title={t("noPlugins")}
+                  description={t("noPluginsDescription")}
+                  onRefresh={refresh}
+                />
+              </div>
+            )}
+          </TabsContent>
         </Tabs>
       </PanelCard>
     </>

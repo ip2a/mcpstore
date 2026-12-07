@@ -1,4 +1,4 @@
-import { BadgeCheckIcon, FileStackIcon } from "lucide-react"
+import { CircleCheckBigIcon, FileStackIcon } from "lucide-react"
 
 import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
 import { McpIcon } from "@/components/shared/mcp-icon"
@@ -37,7 +37,7 @@ export function ResourceListCard({
       title={displayName}
       subtitle={
         <>
-          <BadgeCheckIcon className="size-3.5 shrink-0" />
+          <CircleCheckBigIcon className="size-3.5 shrink-0" />
           <span className="truncate">{instance.service_name}</span>
         </>
       }

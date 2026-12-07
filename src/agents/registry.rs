@@ -36,29 +36,22 @@ pub struct DetectedClient {
     /// Config file that matched, when detection found one.
     #[serde(default)]
     pub config_path: Option<String>,
-    /// `plugin_version` at install/materialize time; display cache only.
-    #[serde(default)]
-    pub installed_version: Option<String>,
 }
 
-/// Persistent detection record and version cache at `plugins/.detections`.
-/// A cache, not state: deleting it only costs a re-detect. Enablement lives in
-/// `config.toml`, never here.
+/// Persistent detection record at `plugins/.detections`. A cache, not state:
+/// deleting it only costs a re-detect. Enablement lives in `config.toml`,
+/// never here. `uninstalled` is the exception — it records user intent
+/// (explicit uninstalls), which survives cache clears and restarts.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectionTrace {
-    /// The bundled plugin set was consumed on first launch; the bundle is
-    /// never read again.
-    #[serde(default)]
-    pub bundle_consumed: bool,
     #[serde(default)]
     pub last_detect: Option<String>,
     #[serde(default)]
     pub clients: BTreeMap<String, DetectedClient>,
-    /// Market `plugin_version` per id, cached from the last market fetch.
+    /// Ids the user explicitly uninstalled, with when. Startup bootstrap
+    /// never reinstalls these; a manual install clears the choice.
     #[serde(default)]
-    pub market_versions: BTreeMap<String, String>,
-    #[serde(default)]
-    pub market_fetched_at: Option<String>,
+    pub uninstalled: BTreeMap<String, String>,
 }
 
 static REGISTRY: RwLock<Option<Arc<[Arc<dyn ClientSetup>]>>> = RwLock::new(None);
@@ -117,31 +110,15 @@ pub fn enable(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuse to act on a plugin whose client still carries gateway entries.
-/// Those files belong to the wire ledger; mutating the plugin behind its
-/// back would corrupt them. A corrupt ledger is a hard stop, never a pass.
-/// Shared by disable and market uninstall.
-pub(crate) fn refuse_while_wired(id: &str, action: &str) -> Result<()> {
-    let wired =
-        crate::client_wire::load_wired_state(&crate::client_wire::wired_state_default_path())
-            .map_err(|error| {
-                Error::new(
-                    FailureCode::Internal,
-                    format!("cannot verify wiring for plugin {id}: {error}"),
-                )
-            })?;
-    if wired.entries.iter().any(|entry| entry.client_id == id) {
+/// Disable a plugin: remove it from the enabled list only, folder untouched.
+pub fn disable(id: &str, ledger: &Path) -> Result<()> {
+    let active = crate::client_wire::load_wired_state(ledger)?;
+    if active.entries.iter().any(|entry| entry.client_id == id) {
         return Err(Error::new(
             FailureCode::InvalidInput,
-            format!("plugin {id} still has gateway entries; unwire it before {action}"),
+            format!("plugin {id} is active; deactivate it before disabling"),
         ));
     }
-    Ok(())
-}
-
-/// Disable a plugin: remove it from the enabled list only, folder untouched.
-pub fn disable(id: &str) -> Result<()> {
-    refuse_while_wired(id, "disabling")?;
     let mut enabled = current_enabled();
     let before = enabled.len();
     enabled.retain(|enabled_id| enabled_id != id);
@@ -157,7 +134,7 @@ fn scan_current() -> (Arc<[Arc<dyn ClientSetup>]>, Vec<PluginReport>) {
     scan(&plugins_dir(), &enabled)
 }
 
-pub(crate) fn current_enabled() -> Vec<String> {
+pub fn current_enabled() -> Vec<String> {
     crate::config::ConfigManager::new()
         .load_app_config_or_default()
         .map(|config| config.plugins.enabled)
@@ -181,89 +158,6 @@ pub(crate) fn set_enabled(enabled: &[String]) -> Result<()> {
             format!("failed to write config: {error}"),
         )
     })
-}
-
-/// Desktop first launch: copy detected agents' plugin folders from the bundled
-/// directory into the plugin dir, then mark the bundle consumed — it is never
-/// read again. A missing bundle means zero detections, never an error.
-/// Returns how many plugins were materialized.
-pub fn materialize_bundle(bundle_dir: &Path) -> Result<usize> {
-    let mut trace = load_trace();
-    if trace.bundle_consumed {
-        return Ok(0);
-    }
-    let mut enabled = current_enabled();
-    let count = materialize_into(bundle_dir, &plugins_dir(), &mut enabled, &mut trace)?;
-    trace.bundle_consumed = true;
-    save_trace(&trace)?;
-    set_enabled(&enabled)?;
-    reload();
-    Ok(count)
-}
-
-/// The disk half of [`materialize_bundle`], parameterized for tests: detect
-/// each bundled manifest on this machine, copy the hits into the plugin dir,
-/// enable them, and record them in the trace.
-fn materialize_into(
-    bundle_dir: &Path,
-    plugins: &Path,
-    enabled: &mut Vec<String>,
-    trace: &mut DetectionTrace,
-) -> Result<usize> {
-    let mut materialized = 0;
-    trace.last_detect = Some(now_rfc3339());
-    for path in sorted_subdirs(bundle_dir) {
-        let Some(source) = read_manifest(&path) else {
-            continue;
-        };
-        // A bundled manifest that fails to parse is a packaging bug; skipping
-        // it must not fail the user's first launch.
-        let Ok(setup) = ManifestSetup::from_toml(&source) else {
-            continue;
-        };
-        let Some(detection) = super::detect(&setup) else {
-            continue;
-        };
-        let id = setup.id().to_string();
-        let target = plugins.join(&id);
-        if !target.exists() {
-            copy_dir(&path, &target).map_err(|error| {
-                Error::new(
-                    FailureCode::Internal,
-                    format!(
-                        "failed to copy plugin {id} into {}: {error}",
-                        target.display()
-                    ),
-                )
-            })?;
-            materialized += 1;
-        }
-        trace
-            .clients
-            .entry(id.clone())
-            .or_insert_with(|| DetectedClient {
-                first_detected: now_rfc3339(),
-                config_path: Some(detection.path.display().to_string()),
-                installed_version: Some(setup.plugin_version().to_string()),
-            });
-        if !enabled.iter().any(|enabled_id| *enabled_id == id) {
-            enabled.push(id);
-        }
-    }
-    Ok(materialized)
-}
-
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)?.flatten() {
-        let target = to.join(entry.file_name());
-        if entry.path().is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
 }
 
 /// Classify every plugin folder under `dir`. Directories without a
@@ -404,36 +298,269 @@ fn save_trace_at(path: &Path, trace: &DetectionTrace) -> Result<()> {
     })
 }
 
-/// Test-only: replace the registry with setups parsed from the repo's own
-/// plugin manifests, so client-config tests never depend on a real plugin
-/// directory (a clean CI machine has none). Not cfg(test): the CLI app's
-/// tests live in a separate crate and need this too. Idempotent.
+/// Test-only: replace the registry with setups parsed from synthetic
+/// manifests, so client-config tests never depend on a real plugin directory
+/// or the market. The shapes cover the JSON and TOML surfaces the wire and
+/// import code dispatches on, plus a claude-shaped two-scope document; ids
+/// are synthetic (alpha..delta, scoped, detected-only), never real client
+/// names.
+#[cfg(any(test, feature = "test-agent-fixtures"))]
 #[doc(hidden)]
 pub fn install_for_tests() {
-    let builtins: &[(&str, &str)] = &[
+    let synthetic: &[(&str, &str)] = &[
         (
-            "claude",
-            include_str!("../../satellite/plugins/claude/plugin.toml"),
+            // JSON, Claude-shaped mcpServers, typed gateway entry.
+            "alpha",
+            r#"
+[plugin]
+id = "alpha"
+label = "Alpha"
+spec_version = 4
+plugin_version = "1.0.0"
+description = "Synthetic JSON test client (mcpServers)."
+
+[[documents]]
+id = "user"
+format = "json"
+candidates = ["~/alpha.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+  gateway_profile = "default"
+
+[import_profiles.default]
+supported_fields = ["command", "args", "env", "url", "headers"]
+
+[gateway_profiles.default]
+url_key = "url"
+extra = { type = "http" }
+
+[discover]
+config_paths = ["~/alpha.json"]
+config_dirs = ["~/.alpha"]
+"#,
         ),
         (
-            "codex",
-            include_str!("../../satellite/plugins/codex/plugin.toml"),
+            // TOML tables under mcp_servers, plain gateway entry.
+            "beta",
+            r#"
+[plugin]
+id = "beta"
+label = "Beta"
+spec_version = 4
+plugin_version = "1.0.0"
+description = "Synthetic TOML test client (mcp_servers)."
+
+[[documents]]
+id = "user"
+format = "toml"
+candidates = ["~/.beta/config.toml"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcp_servers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+  gateway_profile = "default"
+
+[import_profiles.default]
+supported_fields = ["command", "args", "env", "url", "headers"]
+
+[gateway_profiles.default]
+url_key = "url"
+
+[discover]
+config_paths = ["~/.beta/config.toml"]
+config_dirs = ["~/.beta"]
+"#,
         ),
         (
-            "opencode",
-            include_str!("../../satellite/plugins/opencode/plugin.toml"),
+            // JSON with a nonstandard servers key, array commands, typed
+            // entries, custom env key — the lossy-import surface.
+            "gamma",
+            r#"
+[plugin]
+id = "gamma"
+label = "Gamma"
+spec_version = 4
+plugin_version = "1.0.0"
+description = "Synthetic JSON test client (mcp, array commands)."
+
+[[documents]]
+id = "user"
+format = "json"
+candidates = ["~/gamma.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcp"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+
+[import_profiles.default]
+supported_fields = ["type", "command", "args", "environment", "url", "headers"]
+command_shape = "array"
+env_key = "environment"
+
+[import_profiles.default.type_map]
+local = "command"
+remote = "url"
+
+[discover]
+config_paths = ["~/gamma.json"]
+"#,
         ),
         (
-            "cursor",
-            include_str!("../../satellite/plugins/cursor/plugin.toml"),
+            // JSON mcpServers without a gateway profile.
+            "delta",
+            r#"
+[plugin]
+id = "delta"
+label = "Delta"
+spec_version = 4
+plugin_version = "1.0.0"
+description = "Synthetic JSON test client (no gateway)."
+
+[[documents]]
+id = "user"
+format = "json"
+candidates = ["~/delta.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+
+[import_profiles.default]
+supported_fields = ["command", "args", "env", "url"]
+
+[discover]
+config_paths = ["~/delta.json"]
+config_dirs = ["~/.delta"]
+"#,
         ),
-        ("pi", include_str!("../../satellite/plugins/pi/plugin.toml")),
         (
-            "omp",
-            include_str!("../../satellite/plugins/omp/plugin.toml"),
+            // Claude-shaped: a writable user table plus a workspace document;
+            // per-project tables in the same file are left to the host scan.
+            "scoped",
+            r#"
+[plugin]
+id = "scoped"
+label = "Scoped"
+spec_version = 4
+plugin_version = "1.0.0"
+description = "Synthetic two-scope test client (scan-discovered projects)."
+
+[[documents]]
+id = "user_state"
+format = "json"
+candidates = ["~/scoped.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+  gateway_profile = "default"
+
+[[documents]]
+id = "shared"
+format = "json"
+workspace_file = ".mcp.json"
+
+  [[documents.locators]]
+  id = "shared"
+  table = ["mcpServers"]
+  scope = "project_shared"
+[import_profiles.default]
+supported_fields = ["type", "command", "args", "env", "url", "headers"]
+
+[gateway_profiles.default]
+url_key = "url"
+extra = { type = "http" }
+
+[discover]
+config_paths = ["~/scoped.json"]
+"#,
+        ),
+        (
+            // No creation allowances — add must refuse.
+            "no-create",
+            r#"
+[plugin]
+id = "no-create"
+label = "No Create"
+spec_version = 4
+plugin_version = "1.0.0"
+description = "Synthetic test client (writable but non-creating)."
+
+[[documents]]
+id = "user"
+format = "json"
+candidates = ["~/no-create.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  import_profile = "default"
+
+[import_profiles.default]
+supported_fields = ["command"]
+
+[discover]
+config_paths = ["~/no-create.json"]
+"#,
+        ),
+        (
+            "scoped-reader",
+            r#"
+[plugin]
+id = "scoped-reader"
+label = "Scoped Reader"
+spec_version = 4
+plugin_version = "1.0.0"
+[[documents]]
+id = "shared-user"
+format = "json"
+candidates = ["~/scoped.json"]
+  [[documents.locators]]
+  id = "shared-table"
+  table = ["mcpServers"]
+  scope = "user"
+[discover]
+config_paths = ["~/scoped-reader-marker"]
+"#,
+        ),
+        (
+            "detected-only",
+            r#"
+[plugin]
+id = "detected-only"
+label = "Detected Only"
+spec_version = 4
+plugin_version = "1.0.0"
+[discover]
+config_paths = ["~/detect-marker"]
+cli_commands = ["example-detected-only"]
+"#,
         ),
     ];
-    let setups: Vec<Arc<dyn ClientSetup>> = builtins
+    let setups: Vec<Arc<dyn ClientSetup>> = synthetic
         .iter()
         .map(|(id, source)| {
             Arc::new(
@@ -455,16 +582,27 @@ mod tests {
 [plugin]
 id = "{id}"
 label = "Test {id}"
-spec_version = 1
+spec_version = 4
 plugin_version = "1.0.0"
 
-[config]
+[[documents]]
+id = "user"
 format = "json"
-servers_key = "mcpServers"
+candidates = ["~/{id}.json"]
+
+  [[documents.locators]]
+  id = "user"
+  table = ["mcpServers"]
+  scope = "user"
+  create_file = true
+  create_container = true
+  import_profile = "default"
+
+[import_profiles.default]
 supported_fields = ["command"]
 
 [discover]
-config_paths = ["~/.{id}.json"]
+config_paths = ["~/{id}.json"]
 "#
         )
     }
@@ -510,13 +648,11 @@ config_paths = ["~/.{id}.json"]
     fn trace_roundtrips_through_disk() {
         let path = std::env::temp_dir().join(format!("mcpstore-trace-{}.json", std::process::id()));
         let mut trace = DetectionTrace::default();
-        trace.bundle_consumed = true;
         trace.clients.insert(
             "claude".into(),
             DetectedClient {
                 first_detected: "2026-10-27T00:00:00Z".into(),
                 config_path: Some("/home/x/.claude.json".into()),
-                installed_version: Some("1.0.0".into()),
             },
         );
         save_trace_at(&path, &trace).unwrap();
@@ -529,75 +665,5 @@ config_paths = ["~/.{id}.json"]
         let now = now_rfc3339();
         assert_eq!(now.len(), 20, "{now}");
         assert!(now.ends_with('Z'), "{now}");
-    }
-
-    #[test]
-    fn materialize_copies_detected_plugins_and_enables_them() {
-        let root = std::env::temp_dir().join(format!("mcpstore-mat-{}", std::process::id()));
-        let bundle = root.join("bundle");
-        let plugins = root.join("plugins");
-        std::fs::create_dir_all(bundle.join("fake-agent")).unwrap();
-        // An absolute config path (no `~`) so detect hits a file we control.
-        let config = root.join("fake-agent.json");
-        std::fs::write(&config, "{}").unwrap();
-        let source = format!(
-            r#"
-[plugin]
-id = "fake-agent"
-label = "Fake Agent"
-spec_version = 1
-plugin_version = "1.0.0"
-
-[config]
-format = "json"
-servers_key = "mcpServers"
-supported_fields = ["command"]
-
-[discover]
-config_paths = ["{}"]
-"#,
-            config.display()
-        );
-        std::fs::write(bundle.join("fake-agent").join("plugin.toml"), source).unwrap();
-        // A bundled plugin nothing on this machine matches must not copy.
-        std::fs::create_dir_all(bundle.join("absent-agent")).unwrap();
-        std::fs::write(
-            bundle.join("absent-agent").join("plugin.toml"),
-            manifest("absent-agent"),
-        )
-        .unwrap();
-
-        let mut enabled = Vec::new();
-        let mut trace = DetectionTrace::default();
-        let count = materialize_into(&bundle, &plugins, &mut enabled, &mut trace).unwrap();
-        assert_eq!(count, 1);
-        assert!(plugins.join("fake-agent").join("plugin.toml").is_file());
-        assert!(!plugins.join("absent-agent").exists());
-        assert_eq!(enabled, ["fake-agent"]);
-        assert_eq!(
-            trace.clients["fake-agent"].installed_version.as_deref(),
-            Some("1.0.0")
-        );
-
-        // Existing install wins over a re-copy; detection is recorded once.
-        let count = materialize_into(&bundle, &plugins, &mut enabled, &mut trace).unwrap();
-        assert_eq!(count, 0);
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn materialize_into_with_missing_bundle_is_zero() {
-        let mut enabled = Vec::new();
-        let mut trace = DetectionTrace::default();
-        let count = materialize_into(
-            Path::new("/nonexistent-mcpstore-bundle"),
-            Path::new("/nonexistent-mcpstore-plugins"),
-            &mut enabled,
-            &mut trace,
-        )
-        .unwrap();
-        assert_eq!(count, 0);
-        assert!(enabled.is_empty());
     }
 }

@@ -71,7 +71,9 @@ impl ControlPlane {
             if attached == 0 {
                 return Err(Error::new(
                     FailureCode::Internal,
-                    format!("Service '{service_name}' is already declared for the requested scope(s)"),
+                    format!(
+                        "Service '{service_name}' is already declared for the requested scope(s)"
+                    ),
                 ));
             }
             return Ok(());

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-use crate::auth::AuthConfig;
+use crate::auth::{AuthConfig, AuthMethod};
 use crate::identity::ScopeRef;
 
 use super::merge_config;
@@ -334,6 +334,12 @@ pub struct ServerConfig {
     pub headers: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "AuthConfig::is_none")]
     pub auth: AuthConfig,
+    /// User-selected authentication method (Auto / none / bearer / OAuth /
+    /// client credentials). Persisted intent that survives a login: an
+    /// `auto` service keeps `auth_method: auto` even after the login
+    /// materializes an OAuth grant in `auth`. Absent = Auto.
+    #[serde(default, skip_serializing_if = "AuthMethod::is_auto")]
+    pub auth_method: AuthMethod,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
     #[serde(

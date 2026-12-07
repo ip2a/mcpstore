@@ -60,6 +60,21 @@ pub async fn start_daemon(args: StoreSourceArgs) -> Result<(), Box<dyn std::erro
     crate::daemon::ensure::persist_start_args(&args)?;
     crate::daemon::protocol::cleanup_stale_files();
 
+    // Plugin bootstrap: the app bundles no plugins. The market's discovery
+    // rules find agent CLIs on this machine and every hit missing on disk is
+    // installed from the market and enabled; an unreachable market or a
+    // failed install logs loudly and retries on the next start.
+    let market_urls = app_config.plugins.market_urls.clone();
+    tokio::spawn(async move {
+        let report = mcpstore::agents::market::bootstrap_detected(&market_urls).await;
+        for id in &report.enabled {
+            tracing::info!("[PLUGINS] Detected client installed from market: {id}");
+        }
+        for (id, error) in &report.failed {
+            tracing::warn!("[PLUGINS] {id}: bootstrap deferred (retries next start): {error}");
+        }
+    });
+
     let pid_path = default_pid_path();
     let pid = std::process::id();
     std::fs::write(&pid_path, pid.to_string())?;
@@ -88,8 +103,6 @@ pub async fn start_daemon(args: StoreSourceArgs) -> Result<(), Box<dyn std::erro
     });
     // Panel roles are internalized in the store: ControlPanel mounts the self-healing supervisor at setup;
     // DataPanel routes calls per its local config.toml [placement] (default local, "delegate" proxies to the control panel).
-    // Re-point legacy wired entries at their caller URLs before the gateway face builds its mounts.
-    crate::commands::api::client::refresh_wired_urls(&host.state);
     host.faces.start_all(&app_config, &host.state).await;
 
     let shutdown = Arc::new(tokio::sync::Notify::new());
@@ -383,11 +396,18 @@ async fn execute_operation(
         KernelOperation::StopHost => Ok(json!({"message": "KernelHost stopping"})),
         KernelOperation::PluginList => plugin_list(host),
         KernelOperation::PluginMarket => plugin_market(host).await,
+        KernelOperation::PluginRefresh => plugin_refresh(host).await,
         KernelOperation::PluginDetect => plugin_detect(host).await,
         KernelOperation::PluginInstall => plugin_install(host, payload).await,
-        KernelOperation::PluginUninstall => plugin_uninstall(payload).await,
+        KernelOperation::PluginUpdate => plugin_update(host, payload).await,
+        KernelOperation::PluginUninstall => plugin_uninstall(host, payload).await,
+        KernelOperation::ClientActivate | KernelOperation::ClientDeactivate => {
+            let activate = matches!(operation, KernelOperation::ClientActivate);
+            let id = plugin_id(&payload)?;
+            crate::commands::api::client::set_activation(&host.state, &id, activate).await
+        }
         KernelOperation::PluginEnable => plugin_enable(payload).await,
-        KernelOperation::PluginDisable => plugin_disable(payload).await,
+        KernelOperation::PluginDisable => plugin_disable(host, payload).await,
         KernelOperation::SubscribeEvents | KernelOperation::StreamToolExecution => {
             unreachable!("stream operations are handled before the request deadline")
         }
@@ -469,46 +489,64 @@ fn plugin_id(payload: &Value) -> Result<String, Error> {
 
 fn plugin_list(_host: &DaemonHost) -> Result<Value, Error> {
     let trace = mcpstore::agents::registry::load_trace();
-    let plugins: Vec<Value> = mcpstore::agents::registry::registry_report()
-        .into_iter()
-        .map(|report| {
-            let mut value = serde_json::to_value(&report)
-                .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?;
-            if let Some(version) = trace.market_versions.get(&report.id) {
-                value["market_version"] = json!(version);
-            }
-            Ok(value)
-        })
-        .collect::<Result<Vec<Value>, Error>>()?;
+    let catalog_fetched_at = mcpstore::agents::market::load_catalog()
+        .ok()
+        .map(|catalog| catalog.fetched_at);
     Ok(json!({
-        "plugins": plugins,
+        "plugins": mcpstore::agents::registry::registry_report(),
         "last_detect": trace.last_detect,
-        "market_fetched_at": trace.market_fetched_at,
+        "catalog_fetched_at": catalog_fetched_at,
     }))
 }
 
-async fn plugin_market(host: &DaemonHost) -> Result<Value, Error> {
-    let urls = plugin_market_urls(host);
-    let plugins = mcpstore::agents::market::list_market(&urls).await?;
-    Ok(json!({ "plugins": plugins }))
+/// Read the daemon's cached catalog; never fetches. `plugin refresh` is the
+/// explicit fetch. Missing cache → empty listing (same as the HTTP panel).
+async fn plugin_market(_host: &DaemonHost) -> Result<Value, Error> {
+    let Ok(catalog) = mcpstore::agents::market::load_catalog() else {
+        return Ok(json!({
+            "plugins": [],
+            "catalog_fetched_at": null,
+        }));
+    };
+    Ok(json!({
+        "plugins": mcpstore::agents::market::listings_from(&catalog),
+        "catalog_fetched_at": catalog.fetched_at,
+    }))
 }
 
-async fn plugin_detect(host: &DaemonHost) -> Result<Value, Error> {
+/// Fetch, validate, and cache the catalog from the configured source.
+async fn plugin_refresh(host: &DaemonHost) -> Result<Value, Error> {
     let urls = plugin_market_urls(host);
-    let detected = mcpstore::agents::market::detect_from_market(&urls).await?;
+    let catalog = mcpstore::agents::market::refresh_catalog(&urls).await?;
+    let plugins = mcpstore::agents::market::listings_from(&catalog);
+    Ok(json!({
+        "plugins": plugins,
+        "catalog_fetched_at": catalog.fetched_at,
+    }))
+}
+
+async fn plugin_detect(_host: &DaemonHost) -> Result<Value, Error> {
+    let detected = mcpstore::agents::market::detect()?;
     Ok(json!({ "detected": detected }))
 }
 
-async fn plugin_install(host: &DaemonHost, payload: Value) -> Result<Value, Error> {
+async fn plugin_install(_host: &DaemonHost, payload: Value) -> Result<Value, Error> {
     let id = plugin_id(&payload)?;
-    let urls = plugin_market_urls(host);
-    mcpstore::agents::market::install(&id, &urls).await?;
+    mcpstore::agents::market::install(&id).await?;
     Ok(json!({ "id": id, "installed": true, "enabled": false }))
 }
 
-async fn plugin_uninstall(payload: Value) -> Result<Value, Error> {
+/// Replace an installed plugin with the catalog's newer version, keeping its
+/// enablement.
+async fn plugin_update(_host: &DaemonHost, payload: Value) -> Result<Value, Error> {
     let id = plugin_id(&payload)?;
-    mcpstore::agents::market::uninstall(&id).await?;
+    let plugin_version = mcpstore::agents::market::update(&id).await?;
+    Ok(json!({ "id": id, "installed": true, "plugin_version": plugin_version }))
+}
+
+async fn plugin_uninstall(host: &DaemonHost, payload: Value) -> Result<Value, Error> {
+    let id = plugin_id(&payload)?;
+    crate::commands::api::client::uninstall_client(&host.state, &id).await?;
     Ok(json!({ "id": id, "installed": false }))
 }
 
@@ -518,9 +556,9 @@ async fn plugin_enable(payload: Value) -> Result<Value, Error> {
     Ok(json!({ "id": id, "enabled": true }))
 }
 
-async fn plugin_disable(payload: Value) -> Result<Value, Error> {
+async fn plugin_disable(host: &DaemonHost, payload: Value) -> Result<Value, Error> {
     let id = plugin_id(&payload)?;
-    mcpstore::agents::registry::disable(&id)?;
+    crate::commands::api::client::disable_client(&host.state, &id).await?;
     Ok(json!({ "id": id, "enabled": false }))
 }
 #[cfg(test)]

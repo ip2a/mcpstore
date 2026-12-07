@@ -89,6 +89,9 @@ export type AuthStatusView = {
   flow?: AuthFlow
   scopes?: string[]
   required_scope?: string
+  /** A stored identity was rejected even after a refresh attempt: a login
+   * had completed earlier, so a plain repeat is not the obvious fix. */
+  last_identity_rejected?: boolean
 }
 
 export type AuthorizationStart = {
@@ -329,6 +332,12 @@ export type ServiceTabsSettingsPayload = {
   show_disconnected?: boolean
 }
 
+export type PluginsSettingsPayload = {
+  market_urls?: string[]
+  /** Plugin-market-only HTTP(S)/SOCKS proxy; empty clears. */
+  proxy?: string | null
+}
+
 export type SettingsPayload = {
   language?: UiLanguage
   api?: { host?: string; port?: number; url_prefix?: string }
@@ -337,6 +346,7 @@ export type SettingsPayload = {
   diagnostics?: DiagnosticsSettingsPayload
   hosts?: HostsPayload
   service_tabs?: ServiceTabsSettingsPayload
+  plugins?: PluginsSettingsPayload
   [key: string]: unknown
 }
 
@@ -417,6 +427,7 @@ export type UpdateSettingsPayload = {
   diagnostics?: DiagnosticsSettingsPayload
   hosts?: HostsPayload
   service_tabs?: ServiceTabsSettingsPayload
+  plugins?: PluginsSettingsPayload
   [key: string]: unknown
 }
 
@@ -542,6 +553,10 @@ export {
   addService,
   addServiceFromConfig,
   declareAgentServiceScope,
+  getServiceScopeDescriptor,
+  patchServiceScopeAuth,
+  saveServiceClientSecret,
+  clearServiceClientSecret,
   removeServiceScope,
   updateServiceScope,
   parseKvLines,
@@ -552,11 +567,16 @@ export {
   getClientVersion,
   wireClient,
   unwireClient,
+  getClientDocument,
+  saveClientDocument,
+  type ClientDocument,
+  type ClientDocumentChange,
   getGatewayStatus,
   getGatewayRequests,
   getGatewayProjection,
   getWiredClients,
   type ClientInventory,
+  type ClientMcpItem,
   type DetectedBy,
   type ExposeConfig,
   type GatewayBoot,
@@ -567,8 +587,6 @@ export {
   type GatewayProjectionMount,
   type GatewayRequestRecord,
   type GatewayRequestsPage,
-  type WireOptions,
-  type WireResult,
   type WiredEntry,
 } from "./api/clients"
 export {

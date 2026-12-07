@@ -5,7 +5,7 @@ use std::time::Duration;
 use rmcp::transport::auth::{
     AuthError as RmcpAuthError, AuthorizationCallback, AuthorizationManager, AuthorizationMetadata,
     AuthorizationRequest, AuthorizationSession, ClientCredentialsConfig, CredentialStore,
-    JwtSigningAlgorithm as RmcpJwtSigningAlgorithm, OAuthState,
+    JwtSigningAlgorithm as RmcpJwtSigningAlgorithm, OAuthClientConfig, OAuthState,
 };
 use tokio::sync::Mutex;
 
@@ -16,7 +16,7 @@ use crate::identity::InstanceId;
 use crate::state::{AuthState, FailureInfo, FailurePhase, ServiceStateEvent, ServiceStateManager};
 
 use super::{
-    AuthConfig, AuthCredentialKey, AuthError, AuthFlow, AuthStatus, AuthStatusView,
+    AuthConfig, AuthCredentialKey, AuthError, AuthFlow, AuthMethod, AuthStatus, AuthStatusView,
     AuthorizationStart, ClientCredentialsAuthMethod, ClientSecret, JwtSigningAlgorithm,
     KeyringClientSecretStore, KeyringCredentialStore, KeyringPrivateKeyStore, KeyringStateStore,
     PrivateKey, SystemKeyring,
@@ -24,12 +24,48 @@ use super::{
 
 const AUTHORIZATION_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// Upper bound for a remembered `WWW-Authenticate` challenge. Real Bearer
+/// challenges are short header values; anything larger is noise, not a hint.
+const MAX_CHALLENGE_LEN: usize = 4096;
+/// An in-flight browser authorization. `expected_state` is the CSRF state
+/// issued at flow start: callbacks and timeout/denial recovery are bound to
+/// it, so a stale listener cannot consume or cancel a newer authorization.
+/// `restore_state` is the canonical auth state captured before the flow moved
+/// to `Authorizing`; abandoning the flow restores it so the status does not
+/// stick at "authorizing".
+struct PendingAuthorization {
+    session: AuthorizationSession,
+    expected_state: Option<String>,
+    restore_state: AuthState,
+}
+
+/// Stable keychain account component for dynamically registered clients. The
+/// registered client id is only known after registration, so the credential
+/// key uses this sentinel; the assigned id and tokens persist under it and
+/// are reused on later connects without re-registering. Dynamic slots are
+/// additionally isolated by the discovered issuer (an issuer component in the
+/// key), which also makes them structurally distinct from any explicit
+/// client_id slot; explicit configs are barred from the sentinel value itself.
+use super::config::RESERVED_DYNAMIC_CLIENT_ID as DYNAMIC_CLIENT_KEY_ID;
+
 #[derive(Clone)]
 pub struct AuthCoordinator {
     keyring: SystemKeyring,
     state_manager: Arc<ServiceStateManager>,
     refresh_locks: Arc<Mutex<HashMap<InstanceId, Arc<Mutex<()>>>>>,
-    sessions: Arc<Mutex<HashMap<InstanceId, AuthorizationSession>>>,
+    /// Instances whose stored identity was rejected even after a refresh
+    /// attempt: the login itself had completed earlier, so a plain "log in"
+    /// repeat is not the obvious fix and guidance should say so. Cleared
+    /// when a new login starts or completes. In-memory only.
+    identity_rejections: Arc<Mutex<HashSet<InstanceId>>>,
+    /// Bearer challenge from the last real handshake, keyed by instance and
+    /// the exact resource URL it was issued for. Feeds rmcp's reactive
+    /// metadata discovery (the challenge's resource_metadata pointer beats
+    /// well-known guessing). In-memory only: a fresh daemon discovers without
+    /// a challenge until the next handshake supplies one. The raw header
+    /// never leaves this map — only rmcp discovery consumes it.
+    challenges: Arc<Mutex<HashMap<(InstanceId, String), String>>>,
+    sessions: Arc<Mutex<HashMap<InstanceId, PendingAuthorization>>>,
     #[cfg(test)]
     oauth_http_client: Option<Arc<dyn OAuthHttpClient>>,
 }
@@ -53,7 +89,9 @@ impl AuthCoordinator {
             keyring,
             state_manager,
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
+            identity_rejections: Arc::new(Mutex::new(HashSet::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            challenges: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             oauth_http_client: None,
         })
@@ -105,7 +143,19 @@ impl AuthCoordinator {
             flow: auth_flow(auth),
             scopes: auth.scopes().to_vec(),
             required_scope: self.required_scope(instance_id).await,
+            last_identity_rejected: self.identity_rejections.lock().await.contains(&instance_id),
         }
+    }
+
+    /// Records that a stored identity was rejected even after a refresh
+    /// attempt (see the field docs). The next login start/completion clears
+    /// it.
+    pub(crate) async fn note_identity_rejected(&self, instance_id: InstanceId) {
+        self.identity_rejections.lock().await.insert(instance_id);
+    }
+
+    async fn clear_identity_rejection(&self, instance_id: InstanceId) {
+        self.identity_rejections.lock().await.remove(&instance_id);
     }
 
     pub async fn set_status(&self, instance_id: InstanceId, status: AuthStatus) {
@@ -175,9 +225,19 @@ impl AuthCoordinator {
         auth_required(instance_id, auth)
     }
 
-    pub async fn initialize_status(&self, instance_id: InstanceId, auth: &AuthConfig) {
+    pub async fn initialize_status(
+        &self,
+        instance_id: InstanceId,
+        auth: &AuthConfig,
+        method: AuthMethod,
+    ) {
         let current = self.status(instance_id).await;
-        let target = if auth.is_none() {
+        // No grant = nothing to authenticate yet: the connection goes out
+        // anonymous first, and a real challenge flips the status through
+        // record_failure. A present grant (explicit or materialized by the
+        // Auto sign-in click) always starts as "unauthenticated" — a stored
+        // grant means a login is expected, not that the service is open.
+        let target = if auth.is_none() || method == AuthMethod::None {
             AuthStatus::NotRequired
         } else if current == AuthStatus::NotRequired {
             AuthStatus::Unauthenticated
@@ -190,11 +250,16 @@ impl AuthCoordinator {
     pub async fn remove_status(&self, instance_id: InstanceId) {
         self.refresh_locks.lock().await.remove(&instance_id);
         self.sessions.lock().await.remove(&instance_id);
+        self.challenges
+            .lock()
+            .await
+            .retain(|(removed, _), _| removed != &instance_id);
     }
 
     pub async fn clear_statuses(&self) {
         self.refresh_locks.lock().await.clear();
         self.sessions.lock().await.clear();
+        self.challenges.lock().await.clear();
     }
 
     pub async fn retain_statuses(&self, instance_ids: &HashSet<InstanceId>) {
@@ -206,6 +271,10 @@ impl AuthCoordinator {
             .lock()
             .await
             .retain(|instance_id, _| instance_ids.contains(instance_id));
+        self.challenges
+            .lock()
+            .await
+            .retain(|(instance_id, _), _| instance_ids.contains(instance_id));
     }
 
     pub fn credential_store(&self, key: &AuthCredentialKey) -> KeyringCredentialStore {
@@ -231,8 +300,21 @@ impl AuthCoordinator {
         auth: &AuthConfig,
         secret: ClientSecret,
     ) -> Result<(), AuthError> {
-        let key = credential_key(instance_id, base_url, auth)?;
+        let key = credential_key(instance_id, base_url, auth, None)?;
         self.client_secret_store(&key).save(&secret).await
+    }
+
+    /// Removes a previously saved client secret. Only explicit identities
+    /// carry user-supplied secrets, so a dynamic-identity config fails here
+    /// exactly like it does on save.
+    pub async fn clear_client_secret(
+        &self,
+        instance_id: InstanceId,
+        base_url: &str,
+        auth: &AuthConfig,
+    ) -> Result<(), AuthError> {
+        let key = credential_key(instance_id, base_url, auth, None)?;
+        self.client_secret_store(&key).clear().await
     }
 
     pub async fn save_private_key(
@@ -242,7 +324,7 @@ impl AuthCoordinator {
         auth: &AuthConfig,
         private_key: PrivateKey,
     ) -> Result<(), AuthError> {
-        let key = credential_key(instance_id, base_url, auth)?;
+        let key = credential_key(instance_id, base_url, auth, None)?;
         self.private_key_store(&key).save(&private_key).await
     }
 
@@ -257,22 +339,48 @@ impl AuthCoordinator {
         };
         validate_rmcp_resource(base_url, auth)?;
 
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
+        self.clear_identity_rejection(instance_id).await;
+        // A retry supersedes the old browser flow. Its timeout must restore
+        // the original status, not the transient Authorizing status.
+        let previous = self.sessions.lock().await.remove(&instance_id);
+        let restore_state = match previous {
+            Some(pending) => pending.restore_state,
+            None => self.current_auth_state(instance_id).await,
+        };
         self.set_status(instance_id, AuthStatus::Authorizing).await;
         let result = async {
-            let key = credential_key(instance_id, base_url, auth)?;
+            // Dynamic slots are issuer-namespaced: resolve metadata before
+            // keying (and reuse it on the manager, so discovery happens once).
+            let (key, pre_resolution) = self
+                .resolved_credential_key(instance_id, base_url, auth)
+                .await
+                .map_err(|error| {
+                    map_keying_error(error, || AuthError::AuthorizationStartFailed)
+                })?;
             let mut manager = self.new_manager(base_url, &key).await?;
-            let resolution = manager.resolve_metadata().await.map_err(|error| {
-                tracing::warn!(
-                    instance_id = %instance_id,
-                    error = %error,
-                    "OAuth metadata resolution failed"
-                );
-                AuthError::AuthorizationStartFailed
-            })?;
+            let resolution = match pre_resolution {
+                Some(resolution) => resolution,
+                None => self
+                    .resolve_metadata(instance_id, base_url, &manager)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(
+                            instance_id = %instance_id,
+                            error = %error,
+                            "OAuth metadata resolution failed"
+                        );
+                        AuthError::AuthorizationStartFailed
+                    })?,
+            };
             validate_authorization_code_client_auth_method(
                 config.client_auth_method.clone(),
                 &resolution.metadata,
             )?;
+            if config.uses_dynamic_identity() {
+                validate_dynamic_registration_trust(&resolution)?;
+            }
             if config.client_metadata_url.is_some()
                 && resolution
                     .metadata
@@ -305,6 +413,10 @@ impl AuthCoordinator {
                 }
             } else if let Some(client_metadata_url) = config.client_metadata_url.as_deref() {
                 request = request.with_client_metadata_url(client_metadata_url);
+            } else if config.uses_dynamic_identity() {
+                // No client identity: rmcp falls through to Dynamic Client
+                // Registration at the discovered registration_endpoint.
+                request = request.with_client_name("mcpstore");
             }
             let session = AuthorizationSession::new(manager, request).await.map_err(
                 |(_manager, error)| {
@@ -317,13 +429,20 @@ impl AuthCoordinator {
                 },
             )?;
 
-            let authorization_url = session.get_authorization_url().to_string();
-            self.sessions.lock().await.insert(instance_id, session);
-            Ok(AuthorizationStart {
+            let start = AuthorizationStart {
                 instance_id,
-                authorization_url,
+                authorization_url: session.get_authorization_url().to_string(),
                 scopes: config.scopes.clone(),
-            })
+            };
+            self.sessions.lock().await.insert(
+                instance_id,
+                PendingAuthorization {
+                    session,
+                    expected_state: start.expected_state(),
+                    restore_state,
+                },
+            );
+            Ok(start)
         }
         .await;
 
@@ -356,18 +475,30 @@ impl AuthCoordinator {
         state: &str,
         issuer: Option<&str>,
     ) -> Result<(), AuthError> {
-        let session = self.sessions.lock().await.remove(&instance_id);
-        let Some(session) = session else {
-            self.set_status(instance_id, AuthStatus::Unauthenticated)
-                .await;
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
+        let pending = self.sessions.lock().await.remove(&instance_id);
+        let Some(pending) = pending else {
+            // No pending flow (never begun, already completed, or abandoned):
+            // reject without touching the status, so a duplicate browser
+            // request cannot stomp the state a completed flow just recorded.
             return Err(AuthError::CallbackRejected);
         };
+        if pending.expected_state.is_some() && pending.expected_state.as_deref() != Some(state) {
+            // Wrong generation (stale listener, wrong service on a shared
+            // port): put the pending flow back untouched so the legitimate
+            // callback can still complete.
+            self.sessions.lock().await.insert(instance_id, pending);
+            return Err(AuthError::CallbackRejected);
+        }
 
-        match session
+        match pending
+            .session
             .handle_callback_with_issuer(code, state, issuer)
             .await
         {
             Ok(_) => {
+                self.clear_identity_rejection(instance_id).await;
                 self.set_status(instance_id, AuthStatus::Authenticated)
                     .await;
                 Ok(())
@@ -377,6 +508,54 @@ impl AuthCoordinator {
                     .await;
                 Err(AuthError::CallbackRejected)
             }
+        }
+    }
+
+    /// Recovers a pending browser authorization after a listener timeout or a
+    /// provider denial. Generation-bound: `expected_state` must match the
+    /// state issued when the flow began, so a stale abandon can never cancel
+    /// a newer authorization. Restores the auth state captured at flow start;
+    /// a flow that already completed or was reset elsewhere is left untouched.
+    pub(crate) async fn abandon_authorization(
+        &self,
+        instance_id: InstanceId,
+        expected_state: Option<&str>,
+    ) {
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
+        let pending = self.sessions.lock().await.remove(&instance_id);
+        let Some(pending) = pending else {
+            return; // no pending flow: nothing to recover
+        };
+        if pending.expected_state.as_deref() != expected_state {
+            // Stale abandonment aimed at an older flow: restore the entry.
+            self.sessions.lock().await.insert(instance_id, pending);
+            return;
+        }
+        let current = match self.state_manager.get(instance_id).await {
+            Ok(Some(state)) => state.auth,
+            // Racy teardown dropped the record; nothing left to recover.
+            Ok(None) | Err(_) => return,
+        };
+        if !matches!(current, AuthState::Authorizing) {
+            return;
+        }
+        self.state_manager
+            .dispatch(
+                instance_id,
+                ServiceStateEvent::AuthChanged(pending.restore_state, None),
+                chrono::Utc::now().timestamp(),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("canonical auth transition failed for {instance_id}: {error}")
+            });
+    }
+
+    async fn current_auth_state(&self, instance_id: InstanceId) -> AuthState {
+        match self.state_manager.get(instance_id).await {
+            Ok(Some(state)) => state.auth,
+            Ok(None) | Err(_) => AuthState::Unauthenticated,
         }
     }
 
@@ -398,27 +577,43 @@ impl AuthCoordinator {
         auth: &AuthConfig,
     ) -> Result<AuthorizationManager, AuthError> {
         validate_rmcp_resource(base_url, auth)?;
-        let refresh_lock = self.refresh_lock(instance_id).await;
-        let _refresh_guard = refresh_lock.lock().await;
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
         self.set_status(instance_id, AuthStatus::Refreshing).await;
         let result: Result<AuthorizationManager, AuthError> = async {
             match auth {
                 AuthConfig::OAuthAuthorizationCode(config) => {
-                    let key = credential_key(instance_id, base_url, auth)?;
+                    let (key, pre_resolution) = self
+                        .resolved_credential_key(instance_id, base_url, auth)
+                        .await
+                        .map_err(|error| map_keying_error(error, || AuthError::RefreshFailed))?;
                     let mut manager = self.new_manager(base_url, &key).await?;
-                    if !matches!(
-                        config.client_auth_method,
-                        super::AuthorizationCodeClientAuthMethod::None
-                    ) {
-                        let resolution = manager
-                            .resolve_metadata()
-                            .await
+                    match pre_resolution {
+                        // Dynamic slot: metadata (and issuer) already known.
+                        Some(resolution) => {
+                            validate_authorization_code_client_auth_method(
+                                config.client_auth_method.clone(),
+                                &resolution.metadata,
+                            )
                             .map_err(|_| AuthError::RefreshFailed)?;
-                        validate_authorization_code_client_auth_method(
-                            config.client_auth_method.clone(),
-                            &resolution.metadata,
-                        )?;
-                        manager.set_metadata(resolution.metadata);
+                            manager.set_metadata(resolution.metadata);
+                        }
+                        None if !matches!(
+                            config.client_auth_method,
+                            super::AuthorizationCodeClientAuthMethod::None
+                        ) =>
+                        {
+                            let resolution = self
+                                .resolve_metadata(instance_id, base_url, &manager)
+                                .await
+                                .map_err(|_| AuthError::RefreshFailed)?;
+                            validate_authorization_code_client_auth_method(
+                                config.client_auth_method.clone(),
+                                &resolution.metadata,
+                            )?;
+                            manager.set_metadata(resolution.metadata);
+                        }
+                        None => {}
                     }
                     if !manager
                         .initialize_from_store()
@@ -465,6 +660,7 @@ impl AuthCoordinator {
     ) {
         self.clear_tokens(instance_id, base_url, auth).await.ok();
         self.sessions.lock().await.remove(&instance_id);
+        self.note_identity_rejected(instance_id).await;
         self.set_status(instance_id, AuthStatus::Unauthenticated)
             .await;
     }
@@ -480,12 +676,20 @@ impl AuthCoordinator {
             return Err(AuthError::UnsupportedFlow);
         };
         validate_rmcp_resource(base_url, auth)?;
-        let key = credential_key(instance_id, base_url, auth)?;
-        let mut manager = self.new_manager(base_url, &key).await?;
-        let resolution = manager
-            .resolve_metadata()
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
+        let (key, pre_resolution) = self
+            .resolved_credential_key(instance_id, base_url, auth)
             .await
-            .map_err(|_| AuthError::AuthorizationStartFailed)?;
+            .map_err(|error| map_keying_error(error, || AuthError::AuthorizationStartFailed))?;
+        let mut manager = self.new_manager(base_url, &key).await?;
+        let resolution = match pre_resolution {
+            Some(resolution) => resolution,
+            None => self
+                .resolve_metadata(instance_id, base_url, &manager)
+                .await
+                .map_err(|_| AuthError::AuthorizationStartFailed)?,
+        };
         validate_authorization_code_client_auth_method(
             config.client_auth_method.clone(),
             &resolution.metadata,
@@ -498,6 +702,35 @@ impl AuthCoordinator {
         {
             return Err(AuthError::Required(auth_required(instance_id, auth)));
         }
+        // rmcp's configure_client_id (the stored-identity path) rebuilds the
+        // oauth2 client with the base URL as redirect_uri — against a strict
+        // AS the upgrade authorize request would point at the resource URL
+        // and be rejected. Point it back at the registered callback, keeping
+        // a stored confidential-client secret.
+        let (stored_client_id, _) = manager
+            .get_credentials()
+            .await
+            .map_err(|_| AuthError::AuthorizationStartFailed)?;
+        let mut client_config =
+            OAuthClientConfig::new(stored_client_id, config.redirect_uri.clone());
+        // Keep the manager's current application type, matching the engine's
+        // own stored-identity path (configure_client_id).
+        client_config.application_type = None;
+        if !matches!(
+            config.client_auth_method,
+            super::AuthorizationCodeClientAuthMethod::None
+        ) {
+            let secret = self
+                .client_secret_store(&key)
+                .load()
+                .await
+                .map_err(|_| AuthError::AuthorizationStartFailed)?
+                .ok_or(AuthError::MissingClientCredential)?;
+            client_config = client_config.with_client_secret(secret.expose());
+        }
+        manager
+            .configure_client(client_config)
+            .map_err(|_| AuthError::AuthorizationStartFailed)?;
         let authorization_url = manager
             .request_scope_upgrade(required_scope)
             .await
@@ -507,17 +740,29 @@ impl AuthCoordinator {
             authorization_url.clone(),
             &config.redirect_uri,
         );
-        self.sessions.lock().await.insert(instance_id, session);
-        self.set_status(instance_id, AuthStatus::Authorizing).await;
         let mut scopes = config.scopes.clone();
         scopes.extend(required_scope.split_whitespace().map(ToString::to_string));
         scopes.sort();
         scopes.dedup();
-        Ok(AuthorizationStart {
+        let start = AuthorizationStart {
             instance_id,
             authorization_url,
             scopes,
-        })
+        };
+        // An abandoned scope upgrade must fall back to the upgrade-required
+        // prompt (the scope is still missing), not to plain "authorizing".
+        self.sessions.lock().await.insert(
+            instance_id,
+            PendingAuthorization {
+                session,
+                expected_state: start.expected_state(),
+                restore_state: AuthState::ScopeUpgradeRequired {
+                    required_scope: Some(required_scope.trim().to_string()),
+                },
+            },
+        );
+        self.set_status(instance_id, AuthStatus::Authorizing).await;
+        Ok(start)
     }
 
     pub async fn logout(
@@ -529,7 +774,12 @@ impl AuthCoordinator {
         if auth.is_none() {
             return Err(AuthError::UnsupportedFlow);
         }
-        let key = credential_key(instance_id, base_url, auth)?;
+        let flow_lock = self.flow_lock(instance_id).await;
+        let _flow_guard = flow_lock.lock().await;
+        let (key, _) = self
+            .resolved_credential_key(instance_id, base_url, auth)
+            .await
+            .map_err(|error| map_keying_error(error, || AuthError::ProviderFailure))?;
         self.credential_store(&key)
             .clear()
             .await
@@ -550,8 +800,22 @@ impl AuthCoordinator {
         auth: &AuthConfig,
     ) -> Result<AuthorizationManager, AuthError> {
         validate_rmcp_resource(base_url, auth)?;
-        let key = credential_key(instance_id, base_url, auth)?;
+        let (key, pre_resolution) = self
+            .resolved_credential_key(instance_id, base_url, auth)
+            .await
+            .map_err(|error| map_keying_error(error, || AuthError::ProviderFailure))?;
         let mut manager = self.new_manager(base_url, &key).await?;
+        if let (AuthConfig::OAuthAuthorizationCode(config), Some(resolution)) =
+            (auth, &pre_resolution)
+        {
+            // Dynamic slot: metadata (and issuer) already known.
+            validate_authorization_code_client_auth_method(
+                config.client_auth_method.clone(),
+                &resolution.metadata,
+            )
+            .map_err(|_| AuthError::ProviderFailure)?;
+            manager.set_metadata(resolution.metadata.clone());
+        }
         let initialized = manager
             .initialize_from_store()
             .await
@@ -559,15 +823,17 @@ impl AuthCoordinator {
 
         if initialized {
             if let AuthConfig::OAuthAuthorizationCode(config) = auth {
-                let resolution = manager
-                    .resolve_metadata()
-                    .await
-                    .map_err(|_| AuthError::ProviderFailure)?;
-                validate_authorization_code_client_auth_method(
-                    config.client_auth_method.clone(),
-                    &resolution.metadata,
-                )?;
-                manager.set_metadata(resolution.metadata);
+                if pre_resolution.is_none() {
+                    let resolution = self
+                        .resolve_metadata(instance_id, base_url, &manager)
+                        .await
+                        .map_err(|_| AuthError::ProviderFailure)?;
+                    validate_authorization_code_client_auth_method(
+                        config.client_auth_method.clone(),
+                        &resolution.metadata,
+                    )?;
+                    manager.set_metadata(resolution.metadata);
+                }
             }
             match manager.get_access_token().await {
                 Ok(_) => {
@@ -608,7 +874,7 @@ impl AuthCoordinator {
         let AuthConfig::OAuthClientCredentials(config) = auth else {
             return Err(AuthError::UnsupportedFlow);
         };
-        let key = credential_key(instance_id, base_url, auth)?;
+        let key = credential_key(instance_id, base_url, auth, None)?;
         let manager = self.new_manager(base_url, &key).await?;
         let client_credentials = match config.client_auth_method {
             ClientCredentialsAuthMethod::ClientSecretPost => {
@@ -676,7 +942,12 @@ impl AuthCoordinator {
         .map_err(|_| AuthError::ProviderFailure)?
     }
 
-    async fn refresh_lock(&self, instance_id: InstanceId) -> Arc<Mutex<()>> {
+    /// Per-instance gate for the auth flows that mutate the pending session
+    /// and the auth status (begin/complete/abandon/refresh/logout). Held
+    /// across the whole operation so their check-then-act sequences cannot
+    /// interleave; a stale timeout/denial and a completing callback therefore
+    /// observe a coherent session-and-status pair.
+    async fn flow_lock(&self, instance_id: InstanceId) -> Arc<Mutex<()>> {
         let mut locks = self.refresh_locks.lock().await;
         Arc::clone(
             locks
@@ -685,11 +956,62 @@ impl AuthCoordinator {
         )
     }
 
-    async fn new_manager(
+    /// Remember the Bearer challenge carried by a real handshake response,
+    /// keyed by instance and the exact resource URL it was issued for, so
+    /// later metadata discovery follows the server's own resource_metadata
+    /// pointer instead of guessing well-known URLs. Non-Bearer challenges are
+    /// not OAuth hints and are ignored.
+    pub(crate) async fn remember_challenge(
         &self,
+        instance_id: InstanceId,
+        resource: &str,
+        www_authenticate: &str,
+    ) {
+        let is_bearer = www_authenticate
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Bearer"));
+        if !is_bearer || www_authenticate.len() > MAX_CHALLENGE_LEN {
+            return;
+        }
+        self.challenges.lock().await.insert(
+            (instance_id, resource.to_string()),
+            www_authenticate.to_string(),
+        );
+    }
+
+    /// The challenge remembered for this exact instance and resource, if any.
+    /// `None` on a fresh start or after the resource changed — discovery then
+    /// proceeds without a challenge hint.
+    pub(crate) async fn remembered_challenge(
+        &self,
+        instance_id: InstanceId,
+        resource: &str,
+    ) -> Option<String> {
+        self.challenges
+            .lock()
+            .await
+            .get(&(instance_id, resource.to_string()))
+            .cloned()
+    }
+
+    /// Metadata resolution that prefers the challenge remembered from the
+    /// last real handshake (its resource_metadata pointer outranks
+    /// well-known guessing). Without a cached challenge this is plain
+    /// discovery, matching the pre-challenge behavior.
+    async fn resolve_metadata(
+        &self,
+        instance_id: InstanceId,
         base_url: &str,
-        key: &AuthCredentialKey,
-    ) -> Result<AuthorizationManager, AuthError> {
+        manager: &AuthorizationManager,
+    ) -> Result<rmcp::transport::auth::AuthorizationMetadataResolution, RmcpAuthError> {
+        let challenge = self.remembered_challenge(instance_id, base_url).await;
+        manager
+            .resolve_metadata_from_challenge(challenge.as_deref())
+            .await
+    }
+
+    async fn bare_manager(&self, base_url: &str) -> Result<AuthorizationManager, AuthError> {
         #[cfg(test)]
         let manager = match self.oauth_http_client.as_ref() {
             Some(client) => {
@@ -699,10 +1021,59 @@ impl AuthCoordinator {
         };
         #[cfg(not(test))]
         let manager = AuthorizationManager::new(base_url).await;
-        let mut manager = manager.map_err(|_| AuthError::ProviderFailure)?;
+        manager.map_err(|_| AuthError::ProviderFailure)
+    }
+
+    async fn new_manager(
+        &self,
+        base_url: &str,
+        key: &AuthCredentialKey,
+    ) -> Result<AuthorizationManager, AuthError> {
+        let mut manager = self.bare_manager(base_url).await?;
         manager.set_credential_store(self.credential_store(key));
         manager.set_state_store(self.state_store(key, AUTHORIZATION_STATE_TTL));
         Ok(manager)
+    }
+
+    /// Credential slot key plus metadata resolved ahead of manager
+    /// construction. Dynamic registration slots carry the discovered issuer
+    /// (per-issuer isolation, and structurally distinct from any explicit
+    /// client_id slot); explicit identities keep legacy issuer-less keys so
+    /// stored credentials from earlier versions keep resolving. The
+    /// resolution, when present, can be handed to the manager via
+    /// `set_metadata` to avoid a second discovery round-trip.
+    async fn resolved_credential_key(
+        &self,
+        instance_id: InstanceId,
+        base_url: &str,
+        auth: &AuthConfig,
+    ) -> Result<
+        (
+            AuthCredentialKey,
+            Option<rmcp::transport::auth::AuthorizationMetadataResolution>,
+        ),
+        AuthError,
+    > {
+        let resolution = match auth {
+            AuthConfig::OAuthAuthorizationCode(config) if config.uses_dynamic_identity() => {
+                let manager = self.bare_manager(base_url).await?;
+                Some(
+                    self.resolve_metadata(instance_id, base_url, &manager)
+                        .await
+                        .map_err(|_| AuthError::ProviderFailure)?,
+                )
+            }
+            _ => None,
+        };
+        let key = credential_key(
+            instance_id,
+            base_url,
+            auth,
+            resolution
+                .as_ref()
+                .and_then(|resolution| resolution.metadata.issuer.as_deref()),
+        )?;
+        Ok((key, resolution))
     }
 
     async fn clear_tokens(
@@ -711,7 +1082,10 @@ impl AuthCoordinator {
         base_url: &str,
         auth: &AuthConfig,
     ) -> Result<(), AuthError> {
-        let key = credential_key(instance_id, base_url, auth)?;
+        let (key, _) = self
+            .resolved_credential_key(instance_id, base_url, auth)
+            .await
+            .map_err(|error| map_keying_error(error, || AuthError::ProviderFailure))?;
         self.credential_store(&key)
             .clear()
             .await
@@ -728,6 +1102,45 @@ fn validate_rmcp_resource(base_url: &str, auth: &AuthConfig) -> Result<(), AuthE
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// Verify the discovery result is trustworthy for Dynamic Client
+/// Registration: the authorization server metadata must actually be
+/// published (not the legacy synthesized-endpoint fallback) and must
+/// advertise a registration_endpoint that is HTTPS (plain HTTP only for
+/// loopback, so local mock/dev servers keep working).
+fn validate_dynamic_registration_trust(
+    resolution: &rmcp::transport::auth::AuthorizationMetadataResolution,
+) -> Result<(), AuthError> {
+    if !resolution.source.is_discovered() {
+        return Err(AuthError::InvalidConfig(
+            "authorization server metadata was not discovered; dynamic registration requires published OAuth metadata with a registration_endpoint (pre-register a client and set auth.client_id otherwise)"
+                .to_string(),
+        ));
+    }
+    let Some(registration_endpoint) = resolution.metadata.registration_endpoint.as_deref() else {
+        return Err(AuthError::InvalidConfig(
+            "authorization server does not advertise registration_endpoint; pre-register a client and set auth.client_id"
+                .to_string(),
+        ));
+    };
+    validate_registration_endpoint(registration_endpoint)
+}
+
+fn validate_registration_endpoint(value: &str) -> Result<(), AuthError> {
+    let url = url::Url::parse(value).map_err(|_| {
+        AuthError::InvalidConfig("registration_endpoint must be a valid URL".to_string())
+    })?;
+    let loopback = matches!(
+        url.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("::1")
+    );
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        return Err(AuthError::InvalidConfig(format!(
+            "registration_endpoint must be HTTPS (plain HTTP only for loopback), got {value}"
+        )));
     }
     Ok(())
 }
@@ -784,24 +1197,67 @@ fn auth_method_name(method: &super::AuthorizationCodeClientAuthMethod) -> &'stat
     }
 }
 
-fn credential_key(
+/// Credential-keying errors that stem from the stored configuration (invalid
+/// config, wrong flow) surface as themselves at every call site; transient
+/// failures map to the operation-specific variant.
+fn map_keying_error(error: AuthError, fallback: impl FnOnce() -> AuthError) -> AuthError {
+    match error {
+        error @ (AuthError::InvalidConfig(_) | AuthError::UnsupportedFlow) => error,
+        _ => fallback(),
+    }
+}
+
+pub(crate) fn credential_key(
     instance_id: InstanceId,
     base_url: &str,
     auth: &AuthConfig,
+    issuer: Option<&str>,
 ) -> Result<AuthCredentialKey, AuthError> {
     let client_id = match auth {
         AuthConfig::None => return Err(AuthError::UnsupportedFlow),
-        AuthConfig::OAuthAuthorizationCode(config) => config
-            .client_id
-            .clone()
-            .or_else(|| config.client_metadata_url.clone())
-            .ok_or_else(|| {
-                AuthError::InvalidConfig(
-                    "configure auth.client_id or auth.client_metadata_url".to_string(),
-                )
-            })?,
+        AuthConfig::OAuthAuthorizationCode(config) => {
+            if config.uses_dynamic_identity() {
+                DYNAMIC_CLIENT_KEY_ID.to_string()
+            } else {
+                config
+                    .client_id
+                    .clone()
+                    .or_else(|| config.client_metadata_url.clone())
+                    .ok_or_else(|| {
+                        AuthError::InvalidConfig(
+                            "configure auth.client_id or auth.client_metadata_url".to_string(),
+                        )
+                    })?
+            }
+        }
         AuthConfig::OAuthClientCredentials(config) => config.client_id.clone(),
     };
+    if matches!(
+        auth,
+        AuthConfig::OAuthAuthorizationCode(config) if config.uses_dynamic_identity()
+    ) {
+        // Dynamic slots are issuer-namespaced: every dynamic operation must be
+        // keyed by the discovered issuer. There is deliberately no issuer-less
+        // fallback — a missing issuer fails loudly instead of collapsing into
+        // a slot an explicit client could share.
+        let issuer = issuer.ok_or_else(|| {
+            AuthError::InvalidConfig(
+                "dynamic registration credentials must be keyed by the discovered issuer"
+                    .to_string(),
+            )
+        })?;
+        return Ok(AuthCredentialKey::with_issuer(
+            instance_id,
+            Some(auth.resource().unwrap_or(base_url).to_string()),
+            auth.audience().map(ToString::to_string),
+            client_id,
+            auth.scopes().iter().cloned(),
+            auth.credential_profile().map(ToString::to_string),
+            Some(issuer.to_string()),
+        ));
+    }
+    // Explicit identities keep the legacy issuer-less key shape so stored
+    // credentials from earlier versions keep resolving byte-for-byte.
     Ok(AuthCredentialKey::new(
         instance_id,
         Some(auth.resource().unwrap_or(base_url).to_string()),

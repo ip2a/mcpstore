@@ -38,6 +38,7 @@ fn stdio_config() -> ServerConfig {
         env: HashMap::new(),
         headers: HashMap::new(),
         auth: Default::default(),
+        auth_method: Default::default(),
         transport: Some("stdio".to_string()),
         working_dir: None,
         description: Some("fixture".to_string()),
@@ -314,6 +315,67 @@ async fn gateway_backend_preserves_memory_store_and_is_reused() {
 }
 
 #[tokio::test]
+async fn activation_registers_empty_scope_and_deactivation_revokes_live_url() {
+    mcpstore::agents::registry::install_for_tests();
+    let base = unique_temp_dir_path("client-activation");
+    std::fs::create_dir(&base).unwrap();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(base.join("mcp.json").to_string_lossy().into_owned()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some(unique_namespace()),
+        ..Default::default()
+    })
+    .unwrap();
+    let state = state_for_store(store.clone());
+    let runtime = client::ensure_gateway_backend(&state, &GatewayOptions::default())
+        .await
+        .unwrap();
+    let request = || {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp/detected-only")
+            .header("content-type", "application/json")
+            .header("accept", "*/*")
+            .header("host", "127.0.0.1")
+            .body(axum::body::Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            ))
+            .unwrap()
+    };
+    assert_eq!(runtime.handle(request()).await.status(), 404);
+    // No external MCP document or recommended entry exists for this plugin.
+    let mount = client::set_activation(&state, "detected-only", true)
+        .await
+        .unwrap();
+    assert_eq!(mount["scope"]["agent_id"], "detected-only");
+    assert!(mount["url"]
+        .as_str()
+        .unwrap()
+        .ends_with("/mcp/detected-only"));
+    let response = runtime.handle(request()).await;
+    assert_eq!(response.status(), 200);
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let message: Value = serde_json::from_slice(&body).unwrap();
+    assert!(message["result"]["tools"].is_array(), "{message}");
+    client::set_activation(&state, "detected-only", false)
+        .await
+        .unwrap();
+    assert_eq!(runtime.handle(request()).await.status(), 404);
+    assert!(store
+        .find_agent("detected-only")
+        .await
+        .unwrap()
+        .unwrap()
+        .instance_ids
+        .is_empty());
+    drop(runtime);
+    drop(state);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
 async fn client_config_import_preserves_secrets_and_rejects_conflicts() {
     mcpstore::agents::registry::install_for_tests();
     let path = unique_temp_dir_path("client-config-api").with_extension("json");
@@ -365,7 +427,7 @@ async fn client_config_import_preserves_secrets_and_rejects_conflicts() {
     let partial_import = client
         .post(format!("{base_url}/client-config/import"))
         .json(&json!({
-            "client": "claude",
+            "client": "alpha",
             "path": path,
             "names": ["new", "conflict"]
         }))
@@ -383,7 +445,7 @@ async fn client_config_import_preserves_secrets_and_rejects_conflicts() {
     let import = client
         .post(format!("{base_url}/client-config/import"))
         .json(&json!({
-            "client": "claude",
+            "client": "alpha",
             "path": path,
             "names": ["existing"]
         }))
@@ -875,6 +937,119 @@ async fn store_scope_endpoint_declares_scope_for_existing_agent_only_definition(
 }
 
 #[tokio::test]
+async fn scope_auth_patch_replaces_only_auth_and_preserves_scope_settings() {
+    let fixture_dir = unique_temp_dir_path("mcpstore-api-scope-auth-patch");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let config_path = fixture_dir.join("mcp.json");
+    let store = MCPStore::setup(Some(config_path.to_str().unwrap())).unwrap();
+    let mut config = stdio_config();
+    let mut scopes = ScopeDeclarations::default();
+    scopes
+        .agents
+        .insert("agent-a".to_string(), ScopeDescriptor::default());
+    config.mcpstore = Some(McpStoreExtension {
+        scopes,
+        ..McpStoreExtension::default()
+    });
+    store.add_service("demo", config).await.unwrap();
+
+    let (addr, handle) = spawn_test_api(store).await;
+    let client = reqwest::Client::new();
+    let base_url = format!("http://{addr}");
+
+    // Give the store scope settings a first-login patch must not lose:
+    // transport/url/headers overrides plus a lifecycle policy.
+    let declare = client
+        .put(format!("{base_url}/services/demo/scopes/store"))
+        .json(&json!({
+            "config": {
+                "transport": "streamable-http",
+                "url": "https://mcp.example/mcp",
+                "headers": {"X-Trace-Route": "eu-central"}
+            },
+            "lifecycle": {"startup_policy": "lazy", "restart_policy": "on-failure:3"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        declare.status().is_success(),
+        "scope declare failed: {} {}",
+        declare.status(),
+        declare.text().await.unwrap_or_default()
+    );
+
+    let patch = client
+        .put(format!("{base_url}/services/demo/scopes/auth?scope=store"))
+        .json(&json!({
+            "auth": {"type": "oauth_authorization_code", "client_registration": "dynamic"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        patch.status().is_success(),
+        "auth patch failed: {} {}",
+        patch.status(),
+        patch.text().await.unwrap_or_default()
+    );
+
+    let native = client
+        .get(format!("{base_url}/config"))
+        .send()
+        .await
+        .unwrap();
+    let native_payload = native.json::<Value>().await.unwrap();
+    let scope_config =
+        &native_payload["data"]["mcpServers"]["demo"]["_mcpstore"]["scopes"]["store"];
+    // Auth landed…
+    assert_eq!(
+        scope_config["config"]["auth"],
+        json!({"type": "oauth_authorization_code", "client_registration": "dynamic"})
+    );
+    // …while every pre-existing scope setting survived the patch.
+    assert_eq!(scope_config["config"]["url"], "https://mcp.example/mcp");
+    assert_eq!(
+        scope_config["config"]["headers"]["X-Trace-Route"],
+        "eu-central"
+    );
+    assert_eq!(scope_config["config"]["transport"], "streamable-http");
+    assert_eq!(scope_config["lifecycle"]["startup_policy"], "lazy");
+    assert_eq!(scope_config["lifecycle"]["restart_policy"], "on-failure:3");
+
+    // The read-only descriptor endpoint mirrors what the edit form echoes back.
+    let descriptor = client
+        .get(format!(
+            "{base_url}/services/demo/scopes/descriptor?scope=store"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(descriptor.status().is_success());
+    let descriptor_payload = descriptor.json::<Value>().await.unwrap();
+    assert_eq!(
+        descriptor_payload["data"]["descriptor"]["config"]["auth"],
+        json!({"type": "oauth_authorization_code", "client_registration": "dynamic"})
+    );
+    assert_eq!(
+        descriptor_payload["data"]["descriptor"]["lifecycle"]["restart_policy"],
+        "on-failure:3"
+    );
+
+    // An invalid auth payload must be rejected at the boundary, not stored.
+    let invalid = client
+        .put(format!("{base_url}/services/demo/scopes/auth?scope=store"))
+        .json(&json!({"auth": {"type": "nonsense"}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(!invalid.status().is_success());
+
+    handle.abort();
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+#[tokio::test]
 async fn definition_and_scope_routes_are_explicit_and_isolated() {
     let fixture_dir = unique_temp_dir_path("mcpstore-api-explicit-scope-routes");
     std::fs::create_dir_all(&fixture_dir).unwrap();
@@ -1005,7 +1180,7 @@ async fn post_service_attaches_missing_agent_scope_when_definition_exists() {
             "command": "printf",
             "args": ["store"],
             "transport": "stdio",
-            "_mcpstore": {"scopes": {"agents": {"claude": {}}}}
+            "_mcpstore": {"scopes": {"agents": {"alpha": {}}}}
         }))
         .send()
         .await
@@ -1018,7 +1193,7 @@ async fn post_service_attaches_missing_agent_scope_when_definition_exists() {
 
     let agent_list = client
         .get(format!(
-            "{base_url}/services/list?scope=agent&agent_id=claude"
+            "{base_url}/services/list?scope=agent&agent_id=alpha"
         ))
         .send()
         .await
@@ -1036,7 +1211,7 @@ async fn post_service_attaches_missing_agent_scope_when_definition_exists() {
             "command": "printf",
             "args": ["store"],
             "transport": "stdio",
-            "_mcpstore": {"scopes": {"agents": {"claude": {}}}}
+            "_mcpstore": {"scopes": {"agents": {"alpha": {}}}}
         }))
         .send()
         .await
@@ -2268,7 +2443,7 @@ async fn cross_resource_import_writes_definitions_without_local_paths() {
     let unknown = client
         .post(format!("{base_url}/client-config/import"))
         .header(hosts::HOST_HEADER, "ghost")
-        .json(&json!({"client": "claude", "path": path, "names": ["good"]}))
+        .json(&json!({"client": "alpha", "path": path, "names": ["good"]}))
         .send()
         .await
         .unwrap();
@@ -2278,7 +2453,7 @@ async fn cross_resource_import_writes_definitions_without_local_paths() {
     let agent_scope = client
         .post(format!("{base_url}/client-config/import"))
         .header(hosts::HOST_HEADER, "remote-u")
-        .json(&json!({"client": "claude", "path": path, "names": ["good"], "scope": "agent"}))
+        .json(&json!({"client": "alpha", "path": path, "names": ["good"], "scope": "agent"}))
         .send()
         .await
         .unwrap();
@@ -2288,7 +2463,7 @@ async fn cross_resource_import_writes_definitions_without_local_paths() {
     let import = client
         .post(format!("{base_url}/client-config/import"))
         .header(hosts::HOST_HEADER, "remote-u")
-        .json(&json!({"client": "claude", "path": path, "names": ["good", "bad"]}))
+        .json(&json!({"client": "alpha", "path": path, "names": ["good", "bad"]}))
         .send()
         .await
         .unwrap();
@@ -2390,7 +2565,7 @@ async fn cross_resource_import_preflight_rejects_conflicts_without_writes() {
     let response = client
         .post(format!("http://{addr}/client-config/import"))
         .header(hosts::HOST_HEADER, "remote-u")
-        .json(&json!({"client": "claude", "path": path, "names": ["existing"]}))
+        .json(&json!({"client": "alpha", "path": path, "names": ["existing"]}))
         .send()
         .await
         .unwrap();

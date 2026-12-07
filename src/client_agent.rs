@@ -1,8 +1,7 @@
 //! Client-to-agent binding: tracks which client owns which agent scope.
 //!
-//! When a client is wired, we assign it an agent_id (defaulting to the client's own id).
-//! This mapping is persisted so that the agent scope remains stable across daemon restarts.
-//! The agent itself doesn't need explicit registration — its first service instance creates it.
+//! The binding is the durable empty scope registration for an activated client.
+//! Deactivation keeps it; uninstall removes the binding and its dedicated scope.
 
 use crate::{Error, FailureCode, Result};
 use serde::{Deserialize, Serialize};
@@ -63,8 +62,12 @@ pub fn save_client_agent_registry(path: &Path, registry: &ClientAgentRegistry) -
 pub fn ensure_client_agent_binding(registry_path: &Path, client_id: &str) -> Result<String> {
     let mut registry = load_client_agent_registry(registry_path)?;
 
-    if let Some(binding) = registry.bindings.get(client_id) {
-        return Ok(binding.agent_id.clone());
+    if registry
+        .bindings
+        .get(client_id)
+        .is_some_and(|binding| binding.agent_id == client_id)
+    {
+        return Ok(client_id.to_owned());
     }
 
     let agent_id = client_id.to_string();
@@ -80,9 +83,60 @@ pub fn ensure_client_agent_binding(registry_path: &Path, client_id: &str) -> Res
     Ok(agent_id)
 }
 
+/// A plugin owns only its same-id agent scope, never a shared/custom mount
+/// target from an old ledger. Without a binding, a coincidentally named user
+/// scope is not evidence of ownership. Drop the binding last for retryability.
+pub(crate) async fn delete_client_scope(store: &crate::MCPStore, id: &str) -> Result<()> {
+    let path = store
+        .config_manager()
+        .app_config_path()
+        .with_file_name("client-agents.json");
+    let mut registry = load_client_agent_registry(&path)?;
+    let Some(binding) = registry.bindings.remove(id) else {
+        return Ok(());
+    };
+    if binding.agent_id == id && !registry.bindings.values().any(|other| other.agent_id == id) {
+        let scope = crate::ScopeRef::Agent {
+            agent_id: id.to_owned(),
+        };
+        store.reset_scope(&scope).await?;
+        store.remove_agent_shell(id).await?;
+    }
+    save_client_agent_registry(&path, &registry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deleting_inactive_client_removes_only_its_owned_scope() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let store = crate::MCPStore::setup_with_options(crate::StoreOptions {
+            config_path: Some(dir.join("mcp.json").to_string_lossy().into_owned()),
+            store: Some(crate::JsonStoreConfig::memory()),
+            namespace: Some(uuid::Uuid::new_v4().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let bindings = dir.join("client-agents.json");
+        ensure_client_agent_binding(&bindings, "alpha").unwrap();
+        store.add_service("shared", serde_json::from_value(serde_json::json!({
+            "command":"fixture", "_mcpstore": { "scopes": { "store": {}, "agents": { "alpha": {}, "other": {} } } }
+        })).unwrap()).await.unwrap();
+
+        // An unrelated user scope has no client binding. Neither it nor the
+        // shared definition should be removed, even by a same-name uninstall.
+        delete_client_scope(&store, "other").await.unwrap();
+        delete_client_scope(&store, "alpha").await.unwrap();
+        let scopes = &store.show_config_entry().await.unwrap().mcp_servers["shared"].scopes();
+        assert!(scopes.store.is_some());
+        assert!(scopes.agents.contains_key("other"));
+        assert!(!scopes.agents.contains_key("alpha"));
+        assert!(store.find_agent("alpha").await.unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn ensure_binding_creates_and_persists_on_first_call() {

@@ -214,12 +214,25 @@ export function CodeBlockFooter({
   )
 }
 
-export function CodeBlockCopyButton({ value, className }: { value: string; className?: string }) {
+export function CodeBlockCopyButton({
+  value,
+  className,
+  iconOnly = false,
+}: {
+  value: string
+  className?: string
+  iconOnly?: boolean
+}) {
   const { t } = useI18n()
   const [copied, setCopied] = useState(false)
 
   async function onCopy() {
-    await navigator.clipboard.writeText(value)
+    try {
+      await navigator.clipboard.writeText(value)
+    } catch {
+      toast.error(t("clipboardUnavailable"))
+      return
+    }
     setCopied(true)
     toast.success(t("copied"))
     window.setTimeout(() => setCopied(false), 1500)
@@ -228,13 +241,18 @@ export function CodeBlockCopyButton({ value, className }: { value: string; class
   return (
     <Button
       type="button"
-      size="sm"
+      size={iconOnly ? "icon-sm" : "sm"}
       variant={copied ? "secondary" : "ghost"}
-      className={cn("h-7 px-2 text-xs", className)}
+      className={cn(!iconOnly && "h-7 px-2 text-xs", className)}
+      aria-label={t("copy")}
       onClick={() => void onCopy()}
     >
-      {copied ? <CheckIcon data-icon="inline-start" /> : <ClipboardIcon data-icon="inline-start" />}
-      {t("copy")}
+      {copied ? (
+        <CheckIcon data-icon={iconOnly ? undefined : "inline-start"} />
+      ) : (
+        <ClipboardIcon data-icon={iconOnly ? undefined : "inline-start"} />
+      )}
+      {iconOnly ? null : t("copy")}
     </Button>
   )
 }

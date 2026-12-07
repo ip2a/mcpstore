@@ -57,13 +57,23 @@ impl Default for AppConfig {
 
 /// Plugin enablement and market source. `enabled` lists plugin ids; an id
 /// pointing at an uninstalled plugin is harmless and ignored by the registry.
+/// Unknown keys (the retired singular `market_url` among them) are an error,
+/// not a silent fall-through to the default sources.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginsConfig {
     #[serde(default)]
     pub enabled: Vec<String>,
-    /// Market index base URLs, tried in order.
+    /// Official market index base URLs in preference order. Refresh tries the
+    /// cached source first, then the remaining entries; the first source whose
+    /// index fetches and validates wins and becomes the cache's `base_url`.
     #[serde(default = "default_market_urls")]
     pub market_urls: Vec<String>,
+    /// Optional HTTP(S)/SOCKS proxy used only for plugin-market index and zip
+    /// downloads. Empty or omitted means direct. Never applied to gateway,
+    /// MCP upstreams, or the MCP services registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 impl Default for PluginsConfig {
@@ -71,6 +81,7 @@ impl Default for PluginsConfig {
         Self {
             enabled: Vec::new(),
             market_urls: default_market_urls(),
+            proxy: None,
         }
     }
 }

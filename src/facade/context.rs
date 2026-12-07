@@ -7,12 +7,11 @@ use crate::config::{
     McpConfig, McpStoreExtension, ScopeDeclarations, ScopeDescriptor, ServerConfig,
 };
 use crate::identity::{InstanceId, ScopeRef};
+use crate::perspective::{resolve_tool, AvailableTool};
 use crate::routing::{
     PromptRoutePatch, PromptRouteRule, ResourceRoutePatch, ResourceRouteRule,
-    ResourceTemplateRoutePatch, ResourceTemplateRouteRule, ToolRoutePatch,
-    ToolRouteRule,
+    ResourceTemplateRoutePatch, ResourceTemplateRouteRule, ToolRoutePatch, ToolRouteRule,
 };
-use crate::perspective::{resolve_tool, AvailableTool};
 use crate::state::ServiceState;
 use crate::store::{MCPStore, Result, ScopedToolEntry};
 use crate::transport::ToolCallResult;
@@ -523,9 +522,7 @@ impl Service {
             .collect())
     }
 
-    pub async fn list_resource_template_routes(
-        &self,
-    ) -> Result<Vec<ResourceTemplateRouteRule>> {
+    pub async fn list_resource_template_routes(&self) -> Result<Vec<ResourceTemplateRouteRule>> {
         self.context
             .resolve_service(ServiceTarget::InstanceId(self.instance_id))
             .await?;

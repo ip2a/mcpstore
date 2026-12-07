@@ -130,6 +130,79 @@ export async function updateServiceScope(input: UpdateServiceScopeInput) {
   })
 }
 
+/**
+ * First-login write path: replaces only the scope's `auth` config member and
+ * `auth_method` intent. Unlike `updateServiceScope` (full descriptor
+ * overwrite) this never touches the scope's other config keys, its lifecycle,
+ * or the service definition. `auth: null` removes a stale grant (switching to
+ * a header-based or no-auth method).
+ */
+export async function patchServiceScopeAuth(input: {
+  serviceName: string
+  scope: ScopeRef
+  auth: Record<string, unknown> | null
+  authMethod?: string
+}) {
+  const query =
+    input.scope.type === "store"
+      ? "scope=store"
+      : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
+  return api(`/services/${encodeURIComponent(input.serviceName)}/scopes/auth?${query}`, {
+    method: "PUT",
+    body: JSON.stringify({
+      auth: input.auth,
+      ...(input.authMethod ? { auth_method: input.authMethod } : {}),
+    }),
+  })
+}
+
+/** Saves the OAuth client secret for a pre-registered client into the system
+ * keyring (never into the service config). Requires the scope instance. */
+export async function saveServiceClientSecret(input: {
+  serviceName: string
+  scope: ScopeRef
+  clientSecret: string
+}) {
+  const query =
+    input.scope.type === "store"
+      ? "scope=store"
+      : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
+  return api(`/services/${encodeURIComponent(input.serviceName)}/auth/client-secret?${query}`, {
+    method: "POST",
+    body: JSON.stringify({ client_secret: input.clientSecret }),
+  })
+}
+
+/** Removes a previously saved OAuth client secret from the system keyring. */
+export async function clearServiceClientSecret(input: { serviceName: string; scope: ScopeRef }) {
+  const query =
+    input.scope.type === "store"
+      ? "scope=store"
+      : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
+  return api(`/services/${encodeURIComponent(input.serviceName)}/auth/client-secret?${query}`, {
+    method: "DELETE",
+  })
+}
+
+/**
+ * Read-only scope descriptor lookup (`null` when undeclared). Full-descriptor
+ * writers that don't own lifecycle — the edit form — echo it back on save so
+ * the overwrite cannot drop it.
+ */
+export async function getServiceScopeDescriptor(input: {
+  serviceName: string
+  scope: ScopeRef
+}): Promise<ScopeDescriptor | null> {
+  const query =
+    input.scope.type === "store"
+      ? "scope=store"
+      : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
+  const payload = (await api(
+    `/services/${encodeURIComponent(input.serviceName)}/scopes/descriptor?${query}`,
+  )) as { descriptor?: ScopeDescriptor | null }
+  return payload.descriptor ?? null
+}
+
 export function parseKvLines(value: string) {
   return value
     .split("\n")

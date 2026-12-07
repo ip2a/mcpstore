@@ -205,9 +205,7 @@ pub struct EffectiveToolPolicy {
 
 impl EffectiveToolPolicy {
     pub async fn resolve(store: &MCPStore, instance_id: InstanceId) -> Result<Self> {
-        let routes = store
-            .tool_routes_for_instance(instance_id)
-            .await?;
+        let routes = store.tool_routes_for_instance(instance_id).await?;
         Self::resolve_with_routes(store, instance_id, &routes).await
     }
 

@@ -1,6 +1,6 @@
 import { useState, useMemo } from "react"
 import { useQueryClient } from "@tanstack/react-query"
-import { PlusIcon } from "lucide-react"
+import { ChevronRightIcon, PlusIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { AgentIdPicker } from "@/components/shared/agent-id-picker"
@@ -8,12 +8,12 @@ import { UiverseSearchInput } from "@/components/shared/uiverse-search-input"
 import { PageEmpty, PageError, PageSkeleton } from "@/components/shared/page-states"
 import { PanelCard } from "@/components/shared/panel-card"
 import { SERVICE_STATUS_LABEL_KEYS } from "@/components/shared/service-status-badge"
-import { ServiceListCard } from "@/components/shared/service-list-card"
 import {
   WORKSPACE_LIST_INSET_CLASSNAME,
   WORKSPACE_TOOLBAR_CLASSNAME,
 } from "@/components/shared/workspace-toolbar"
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import {
   breadcrumbUppercase,
@@ -21,6 +21,7 @@ import {
   WorkspacePageHeader,
 } from "@/components/shared/workspace-page-header"
 import { Button } from "@/components/ui/button"
+import { CodeBlockCopyButton } from "@/components/ui/code-block"
 import {
   Dialog,
   DialogContent,
@@ -32,6 +33,8 @@ import { Field, FieldLabel } from "@/components/ui/field"
 import { Spinner } from "@/components/ui/spinner"
 import { useScopeServicesQuery, useScopesQuery } from "@/features/agents/queries"
 import { getAgentId } from "@/features/agents/model"
+import { useGatewayStatusQuery, useWiredClientsQuery } from "@/features/clients/queries"
+import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
 import {
   deriveServiceDisplayStatus,
   type ServiceDisplayStatus,
@@ -40,13 +43,29 @@ import { serviceListLiveQueryOptions } from "@/features/services/service-live-qu
 import {
   createAgentShell,
   type AgentItem,
+  type GatewayStatus,
   type ScopeSummary,
   type ScopeView as ApiScopeView,
   type ServiceInstance,
+  type WiredEntry,
 } from "@/lib/api"
+import { getServiceEndpointLabel, getServiceTransport } from "@/lib/service-info"
 import { queryKeys } from "@/lib/query-keys"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
+
+/** Store → `/mcp`; agent → `/mcp/{id}` (prefer wired URL when present). */
+function scopeMcpUrl(
+  scope: ApiScopeView,
+  status: GatewayStatus | undefined,
+  wired: WiredEntry[] | undefined,
+): string | null {
+  if (!status?.url) return null
+  if (scope.type !== "agent") return status.url
+  const entry = wired?.find((item) => item.client_id === scope.agent_id)
+  if (entry?.url) return entry.url
+  return `${status.url.replace(/\/$/, "")}/${scope.agent_id}`
+}
 
 const SCOPE_STATUS_ORDER: ServiceDisplayStatus[] = [
   "connected",
@@ -61,9 +80,6 @@ const SCOPE_STATUS_COLOR: Record<ServiceDisplayStatus, string> = {
   disconnected: "text-muted-foreground",
   error: "text-destructive",
 }
-
-const SCOPE_LIST_GRID_CLASSNAME =
-  "grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4"
 
 function scopeIdFromSummary(summary: ScopeSummary): string {
   return summary.scope.type === "agent" ? summary.scope.agent_id : summary.scope.type
@@ -95,7 +111,6 @@ function servicesForScope(services: ServiceInstance[], scope: ApiScopeView): Ser
 }
 
 export function ScopeView(props: {
-  services: ServiceInstance[]
   agents?: AgentItem[]
   scopeId?: string
   onScopeIdChange?: (scopeId: string | null) => void
@@ -131,14 +146,18 @@ export function ScopeView(props: {
     [selectedScopeId],
   )
 
+  // Overview cards + drilled-in list share the same live policy: poll only while
+  // connecting/disconnecting; otherwise one fetch on mount/refresh.
   const liveServicesQuery = useScopeServicesQuery(selectedScope ?? { type: "all" }, {
-    enabled: Boolean(selectedScope),
+    enabled:
+      selectedScope == null || selectedScope.type !== "agent" || Boolean(selectedScope.agent_id),
     ...serviceListLiveQueryOptions,
   })
 
-  const scopeServices = selectedScope ? liveServicesQuery.data || [] : []
+  const liveServices = liveServicesQuery.data || []
+  const scopeServices = selectedScope ? liveServices : []
 
-  const loading = scopesQuery.isFetching || (Boolean(selectedScope) && liveServicesQuery.isFetching)
+  const loading = scopesQuery.isFetching || liveServicesQuery.isFetching
   const error = scopesQuery.error || liveServicesQuery.error
   const errorMessage =
     error instanceof Error ? error.message : error ? String(error) : "Failed to load scope"
@@ -159,17 +178,20 @@ export function ScopeView(props: {
   }, [scopeServices, searchQuery])
 
   const selectedSummary = scopes.find((summary) => scopeIdFromSummary(summary) === selectedScopeId)
-  const selectedTitle = selectedSummary
-    ? breadcrumbUppercase(scopeTitleFromSummary(selectedSummary, t))
-    : ""
+  const selectedScopeTitle = selectedSummary ? scopeTitleFromSummary(selectedSummary, t) : ""
+  const selectedTitle = selectedScopeTitle ? breadcrumbUppercase(selectedScopeTitle) : ""
+  const gatewayStatusQuery = useGatewayStatusQuery()
+  const wiredClientsQuery = useWiredClientsQuery()
+  const mcpUrl = selectedScope
+    ? scopeMcpUrl(selectedScope, gatewayStatusQuery.data, wiredClientsQuery.data)
+    : null
 
   async function handleRefresh() {
-    // refetch() ignores enabled:false — only pull services when the view is fetchable.
-    const canRefetchServices =
-      selectedScope != null && (selectedScope.type !== "agent" || Boolean(selectedScope.agent_id))
     await Promise.all([
       scopesQuery.refetch(),
-      canRefetchServices ? liveServicesQuery.refetch() : Promise.resolve(),
+      liveServicesQuery.refetch(),
+      gatewayStatusQuery.refetch(),
+      wiredClientsQuery.refetch(),
     ])
   }
 
@@ -220,62 +242,100 @@ export function ScopeView(props: {
             </div>
           </div>
 
-          <ScrollPane
-            className="min-h-0 flex-1"
-            innerClassName={cn(WORKSPACE_LIST_INSET_CLASSNAME, SCOPE_LIST_GRID_CLASSNAME)}
-          >
-            {error ? (
-              <PageError
-                className="col-span-full"
-                title={t("scopeFailedToLoad")}
-                message={errorMessage}
-                onRefresh={handleRefresh}
-              />
-            ) : !selectedScope ? (
-              scopesQuery.isFetching && !scopes.length ? (
-                <PageSkeleton className="col-span-full" />
-              ) : (
-                <>
-                  {!scopes.length ? (
-                    <PageEmpty
-                      className="col-span-full"
-                      title={t("noScopes")}
-                      description={t("noScopesDescription")}
-                    />
-                  ) : (
-                    scopes.map((summary) => {
-                      const scopeId = scopeIdFromSummary(summary)
-                      const title = scopeTitleFromSummary(summary, t)
-                      const scoped = servicesForScope(props.services, summary.scope)
-                      return (
-                        <ScopeListCard
-                          key={scopeId}
-                          title={title}
-                          services={scoped}
-                          onSelect={() => setSelectedScopeId(scopeId)}
-                        />
-                      )
-                    })
-                  )}
-                  <AddScopeCard onSelect={() => setAddScopeOpen(true)} />
-                </>
-              )
-            ) : loading && !scopeServices.length ? (
-              <PageSkeleton className="col-span-full" />
-            ) : !filteredServices.length ? (
-              <div className="col-span-full flex h-full items-center justify-center p-8 text-center text-muted-foreground">
-                {searchQuery ? t("noSearchResults") : t("noServices")}
-              </div>
-            ) : (
-              filteredServices.map((service) => (
-                <ServiceListCard
-                  key={service.instance_id}
-                  service={service}
-                  onSelect={() => props.onOpenService?.(service)}
+          {selectedScope ? (
+            <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-4">
+              {error ? (
+                <PageError
+                  title={t("scopeFailedToLoad")}
+                  message={errorMessage}
+                  onRefresh={handleRefresh}
                 />
-              ))
-            )}
-          </ScrollPane>
+              ) : (
+                <section className="flex flex-col gap-6">
+                  <SettingsSection title={t("scopeProfile")}>
+                    <SettingsRow
+                      title={t("scopeProfileMcpUrl")}
+                      description={
+                        mcpUrl ? (
+                          <span className="break-all font-mono" title={mcpUrl}>
+                            {mcpUrl}
+                          </span>
+                        ) : (
+                          t("scopeProfileMcpUrlDescription")
+                        )
+                      }
+                    >
+                      {mcpUrl ? (
+                        <CodeBlockCopyButton value={mcpUrl} iconOnly />
+                      ) : (
+                        <span className="text-xs text-muted-foreground">—</span>
+                      )}
+                    </SettingsRow>
+                  </SettingsSection>
+
+                  <SettingsSection title={t("services")}>
+                    {loading && !scopeServices.length ? (
+                      <div className="px-4 py-3.5">
+                        <PageSkeleton />
+                      </div>
+                    ) : !filteredServices.length ? (
+                      <div className="px-4 py-3.5 text-sm text-muted-foreground">
+                        {searchQuery ? t("noSearchResults") : t("noServices")}
+                      </div>
+                    ) : (
+                      filteredServices.map((service) => (
+                        <ScopeServiceRow
+                          key={service.instance_id}
+                          service={service}
+                          onSelect={() => props.onOpenService?.(service)}
+                        />
+                      ))
+                    )}
+                  </SettingsSection>
+                </section>
+              )}
+            </ScrollPane>
+          ) : (
+            <ScrollPane className="min-h-0 flex-1" innerClassName={WORKSPACE_LIST_INSET_CLASSNAME}>
+              <FluidCardGrid>
+                {error ? (
+                  <PageError
+                    className="col-span-full"
+                    title={t("scopeFailedToLoad")}
+                    message={errorMessage}
+                    onRefresh={handleRefresh}
+                  />
+                ) : scopesQuery.isFetching && !scopes.length ? (
+                  <PageSkeleton className="col-span-full" />
+                ) : (
+                  <>
+                    {!scopes.length ? (
+                      <PageEmpty
+                        className="col-span-full"
+                        title={t("noScopes")}
+                        description={t("noScopesDescription")}
+                      />
+                    ) : (
+                      scopes.map((summary) => {
+                        const scopeId = scopeIdFromSummary(summary)
+                        const title = scopeTitleFromSummary(summary, t)
+                        const scoped = servicesForScope(liveServices, summary.scope)
+                        return (
+                          <ScopeListCard
+                            key={scopeId}
+                            title={title}
+                            services={scoped}
+                            onSelect={() => setSelectedScopeId(scopeId)}
+                          />
+                        )
+                      })
+                    )}
+                    <AddScopeCard onSelect={() => setAddScopeOpen(true)} />
+                  </>
+                )}
+              </FluidCardGrid>
+            </ScrollPane>
+          )}
         </div>
       </PanelCard>
 
@@ -390,6 +450,51 @@ function AddAgentShellDialog({
         </form>
       </DialogContent>
     </Dialog>
+  )
+}
+
+function ScopeServiceRow({
+  service,
+  onSelect,
+}: {
+  service: ServiceInstance
+  onSelect: () => void
+}) {
+  const { t } = useI18n()
+  const title = service.display_name?.trim() || service.service_name
+  const endpoint = getServiceEndpointLabel(service)
+  const blurb =
+    service.description?.trim() || String(service.effective_config?.description || "").trim() || ""
+  const configLine = blurb || endpoint || service.service_name
+  const status = deriveServiceDisplayStatus(service.state)
+  const toolCount = service.tool_count ?? service.tools?.length ?? 0
+  const transport = getServiceTransport(service)
+  const transportLabel =
+    transport === "stdio" ? "stdio" : transport.includes("http") ? "http" : null
+  // Name → status meta → config/URL.
+  const statusParts = [
+    t(SERVICE_STATUS_LABEL_KEYS[status]),
+    transportLabel,
+    toolCount > 0 ? t("serviceRowToolCount", { count: toolCount }) : null,
+  ].filter(Boolean)
+
+  return (
+    <button
+      type="button"
+      className="flex w-full items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/40"
+      onClick={onSelect}
+    >
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="truncate text-sm leading-snug font-medium">{title}</div>
+        <p className={cn("truncate text-xs leading-normal lowercase", SCOPE_STATUS_COLOR[status])}>
+          {statusParts.join(" · ")}
+        </p>
+        <p className="truncate text-xs leading-normal text-muted-foreground" title={configLine}>
+          {configLine}
+        </p>
+      </div>
+      <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
+    </button>
   )
 }
 

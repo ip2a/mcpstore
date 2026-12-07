@@ -126,7 +126,7 @@ export function App() {
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <AppSidebar view={view} onViewChange={setView} />
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-            <main className="flex min-h-0 flex-1 flex-col overflow-hidden bg-muted">
+            <main className="flex min-h-0 flex-1 flex-col overflow-hidden bg-workspace">
               <div
                 key={selectedHost}
                 className="mx-auto flex min-h-0 w-full max-w-[1200px] min-w-0 flex-1 flex-col gap-3 px-3 pt-3 pb-2"
@@ -155,7 +155,7 @@ export function App() {
                     />
                   ) : selectedServiceError ? (
                     <PageError
-                      title="Instance failed to load"
+                      title={t("serviceDetailLoadFailed")}
                       message={
                         selectedServiceError instanceof Error
                           ? selectedServiceError.message
@@ -225,7 +225,6 @@ export function App() {
                   />
                 ) : view.name === "scope" ? (
                   <ScopeView
-                    services={services}
                     agents={agents}
                     scopeId={view.scopeId}
                     onScopeIdChange={(scopeId) =>
@@ -243,7 +242,14 @@ export function App() {
                     }
                   />
                 ) : view.name === "clients" ? (
-                  <ClientsView />
+                  <ClientsView
+                    clientId={view.clientId}
+                    entryName={view.entryName}
+                    workspace={view.workspace}
+                    onNavigate={(next) =>
+                      setView({ name: "clients", workspace: view.workspace, ...next })
+                    }
+                  />
                 ) : view.name === "plugins" ? (
                   <PluginsView initialTab={view.tab} />
                 ) : view.name === "gateway" ? (

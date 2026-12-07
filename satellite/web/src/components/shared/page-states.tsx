@@ -1,6 +1,5 @@
 import { FolderSearchIcon, RefreshCwIcon, ServerOffIcon } from "lucide-react"
 
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import {
   Empty,
@@ -14,12 +13,17 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 
+/** Fill the card / tab pane so Empty / Error / Skeleton can sit in the visual center. */
+export const PAGE_STATE_FILL_CLASSNAME = "flex min-h-0 w-full flex-1 flex-col"
+
 export function PageSkeleton({ className }: { className?: string }) {
   return (
-    <div className={cn("flex flex-col gap-4", className)}>
-      <Skeleton className="h-8 w-64" />
-      <Skeleton className="h-28 w-full" />
-      <Skeleton className="h-48 w-full" />
+    <div className={cn(PAGE_STATE_FILL_CLASSNAME, "justify-center gap-4 px-4 py-8", className)}>
+      <div className="mx-auto flex w-full max-w-md flex-col gap-3">
+        <Skeleton className="mx-auto h-8 w-40" />
+        <Skeleton className="h-24 w-full" />
+        <Skeleton className="h-36 w-full" />
+      </div>
     </div>
   )
 }
@@ -38,7 +42,7 @@ export function PageEmpty({
   const { t } = useI18n()
 
   return (
-    <Empty className={className}>
+    <Empty className={cn("min-h-0 flex-1 border-0 bg-transparent", className)}>
       <EmptyHeader>
         <EmptyMedia variant="icon">
           <FolderSearchIcon />
@@ -48,7 +52,7 @@ export function PageEmpty({
       </EmptyHeader>
       {onRefresh ? (
         <EmptyContent>
-          <Button variant="outline" onClick={onRefresh}>
+          <Button variant="outline" size="sm" onClick={onRefresh}>
             <RefreshCwIcon data-icon="inline-start" />
             {t("refresh")}
           </Button>
@@ -72,27 +76,24 @@ export function PageError({
   const { t } = useI18n()
 
   return (
-    <Alert
-      className={cn(
-        "border-border/80 bg-muted/30 text-foreground shadow-none [&>svg]:text-muted-foreground",
-        className,
-      )}
-    >
-      <ServerOffIcon />
-      <div className="flex min-w-0 flex-col gap-1">
-        <AlertTitle>{title ?? "Display error"}</AlertTitle>
-        <AlertDescription className="text-muted-foreground">
-          {message ?? "Please check the logs."}
-        </AlertDescription>
-      </div>
+    <Empty role="alert" className={cn("min-h-0 flex-1 border-0 bg-transparent", className)}>
+      <EmptyHeader>
+        <EmptyMedia variant="icon">
+          <ServerOffIcon />
+        </EmptyMedia>
+        <EmptyTitle>{title ?? t("pageErrorTitle")}</EmptyTitle>
+        <EmptyDescription className="max-w-sm break-words">
+          {message ?? t("pageErrorHint")}
+        </EmptyDescription>
+      </EmptyHeader>
       {onRefresh ? (
-        <div className="mt-1">
+        <EmptyContent>
           <Button variant="outline" size="sm" onClick={onRefresh}>
             <RefreshCwIcon data-icon="inline-start" />
             {t("refresh")}
           </Button>
-        </div>
+        </EmptyContent>
       ) : null}
-    </Alert>
+    </Empty>
   )
 }

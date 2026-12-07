@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
     Arc,
 };
 
@@ -29,7 +29,7 @@ use rmcp::{
         ServerCapabilities, ServerConfig as McpServerConfig, SubscriptionFilter, Tool,
         ToolAnnotations,
     },
-    service::{SubscriptionContext, SubscriptionSink},
+    service::SubscriptionContext,
     transport::{
         streamable_http_server::session::local::LocalSessionManager, StreamableHttpServerConfig,
         StreamableHttpService,
@@ -543,8 +543,8 @@ const KV_INSPECT_TOOL: &str = "mcpstore_kv_inspect";
 const KV_SWITCH_TOOL: &str = "mcpstore_kv_switch";
 
 use search::{
-    active_helper_names, entries_from_tools, DiscoveryRows, Entry, EntryKind,
-    SEARCH_PROMPT_HELPER, SEARCH_RESOURCE_HELPER, SEARCH_TOOLS_HELPER,
+    active_helper_names, entries_from_tools, DiscoveryRows, Entry, EntryKind, SEARCH_PROMPT_HELPER,
+    SEARCH_RESOURCE_HELPER, SEARCH_TOOLS_HELPER,
 };
 
 /// One upstream route behind an exposed gateway tool name.
@@ -649,52 +649,20 @@ mod tool_binding_tests {
             &issues[0],
             ProjectionIssue::SearchHelperSuppressed { helper } if helper == SEARCH_TOOLS_HELPER
         ));
-        assert_eq!(kept.iter().map(|tool| tool.name.as_ref()).collect::<Vec<_>>(), [SEARCH_PROMPT_HELPER]);
-        assert!(tools.iter().any(|tool| tool.name.as_ref() == SEARCH_TOOLS_HELPER));
+        assert_eq!(
+            kept.iter()
+                .map(|tool| tool.name.as_ref())
+                .collect::<Vec<_>>(),
+            [SEARCH_PROMPT_HELPER]
+        );
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name.as_ref() == SEARCH_TOOLS_HELPER));
     }
 }
 
-struct GatewayToolsChangedNotification {
-    sink: SubscriptionSink,
-    active: Arc<AtomicBool>,
-    instance_id: Option<InstanceId>,
-}
-
-#[async_trait::async_trait]
-impl EventHandler for GatewayToolsChangedNotification {
-    async fn handle(&self, event: &Event) {
-        if event.event_type != mcpstore::events::types::EventKind::McpToolsChanged.as_str() {
-            return;
-        }
-        if let Some(instance_id) = self.instance_id {
-            // A payload without a parseable instanceId is a broadcast (bridge
-            // resubscription, cross-collection changes) — every mount consumes
-            // it; only a valid, different id is filtered out.
-            if let Some(changed_instance) = event
-                .payload
-                .get("instanceId")
-                .and_then(Value::as_str)
-                .and_then(|value| value.parse::<InstanceId>().ok())
-            {
-                if changed_instance != instance_id {
-                    return;
-                }
-            }
-        }
-        if let Err(error) = self.sink.notify_tool_list_changed().await {
-            tracing::debug!(%error, "aggregate MCP subscription closed before tools/list_changed");
-        }
-    }
-
-    fn is_alive(&self) -> bool {
-        self.active.load(Ordering::Acquire)
-    }
-}
-
-/// Mount-lifetime catalog invalidator: registered once per mount (unlike the
-/// per-subscription notification forwarder above). Local `McpToolsChanged`
-/// events (tool syncs, route writes) mark the snapshot dirty and warm the
-/// rebuild; the next request — or this warm task — swaps in fresh state.
+/// Local MCP events remain hints to refresh; downstream listeners observe the
+/// published mount snapshot, not an upstream event or an uncommitted write.
 /// Holds the catalog weakly: once the mount is unmounted and all server
 /// clones drop, the bus's retain_alive reaps the handler on its next publish.
 #[derive(Debug)]
@@ -922,16 +890,13 @@ pub(crate) struct GatewayCatalog {
     projection: Arc<std::sync::Mutex<Vec<ProjectionIssue>>>,
     /// Current snapshot.
     snapshot: std::sync::RwLock<Arc<CatalogSnapshot>>,
-    /// Set by invalidation; cleared once a rebuild attempt completes
-    /// successfully (a failed attempt keeps it so the next caller retries).
-    dirty: AtomicBool,
+    /// Generation of the last successful rebuild. Only the rebuild gate's
+    /// owner advances this; a concurrent invalidate cannot be cleared.
+    published: AtomicU64,
     /// Single-flight rebuild gate: concurrent refreshers queue on one rebuild
     /// instead of stampeding the upstreams.
     rebuild_gate: tokio::sync::Mutex<()>,
-    /// Bumped on every invalidate. A rebuild captures it at start and may
-    /// only clear `dirty` if it still matches — otherwise an invalidation
-    /// that raced an in-flight rebuild would be lost along with the stale
-    /// snapshot it was meant to replace.
+    /// Requested generation.
     generation: AtomicU64,
     /// Completed rebuilds since mount build (health observability).
     rebuilds: AtomicU64,
@@ -1013,7 +978,7 @@ impl GatewayCatalog {
             search: SearchState::new(),
             projection: Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot: std::sync::RwLock::new(Arc::new(snapshot)),
-            dirty: AtomicBool::new(false),
+            published: AtomicU64::new(0),
             rebuild_gate: tokio::sync::Mutex::const_new(()),
             generation: AtomicU64::new(0),
             rebuilds: AtomicU64::new(0),
@@ -1088,13 +1053,12 @@ impl GatewayCatalog {
         self.search.rows()
     }
 
-    pub(crate) fn subscribe_search_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub(crate) fn subscribe_tool_list_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.search.subscribe()
     }
 
     pub(crate) fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::Release);
-        self.dirty.store(true, Ordering::Release);
         // The tools column is unprovable until a valid new snapshot
         // publishes; prompt/resource rows keep their own validity.
         self.refresh_helpers(false);
@@ -1123,25 +1087,24 @@ impl GatewayCatalog {
             self.scope, self.instance_id, self.session_key
         )
         .hash(&mut hasher);
-        let members: Vec<(InstanceId, String)> = if let Some(session_key) =
-            self.session_key.as_deref()
-        {
-            self.store
-                .session_instance_ids(session_key)
-                .await?
-                .into_iter()
-                .map(|instance_id| (instance_id, String::new()))
-                .collect()
-        } else if let Some(instance_id) = self.instance_id {
-            vec![(instance_id, String::new())]
-        } else {
-            self.store
-                .list_scope_instances(&self.scope)
-                .await?
-                .into_iter()
-                .map(|instance| (instance.instance_id, instance.service_name))
-                .collect()
-        };
+        let members: Vec<(InstanceId, String)> =
+            if let Some(session_key) = self.session_key.as_deref() {
+                self.store
+                    .session_instance_ids(session_key)
+                    .await?
+                    .into_iter()
+                    .map(|instance_id| (instance_id, String::new()))
+                    .collect()
+            } else if let Some(instance_id) = self.instance_id {
+                vec![(instance_id, String::new())]
+            } else {
+                self.store
+                    .list_scope_instances(&self.scope)
+                    .await?
+                    .into_iter()
+                    .map(|instance| (instance.instance_id, instance.service_name))
+                    .collect()
+            };
         members.hash(&mut hasher);
         // Serialization is the stable projection of each rule set; owned
         // values never fail it, so an encode error can only mean a poisoned
@@ -1245,7 +1208,9 @@ impl GatewayCatalog {
         let rows = self.search.rows();
         let valid = match kinds {
             [EntryKind::Prompt] => rows.prompt_fingerprint == fingerprint,
-            [EntryKind::Resource] | [EntryKind::ResourceTemplate] | [EntryKind::Resource, EntryKind::ResourceTemplate] => {
+            [EntryKind::Resource]
+            | [EntryKind::ResourceTemplate]
+            | [EntryKind::Resource, EntryKind::ResourceTemplate] => {
                 rows.resource_fingerprint == fingerprint
             }
             _ => unreachable!("search execution verifies prompt or resource columns only"),
@@ -1312,10 +1277,7 @@ impl GatewayCatalog {
                 report.extend(issues);
             }
         }
-        let kept: Vec<&str> = helpers
-            .iter()
-            .map(|tool| tool.name.as_ref())
-            .collect();
+        let kept: Vec<&str> = helpers.iter().map(|tool| tool.name.as_ref()).collect();
         let current: Vec<&str> = snapshot
             .search_helpers
             .iter()
@@ -1338,39 +1300,27 @@ impl GatewayCatalog {
         self.rebuilds.load(Ordering::Relaxed)
     }
 
-    /// Serve the snapshot, rebuilding single-flight when invalidated.
-    /// Stale-while-revalidate: callers arriving during a rebuild get the
-    /// last-good snapshot. A failed rebuild keeps the dirty flag (the next
-    /// caller retries) but keeps serving — an upstream being down must not
-    /// break the whole surface.
+    /// Re-evaluate committed data without withdrawing live helpers mid-build.
+    pub(crate) async fn refresh_projection(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        self.ensure().await;
+    }
+
     pub(crate) async fn ensure(&self) -> Arc<CatalogSnapshot> {
-        loop {
-            let snapshot = self.current();
-            if !self.dirty.load(Ordering::Acquire) {
-                return snapshot;
-            }
+        if self.published.load(Ordering::Acquire) != self.generation.load(Ordering::Acquire) {
             let _gate = self.rebuild_gate.lock().await;
-            if self.dirty.load(Ordering::Acquire) {
-                let generation = self.generation.load(Ordering::Acquire);
+            let target = self.generation.load(Ordering::Acquire);
+            if self.published.load(Ordering::Acquire) != target {
                 match self.rebuild().await {
                     Ok(()) => {
-                        // An invalidate that raced this rebuild bumped the
-                        // generation: its dirty flag must survive so the
-                        // next pass rebuilds against the new state.
-                        if self.generation.load(Ordering::Acquire) == generation {
-                            self.dirty.store(false, Ordering::Release);
-                        }
+                        self.published.store(target, Ordering::Release);
                         self.rebuilds.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "gateway catalog rebuild failed; serving last-good snapshot"
-                        );
-                    }
+                    Err(error) => tracing::warn!(%error, "gateway catalog rebuild failed; serving last-good snapshot"),
                 }
             }
         }
+        self.current()
     }
 
     /// Rebuild and swap the snapshot. The caller holds the rebuild gate.
@@ -1397,7 +1347,12 @@ impl GatewayCatalog {
         if let Ok(mut report) = self.projection.lock() {
             *report = projection;
         }
-        *self.snapshot.write().unwrap() = Arc::new(snapshot);
+        let mut current = self.snapshot.write().unwrap();
+        let changed = current.tools != snapshot.tools;
+        *current = Arc::new(snapshot);
+        if changed {
+            self.search.notify();
+        }
         Ok(())
     }
 

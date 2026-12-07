@@ -4,7 +4,8 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "npm run check:auth-policy",
+    "check:auth-policy": "node scripts/check-credential-header-policy.mjs",
     "generate:i18n": "node scripts/generate-i18n.mjs",
     "dev": "npm run generate:i18n && vite --host 127.0.0.1",
     "build": "npm run generate:i18n && tsc -b && vite build",
@@ -27,7 +28,7 @@
     "clsx": "2.1.1",
     "cn": "^0.5.0",
     "date-fns": "^4.4.0",
-    "lucide-react": "1.23.0",
+    "lucide-react": "1.81.0",
     "next-themes": "^0.4.6",
     "radix-ui": "^1.6.1",
     "react": "19.2.7",

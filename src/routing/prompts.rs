@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::routing::{
-    apply_route_meta, is_route_visible, ComponentKind, RouteFields,
-};
+use crate::routing::{apply_route_meta, is_route_visible, ComponentKind, RouteFields};
 use crate::store::prelude::*;
 
 pub(crate) const PROMPT_ROUTES_STATE_TYPE: &str = "prompt_routes";
@@ -253,10 +251,7 @@ mod tests {
     #[test]
     fn meta_override_inserts_name() {
         let mut map = serde_json::Map::new();
-        apply_route_meta(
-            &mut map,
-            &RouteFields::default().with_display_name("x"),
-        );
+        apply_route_meta(&mut map, &RouteFields::default().with_display_name("x"));
         assert_eq!(map.get("name"), Some(&serde_json::json!("x")));
     }
 }

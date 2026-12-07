@@ -84,6 +84,7 @@ fn stdio_config() -> ServerConfig {
         env: HashMap::new(),
         headers: HashMap::new(),
         auth: Default::default(),
+        auth_method: Default::default(),
         transport: Some("stdio".to_string()),
         working_dir: None,
         description: Some("fixture".to_string()),
@@ -116,6 +117,7 @@ fn broken_stdio_config() -> ServerConfig {
         env: HashMap::new(),
         headers: HashMap::new(),
         auth: Default::default(),
+        auth_method: Default::default(),
         transport: Some("stdio".to_string()),
         working_dir: None,
         description: Some("broken".to_string()),
@@ -146,6 +148,7 @@ fn hanging_stdio_config() -> ServerConfig {
         env: HashMap::new(),
         headers: HashMap::new(),
         auth: Default::default(),
+        auth_method: Default::default(),
         transport: Some("stdio".to_string()),
         working_dir: None,
         description: Some("hanging".to_string()),
@@ -4731,10 +4734,7 @@ async fn tool_route_rules_affect_only_the_addressed_instance_view() {
         "echo"
     );
     assert_eq!(store.list_tool_routes().await.unwrap().len(), 1);
-    store
-        .remove_tool_route(instance_id, "say")
-        .await
-        .unwrap();
+    store.remove_tool_route(instance_id, "say").await.unwrap();
     assert!(store
         .get_tool_route(instance_id, "echo")
         .await
@@ -5937,6 +5937,7 @@ mod scoped_contract {
                 ("x-remove".to_string(), "base".to_string()),
             ]),
             auth: Default::default(),
+            auth_method: Default::default(),
             transport: Some("stdio".to_string()),
             working_dir: Some("/base".to_string()),
             description: Some("base definition".to_string()),

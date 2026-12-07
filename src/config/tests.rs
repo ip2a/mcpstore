@@ -469,6 +469,44 @@ fn saving_migrated_diagnostics_removes_legacy_key_and_preserves_foreign_sections
 }
 
 #[test]
+fn plugins_proxy_validation_accepts_http_socks_and_rejects_other_schemes() {
+    let mut config = AppConfig::default();
+    config.plugins.proxy = Some("http://127.0.0.1:7890".into());
+    super::app_validation::validate_app_config(&config).unwrap();
+
+    config.plugins.proxy = Some("socks5://127.0.0.1:1080".into());
+    super::app_validation::validate_app_config(&config).unwrap();
+
+    config.plugins.proxy = Some("ftp://127.0.0.1:21".into());
+    let error = super::app_validation::validate_app_config(&config)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("plugins.proxy"),
+        "missing plugins.proxy in: {error}"
+    );
+}
+
+#[test]
+fn plugins_market_urls_validation_requires_http_https_host() {
+    let mut config = AppConfig::default();
+    config.plugins.market_urls = vec!["https://example.com/market/".into()];
+    super::app_validation::validate_app_config(&config).unwrap();
+
+    config.plugins.market_urls = Vec::new();
+    let error = super::app_validation::validate_app_config(&config)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("plugins.market_urls"));
+
+    config.plugins.market_urls = vec!["ftp://example.com/market/".into()];
+    let error = super::app_validation::validate_app_config(&config)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("plugins.market_urls[0] is invalid"));
+}
+
+#[test]
 fn diagnostics_validation_rejects_zero_limits_but_allows_empty_stdio_tail() {
     let mut config = AppConfig::default();
     config.diagnostics.runtime_log.max_size_bytes = 0;

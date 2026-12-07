@@ -359,19 +359,13 @@ impl MCPStore {
             )
             .await;
 
-        // A pre-flight auth failure (e.g. the endpoint answers 401 with a Bearer
-        // challenge) must surface as a terminal service failure. Swallowing it
-        // here leaves the instance in `starting` forever with no evidence.
-        if let Err(error) = self.ensure_http_oauth_config(instance_id).await {
-            self.kernel
-                .execution
-                .pool
-                .disconnect(instance_id)
-                .await
-                .ok();
-            self.record_failure(instance_id, &error).await?;
-            return Err(error);
-        }
+        // Auth detection rides the real handshake: a 401 with a Bearer
+        // challenge surfaces as ConnectionAuthRequired from the connect error
+        // below (classified in `handshake_error`), and the challenge itself is
+        // remembered by the auth coordinator for metadata discovery. The
+        // standalone POST {} preflight probe was removed — endpoints are free
+        // to reject the empty body as malformed, and the probe's answer can
+        // diverge from what the handshake actually sees.
         let instance = self
             .kernel
             .control

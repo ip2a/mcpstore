@@ -1,9 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
+import { ApiError } from "@/lib/api"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { PluginListCard } from "@/components/shared/plugin-list-card"
-import { Button } from "@/components/ui/button"
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
+import { TriangleAlertIcon } from "lucide-react"
 import {
   detectMarketClients,
   disableClientPlugin,
@@ -11,12 +14,17 @@ import {
   installClientPlugin,
   listClientPlugins,
   listMarketPlugins,
+  refreshMarketCatalog,
   uninstallClientPlugin,
-  type ClientPlugin,
-  type MarketPlugin,
+  updateClientPlugin,
 } from "@/lib/api/plugins"
 import { useI18n } from "@/lib/i18n-context"
 import { queryKeys } from "@/lib/query-keys"
+
+/** The market-unreachable failure code is deliberately separate from generic internal errors. */
+export function isMarketUnreachableError(error: unknown): boolean {
+  return error instanceof ApiError && error.code === "market_unreachable"
+}
 
 function usePluginRefresh() {
   const queryClient = useQueryClient()
@@ -59,21 +67,39 @@ export function usePluginAction() {
   })
 }
 
-/** Update = uninstall → install → enable. */
+/** Real update: verified in-place replacement by the daemon; enablement is kept, never uninstalled. */
 export function usePluginUpdate() {
   const { t } = useI18n()
   const refresh = usePluginRefresh()
   return useMutation({
-    mutationFn: async (id: string) => {
-      await uninstallClientPlugin(id)
-      await installClientPlugin(id)
-      await enableClientPlugin(id)
-    },
+    mutationFn: (id: string) => updateClientPlugin(id),
     onSuccess: () => {
       toast.success(t("clientPluginActionDone"))
       refresh()
     },
     onError: (error) => {
+      toast.error(error instanceof Error ? error.message : String(error))
+    },
+  })
+}
+
+/** Fetch, validate, and cache the catalog from the configured market source. */
+export function usePluginCatalogRefresh() {
+  const queryClient = useQueryClient()
+  const { t } = useI18n()
+  return useMutation({
+    mutationFn: refreshMarketCatalog,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.clientPlugins })
+      void queryClient.invalidateQueries({ queryKey: queryKeys.clientPluginMarket })
+    },
+    onError: (error) => {
+      if (isMarketUnreachableError(error)) {
+        toast.warning(t("clientPluginMarketUnreachable"), {
+          description: t("clientPluginMarketUnreachableHint"),
+        })
+        return
+      }
       toast.error(error instanceof Error ? error.message : String(error))
     },
   })
@@ -91,52 +117,6 @@ export function useClientPluginMarketQuery() {
     queryKey: queryKeys.clientPluginMarket,
     queryFn: listMarketPlugins,
   })
-}
-
-/** Install / Update / Uninstall controls for one client row, left of the Connect switch. */
-export function ClientPluginRowActions({
-  clientId,
-  busy,
-  installed,
-  marketEntry,
-  onInstall,
-  onUninstall,
-  onUpdate,
-}: {
-  clientId: string
-  busy: boolean
-  installed: ClientPlugin | undefined
-  marketEntry: MarketPlugin | undefined
-  onInstall: (id: string) => void
-  onUninstall: (id: string) => void
-  onUpdate: (id: string) => void
-}) {
-  const { t } = useI18n()
-
-  if (installed) {
-    return (
-      <div className="flex shrink-0 items-center gap-1">
-        {marketEntry?.update_available ? (
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => onUpdate(clientId)}>
-            {t("clientPluginUpdate")}
-          </Button>
-        ) : null}
-        <Button size="sm" variant="ghost" disabled={busy} onClick={() => onUninstall(clientId)}>
-          {t("clientPluginUninstall")}
-        </Button>
-      </div>
-    )
-  }
-
-  if (marketEntry && !marketEntry.installed) {
-    return (
-      <Button size="sm" variant="outline" disabled={busy} onClick={() => onInstall(clientId)}>
-        {t("clientPluginInstall")}
-      </Button>
-    )
-  }
-
-  return null
 }
 
 export function useDetectMarketClients() {
@@ -170,6 +150,17 @@ export function ClientPluginMarketPanel({
   const marketPlugins = market.data?.plugins ?? []
 
   if (market.isError) {
+    if (isMarketUnreachableError(market.error)) {
+      return (
+        <div className="px-4 py-2">
+          <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400">
+            <TriangleAlertIcon />
+            <AlertTitle>{t("clientPluginMarketUnreachable")}</AlertTitle>
+            <AlertDescription>{t("clientPluginMarketUnreachableHint")}</AlertDescription>
+          </Alert>
+        </div>
+      )
+    }
     return (
       <div className="px-4 py-2">
         <p className="text-sm text-destructive">
@@ -188,29 +179,31 @@ export function ClientPluginMarketPanel({
   }
 
   return (
-    <ScrollPane
-      className="min-h-0 flex-1"
-      innerClassName="px-4 py-2 grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4"
-    >
-      {marketPlugins.map((entry) => (
-        <PluginListCard
-          key={entry.id}
-          busy={busy}
-          plugin={{
-            id: entry.id,
-            name: entry.id,
-            title: entry.label,
-            description: entry.description?.trim() || "",
-            version: entry.plugin_version,
-            author: "mcpstore",
-            installed: Boolean(entry.installed),
-            kind: "agent",
-            updateAvailable: entry.update_available,
-          }}
-          onInstall={onInstall}
-          onUpdate={onUpdate}
-        />
-      ))}
+    <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
+      <FluidCardGrid>
+        {marketPlugins.map((entry) => (
+          <PluginListCard
+            key={entry.id}
+            busy={busy}
+            plugin={{
+              id: entry.id,
+              name: entry.id,
+              title: entry.label,
+              description: entry.description?.trim() || "",
+              version: entry.plugin_version,
+              author: "mcpstore",
+              installed: Boolean(entry.installed),
+              kind: "agent",
+              updateAvailable: entry.update_available,
+              detect: entry.detect,
+              icon: entry.icon,
+              iconUrl: entry.icon_url,
+            }}
+            onInstall={onInstall}
+            onUpdate={onUpdate}
+          />
+        ))}
+      </FluidCardGrid>
     </ScrollPane>
   )
 }

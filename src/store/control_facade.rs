@@ -55,11 +55,48 @@ impl MCPStore {
             .await
     }
 
+    /// First-login write path: replace only the scope's `auth` config member
+    /// and `auth_method` intent, preserving every other scope setting and the
+    /// definition. `None` auth removes the grant.
+    pub async fn patch_service_scope_auth(
+        &self,
+        service_name: &str,
+        scope: &ScopeRef,
+        auth: Option<Value>,
+        auth_method: Option<crate::auth::AuthMethod>,
+    ) -> Result<InstanceId> {
+        self.kernel
+            .control
+            .patch_service_scope_auth(self, service_name, scope, auth, auth_method)
+            .await
+    }
+
+    /// Read-only scope descriptor lookup (`None` when undeclared).
+    pub async fn get_service_scope_descriptor(
+        &self,
+        service_name: &str,
+        scope: &ScopeRef,
+    ) -> Result<Option<ScopeDescriptor>> {
+        self.kernel
+            .control
+            .get_service_scope_descriptor(self, service_name, scope)
+            .await
+    }
+
     pub async fn remove_service_scope(&self, service_name: &str, scope: &ScopeRef) -> Result<()> {
         self.kernel
             .control
             .remove_service_scope(self, service_name, scope)
             .await
+    }
+
+    /// Subscribe to registry membership changes (the instance-id read view:
+    /// scope declarations, connect-driven registrations, config reloads,
+    /// reconcile swaps). The epoch advances only when the membership set
+    /// changes — not on in-place instance updates (tool refreshes, config
+    /// revisions) — so consumers can cheaply re-read the read view.
+    pub fn subscribe_scope_membership_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.kernel.control.registry.subscribe_membership()
     }
 
     pub async fn connect_service(&self, instance_id: InstanceId) -> Result<()> {
@@ -85,6 +122,10 @@ impl MCPStore {
         self.kernel.control.reset_scope(self, scope).await
     }
 
+    /// Standalone OAuth preflight probe, retained as an explicit check. The
+    /// connect path no longer calls it — auth detection rides the real
+    /// handshake — so this is currently exercised from tests only.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn ensure_http_oauth_config(&self, instance_id: InstanceId) -> Result<()> {
         self.kernel
             .control
@@ -172,6 +213,22 @@ impl MCPStore {
             .await
     }
 
+    /// Recovers a pending browser authorization after timeout or denial.
+    /// Generation-bound via `expected_state` (the CSRF state returned by
+    /// [`MCPStore::begin_authorization`]): a stale abandon cannot cancel a
+    /// newer authorization.
+    pub async fn abandon_authorization(
+        &self,
+        instance_id: InstanceId,
+        expected_state: Option<&str>,
+    ) {
+        self.kernel
+            .control
+            .auth
+            .abandon_authorization(instance_id, expected_state)
+            .await;
+    }
+
     pub async fn save_oauth_client_secret(
         &self,
         instance_id: InstanceId,
@@ -180,6 +237,14 @@ impl MCPStore {
         self.kernel
             .control
             .save_oauth_client_secret(self, instance_id, secret)
+            .await
+    }
+
+    /// Removes a previously saved OAuth client secret from the keyring.
+    pub async fn clear_oauth_client_secret(&self, instance_id: InstanceId) -> Result<()> {
+        self.kernel
+            .control
+            .clear_oauth_client_secret(self, instance_id)
             .await
     }
 

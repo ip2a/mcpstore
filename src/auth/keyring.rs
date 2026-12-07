@@ -119,5 +119,15 @@ fn map_keyring_error(operation: &'static str, error: KeyringError) -> AuthError 
         KeyringError::Ambiguous(_) => "ambiguous_entry",
         _ => "unknown",
     };
+    // The kind alone is undiagnosable in the field (the OS-level reason is
+    // what separates an unlocked keychain from a sandbox or entitlement
+    // problem); log it once at the single mapping choke point.
+    tracing::warn!(
+        target: "mcpstore::auth::keyring",
+        operation,
+        kind,
+        error = %error,
+        "keyring operation failed"
+    );
     AuthError::SecureStorage { operation, kind }
 }

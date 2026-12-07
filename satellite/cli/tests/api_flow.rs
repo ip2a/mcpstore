@@ -58,6 +58,193 @@ fn reserve_local_port() -> u16 {
         .port()
 }
 
+#[tokio::test]
+async fn panel_inventory_and_editor_resolve_the_same_workspace_entries(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let home = unique_temp_dir().canonicalize()?;
+    let plugins = home.join(".mcpstore/plugins");
+    for id in ["writer", "reader"] {
+        let dir = plugins.join(id);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("plugin.toml"),
+            format!(
+                r#"
+[plugin]
+id = "{id}"
+label = "{id}"
+spec_version = 4
+plugin_version = "1.0.0"
+[discover]
+config_paths = ["~/client.json"]
+[[documents]]
+id = "global"
+format = "json"
+candidates = ["~/client.json"]
+[[documents.locators]]
+id = "global"
+table = ["servers"]
+scope = "user"
+[[documents]]
+id = "project"
+format = "json"
+workspace_file = ".example.json"
+[[documents.locators]]
+id = "project"
+table = ["servers"]
+scope = "project_shared"
+"#
+            ),
+        )?;
+    }
+    std::fs::write(
+        home.join(".mcpstore/config.toml"),
+        "[plugins]\nenabled = [\"writer\", \"reader\"]\n",
+    )?;
+    let project = home.join("project A");
+    let other = home.join("project B");
+    for path in [&project, &other] {
+        std::fs::create_dir(path)?;
+        std::fs::write(
+            path.join(".example.json"),
+            r#"{"servers":{"same":{"url":"shared"}}}"#,
+        )?;
+    }
+    let file = home.join("client.json");
+    let original = serde_json::to_vec(&json!({
+        "servers": {"same": {"url": "private-test-value"}},
+        "projects": {
+            (project.to_str().unwrap()): {"servers": {"same": {"url": "local-a"}}},
+            (other.to_str().unwrap()): {"servers": {"same": {"url": "local-b"}}},
+        },
+    }))?;
+    std::fs::write(&file, &original)?;
+    let port = reserve_local_port();
+    let mut panel = tokio::process::Command::new(cli_bin())
+        .args(["web", "--host", "127.0.0.1", "--port", &port.to_string()])
+        .env("HOME", &home)
+        .current_dir(&home)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    let base = format!("http://127.0.0.1:{port}/api");
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    wait_until_ready(&client, &base).await?;
+    let scope = [("workspace", &project)];
+    let inventory = client
+        .get(format!("{base}/clients"))
+        .query(&scope)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert!(!inventory.to_string().contains("private-test-value"));
+    assert!(!inventory.to_string().contains("project B"));
+    let rows = inventory["data"]["clients"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let url = format!("{base}/clients/writer/document");
+    let response = client
+        .get(&url)
+        .query(&scope)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let doc = response.json::<Value>().await?;
+    let doc = &doc["data"];
+    let items = doc["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    for row in rows {
+        let listed = row["items"].as_array().unwrap();
+        assert_eq!(listed.len(), items.len());
+        for item in items {
+            let summary = listed
+                .iter()
+                .find(|entry| entry["id"] == item["id"])
+                .unwrap();
+            assert_eq!(summary["name"], "same");
+            assert_eq!(summary["readers"], json!(["reader", "writer"]));
+            assert!(summary.get("value").is_none());
+            // Scan-discovered rows are read-only for every reader.
+            assert_eq!(summary["writable"], item["origin"] == "declared");
+        }
+    }
+    let change = |item: &Value| {
+        json!({
+            "action": "edit", "name": "same", "entry_id": item["id"],
+            "revision": item.get("revision").unwrap_or(&doc["revision"]),
+            "value": {"url": "updated"},
+        })
+    };
+    let project_local = items
+        .iter()
+        .find(|item| item["scope"] == "project_local")
+        .unwrap();
+    let writable = items.iter().find(|item| item["scope"] == "user").unwrap();
+    let invalid_root = client
+        .post(&url)
+        .query(&[("workspace", "relative")])
+        .json(&change(writable))
+        .send()
+        .await?;
+    assert!(invalid_root.status().is_client_error());
+    let foreign = client
+        .get(format!("{base}/clients"))
+        .query(&scope)
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await?;
+    assert_eq!(foreign.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(std::fs::read(&file)?, original);
+    let local_edit = client
+        .post(&url)
+        .query(&scope)
+        .json(&change(project_local))
+        .send()
+        .await?;
+    // Scan-discovered project rows are read-only: the host refuses the edit
+    // and the file stays byte-identical.
+    assert!(local_edit.status().is_client_error());
+    assert_eq!(std::fs::read(&file)?, original);
+    let doc_after = client
+        .get(&url)
+        .query(&scope)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let user = doc_after["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["scope"] == "user")
+        .unwrap();
+    let updated = client
+        .post(&url)
+        .query(&scope)
+        .json(&change(user))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(updated["data"]["items"].as_array().unwrap().len(), 3);
+    let after: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    assert_eq!(after["servers"]["same"]["url"], "updated");
+    let stale = client
+        .post(&url)
+        .query(&scope)
+        .json(&change(user))
+        .send()
+        .await?;
+    assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
+    panel.kill().await?;
+    std::fs::remove_dir_all(home)?;
+    Ok(())
+}
+
 fn run_cli(args: &[String]) -> Output {
     Command::new(cli_bin())
         .args(args)

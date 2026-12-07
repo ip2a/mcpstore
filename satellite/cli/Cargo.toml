@@ -50,6 +50,7 @@ nucleo-matcher = "0.3"
 # Request telemetry persistence (app/daemon layer only; the SDK stays storage-free)
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+openkeyv = { version = "0.6", default-features = false }
 mcpstore = { path = "../..", version = "2.4", default-features = false, features = ["test-shared-memory"] }
 chrono = { version = "0.4", features = ["serde"] }
 rmcp = { version = "=3.9.0", features = ["auth", "auth-client-credentials-jwt", "client", "elicitation", "server", "transport-io", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-streamable-http-server", "reqwest"] }
@@ -59,4 +60,5 @@ blake3 = "1"
 subtle = "2.6"
 
 [dev-dependencies]
+mcpstore = { path = "../..", version = "2.3", default-features = false, features = ["test-agent-fixtures"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

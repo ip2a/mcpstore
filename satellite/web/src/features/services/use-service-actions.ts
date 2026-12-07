@@ -34,6 +34,7 @@ type RunAction = (
   label: string,
   action: () => Promise<unknown>,
   onSuccess?: () => Promise<void> | void,
+  showSuccess?: boolean,
 ) => Promise<void>
 
 export function useServiceActions({
@@ -70,6 +71,7 @@ export function useServiceActions({
         await waitWhileTransitioning(service, (next) => isServiceConnecting(next))
       },
       () => refreshInstanceQueries(service),
+      false, // Recording a connect intent does not mean the handshake succeeded.
     )
   }
 

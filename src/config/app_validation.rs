@@ -15,9 +15,61 @@ pub fn validate_app_config(config: &AppConfig) -> Result<()> {
     validate_gateway_config(config, &mut errors);
     validate_health_check_config(&config.health_check, &mut errors);
     validate_diagnostics_config(config, &mut errors);
+    validate_plugins_config(config, &mut errors);
 
     if !errors.is_empty() {
         return Err(ConfigError::Invalid(errors.join("; ")));
+    }
+    Ok(())
+}
+
+fn validate_plugins_config(config: &AppConfig, errors: &mut Vec<String>) {
+    if config.plugins.market_urls.is_empty() {
+        errors.push("plugins.market_urls must not be empty".to_string());
+    }
+    for (index, market_url) in config.plugins.market_urls.iter().enumerate() {
+        let market_url = market_url.trim();
+        if market_url.is_empty() {
+            errors.push(format!("plugins.market_urls[{index}] must not be empty"));
+        } else if let Err(reason) = validate_http_url(market_url) {
+            errors.push(format!("plugins.market_urls[{index}] is invalid: {reason}"));
+        }
+    }
+
+    if let Some(proxy) = config
+        .plugins
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Err(reason) = validate_plugin_market_proxy_url(proxy) {
+            errors.push(format!("plugins.proxy is invalid: {reason}"));
+        }
+    }
+}
+
+fn validate_http_url(value: &str) -> std::result::Result<(), String> {
+    let parsed = url::Url::parse(value).map_err(|error| error.to_string())?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("unsupported scheme `{other}`")),
+    }
+    if parsed.host_str().is_none() {
+        return Err("missing host".to_string());
+    }
+    Ok(())
+}
+
+/// Schemes accepted for `[plugins].proxy`. Kept in sync with market HTTP client.
+fn validate_plugin_market_proxy_url(proxy: &str) -> std::result::Result<(), String> {
+    let parsed = url::Url::parse(proxy).map_err(|error| error.to_string())?;
+    match parsed.scheme() {
+        "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a" => {}
+        other => return Err(format!("unsupported scheme `{other}`")),
+    }
+    if parsed.host_str().is_none() {
+        return Err("missing host".to_string());
     }
     Ok(())
 }

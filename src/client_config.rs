@@ -1,9 +1,12 @@
-//! Read-only inspection of programming-assistant MCP configuration files.
-//!
-//! This module deliberately stops before mutation and keeps unknown fields available
-//! to callers that need to inspect or import existing service definitions. The
-//! per-client knowledge (where the MCP map lives, which entry fields import) lives
-//! in `agents`; this module drives it through the registry.
+//! Inspection, import and explicit entry-level editing of client MCP documents.
+//! Document management resolves the writable file and its schema from the client
+//! manifest; neither activation nor discovery evidence grants access to a file.
+
+mod document;
+pub use document::{
+    client_inventory_documents, mutate_document, mutate_document_in_workspace, read_document,
+    read_document_in_workspace,
+};
 
 use crate::{config::ServerConfig, Error, FailureCode, Result};
 use serde_json::{Map, Value};
@@ -122,6 +125,12 @@ pub fn inspect_client_config(
             format!("Unknown client plugin: {client_id}"),
         )
     })?;
+    if setup.document_sections().is_empty() {
+        return Err(Error::new(
+            FailureCode::InvalidInput,
+            format!("{client_id} is detect-only: no MCP document declared"),
+        ));
+    }
     let path = path.as_ref().to_path_buf();
     let bytes = fs::read(&path).map_err(|error| {
         Error::new(
@@ -234,48 +243,50 @@ mod tests {
         path
     }
     #[test]
-    fn inspects_claude_without_dropping_unknown_fields() {
+    fn inspects_json_client_without_dropping_unknown_fields() {
         setup();
-        let path = sample("claude");
-        let result = inspect_client_config("claude", &path).unwrap();
+        let path = sample("alpha");
+        let result = inspect_client_config("alpha", &path).unwrap();
         assert_eq!(result.services.len(), 1);
         assert_eq!(result.document["other"], 1);
         assert_eq!(result.unsupported_fields, vec!["demo.custom"]);
         let _ = fs::remove_file(path);
     }
     #[test]
-    fn inspects_codex_toml() {
+    fn inspects_toml_client() {
         setup();
-        let path = std::env::temp_dir().join(format!("mcpstore-codex-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mcpstore-toml-{}", std::process::id()));
         fs::write(
             &path,
             "[mcp_servers.demo]\ncommand = 'node'\nargs = ['server.js']\n",
         )
         .unwrap();
-        let result = inspect_client_config("codex", &path).unwrap();
+        let result = inspect_client_config("beta", &path).unwrap();
         assert_eq!(result.services[0].name, "demo");
         assert_eq!(result.format, ConfigFormat::Toml);
         let _ = fs::remove_file(path);
     }
     #[test]
-    fn inspects_opencode_local_service() {
+    fn inspects_array_command_client() {
         setup();
-        let path = std::env::temp_dir().join(format!("mcpstore-opencode-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("mcpstore-gamma-{}", std::process::id()));
         fs::write(
             &path,
             "{\"mcp\":{\"demo\":{\"type\":\"local\",\"command\":[\"node\",\"server.js\"]}}}",
         )
         .unwrap();
-        let result = inspect_client_config("opencode", &path).unwrap();
+        let result = inspect_client_config("gamma", &path).unwrap();
         assert_eq!(result.services[0].config["type"], "local");
         let _ = fs::remove_file(path);
     }
 
     #[test]
-    fn inspects_cursor_and_omp_json() {
+    fn inspects_second_json_client() {
         setup();
-        for client in ["cursor", "omp"] {
-            let path = sample(client);
+        for client in ["alpha", "delta"] {
+            // Distinct temp names: this test runs in parallel with the other
+            // alpha inspect and must not share its file.
+            let path = sample(&format!("{client}-second"));
             let result = inspect_client_config(client, &path).unwrap();
             assert!(result.services.iter().any(|service| service.name == "demo"));
             let _ = fs::remove_file(path);
@@ -299,7 +310,7 @@ mod tests {
             r#"{"mcpServers":{"stdio":{"command":"node","args":["server.js"],"env":{"TOKEN":"secret"}},"remote":{"url":"http://127.0.0.1/mcp","headers":{"Authorization":"Bearer secret"}}}}"#,
         )
         .unwrap();
-        let inspection = inspect_client_config("claude", &path).unwrap();
+        let inspection = inspect_client_config("alpha", &path).unwrap();
         let imported = import_selected_services(&inspection, &["stdio".into()]).unwrap();
         assert_eq!(imported.len(), 1);
         assert_eq!(imported[0].0, "stdio");
@@ -314,13 +325,13 @@ mod tests {
     fn imports_opencode_command_array_and_rejects_lossy_fields() {
         setup();
         let path =
-            std::env::temp_dir().join(format!("mcpstore-import-opencode-{}", std::process::id()));
+            std::env::temp_dir().join(format!("mcpstore-import-gamma-{}", std::process::id()));
         fs::write(
             &path,
             r#"{"mcp":{"local":{"type":"local","command":["node","server.js"],"environment":{"TOKEN":"secret"}},"lossy":{"type":"remote","url":"http://127.0.0.1/mcp","timeout":1000}}}"#,
         )
         .unwrap();
-        let inspection = inspect_client_config("opencode", &path).unwrap();
+        let inspection = inspect_client_config("gamma", &path).unwrap();
         let imported = import_selected_services(&inspection, &["local".into()]).unwrap();
         assert_eq!(imported[0].1.command.as_deref(), Some("node"));
         assert_eq!(imported[0].1.args, ["server.js"]);
@@ -335,7 +346,7 @@ mod tests {
         setup();
         let path = sample("bad");
         fs::write(&path, "{\"other\":1}").unwrap();
-        let result = inspect_client_config("claude", &path).unwrap();
+        let result = inspect_client_config("alpha", &path).unwrap();
         assert!(result.services.is_empty());
         let _ = fs::remove_file(path);
     }

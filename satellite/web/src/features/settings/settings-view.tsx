@@ -30,6 +30,7 @@ import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
 import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
 import { Label } from "@/components/ui/label"
 import { InputGroup, InputGroupInput, InputGroupTextarea } from "@/components/ui/input-group"
+import { Textarea } from "@/components/ui/textarea"
 import {
   Select,
   SelectContent,
@@ -65,6 +66,12 @@ import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 import { queryKeys } from "@/lib/query-keys"
 import { useUiStore } from "@/stores/ui-store"
+import {
+  type ColorMode,
+  paletteChoices,
+  setPalette,
+  useThemePalettes,
+} from "@/stores/theme-palettes"
 
 const compactInputGroupClass = "w-20 shrink-0"
 
@@ -187,7 +194,7 @@ export function SettingsView() {
 
       <PanelCard className="@container flex h-full min-h-0 flex-1 flex-col gap-0 overflow-hidden p-0">
         {stateGuard ? (
-          <div className="p-4">{stateGuard}</div>
+          stateGuard
         ) : draft ? (
           <Tabs
             value={activeTab}
@@ -235,7 +242,11 @@ export function SettingsView() {
                         </SelectContent>
                       </Select>
                     </SettingsRow>
+                  </SettingsSection>
+                  <SettingsSection title={t("appearance")}>
                     <ThemeSettingsRow />
+                    <PaletteSettingsRow mode="light" />
+                    <PaletteSettingsRow mode="dark" />
                     {isDesktopShell ? (
                       <SettingsRow
                         title={t("resetDefaultWindowSize")}
@@ -344,6 +355,8 @@ export function SettingsView() {
                   <SettingsSection title="KvStore">
                     <KvSettingsSection />
                   </SettingsSection>
+
+                  <PluginMarketSettingsSection draft={draft} patchDraft={patchDraft} />
 
                   <SettingsSection title={t("managementMcp")}>
                     <ToggleField
@@ -484,6 +497,44 @@ function ThemeSettingsRow() {
   )
 }
 
+function PaletteSettingsRow({ mode }: { mode: ColorMode }) {
+  const { t } = useI18n()
+  const selection = useThemePalettes((palettes) => palettes[mode])
+  const title = t(mode === "light" ? "lightPalette" : "darkPalette")
+  const softLabel = mode === "light" ? "paletteWarmGray" : "paletteGraphite"
+
+  return (
+    <SettingsRow title={title}>
+      <Select
+        value={selection}
+        onValueChange={(value) => {
+          if (value === "soft" || value === "classic") setPalette(mode, value)
+        }}
+      >
+        <SelectTrigger className="w-44" aria-label={title}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {paletteChoices.map((choice) => (
+            <SelectItem key={choice} value={choice}>
+              <span
+                aria-hidden
+                data-palette-swatch={`${mode}-${choice}`}
+                className="inline-flex h-3 w-6 overflow-hidden rounded-xs border border-border"
+              >
+                <span className="flex-1 bg-workspace" />
+                <span className="flex-1 bg-card" />
+                <span className="flex-1 bg-foreground" />
+              </span>
+              {t(choice === "classic" ? "paletteClassic" : softLabel)}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </SettingsRow>
+  )
+}
+
 function ToggleField({
   title,
   description,
@@ -506,6 +557,169 @@ function ToggleField({
         aria-label={title}
       />
     </SettingsRow>
+  )
+}
+
+type PluginMarketEditField = "marketUrls" | "proxy"
+
+function PluginMarketSettingsSection({
+  draft,
+  patchDraft,
+}: {
+  draft: SettingsDraft
+  patchDraft: (patch: Partial<SettingsDraft>) => void
+}) {
+  const { t } = useI18n()
+  const [editing, setEditing] = useState<PluginMarketEditField | null>(null)
+  const [draftValue, setDraftValue] = useState("")
+
+  function openEdit(field: PluginMarketEditField) {
+    setDraftValue(
+      field === "marketUrls" ? draft.plugins.marketUrls.join("\n") : draft.plugins.proxy,
+    )
+    setEditing(field)
+  }
+
+  function closeEdit() {
+    setEditing(null)
+    setDraftValue("")
+  }
+
+  function saveEdit() {
+    if (editing === "marketUrls") {
+      const next = draftValue
+        .split("\n")
+        .map((url) => url.trim())
+        .filter(Boolean)
+      patchDraft({ plugins: { ...draft.plugins, marketUrls: next } })
+    } else if (editing === "proxy") {
+      patchDraft({ plugins: { ...draft.plugins, proxy: draftValue.trim() } })
+    }
+    closeEdit()
+  }
+
+  const proxyDisplay = draft.plugins.proxy.trim()
+    ? draft.plugins.proxy.trim()
+    : t("pluginMarketProxyDirect")
+
+  return (
+    <>
+      <SettingsSection title={t("pluginMarket")} description={t("pluginMarketDescription")}>
+        <SettingsRow
+          title={t("pluginMarketSource")}
+          description={t("pluginMarketSourceDescription")}
+        >
+          <div className="flex max-w-[min(28rem,55vw)] items-center gap-2">
+            <span
+              className="min-w-0 truncate font-mono text-xs text-muted-foreground"
+              title={draft.plugins.marketUrls.join("\n")}
+            >
+              {draft.plugins.marketUrls.join("  ·  ")}
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => openEdit("marketUrls")}
+            >
+              {t("edit")}
+            </Button>
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          title={t("pluginMarketProxyUrl")}
+          description={t("pluginMarketProxyUrlDescription")}
+        >
+          <div className="flex max-w-[min(28rem,55vw)] items-center gap-2">
+            <span
+              className={
+                draft.plugins.proxy.trim()
+                  ? "min-w-0 truncate font-mono text-xs text-muted-foreground"
+                  : "min-w-0 truncate text-xs text-muted-foreground"
+              }
+              title={proxyDisplay}
+            >
+              {proxyDisplay}
+            </span>
+            <Button type="button" size="sm" variant="outline" onClick={() => openEdit("proxy")}>
+              {t("edit")}
+            </Button>
+          </div>
+        </SettingsRow>
+      </SettingsSection>
+
+      <Dialog
+        open={editing != null}
+        onOpenChange={(open) => {
+          if (!open) closeEdit()
+        }}
+      >
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              {editing === "marketUrls"
+                ? t("pluginMarketSourceEditTitle")
+                : t("pluginMarketProxyEditTitle")}
+            </DialogTitle>
+            <DialogDescription>
+              {editing === "marketUrls"
+                ? t("pluginMarketSourceDescription")
+                : t("pluginMarketProxyUrlDescription")}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="plugin-market-edit-value">
+              {editing === "marketUrls" ? t("pluginMarketSource") : t("pluginMarketProxyUrl")}
+            </Label>
+            {editing === "marketUrls" ? (
+              <Textarea
+                id="plugin-market-edit-value"
+                autoFocus
+                rows={4}
+                value={draftValue}
+                placeholder={t("pluginMarketSourcePlaceholder")}
+                onChange={(event) => setDraftValue(event.target.value)}
+              />
+            ) : (
+              <InputGroup>
+                <InputGroupInput
+                  id="plugin-market-edit-value"
+                  type="url"
+                  autoFocus
+                  value={draftValue}
+                  placeholder={t("pluginMarketProxyPlaceholder")}
+                  onChange={(event) => setDraftValue(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault()
+                      saveEdit()
+                    }
+                  }}
+                />
+              </InputGroup>
+            )}
+          </div>
+          <DialogFooter className="gap-2 sm:gap-2">
+            {editing === "proxy" && draftValue.trim() ? (
+              <Button
+                type="button"
+                variant="ghost"
+                className="mr-auto"
+                onClick={() => setDraftValue("")}
+              >
+                {t("pluginMarketProxyClear")}
+              </Button>
+            ) : null}
+            <Button type="button" variant="outline" onClick={closeEdit}>
+              {t("cancel")}
+            </Button>
+            <Button type="button" onClick={saveEdit}>
+              {t("save")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   )
 }
 

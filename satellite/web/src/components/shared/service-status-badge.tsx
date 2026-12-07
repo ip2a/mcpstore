@@ -1,4 +1,4 @@
-import { AlertCircleIcon, LinkIcon, Loader2Icon, UnlinkIcon } from "lucide-react"
+import { AlertCircleIcon, CircleCheckBigIcon, Loader2Icon, UnlinkIcon } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 import {
@@ -19,7 +19,7 @@ export const SERVICE_STATUS_LABEL_KEYS = {
 const STATUS_LABELS = SERVICE_STATUS_LABEL_KEYS
 
 const STATUS_ICONS = {
-  connected: LinkIcon,
+  connected: CircleCheckBigIcon,
   connecting: Loader2Icon,
   disconnected: UnlinkIcon,
   error: AlertCircleIcon,

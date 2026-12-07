@@ -16,6 +16,7 @@ pub enum FailureCode {
     /// not-found (the four *NotFound codes above address store objects).
     RouteNotFound,
     ConfigInvalid,
+    ConfigConflict,
     ConnectionUnsupported,
     ConnectionSpawnFailed,
     ConnectionRefused,
@@ -57,16 +58,18 @@ pub enum FailureCode {
     OpenapiRequestFailed,
     PanelAuthRequired,
     RateLimited,
+    MarketUnreachable,
     #[serde(other)]
     Internal,
 }
 
 impl FailureCode {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 48] = [
         Self::InvalidInput,
         Self::ServiceNotFound,
         Self::RouteNotFound,
         Self::ConfigInvalid,
+        Self::ConfigConflict,
         Self::ConnectionUnsupported,
         Self::ConnectionSpawnFailed,
         Self::ConnectionRefused,
@@ -108,6 +111,7 @@ impl FailureCode {
         Self::OpenapiRequestFailed,
         Self::PanelAuthRequired,
         Self::RateLimited,
+        Self::MarketUnreachable,
         Self::Internal,
     ];
 
@@ -117,6 +121,7 @@ impl FailureCode {
             Self::ServiceNotFound => "service_not_found",
             Self::RouteNotFound => "route_not_found",
             Self::ConfigInvalid => "config_invalid",
+            Self::ConfigConflict => "config_conflict",
             Self::ConnectionUnsupported => "connection_unsupported",
             Self::ConnectionSpawnFailed => "connection_spawn_failed",
             Self::ConnectionRefused => "connection_refused",
@@ -158,6 +163,7 @@ impl FailureCode {
             Self::OpenapiRequestFailed => "openapi_request_failed",
             Self::PanelAuthRequired => "panel_auth_required",
             Self::RateLimited => "rate_limited",
+            Self::MarketUnreachable => "market_unreachable",
             Self::Internal => "internal",
         }
     }
@@ -167,7 +173,8 @@ impl FailureCode {
             Self::InvalidInput
             | Self::ServiceNotFound
             | Self::RouteNotFound
-            | Self::ConfigInvalid => FailureCategory::Config,
+            | Self::ConfigInvalid
+            | Self::ConfigConflict => FailureCategory::Config,
             Self::ConnectionUnsupported
             | Self::ConnectionSpawnFailed
             | Self::ConnectionRefused
@@ -207,6 +214,7 @@ impl FailureCode {
             | Self::ToolSyncFailed
             | Self::StopFailed
             | Self::OpenapiRequestFailed
+            | Self::MarketUnreachable
             | Self::RateLimited => FailureCategory::Runtime,
             Self::Internal => FailureCategory::Internal,
         }

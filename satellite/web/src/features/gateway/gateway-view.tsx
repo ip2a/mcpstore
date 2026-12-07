@@ -1,8 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
-import { AlertCircleIcon, CheckIcon, CircleIcon, SettingsIcon, XIcon } from "lucide-react"
+import {
+  AlertCircleIcon,
+  CheckIcon,
+  CircleIcon,
+  SettingsIcon,
+  TerminalIcon,
+  XIcon,
+} from "lucide-react"
 import { toast } from "sonner"
 
-import { clientIconUrls } from "@/assets/icons/clients"
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
 import { MarkIcon } from "@/components/shared/mark-icon"
 import { PanelCard } from "@/components/shared/panel-card"
@@ -44,13 +50,13 @@ import {
   isGatewayRequestActive,
   useGatewayRequestFlow,
 } from "@/features/gateway/use-gateway-request-flow"
+import { appApiUrl } from "@/lib/api/client"
 import { useI18n } from "@/lib/i18n-context"
 import {
   startMcpHub,
   stopMcpHub,
   type GatewayBoot,
   type GatewayRequestRecord,
-  type GatewayStatus,
   type McpHubOptions,
   type WiredEntry,
 } from "@/lib/api"
@@ -81,6 +87,7 @@ export function GatewayView({
   const [busy, setBusy] = useState<"start" | "stop" | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [launchOptions, setLaunchOptions] = useState<McpHubOptions>(DEFAULT_LAUNCH_OPTIONS)
+  const [selectedCallId, setSelectedCallId] = useState<string | null>(null)
   const boot = status.data?.boot
   const starting = status.data?.starting === true
   const failed = boot?.phase === "failed" && !starting && status.data?.running !== true
@@ -90,6 +97,10 @@ export function GatewayView({
     .filter((client) => client.wired)
     .map((client) => client.label)
   const labelById = new Map((clients.data ?? []).map((client) => [client.id, client.label]))
+  const recent = [...records].slice(-5)
+  const selected =
+    (selectedCallId ? records.find((record) => record.call_id === selectedCallId) : null) ?? latest
+  const followingLatest = !selectedCallId || selected?.call_id === latest?.call_id
 
   const defaultPort = meta.data?.settings?.gateway?.port
   useEffect(() => {
@@ -212,22 +223,34 @@ export function GatewayView({
             )}
           >
             <CallFlowDiagram
+              followingLatest={followingLatest}
               labelById={labelById}
               onOpenAgents={onOpenAgents}
               onOpenScope={onOpenScope}
-              recent={[...records].slice(-5).reverse()}
-              status={status.data ?? null}
+              onSelectCall={(callId) => setSelectedCallId(callId)}
+              onSelectLatest={() => setSelectedCallId(null)}
+              recent={recent}
+              selectedCallId={selected?.call_id ?? null}
               wired={wired.data ?? []}
             />
 
             <div className="shrink-0 border-t border-border/50" />
 
             <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden py-1">
-              <h3 className="shrink-0 text-base font-semibold">{t("gatewayFlowLatestTitle")}</h3>
+              <div className="shrink-0 space-y-0.5">
+                <h3 className="text-base font-semibold">{t("gatewayFlowLatestTitle")}</h3>
+                <p className="line-clamp-2 text-sm text-muted-foreground">
+                  {latestCallSubtitle(
+                    selected,
+                    selected?.caller ? labelById.get(selected.caller) : undefined,
+                    t,
+                  )}
+                </p>
+              </div>
               <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                 <LatestCallNarrative
-                  callerLabel={latest?.caller ? labelById.get(latest.caller) : undefined}
-                  record={latest}
+                  callerLabel={selected?.caller ? labelById.get(selected.caller) : undefined}
+                  record={selected}
                 />
               </div>
             </div>
@@ -484,37 +507,20 @@ function LaunchSettingsDialog({
   )
 }
 
-/** Narrative markers for the latest-call story. */
+/** Session-log line roles (prefix glyph + color only; copy unchanged). */
 type NarrativeKind = "muted" | "emphasis" | "ok" | "error" | "detail"
 
-function NarrativeMarker({ kind }: { kind: NarrativeKind }) {
-  if (kind === "error") {
-    return <XIcon className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden />
-  }
-  if (kind === "detail") {
-    return (
-      <span
-        aria-hidden
-        className="mt-1 size-2.5 shrink-0 rounded-full border border-muted-foreground/70"
-      />
-    )
-  }
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "mt-1 size-2.5 shrink-0 rounded-full",
-        kind === "muted" && "bg-muted-foreground/50",
-        kind === "emphasis" && "bg-foreground",
-        kind === "ok" && "bg-emerald-500",
-      )}
-    />
-  )
+const NARRATIVE_PREFIX: Record<NarrativeKind, { glyph: string; className: string }> = {
+  muted: { glyph: "·", className: "text-muted-foreground" },
+  detail: { glyph: "│", className: "text-muted-foreground" },
+  emphasis: { glyph: "→", className: "text-sky-600 dark:text-sky-400" },
+  ok: { glyph: "✓", className: "text-emerald-600 dark:text-emerald-400" },
+  error: { glyph: "✗", className: "text-destructive" },
 }
 
 function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
   const { t } = useI18n()
-  const terminal = !isGatewayRequestActive(record)
+  const done = !isGatewayRequestActive(record)
   const points = [
     {
       key: "routing",
@@ -526,19 +532,19 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
       key: "request-write",
       label: t("gatewayFlowTimingRequestWrite"),
       value: record.request_write_ms,
-      color: "bg-amber-700",
+      color: "bg-amber-600",
     },
     {
       key: "first-byte",
       label: t("gatewayFlowTimingFirstByte"),
       value: record.first_byte_ms,
-      color: "bg-zinc-700",
+      color: "bg-muted-foreground/50",
     },
     {
       key: "response-read",
       label: t("gatewayFlowTimingResponseRead"),
       value: record.response_read_ms,
-      color: "bg-zinc-400",
+      color: "bg-muted-foreground/30",
     },
   ] as const
   const segments = [
@@ -553,22 +559,29 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
   const scaleMs = Math.max(
     1,
     ...points.map((point) => point.value ?? 0),
-    terminal ? record.duration_ms : 0,
+    done ? record.duration_ms : 0,
   )
-  const hasTiming = terminal || points.some((point) => point.value != null)
+  const hasTiming = done || points.some((point) => point.value != null)
 
   return (
-    <li className="flex items-start gap-2.5">
-      <NarrativeMarker kind="detail" />
-      <div className="flex min-w-0 flex-1 flex-col gap-2">
-        <span className="text-sm font-medium">{t("gatewayFlowTimingTitle")}</span>
+    <details className="group border-t border-border/60 pt-2 open:pb-0">
+      <summary className="flex cursor-pointer list-none items-center gap-2 text-[11px] text-muted-foreground marker:content-none [&::-webkit-details-marker]:hidden">
+        <span
+          aria-hidden
+          className="text-muted-foreground/70 transition-transform group-open:rotate-90"
+        >
+          ▸
+        </span>
+        <span>{t("gatewayFlowTimingTitle")}</span>
+      </summary>
+      <div className="mt-2 flex flex-col gap-2 pl-4">
         {!hasTiming ? (
-          <span className="text-xs text-muted-foreground">{t("gatewayFlowTimingEmpty")}</span>
+          <span className="text-[11px] text-muted-foreground">{t("gatewayFlowTimingEmpty")}</span>
         ) : (
           <>
             {segments.length > 0 ? (
               <>
-                <div className="relative h-2 w-full overflow-hidden rounded-sm bg-muted">
+                <div className="relative h-1.5 w-full overflow-hidden rounded-sm bg-muted">
                   {segments.map((segment) => (
                     <div
                       key={segment.key}
@@ -581,40 +594,47 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
                     />
                   ))}
                 </div>
-                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                <div className="flex flex-col gap-0.5 text-[11px] text-muted-foreground">
                   {segments.map((segment) => (
-                    <span key={segment.key} className="inline-flex items-center gap-1.5">
+                    <div key={segment.key} className="flex items-baseline gap-2">
                       <span
-                        className={cn("size-2.5 shrink-0 rounded-sm", segment.color)}
+                        className={cn("mt-1 size-1.5 shrink-0 rounded-sm", segment.color)}
                         aria-hidden
                       />
-                      {segment.label} {t("gatewayFlowTimingMs", { ms: segment.ms })}
-                    </span>
+                      <span className="min-w-0 truncate">{segment.label}</span>
+                      <span className="ml-auto shrink-0 tabular-nums text-muted-foreground/80">
+                        {t("gatewayFlowTimingMs", { ms: segment.ms })}
+                      </span>
+                    </div>
                   ))}
                 </div>
               </>
             ) : null}
-            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            <div className="flex flex-col gap-0.5 border-t border-border/50 pt-1.5 text-[11px] text-muted-foreground">
               {points.map((point) => (
-                <span key={point.key}>
-                  {point.value == null
-                    ? t("gatewayFlowTimingPointMissing", { label: point.label })
-                    : t("gatewayFlowTimingPointMs", { label: point.label, ms: point.value })}
-                </span>
+                <div key={point.key} className="flex gap-2">
+                  <span className="min-w-0 flex-1 truncate">
+                    {point.value == null
+                      ? t("gatewayFlowTimingPointMissing", { label: point.label })
+                      : t("gatewayFlowTimingPointMs", { label: point.label, ms: point.value })}
+                  </span>
+                </div>
               ))}
-              {terminal ? (
-                <span>
-                  {t("gatewayFlowTimingPointMs", {
-                    label: t("gatewayFlowTimingTotal"),
-                    ms: record.duration_ms,
-                  })}
-                </span>
+              {done ? (
+                <div className="flex gap-2 text-foreground/80">
+                  <span className="min-w-0 flex-1 truncate">
+                    {t("gatewayFlowTimingPointMs", {
+                      label: t("gatewayFlowTimingTotal"),
+                      ms: record.duration_ms,
+                    })}
+                  </span>
+                </div>
               ) : null}
             </div>
           </>
         )}
       </div>
-    </li>
+    </details>
   )
 }
 
@@ -624,18 +644,28 @@ const NARRATIVE_KIND_LABEL_KEYS = {
   resource: "gatewayCallKindResource",
 } as const
 
-function LatestCallNarrative({
-  callerLabel,
-  record,
-}: {
-  callerLabel?: string
-  record: GatewayRequestRecord | null
-}) {
-  const { t } = useI18n()
-  if (!record) {
-    return <p className="text-sm text-muted-foreground">{t("gatewayFlowLatestEmpty")}</p>
-  }
+type TranslateFn = (
+  key: string,
+  vars?: Record<string, string | number | null | undefined>,
+) => string
 
+/** Subtitle mirrors the full narrative beats (request → route → mapping → result). */
+function latestCallSubtitle(
+  record: GatewayRequestRecord | null,
+  callerLabel: string | undefined,
+  t: TranslateFn,
+): string {
+  if (!record) return t("gatewayFlowLatestEmpty")
+  return buildNarrativeSteps(record, callerLabel, t)
+    .map((step) => step.text)
+    .join(" · ")
+}
+
+function buildNarrativeSteps(
+  record: GatewayRequestRecord,
+  callerLabel: string | undefined,
+  t: TranslateFn,
+): { key: string; kind: NarrativeKind; text: string }[] {
   const caller = record.caller ? (callerLabel ?? record.caller) : t("gatewayCallDirect")
   const steps: { key: string; kind: NarrativeKind; text: string }[] = [
     {
@@ -720,35 +750,68 @@ function LatestCallNarrative({
     })
   }
 
+  return steps
+}
+
+function LatestCallNarrative({
+  callerLabel,
+  record,
+}: {
+  callerLabel?: string
+  record: GatewayRequestRecord | null
+}) {
+  const { t } = useI18n()
+  if (!record) {
+    return (
+      <div className="flex h-full min-h-[7rem] items-center justify-center rounded-lg border border-dashed border-border bg-muted/30 px-4" />
+    )
+  }
+
+  const steps = buildNarrativeSteps(record, callerLabel, t)
+
   return (
-    <ul className="flex flex-col gap-2.5 text-sm">
-      {steps.map((step) => (
-        <li key={step.key} className="flex items-start gap-2.5">
-          <NarrativeMarker kind={step.kind} />
-          <span
-            className={cn(
-              "min-w-0 break-words leading-snug",
-              step.kind === "error" && "text-destructive",
-            )}
-          >
-            {step.text}
-          </span>
-        </li>
-      ))}
-      <TimingBreakdown record={record} />
-      {record.error ? (
-        <li className="flex items-start gap-2.5">
-          <NarrativeMarker kind="error" />
-          <span className="min-w-0 break-words leading-snug text-destructive">{record.error}</span>
-        </li>
-      ) : null}
-      <li className="flex items-start gap-2.5">
-        <NarrativeMarker kind="detail" />
-        <span className="min-w-0 break-all leading-snug">
-          {t("gatewayFlowNarrativeCallId", { id: record.call_id })}
-        </span>
-      </li>
-    </ul>
+    <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-muted/30 text-foreground">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5 font-mono text-[12px] leading-relaxed [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <ul className="flex flex-col gap-1">
+          {steps.map((step) => {
+            const prefix = NARRATIVE_PREFIX[step.kind]
+            return (
+              <li key={step.key} className="flex items-start gap-2.5">
+                <span
+                  aria-hidden
+                  className={cn("w-3 shrink-0 select-none text-center", prefix.className)}
+                >
+                  {prefix.glyph}
+                </span>
+                <span
+                  className={cn(
+                    "min-w-0 break-words text-foreground/80",
+                    step.kind === "ok" && "text-emerald-700 dark:text-emerald-400",
+                    step.kind === "error" && "text-destructive",
+                    step.kind === "emphasis" && "text-foreground",
+                    step.kind === "muted" && "text-muted-foreground",
+                  )}
+                >
+                  {step.text}
+                </span>
+              </li>
+            )
+          })}
+          {record.error ? (
+            <li className="flex items-start gap-2.5">
+              <span aria-hidden className="w-3 shrink-0 select-none text-center text-destructive">
+                ✗
+              </span>
+              <span className="min-w-0 break-words text-destructive">{record.error}</span>
+            </li>
+          ) : null}
+        </ul>
+
+        <div className="mt-3">
+          <TimingBreakdown record={record} />
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -756,291 +819,266 @@ function scopeIdFromWired(entry: WiredEntry): string {
   return entry.scope.type === "store" ? "store" : entry.scope.agent_id
 }
 
-/** Agent → mcpstore → MCP three-column call topology. */
+function formatFlowClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  })
+}
+
+/** Horizontal recent-call band; each event is requester → mcpstore → upstream. */
 function CallFlowDiagram({
+  followingLatest,
   labelById,
   onOpenAgents,
   onOpenScope,
+  onSelectCall,
+  onSelectLatest,
   recent,
-  status,
+  selectedCallId,
   wired,
 }: {
+  followingLatest: boolean
   labelById: Map<string, string>
   onOpenAgents?: () => void
   onOpenScope?: (scopeId: string) => void
+  onSelectCall: (callId: string) => void
+  onSelectLatest: () => void
   recent: GatewayRequestRecord[]
-  status: GatewayStatus | null
+  selectedCallId: string | null
   wired: WiredEntry[]
 }) {
   const { t } = useI18n()
-  const latest = recent[0] ?? null
-  const activeCaller = latest?.caller ?? null
-  const activeWired = activeCaller
-    ? wired.find((entry) => entry.client_id === activeCaller)
-    : undefined
-  const hubUrl = activeWired?.url ?? status?.url ?? "—"
-  const fresh = latest ? isGatewayRequestActive(latest) : false
 
   return (
-    <div className="flex min-h-52 w-full min-w-0 shrink-0 items-stretch gap-0">
-      <div className="flex min-w-0 flex-[0.65] basis-0 flex-col justify-center gap-2">
+    <div className="flex w-full min-w-0 shrink-0 flex-col gap-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+        <span className="shrink-0 text-xs font-medium text-muted-foreground">
+          {t("gatewayWiredTitle")}
+          {wired.length > 0 ? ` (${wired.length})` : ""}
+        </span>
         {wired.length === 0 ? (
-          <FlowNodeCard
+          <button
+            type="button"
             className={cn(
-              "items-center border-dashed",
-              onOpenAgents && "cursor-pointer transition-colors hover:bg-muted/40",
+              "rounded-md border border-dashed border-border/70 px-2 py-0.5 text-xs text-muted-foreground",
+              onOpenAgents && "hover:bg-muted/40",
             )}
             onClick={onOpenAgents}
           >
-            <span
-              aria-hidden
-              className="flex size-7 items-center justify-center rounded-md bg-muted/40 text-[10px] font-medium uppercase text-muted-foreground"
-            >
-              …
-            </span>
-            <span className="truncate text-sm font-semibold leading-tight text-muted-foreground">
-              {t("gatewayFlowEmptyAgent")}
-            </span>
-          </FlowNodeCard>
+            {t("gatewayFlowEmptyAgent")}
+          </button>
         ) : (
-          wired.map((entry) => (
-            <AgentFlowCard
-              key={entry.client_id}
-              active={activeCaller === entry.client_id}
-              entry={entry}
-              label={labelById.get(entry.client_id) ?? entry.client_id}
-              onOpen={onOpenScope ? () => onOpenScope(scopeIdFromWired(entry)) : undefined}
-            />
-          ))
-        )}
-      </div>
-
-      <FlowConnector
-        accent={wired.length > 0 && Boolean(status?.running)}
-        from={Math.max(wired.length, 1)}
-      />
-
-      <div className="flex min-w-0 flex-[0.9] basis-0 flex-col justify-center">
-        <HubFlowCard endpoint={hubUrl} running={Boolean(status?.running)} />
-      </div>
-
-      <FlowConnector accent={Boolean(latest)} endDot from={1} />
-
-      <div className="flex min-w-0 flex-[1.3] basis-0 flex-col justify-center">
-        <ServiceFlowCard fresh={fresh} recent={recent} />
-      </div>
-    </div>
-  )
-}
-
-/** Fan-in dashed connectors: `from` left stubs → single right join. */
-function FlowConnector({
-  accent,
-  endDot,
-  from = 1,
-}: {
-  accent?: boolean
-  endDot?: boolean
-  from?: number
-}) {
-  const n = Math.max(from, 1)
-  const vbH = 100
-  const rightY = vbH / 2
-  const leftYs = Array.from({ length: n }, (_, i) => ((i + 0.5) / n) * vbH)
-
-  return (
-    <div className="relative flex w-10 shrink-0 self-stretch px-1" aria-hidden>
-      <svg
-        className={cn("h-full w-full overflow-visible", accent ? "text-orange-400" : "text-border")}
-        viewBox={`0 0 40 ${vbH}`}
-        preserveAspectRatio="none"
-      >
-        {leftYs.map((y, i) => (
-          <path
-            key={i}
-            d={`M 0 ${y} C 18 ${y}, 22 ${rightY}, 36 ${rightY}`}
-            fill="none"
-            stroke="currentColor"
-            strokeDasharray="3 2.5"
-            strokeWidth={1.25}
-            vectorEffect="non-scaling-stroke"
-          />
-        ))}
-      </svg>
-      {endDot ? (
-        <span
-          className={cn(
-            "absolute top-1/2 right-0 size-2 -translate-y-1/2 rounded-full",
-            accent ? "bg-orange-500" : "bg-border",
-          )}
-        />
-      ) : null}
-    </div>
-  )
-}
-
-function FlowNodeCard({
-  children,
-  className,
-  emphasized,
-  onClick,
-}: {
-  children: ReactNode
-  className?: string
-  emphasized?: boolean
-  onClick?: () => void
-}) {
-  if (onClick) {
-    return (
-      <button
-        type="button"
-        onClick={onClick}
-        className={cn(
-          "relative flex w-full min-w-0 flex-col gap-1.5 rounded-xl border bg-card p-3 text-left shadow-xs outline-none",
-          "focus-visible:ring-[3px] focus-visible:ring-ring/50",
-          emphasized ? "border-foreground/80" : "border-border/70",
-          className,
-        )}
-      >
-        {children}
-      </button>
-    )
-  }
-
-  return (
-    <div
-      className={cn(
-        "relative flex w-full min-w-0 flex-col gap-1.5 rounded-xl border bg-card p-3 shadow-xs",
-        emphasized ? "border-foreground/80" : "border-border/70",
-        className,
-      )}
-    >
-      {children}
-    </div>
-  )
-}
-
-function AgentFlowCard({
-  active,
-  entry,
-  label,
-  onOpen,
-}: {
-  active: boolean
-  entry: WiredEntry
-  label: string
-  onOpen?: () => void
-}) {
-  const iconUrl = clientIconUrls[entry.client_id]
-
-  return (
-    <FlowNodeCard
-      className={cn(
-        "items-center",
-        active && "ring-1 ring-orange-400/70",
-        onOpen && "cursor-pointer transition-colors hover:bg-muted/40",
-      )}
-      onClick={onOpen}
-    >
-      {iconUrl ? (
-        <img src={iconUrl} alt="" className="size-7 object-contain" aria-hidden />
-      ) : (
-        <span
-          aria-hidden
-          className="flex size-7 items-center justify-center rounded-md bg-muted text-[10px] font-medium uppercase"
-        >
-          {entry.client_id.slice(0, 2)}
-        </span>
-      )}
-      <div className="flex min-w-0 max-w-full items-center gap-1.5">
-        <span
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            active ? "bg-orange-500" : "bg-emerald-500",
-          )}
-        />
-        <span className="truncate text-sm font-semibold leading-tight">{label}</span>
-      </div>
-    </FlowNodeCard>
-  )
-}
-
-function HubFlowCard({ endpoint, running }: { endpoint: string; running: boolean }) {
-  const { t } = useI18n()
-  return (
-    <FlowNodeCard emphasized className="items-center text-center">
-      <MarkIcon className="size-8" />
-      <div className="flex min-w-0 max-w-full items-center justify-center gap-1.5">
-        <span
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            running ? "bg-emerald-500" : "bg-muted-foreground/40",
-          )}
-        />
-        <strong className="truncate font-mono text-sm font-semibold">mcpstore</strong>
-      </div>
-      <span
-        className="max-w-full truncate font-mono text-[11px] text-muted-foreground"
-        title={running ? endpoint : undefined}
-      >
-        {running ? endpoint : t("gatewayStopped")}
-      </span>
-    </FlowNodeCard>
-  )
-}
-
-function ServiceFlowCard({ fresh, recent }: { fresh: boolean; recent: GatewayRequestRecord[] }) {
-  const { t } = useI18n()
-  const latest = recent[0] ?? null
-
-  if (!latest) {
-    return (
-      <FlowNodeCard className="min-h-[88px] justify-center border-dashed">
-        <p className="text-xs text-muted-foreground">{t("gatewayFlowEmptyService")}</p>
-      </FlowNodeCard>
-    )
-  }
-
-  return (
-    <FlowNodeCard className={cn("min-h-[88px]", fresh && "ring-1 ring-orange-400/70")}>
-      <div className="flex min-w-0 items-center gap-2">
-        <span
-          className={cn(
-            "size-1.5 shrink-0 rounded-full",
-            fresh
-              ? "animate-pulse bg-orange-500"
-              : latest.success
-                ? "bg-emerald-500"
-                : "bg-destructive",
-          )}
-        />
-        <span className="flex size-7 shrink-0 items-center justify-center text-muted-foreground">
-          <DefaultServiceIcon className="size-7" />
-        </span>
-        <span className="min-w-0 truncate text-sm font-semibold">{latest.service_name}</span>
-        <Badge variant="secondary" className="max-w-[40%] shrink-0 truncate font-mono text-[11px]">
-          {latest.name}
-        </Badge>
-      </div>
-      <div className="border-t border-border/50" />
-      <div className="flex min-w-0 flex-col gap-1">
-        {recent.map((record) => (
-          <div
-            key={record.call_id}
-            className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground"
-          >
-            <span className="min-w-0 truncate font-mono text-[11px]">{record.name}</span>
-            <span className="shrink-0">
-              {isGatewayRequestActive(record)
-                ? t("gatewayFlowCalling")
-                : `${record.success ? "OK" : "ERR"} · ${record.duration_ms}ms`}
-            </span>
-            <span className="ml-auto shrink-0 truncate font-mono text-[11px]">
-              {record.caller ?? t("gatewayCallDirect")}
-            </span>
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            {wired.map((entry) => {
+              const label = labelById.get(entry.client_id) ?? entry.client_id
+              return (
+                <button
+                  key={entry.client_id}
+                  type="button"
+                  className={cn(
+                    "inline-flex max-w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs font-medium",
+                    onOpenScope && "hover:bg-muted/50",
+                  )}
+                  onClick={onOpenScope ? () => onOpenScope(scopeIdFromWired(entry)) : undefined}
+                >
+                  <CallerLogo clientId={entry.client_id} label={label} />
+                  <span className="truncate">{label}</span>
+                </button>
+              )
+            })}
           </div>
-        ))}
+        )}
       </div>
-    </FlowNodeCard>
+
+      <div className="flex min-w-0 flex-col gap-2">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold tracking-tight">{t("gatewayFlowRecentCalls")}</h3>
+          {!followingLatest && selectedCallId ? (
+            <button
+              type="button"
+              className="text-xs font-medium text-muted-foreground hover:text-foreground"
+              onClick={onSelectLatest}
+            >
+              {t("gatewayFlowLatestLink")} ↓
+            </button>
+          ) : (
+            <span className="text-xs text-muted-foreground">{t("gatewayFlowLatestLink")} ↓</span>
+          )}
+        </div>
+
+        {recent.length === 0 ? (
+          <div className="flex min-h-[7.5rem] items-center justify-center rounded-lg border border-dashed border-border/70 bg-muted/20 px-3 text-sm text-muted-foreground">
+            {t("gatewayFlowWaitingFirst")}
+          </div>
+        ) : (
+          <div className="relative grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+            <div
+              aria-hidden
+              className="pointer-events-none absolute top-[4.25rem] right-3 left-3 hidden h-px bg-border/70 lg:block"
+            />
+            {recent.map((record) => {
+              const selected = record.call_id === selectedCallId
+              const active = isGatewayRequestActive(record)
+              const callerLabel = record.caller
+                ? (labelById.get(record.caller) ?? record.caller)
+                : t("gatewayCallDirect")
+              const routedName = record.upstream_name || record.name
+              return (
+                <button
+                  key={record.call_id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => onSelectCall(record.call_id)}
+                  className={cn(
+                    "relative flex min-h-[11.5rem] min-w-0 flex-col gap-2 rounded-xl border bg-card p-2.5 text-left shadow-xs outline-none transition-colors",
+                    "focus-visible:ring-[3px] focus-visible:ring-ring/50",
+                    selected
+                      ? "border-foreground/40 bg-muted/40 ring-1 ring-foreground/15"
+                      : "border-border/70 hover:bg-muted/20",
+                    active && "ring-1 ring-orange-400/60",
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <time
+                      className="font-mono text-[11px] tabular-nums text-muted-foreground"
+                      dateTime={new Date(record.at_unix_ms).toISOString()}
+                    >
+                      {formatFlowClock(record.at_unix_ms)}
+                    </time>
+                    <span
+                      className={cn(
+                        "relative z-10 flex size-5 items-center justify-center rounded-full border bg-card",
+                        active
+                          ? "border-orange-400 text-orange-500"
+                          : record.success
+                            ? "border-emerald-500/40 text-emerald-600 dark:text-emerald-400"
+                            : "border-destructive/40 text-destructive",
+                      )}
+                    >
+                      {active ? (
+                        <CircleIcon className="size-2.5 fill-current" />
+                      ) : record.success ? (
+                        <CheckIcon className="size-3" />
+                      ) : (
+                        <XIcon className="size-3" />
+                      )}
+                    </span>
+                  </div>
+
+                  <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                    <FlowStage
+                      icon={<CallerLogo clientId={record.caller} label={callerLabel} />}
+                      title={callerLabel}
+                      detail={record.name}
+                      monoDetail
+                    />
+                    <FlowStageRail />
+                    <FlowStage
+                      icon={<MarkIcon className="size-5" />}
+                      title="mcpstore"
+                      detail={
+                        record.phase === "routing"
+                          ? t("gatewayFlowCalling")
+                          : record.upstream_name && record.upstream_name !== record.name
+                            ? `${record.name} → ${routedName}`
+                            : routedName
+                      }
+                      monoDetail
+                    />
+                    <FlowStageRail />
+                    <FlowStage
+                      icon={<DefaultServiceIcon className="size-5" />}
+                      title={record.service_name || t("gatewayFlowEmptyService")}
+                      detail={
+                        active
+                          ? t("gatewayFlowCalling")
+                          : `${record.success ? "✓" : "✗"} ${record.duration_ms} ms`
+                      }
+                      detailClassName={
+                        active
+                          ? "text-orange-600 dark:text-orange-400"
+                          : record.success
+                            ? "text-emerald-700 dark:text-emerald-400"
+                            : "text-destructive"
+                      }
+                    />
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function FlowStageRail() {
+  return <div aria-hidden className="mx-2 h-2 w-px self-start bg-border/80" />
+}
+
+function FlowStage({
+  detail,
+  detailClassName,
+  icon,
+  monoDetail,
+  title,
+}: {
+  detail: string
+  detailClassName?: string
+  icon: ReactNode
+  monoDetail?: boolean
+  title: string
+}) {
+  return (
+    <div className="flex min-w-0 items-start gap-2">
+      <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-md bg-muted/40 text-muted-foreground">
+        {icon}
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-xs font-semibold leading-tight">{title}</div>
+        <div
+          className={cn(
+            "truncate text-[11px] leading-tight text-muted-foreground",
+            monoDetail && "font-mono",
+            detailClassName,
+          )}
+          title={detail}
+        >
+          {detail}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function CallerLogo({ clientId, label }: { clientId: string | null; label: string }) {
+  const [broken, setBroken] = useState(false)
+  const src = clientId && !broken ? appApiUrl(`/plugins/${clientId}/icon`) : null
+  if (src) {
+    return (
+      <img
+        src={src}
+        alt=""
+        className="size-5 object-contain"
+        aria-hidden
+        loading="lazy"
+        onError={() => setBroken(true)}
+      />
+    )
+  }
+  if (!clientId) {
+    return <TerminalIcon className="size-3.5" aria-hidden />
+  }
+  return (
+    <span
+      aria-hidden
+      className="flex size-5 items-center justify-center text-[10px] font-semibold uppercase text-muted-foreground"
+    >
+      {label.slice(0, 1) || "?"}
+    </span>
   )
 }

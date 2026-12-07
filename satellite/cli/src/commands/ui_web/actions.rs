@@ -320,6 +320,7 @@ pub(super) async fn action_add_exec(
         env,
         headers,
         auth: Default::default(),
+        auth_method: Default::default(),
         transport: Some(resolved_transport.to_string()),
         working_dir: trim_optional(params.get("working_dir")),
         description: trim_optional(params.get("description")),

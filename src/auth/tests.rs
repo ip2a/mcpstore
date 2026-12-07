@@ -146,9 +146,7 @@ fn auth_config_rejects_incomplete_or_empty_declarations() {
             "dynamic_client_registration": true,
             "scopes": [""]
         }),
-        serde_json::json!({
-            "type": "oauth_authorization_code"
-        }),
+        // A bare authorization-code grant is now legal (Auto registration).
         serde_json::json!({
             "type": "oauth_authorization_code",
             "client_id": "client-1",
@@ -430,6 +428,7 @@ async fn insufficient_scope_status_preserves_required_scope_until_lifecycle_chan
             flow: Some(AuthFlow::AuthorizationCode),
             scopes: vec!["tools.read".to_string()],
             required_scope: Some("resources.read tools.call".to_string()),
+            last_identity_rejected: false,
         }
     );
 
@@ -723,6 +722,1110 @@ async fn authorization_code_never_falls_back_to_dynamic_registration() {
         .all(|uri| !uri.ends_with("/register")));
 }
 
+/// Mock of an MCP endpoint plus an OAuth authorization server that supports
+/// Dynamic Client Registration. All requests are answered in-memory; nothing
+/// touches the network.
+#[derive(Default)]
+struct DynamicRegOAuthClient {
+    requests: Mutex<Vec<String>>,
+    register_bodies: Mutex<Vec<HashMap<String, serde_json::Value>>>,
+    token_forms: Mutex<Vec<HashMap<String, String>>>,
+    /// `Some(url)` is advertised in the authorization server metadata and the
+    /// mock serves the registration response at that URL; `None` means no
+    /// registration_endpoint is advertised.
+    registration_endpoint: Option<String>,
+    /// When false every discovery document 404s so discovery falls back to
+    /// synthesized legacy endpoints.
+    publish_discovery: bool,
+    /// Authorization server issuer override; empty means the default
+    /// `https://issuer.example` so existing fixtures need no setup.
+    issuer: Mutex<String>,
+}
+
+const DEFAULT_MOCK_ISSUER: &str = "https://issuer.example";
+
+impl DynamicRegOAuthClient {
+    fn register_call_count(&self) -> usize {
+        self.register_bodies.lock().unwrap().len()
+    }
+
+    fn issuer_base(&self) -> String {
+        let issuer = self.issuer.lock().unwrap();
+        if issuer.is_empty() {
+            DEFAULT_MOCK_ISSUER.to_string()
+        } else {
+            issuer.clone()
+        }
+    }
+
+    fn set_issuer(&self, issuer: &str) {
+        *self.issuer.lock().unwrap() = issuer.to_string();
+    }
+
+    fn authorization_server_metadata(&self) -> serde_json::Value {
+        let issuer = self.issuer_base();
+        let mut metadata = serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "response_types_supported": ["code"],
+            "code_challenge_methods_supported": ["S256"]
+        });
+        if let Some(endpoint) = self.registration_endpoint.as_deref() {
+            metadata["registration_endpoint"] = serde_json::Value::String(endpoint.to_string());
+        }
+        metadata
+    }
+}
+
+impl rmcp::transport::auth::OAuthHttpClient for DynamicRegOAuthClient {
+    fn execute(
+        &self,
+        request: rmcp::transport::auth::OAuthHttpRequest,
+    ) -> rmcp::transport::auth::OAuthHttpClientFuture<'_> {
+        let uri = request.request.uri().to_string();
+        let method = request.request.method().clone();
+        let issuer = self.issuer_base();
+        self.requests.lock().unwrap().push(uri.clone());
+
+        let registration_endpoint = self.registration_endpoint.clone();
+        let publish_discovery = self.publish_discovery;
+        let register_body = request.request.body().clone();
+        let response = if uri == "https://mcp.example/mcp" {
+            http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    http::header::WWW_AUTHENTICATE,
+                    r#"Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource""#,
+                )
+                .body(Vec::new())
+                .unwrap()
+        } else if publish_discovery
+            && uri == "https://mcp.example/.well-known/oauth-protected-resource"
+        {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "resource": "https://mcp.example/mcp",
+                        "authorization_servers": [issuer]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+        } else if publish_discovery
+            && uri == format!("{issuer}/.well-known/oauth-authorization-server")
+        {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&self.authorization_server_metadata()).unwrap())
+                .unwrap()
+        } else if method == http::Method::POST
+            && registration_endpoint.as_deref() == Some(uri.as_str())
+        {
+            let body: HashMap<String, serde_json::Value> =
+                serde_json::from_slice(&register_body).unwrap_or_default();
+            self.register_bodies.lock().unwrap().push(body);
+            http::Response::builder()
+                .status(StatusCode::CREATED)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "client_id": "dyn-client-123",
+                        "client_name": "mcpstore",
+                        "redirect_uris": ["http://127.0.0.1:8787/oauth/callback"],
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "token_endpoint_auth_method": "none",
+                        "response_types": ["code"]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+        } else if method == http::Method::POST && uri == format!("{issuer}/token") {
+            let request_url = reqwest::Url::parse(&format!(
+                "https://fixture.invalid/?{}",
+                String::from_utf8_lossy(request.request.body())
+            ))
+            .unwrap();
+            let form = request_url
+                .query_pairs()
+                .into_owned()
+                .collect::<HashMap<_, _>>();
+            self.token_forms.lock().unwrap().push(form);
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "access_token": "dyn-access-token",
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": "dyn-refresh-token",
+                        "scope": "tools.read"
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+        } else {
+            http::Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Vec::new())
+                .unwrap()
+        };
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+/// Credential slots are isolated per issuer: after a full login against one
+/// authorization server, the same instance + config pointed at a different
+/// issuer must not resolve the previous issuer's credentials.
+#[tokio::test]
+async fn dynamic_registration_credentials_are_isolated_per_issuer() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        registration_endpoint: Some("https://issuer.example/register".to_string()),
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let keyring = test_keyring();
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "dynamic-issuer-split").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        keyring,
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let auth = dynamic_auth_config();
+    let base_url = "https://mcp.example/mcp";
+
+    // Full login at issuer A.
+    let start = coordinator
+        .begin_authorization(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    let state = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>()
+        .remove("state")
+        .expect("csrf state in URL");
+    coordinator
+        .complete_authorization_callback(instance_id, "the-code", &state, None)
+        .await
+        .unwrap();
+    assert_eq!(oauth_client.register_call_count(), 1);
+
+    // The stored slot resolves the issuer-A credentials.
+    let manager = coordinator
+        .prepare_http_authorization(instance_id, base_url, &auth)
+        .await
+        .expect("issuer-A slot must resolve after login");
+    assert!(manager.get_access_token().await.is_ok());
+
+    // Same instance, same config, different issuer: a different slot. The
+    // issuer-A credentials must not leak into it.
+    oauth_client.set_issuer("https://issuer2.example");
+    let error = match coordinator
+        .prepare_http_authorization(instance_id, base_url, &auth)
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("issuer-B slot must not resolve issuer-A credentials"),
+    };
+    assert!(
+        matches!(error, AuthError::Required(_)),
+        "expected Required, got: {error:?}"
+    );
+    // No registration happened on the connect path (it never registers), and
+    // a fresh login at the new issuer registers separately.
+    assert_eq!(oauth_client.register_call_count(), 1);
+    let start = coordinator
+        .begin_authorization(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    let query = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>();
+    assert_eq!(
+        query.get("client_id").map(String::as_str),
+        Some("dyn-client-123")
+    );
+    assert_eq!(oauth_client.register_call_count(), 2);
+}
+
+/// Discovery fixture that publishes OAuth metadata ONLY behind the
+/// resource_metadata pointer advertised in a challenge; every well-known URL
+/// derived from the base URL 404s. A dynamic login that succeeds against this
+/// fixture must have followed the challenge pointer.
+#[derive(Default)]
+struct PointerDiscoveryClient {
+    requests: Mutex<Vec<String>>,
+}
+
+impl rmcp::transport::auth::OAuthHttpClient for PointerDiscoveryClient {
+    fn execute(
+        &self,
+        request: rmcp::transport::auth::OAuthHttpRequest,
+    ) -> rmcp::transport::auth::OAuthHttpClientFuture<'_> {
+        let uri = request.request.uri().to_string();
+        let method = request.request.method().clone();
+        self.requests.lock().unwrap().push(uri.clone());
+        let response = if uri == "https://pointer.example/.well-known/oauth-protected-resource" {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "resource": "https://mcp.example/mcp",
+                        "authorization_servers": ["https://issuer.example"]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+        } else if uri == "https://issuer.example/.well-known/oauth-authorization-server" {
+            http::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "issuer": "https://issuer.example",
+                        "authorization_endpoint": "https://issuer.example/authorize",
+                        "token_endpoint": "https://issuer.example/token",
+                        "registration_endpoint": "https://issuer.example/register",
+                        "response_types_supported": ["code"],
+                        "code_challenge_methods_supported": ["S256"]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+        } else if method == http::Method::POST && uri == "https://issuer.example/register" {
+            http::Response::builder()
+                .status(StatusCode::CREATED)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "client_id": "dyn-client-123",
+                        "client_name": "mcpstore",
+                        "redirect_uris": ["http://127.0.0.1:8787/oauth/callback"],
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "token_endpoint_auth_method": "none",
+                        "response_types": ["code"]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap()
+        } else {
+            http::Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Vec::new())
+                .unwrap()
+        };
+        Box::pin(async move { Ok(response) })
+    }
+}
+
+/// A remembered challenge must not leak across instances or resources: the
+/// hint only applies to the exact (instance, resource) pair it was issued
+/// for, non-Bearer challenges are ignored, and dropping the instance drops
+/// the hint.
+#[tokio::test]
+async fn remembered_challenges_are_bearer_only_and_bound_to_instance_and_resource() {
+    let coordinator = AuthCoordinator::for_tests(test_keyring(), test_state_manager()).unwrap();
+    let instance = instance_id("challenge-binding");
+    let challenge =
+        r#"Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource""#;
+
+    coordinator
+        .remember_challenge(instance, "https://mcp.example/mcp", "Basic realm=\"mcp\"")
+        .await;
+    assert_eq!(
+        coordinator
+            .remembered_challenge(instance, "https://mcp.example/mcp")
+            .await,
+        None,
+        "non-Bearer challenges are not OAuth hints"
+    );
+
+    coordinator
+        .remember_challenge(instance, "https://mcp.example/mcp", challenge)
+        .await;
+    assert_eq!(
+        coordinator
+            .remembered_challenge(instance, "https://mcp.example/mcp")
+            .await
+            .as_deref(),
+        Some(challenge)
+    );
+    assert_eq!(
+        coordinator
+            .remembered_challenge(instance, "https://other.example/mcp")
+            .await,
+        None,
+        "a challenge must not be reused for a different resource"
+    );
+    assert_eq!(
+        coordinator
+            .remembered_challenge(instance_id("challenge-other"), "https://mcp.example/mcp")
+            .await,
+        None,
+        "a challenge must not be reused for a different instance"
+    );
+
+    coordinator.remove_status(instance).await;
+    assert_eq!(
+        coordinator
+            .remembered_challenge(instance, "https://mcp.example/mcp")
+            .await,
+        None,
+        "removing the instance drops its challenge"
+    );
+}
+
+/// Metadata discovery must prefer the resource_metadata pointer of the
+/// challenge a real handshake received over well-known guessing — and on a
+/// fresh coordinator (no challenge cached, e.g. after a daemon restart) it
+/// must still behave sanely without one.
+#[tokio::test]
+async fn remembered_bearer_challenge_routes_discovery_to_the_advertised_pointer() {
+    let oauth_client = Arc::new(PointerDiscoveryClient::default());
+    let state_manager = test_state_manager();
+    let instance = seeded_instance(&state_manager, "challenge-pointer").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let base_url = "https://mcp.example/mcp";
+    let auth = dynamic_auth_config();
+
+    // No challenge cached (fresh start): the pointer is load-bearing, and the
+    // login fails cleanly instead of registering against guessed endpoints.
+    let error = coordinator
+        .begin_authorization(instance, base_url, &auth)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AuthError::InvalidConfig(_)),
+        "expected InvalidConfig without a challenge, got: {error:?}"
+    );
+    let requests = oauth_client.requests.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .all(|uri| !uri.starts_with("https://pointer.example/")),
+        "well-known guessing must not reach the pointer-only document: {requests:?}"
+    );
+    assert!(
+        requests.iter().all(|uri| !uri.ends_with("/register")),
+        "no dynamic registration without usable metadata: {requests:?}"
+    );
+
+    // With the handshake's challenge remembered, discovery follows its
+    // resource_metadata pointer (which here is the only published document)
+    // and dynamic registration runs against the discovered issuer.
+    coordinator
+        .remember_challenge(
+            instance,
+            base_url,
+            r#"Bearer resource_metadata="https://pointer.example/.well-known/oauth-protected-resource""#,
+        )
+        .await;
+    let requests_before = oauth_client.requests.lock().unwrap().len();
+    let start = coordinator
+        .begin_authorization(instance, base_url, &auth)
+        .await
+        .unwrap();
+    let query = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>();
+    assert_eq!(
+        query.get("client_id").map(String::as_str),
+        Some("dyn-client-123")
+    );
+    let requests = oauth_client.requests.lock().unwrap()[requests_before..].to_vec();
+    assert!(
+        requests
+            .iter()
+            .any(|uri| uri == "https://pointer.example/.well-known/oauth-protected-resource"),
+        "discovery must fetch the challenge's resource_metadata pointer: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|uri| !uri.starts_with("https://mcp.example/.well-known")),
+        "the challenge pointer must pre-empt well-known guessing: {requests:?}"
+    );
+}
+
+async fn seeded_instance(
+    state_manager: &Arc<crate::state::ServiceStateManager>,
+    name: &str,
+) -> crate::identity::InstanceId {
+    let instance_id = instance_id(name);
+    state_manager
+        .create(ServiceState::new(
+            instance_id,
+            "test".to_string(),
+            ScopeRef::Store,
+            DesiredState::Stopped,
+            AuthState::NotRequired,
+            0,
+        ))
+        .await
+        .unwrap();
+    instance_id
+}
+
+fn dynamic_auth_config() -> AuthConfig {
+    serde_json::from_value(serde_json::json!({
+        "type": "oauth_authorization_code",
+        "client_registration": "dynamic"
+    }))
+    .unwrap()
+}
+
+/// Panel button pathway for a URL-only protected service, end to end at the
+/// API-contract level: connect fails with `connection_auth_required`, auth
+/// status stays `not_required` (the pair the panel branch reads), the login
+/// click patches auth into the scope without losing anything, the auth gate
+/// passes, and the browser login registers exactly once.
+#[tokio::test]
+async fn url_only_401_surfaces_the_panel_login_pathway() {
+    // Every request is rejected with the Bearer challenge (as on deployed
+    // endpoints): auth detection rides the real MCP handshake, there is no
+    // separate preflight probe anymore.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0_u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut socket,
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        }
+    });
+
+    let path = std::env::temp_dir().join(format!(
+        "mcpstore-auth-login-pathway-{}.json",
+        std::process::id()
+    ));
+    let store = crate::store::MCPStore::setup(Some(path.to_str().unwrap())).unwrap();
+    let config: crate::config::ServerConfig = serde_json::from_value(serde_json::json!({
+        "transport": "streamable-http",
+        "url": endpoint,
+    }))
+    .unwrap();
+    store.add_service("protected", config).await.unwrap();
+    let instance = instance_id("protected");
+
+    // 1. Connect: the auth gate fails with the exact wire failure code the
+    //    panel branch keys on.
+    let error = store.connect_service(instance).await.unwrap_err();
+    assert_eq!(
+        error.code(),
+        crate::error::FailureCode::ConnectionAuthRequired
+    );
+    // The handshake's own challenge is remembered for the OAuth login that
+    // follows, bound to this instance and endpoint.
+    let remembered = store
+        .kernel
+        .control
+        .auth
+        .remembered_challenge(instance, &endpoint)
+        .await
+        .expect("challenge remembered from the failed handshake");
+    assert!(
+        remembered.starts_with("Bearer"),
+        "expected the Bearer challenge, got: {remembered}"
+    );
+
+    // 2. Auth status: not_required — unverified services must not read as
+    //    signed in or configured.
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        registration_endpoint: Some("https://issuer.example/register".to_string()),
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let keyring = test_keyring();
+    let state_manager = test_state_manager();
+    state_manager
+        .create(crate::state::ServiceState::new(
+            instance,
+            "test".to_string(),
+            ScopeRef::Store,
+            DesiredState::Stopped,
+            AuthState::NotRequired,
+            0,
+        ))
+        .await
+        .unwrap();
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        keyring.clone(),
+        oauth_client.clone(),
+        state_manager.clone(),
+    )
+    .unwrap();
+    assert_eq!(coordinator.status(instance).await, AuthStatus::NotRequired);
+
+    // 3. The login click: auth-only patch keeps the definition intact…
+    store
+        .patch_service_scope_auth(
+            "protected",
+            &ScopeRef::Store,
+            Some(serde_json::json!({"type": "oauth_authorization_code", "client_registration": "dynamic"})),
+            None,
+        )
+        .await
+        .unwrap();
+    let descriptor = store
+        .get_service_scope_descriptor("protected", &ScopeRef::Store)
+        .await
+        .unwrap()
+        .expect("scope declared by the patch");
+    assert_eq!(
+        descriptor.config.get("auth"),
+        Some(
+            &serde_json::json!({"type": "oauth_authorization_code", "client_registration": "dynamic"})
+        )
+    );
+
+    // 4. …and the auth gate now passes the instance through (the endpoint
+    //    itself may still fail later; the OAuth precondition is satisfied).
+    store.ensure_http_oauth_config(instance).await.unwrap();
+
+    // 5. The browser login registers exactly once and returns the assigned
+    //    client id.
+    let start = coordinator
+        .begin_authorization(instance, "https://mcp.example/mcp", &dynamic_auth_config())
+        .await
+        .unwrap();
+    assert_eq!(oauth_client.register_call_count(), 1);
+    let query = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>();
+    assert_eq!(
+        query.get("client_id").map(String::as_str),
+        Some("dyn-client-123")
+    );
+
+    server.abort();
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
+fn dynamic_registration_config_validation() {
+    let dynamic: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_authorization_code",
+        "client_registration": "dynamic"
+    }))
+    .unwrap();
+    assert!(dynamic.validate().is_ok());
+
+    // Explicit default omits the field entirely (backward compatible wire form).
+    let explicit: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_authorization_code",
+        "client_id": "pre-registered"
+    }))
+    .unwrap();
+    assert!(explicit.validate().is_ok());
+    let serialized = serde_json::to_value(&explicit).unwrap();
+    assert!(serialized.get("client_registration").is_none());
+
+    // Dynamic registration serializes the marker.
+    let serialized = serde_json::to_value(&dynamic).unwrap();
+    assert_eq!(
+        serialized.get("client_registration"),
+        Some(&serde_json::Value::String("dynamic".to_string()))
+    );
+
+    // Dynamic registration excludes every explicit client identity.
+    for conflicting in [
+        serde_json::json!({
+            "type": "oauth_authorization_code",
+            "client_registration": "dynamic",
+            "client_id": "explicit"
+        }),
+        serde_json::json!({
+            "type": "oauth_authorization_code",
+            "client_registration": "dynamic",
+            "client_metadata_url": "https://client.example/mcpstore.json"
+        }),
+        serde_json::json!({
+            "type": "oauth_authorization_code",
+            "client_registration": "dynamic",
+            "client_auth_method": "client_secret_basic"
+        }),
+    ] {
+        let error = serde_json::from_value::<AuthConfig>(conflicting)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| {
+                serde_json::from_value::<AuthConfig>(serde_json::json!({
+                    "type": "oauth_authorization_code",
+                    "client_registration": "dynamic"
+                }))
+                .unwrap()
+                .validate()
+                .expect_err("conflicting dynamic config must be rejected")
+            });
+        assert!(!error.is_empty());
+    }
+
+    // The default mode is Automatic: a bare authorization-code config (no
+    // identity, no mode) falls through to dynamic registration and is legal.
+    let automatic: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_authorization_code"
+    }))
+    .unwrap();
+    assert!(automatic.validate().is_ok());
+    let serialized = serde_json::to_value(&automatic).unwrap();
+    assert!(serialized.get("client_registration").is_none());
+
+    // A forced explicit mode with no identity is the only rejected shape.
+    let error = serde_json::from_value::<AuthConfig>(serde_json::json!({
+        "type": "oauth_authorization_code",
+        "client_registration": "explicit"
+    }))
+    .err()
+    .map(|error| error.to_string())
+    .unwrap_or_else(|| {
+        serde_json::from_value::<AuthConfig>(serde_json::json!({
+            "type": "oauth_authorization_code",
+            "client_registration": "explicit",
+            "redirect_uri": "http://127.0.0.1:8787/oauth/callback"
+        }))
+        .unwrap()
+        .validate()
+        .expect_err("empty explicit config must be rejected")
+    });
+    assert!(error.contains("client_id"));
+
+    // An explicit client_id equal to the dynamic sentinel stays fully legal in
+    // both explicit flows: real deserialization must succeed unchanged. Slots
+    // stay distinct through issuer namespacing, not by banning the string.
+    for explicit_sentinel in [
+        serde_json::json!({
+            "type": "oauth_authorization_code",
+            "client_id": "dynamic",
+            "redirect_uri": "http://127.0.0.1:8787/oauth/callback"
+        }),
+        serde_json::json!({
+            "type": "oauth_client_credentials",
+            "client_id": "dynamic"
+        }),
+    ] {
+        let deserialized = serde_json::from_value::<AuthConfig>(explicit_sentinel.clone())
+            .unwrap_or_else(|error| {
+                panic!("explicit client_id \"dynamic\" must deserialize: {error}")
+            });
+        deserialized.validate().unwrap_or_else(|error| {
+            panic!("explicit client_id \"dynamic\" must validate: {error}")
+        });
+        assert_eq!(
+            deserialized,
+            serde_json::from_value::<AuthConfig>(explicit_sentinel).unwrap()
+        );
+    }
+
+    // Slot keys: dynamic slots are issuer-namespaced and structurally distinct
+    // from any explicit client_id slot, even one using the sentinel string.
+    let dynamic_slot = AuthCredentialKey::with_issuer(
+        instance_id("alpha"),
+        Some("https://mcp.example/mcp".to_string()),
+        None,
+        "dynamic",
+        Vec::from([] as [String; 0]),
+        None,
+        Some("https://issuer.example".to_string()),
+    );
+    let explicit_sentinel_slot = AuthCredentialKey::new(
+        instance_id("alpha"),
+        Some("https://mcp.example/mcp".to_string()),
+        None,
+        "dynamic",
+        Vec::from([] as [String; 0]),
+        None,
+    );
+    let other_issuer_slot = AuthCredentialKey::with_issuer(
+        instance_id("alpha"),
+        Some("https://mcp.example/mcp".to_string()),
+        None,
+        "dynamic",
+        Vec::from([] as [String; 0]),
+        None,
+        Some("https://other.example".to_string()),
+    );
+    assert_ne!(
+        dynamic_slot.storage_id(),
+        explicit_sentinel_slot.storage_id()
+    );
+    assert_ne!(dynamic_slot.storage_id(), other_issuer_slot.storage_id());
+    // Legacy compatibility: explicit slots serialize without an issuer field,
+    // byte-identical to keys written by earlier versions.
+    let serialized = serde_json::to_value(&explicit_sentinel_slot).unwrap();
+    assert!(serialized.get("issuer").is_none());
+    assert!(serialized.get("client_id").is_some());
+}
+
+/// Dynamic slots are always issuer-namespaced: keying a dynamic config
+/// without an issuer fails loudly instead of falling back to an issuer-less
+/// slot that an explicit `client_id = "dynamic"` could share. Explicit
+/// sentinel configs keep the legacy issuer-less key and never mix with the
+/// dynamic slot.
+#[test]
+fn dynamic_slots_require_issuer_and_explicit_sentinel_stays_issuer_less() {
+    use super::coordinator::credential_key;
+
+    let dynamic = dynamic_auth_config();
+    let base_url = "https://mcp.example/mcp";
+    let dynamic_key = credential_key(
+        instance_id("alpha"),
+        base_url,
+        &dynamic,
+        Some("https://issuer.example"),
+    )
+    .expect("dynamic keying with an issuer must succeed");
+    let serialized = serde_json::to_value(&dynamic_key).unwrap();
+    assert_eq!(
+        serialized.get("issuer"),
+        Some(&serde_json::Value::String(
+            "https://issuer.example".to_string()
+        ))
+    );
+
+    // No issuer → no fallback slot: the operation fails loudly.
+    let error = credential_key(instance_id("alpha"), base_url, &dynamic, None)
+        .expect_err("dynamic keying without an issuer must fail");
+    assert!(
+        matches!(error, crate::auth::AuthError::InvalidConfig(_)),
+        "got: {error:?}"
+    );
+
+    // Explicit flows with the sentinel client_id stay legal and issuer-less;
+    // their slots never mix with the dynamic slot.
+    for explicit in [
+        serde_json::json!({
+            "type": "oauth_client_credentials",
+            "client_id": "dynamic"
+        }),
+        serde_json::json!({
+            "type": "oauth_authorization_code",
+            "client_id": "dynamic",
+            "redirect_uri": "http://127.0.0.1:8787/oauth/callback"
+        }),
+    ] {
+        let config = serde_json::from_value::<AuthConfig>(explicit).unwrap();
+        let explicit_key = credential_key(instance_id("alpha"), base_url, &config, None)
+            .expect("explicit keying needs no issuer");
+        let serialized = serde_json::to_value(&explicit_key).unwrap();
+        assert!(serialized.get("issuer").is_none());
+        assert_ne!(dynamic_key.storage_id(), explicit_key.storage_id());
+    }
+}
+
+#[tokio::test]
+async fn dynamic_registration_login_registers_once_and_reuses_after_rebuild() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        registration_endpoint: Some("https://issuer.example/register".to_string()),
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let keyring = test_keyring();
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "dynamic-reg").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        keyring.clone(),
+        oauth_client.clone(),
+        state_manager.clone(),
+    )
+    .unwrap();
+    let auth = dynamic_auth_config();
+    let base_url = "https://mcp.example/mcp";
+
+    let start = coordinator
+        .begin_authorization(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(oauth_client.register_call_count(), 1);
+    let query = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>();
+    // The authorization URL carries the dynamically assigned client id.
+    assert_eq!(
+        query.get("client_id").map(String::as_str),
+        Some("dyn-client-123")
+    );
+    let state = query.get("state").cloned().expect("csrf state in URL");
+    assert!(query.contains_key("code_challenge"));
+
+    let registration = oauth_client.register_bodies.lock().unwrap()[0].clone();
+    assert_eq!(
+        registration.get("client_name"),
+        Some(&serde_json::Value::String("mcpstore".to_string()))
+    );
+    assert_eq!(
+        registration.get("token_endpoint_auth_method"),
+        Some(&serde_json::Value::String("none".to_string()))
+    );
+
+    coordinator
+        .complete_authorization_callback(instance_id, "the-code", &state, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authenticated
+    );
+    assert_eq!(oauth_client.register_call_count(), 1);
+
+    let token_form = oauth_client.token_forms.lock().unwrap()[0].clone();
+    assert_eq!(
+        token_form.get("grant_type").map(String::as_str),
+        Some("authorization_code")
+    );
+    assert_eq!(
+        token_form.get("client_id").map(String::as_str),
+        Some("dyn-client-123")
+    );
+    assert_eq!(token_form.get("code").map(String::as_str), Some("the-code"));
+    assert!(token_form.contains_key("code_verifier"));
+
+    // Rebuilding the coordinator (daemon restart) must reuse the stored
+    // registration + tokens: no second registration, token available.
+    let rebuilt = AuthCoordinator::for_tests_with_oauth_http_client(
+        keyring,
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let manager = rebuilt
+        .prepare_http_authorization(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.get_access_token().await.unwrap(),
+        "dyn-access-token"
+    );
+    assert_eq!(rebuilt.status(instance_id).await, AuthStatus::Authenticated);
+    assert_eq!(oauth_client.register_call_count(), 1);
+}
+
+#[tokio::test]
+async fn dynamic_registration_guides_preregistration_without_registration_endpoint() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        registration_endpoint: None,
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "dynamic-no-reg").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+
+    let error = coordinator
+        .begin_authorization(
+            instance_id,
+            "https://mcp.example/mcp",
+            &dynamic_auth_config(),
+        )
+        .await
+        .unwrap_err();
+    let AuthError::InvalidConfig(message) = error else {
+        panic!("expected InvalidConfig, got {error:?}");
+    };
+    assert!(message.contains("pre-register"), "message: {message}");
+    assert_eq!(oauth_client.register_call_count(), 0);
+}
+
+#[tokio::test]
+async fn dynamic_registration_rejects_undiscovered_metadata_and_insecure_endpoints() {
+    // Nothing published: the legacy synthesized endpoints must never be used
+    // for registration.
+    let undiscovered = Arc::new(DynamicRegOAuthClient {
+        publish_discovery: false,
+        registration_endpoint: Some("https://mcp.example/register".to_string()),
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "dynamic-undiscovered").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        undiscovered.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let error = coordinator
+        .begin_authorization(
+            instance_id,
+            "https://mcp.example/mcp",
+            &dynamic_auth_config(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AuthError::InvalidConfig(_)));
+    assert_eq!(undiscovered.register_call_count(), 0);
+
+    // A plain-HTTP registration endpoint outside loopback is rejected before
+    // any registration request leaves.
+    let insecure = Arc::new(DynamicRegOAuthClient {
+        publish_discovery: true,
+        registration_endpoint: Some("http://issuer.example/register".to_string()),
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "dynamic-insecure").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        insecure.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let error = coordinator
+        .begin_authorization(
+            instance_id,
+            "https://mcp.example/mcp",
+            &dynamic_auth_config(),
+        )
+        .await
+        .unwrap_err();
+    let AuthError::InvalidConfig(message) = error else {
+        panic!("expected InvalidConfig, got {error:?}");
+    };
+    assert!(message.contains("HTTPS"), "message: {message}");
+    assert_eq!(insecure.register_call_count(), 0);
+}
+
+#[tokio::test]
+async fn dynamic_registration_accepts_loopback_http_registration_endpoint() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        publish_discovery: true,
+        registration_endpoint: Some("http://127.0.0.1:8788/register".to_string()),
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "dynamic-loopback").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+
+    let start = coordinator
+        .begin_authorization(
+            instance_id,
+            "https://mcp.example/mcp",
+            &dynamic_auth_config(),
+        )
+        .await
+        .unwrap();
+    let query = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>();
+    assert_eq!(
+        query.get("client_id").map(String::as_str),
+        Some("dyn-client-123")
+    );
+    assert_eq!(oauth_client.register_call_count(), 1);
+}
+
+#[tokio::test]
+async fn explicit_client_id_never_triggers_dynamic_registration() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        publish_discovery: true,
+        registration_endpoint: Some("https://issuer.example/register".to_string()),
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "explicit-client").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let auth: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_authorization_code",
+        "client_id": "pre-registered"
+    }))
+    .unwrap();
+
+    let start = coordinator
+        .begin_authorization(instance_id, "https://mcp.example/mcp", &auth)
+        .await
+        .unwrap();
+    let query = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>();
+    assert_eq!(
+        query.get("client_id").map(String::as_str),
+        Some("pre-registered")
+    );
+    assert_eq!(oauth_client.register_call_count(), 0);
+}
+
+#[tokio::test]
+async fn connecting_with_dynamic_config_never_registers_without_user_login() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        publish_discovery: true,
+        registration_endpoint: Some("https://issuer.example/register".to_string()),
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "dynamic-connect").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        oauth_client.clone(),
+        state_manager.clone(),
+    )
+    .unwrap();
+    let auth = dynamic_auth_config();
+
+    // The connect/refresh paths classify a missing login without ever
+    // registering: registration only happens through begin_authorization.
+    let error = match coordinator
+        .prepare_http_authorization(instance_id, "https://mcp.example/mcp", &auth)
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("connect must not succeed without a completed login"),
+    };
+    assert!(matches!(error, AuthError::Required(_)));
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Unauthenticated
+    );
+    let error = coordinator
+        .refresh(instance_id, "https://mcp.example/mcp", &auth)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AuthError::RefreshFailed));
+    assert_eq!(oauth_client.register_call_count(), 0);
+}
+
 const TEST_RSA_PRIVATE_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCJRLsJP9477ViY
 DNLZsxZImyGh8axjlvwhhNPuEfnQotshElqMYg3yVJUK01vwP3HAb43rfPNBi63M
@@ -916,4 +2019,182 @@ async fn private_key_jwt_uses_rmcp_official_client_credentials_flow() {
     assert_eq!(header["alg"], "RS256");
     assert_eq!(claims["sub"], "machine-client");
     assert_eq!(claims["aud"], "https://issuer.example");
+}
+
+async fn flow_test_coordinator(
+    oauth_client: Arc<dyn rmcp::transport::auth::OAuthHttpClient>,
+    state_manager: Arc<crate::state::ServiceStateManager>,
+) -> AuthCoordinator {
+    AuthCoordinator::for_tests_with_oauth_http_client(test_keyring(), oauth_client, state_manager)
+        .unwrap()
+}
+
+/// Timeout/denial recovery is generation-bound: abandoning with the flow's
+/// own CSRF state restores the pre-flow auth state, a foreign state is a
+/// no-op, and a repeat abandon finds no pending flow and changes nothing.
+#[tokio::test]
+async fn abandoned_authorization_restores_pre_flow_state_and_is_generation_bound() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "abandon-restore").await;
+    let coordinator = flow_test_coordinator(oauth_client, state_manager).await;
+    let auth = authorization_code_config();
+
+    // Retry while the first authorization is still waiting on the browser.
+    let first = coordinator
+        .begin_authorization(instance_id, "https://mcp.example/mcp", &auth)
+        .await
+        .unwrap();
+    let start = coordinator
+        .begin_authorization(instance_id, "https://mcp.example/mcp", &auth)
+        .await
+        .unwrap();
+    let url_state = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>()
+        .remove("state")
+        .expect("csrf state in URL");
+    assert_eq!(start.expected_state().as_deref(), Some(url_state.as_str()));
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authorizing
+    );
+
+    // A stale abandon (wrong generation) must not cancel the pending flow.
+    coordinator
+        .abandon_authorization(instance_id, first.expected_state().as_deref())
+        .await;
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authorizing
+    );
+
+    // The flow's own timeout/denial restores the pre-flow state.
+    coordinator
+        .abandon_authorization(instance_id, Some(&url_state))
+        .await;
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::NotRequired
+    );
+
+    // A second abandon finds no pending flow and changes nothing.
+    coordinator
+        .abandon_authorization(instance_id, Some(&url_state))
+        .await;
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::NotRequired
+    );
+}
+
+/// A callback whose state does not match the pending flow must not consume
+/// the session (the real callback still completes afterwards), and a
+/// duplicated browser request after completion must not stomp the recorded
+/// state.
+#[tokio::test]
+async fn stale_callback_leaves_pending_and_completed_flows_intact() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "stale-callback").await;
+    let coordinator = flow_test_coordinator(oauth_client, state_manager).await;
+    let auth = authorization_code_config();
+
+    let start = coordinator
+        .begin_authorization(instance_id, "https://mcp.example/mcp", &auth)
+        .await
+        .unwrap();
+    let expected_state = start.expected_state().expect("csrf state captured");
+
+    let error = coordinator
+        .complete_authorization_callback(instance_id, "the-code", "foreign-state", None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AuthError::CallbackRejected));
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authorizing
+    );
+
+    // The legitimate callback completes the flow on the surviving session.
+    coordinator
+        .complete_authorization_callback(instance_id, "the-code", &expected_state, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authenticated
+    );
+
+    // A duplicated browser request after completion is rejected without
+    // touching the state a completed flow just recorded.
+    let error = coordinator
+        .complete_authorization_callback(instance_id, "the-code", &expected_state, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AuthError::CallbackRejected));
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authenticated
+    );
+}
+
+/// An abandoned scope upgrade falls back to the upgrade-required prompt with
+/// the scope that started the upgrade, not to a stuck "authorizing".
+#[tokio::test]
+async fn abandoned_scope_upgrade_restores_upgrade_required_with_scope() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "abandon-scope-upgrade").await;
+    let coordinator = flow_test_coordinator(oauth_client, state_manager).await;
+    let auth = authorization_code_config();
+    let base_url = "https://mcp.example/mcp";
+
+    // Seed credentials so the scope-upgrade flow can start from a logged-in
+    // session.
+    let key = AuthCredentialKey::new(
+        instance_id,
+        Some(base_url.to_string()),
+        None,
+        "client-1",
+        ["tools.read".to_string()],
+        None,
+    );
+    coordinator
+        .credential_store(&key)
+        .save(stored_credentials())
+        .await
+        .unwrap();
+
+    let start = coordinator
+        .begin_scope_upgrade(instance_id, base_url, &auth, "tools.call")
+        .await
+        .unwrap();
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authorizing
+    );
+
+    coordinator
+        .abandon_authorization(instance_id, start.expected_state().as_deref())
+        .await;
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::ScopeUpgradeRequired
+    );
+    assert_eq!(
+        coordinator.required_scope(instance_id).await,
+        Some("tools.call".to_string())
+    );
 }

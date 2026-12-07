@@ -16,6 +16,7 @@ use reqwest::header::ACCEPT;
 use rmcp::{
     model::{ClientJsonRpcMessage, ClientRequest, ErrorData, JsonRpcMessage, ServerJsonRpcMessage},
     transport::{
+        auth::WWWAuthenticateParams,
         common::http_header::{EVENT_STREAM_MIME_TYPE, HEADER_SESSION_ID, JSON_MIME_TYPE},
         streamable_http_client::{
             AuthRequiredError, HttpStatusError, InsufficientScopeError, StreamableHttpClient,
@@ -24,6 +25,7 @@ use rmcp::{
     },
 };
 use sse_stream::{Error as SseError, Sse, SseStream};
+use url::Url;
 
 use crate::{
     identity::InstanceId,
@@ -121,10 +123,18 @@ impl ObservedHttpClient {
                         "invalid www-authenticate header value",
                     ))
                 })?;
-                let scope = extract_scope_from_header(header_str);
-                return Err(StreamableHttpError::InsufficientScope(
-                    InsufficientScopeError::new(header_str.to_string(), scope),
-                ));
+                // Only an explicit insufficient_scope challenge is a scope
+                // upgrade; any other 403 (invalid_token, custom reason, no
+                // error code) is a generic server rejection and must not be
+                // misreported as "re-authorize with more scopes".
+                if let Ok(base_url) = Url::parse(uri.as_ref()) {
+                    let params = WWWAuthenticateParams::parse(header_str, &base_url);
+                    if params.is_insufficient_scope() {
+                        return Err(StreamableHttpError::InsufficientScope(
+                            InsufficientScopeError::new(header_str.to_string(), params.scope),
+                        ));
+                    }
+                }
             }
         }
 
@@ -418,30 +428,6 @@ fn validate_custom_header(name: &HeaderName) -> Result<(), String> {
         return Err(name.to_string());
     }
     Ok(())
-}
-
-fn extract_scope_from_header(header: &str) -> Option<String> {
-    let header_lowercase = header.to_ascii_lowercase();
-    let scope_key = "scope=";
-    if let Some(position) = header_lowercase.find(scope_key) {
-        let start = position + scope_key.len();
-        let value = &header[start..];
-        if let Some(stripped) = value.strip_prefix('"') {
-            if let Some(end_quote) = stripped.find('"') {
-                return Some(stripped[..end_quote].to_string());
-            }
-        } else {
-            let end = value
-                .find(|character: char| {
-                    character == ',' || character == ';' || character.is_whitespace()
-                })
-                .unwrap_or(value.len());
-            if end > 0 {
-                return Some(value[..end].to_string());
-            }
-        }
-    }
-    None
 }
 
 fn parse_json_rpc_error(body: &str) -> Option<ServerJsonRpcMessage> {

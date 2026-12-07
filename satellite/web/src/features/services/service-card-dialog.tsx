@@ -30,6 +30,7 @@ import {
   ServiceRoutePane,
   type ServiceRoutePaneHandle,
 } from "@/features/services/service-route-pane"
+import { ServiceAuthPanel } from "@/features/services/service-auth-panel"
 import { ServiceConfigFormFields } from "@/features/services/service-config-form-fields"
 import {
   isServiceRunning,
@@ -284,7 +285,7 @@ function ServiceCardDialogBody({
       <DialogContent
         className={cn(
           "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "h-[68dvh] w-[min(90vw,calc(68dvh*1.618))]",
+          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
         )}
       >
         <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
@@ -293,6 +294,12 @@ function ServiceCardDialogBody({
             {t("serviceListMoreActionsDescription", { name: service.service_name })}
           </DialogDescription>
         </DialogHeader>
+
+        {service.state?.failure?.code === "connection_auth_required" && (
+          <div className="shrink-0 border-b px-5 py-3" aria-live="polite">
+            <ServiceAuthPanel service={service} />
+          </div>
+        )}
 
         <form
           className="flex min-h-0 flex-1 flex-col"
@@ -388,7 +395,7 @@ function ServiceCardDialogBody({
                     {t("gateway")}
                   </TabsTrigger>
                   <TabsTrigger value="sessions" className="flex-none">
-                    {t("gatewayFramesTabSessions")}
+                    Sessions
                   </TabsTrigger>
                 </TabsList>
 
@@ -413,7 +420,6 @@ function ServiceCardDialogBody({
                   <QuietScroll className="h-full">
                     <ServiceConfigFormFields
                       fields={configFields}
-                      showOauth={false}
                       onFieldsChange={setConfigFields}
                     />
                   </QuietScroll>

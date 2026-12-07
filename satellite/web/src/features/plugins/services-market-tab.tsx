@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react"
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { GlobeIcon, RefreshCwIcon } from "lucide-react"
+import { DownloadIcon, GlobeIcon, RefreshCwIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { useScopeServicesQuery } from "@/features/agents/queries"
 import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
 import { PageSkeleton } from "@/components/shared/page-states"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { PaginationControls } from "@/components/shared/pagination-controls"
 import { Badge } from "@/components/ui/badge"
@@ -32,6 +33,7 @@ import { addServiceFromConfig } from "@/lib/api/service-config"
 import { queryKeys } from "@/lib/query-keys"
 import { useI18n } from "@/lib/i18n-context"
 import { usePagination, getPaginationInfo } from "@/hooks/use-pagination"
+import { useStickyListOrder } from "@/hooks/use-sticky-list-order"
 import { cn } from "@/lib/utils"
 
 const REGISTRY_PAGE_SIZE = 20
@@ -130,17 +132,33 @@ export function ServicesMarketTab({ query }: { query: string }) {
     () => [...featuredItems, ...shownRegistryItems],
     [featuredItems, shownRegistryItems],
   )
+
+  // Seal installed-first order on enter; install keeps card position until remount.
+  const orderedItems = useStickyListOrder(
+    allItems,
+    (item) => item.id,
+    (a, b) => {
+      const aInstalled = installedNames.has(a.name.toLowerCase())
+      const bInstalled = installedNames.has(b.name.toLowerCase())
+      if (aInstalled !== bInstalled) return aInstalled ? -1 : 1
+      const aFeatured = featuredItems.some((featured) => featured.id === a.id)
+      const bFeatured = featuredItems.some((featured) => featured.id === b.id)
+      if (aFeatured !== bFeatured) return aFeatured ? -1 : 1
+      return a.title.localeCompare(b.title, undefined, { sensitivity: "base" })
+    },
+  )
+
   // Once the registry answers, total = featured + registry (deduped server-side).
   const listTotal =
     registryQuery.isSuccess && !registryFailed
       ? featuredItems.length + registryTotal
-      : allItems.length
+      : orderedItems.length
 
   const paginatedItems = useMemo(() => {
     const start = pagination.offset
     const end = start + pagination.pageSize
-    return allItems.slice(start, end)
-  }, [allItems, pagination.offset, pagination.pageSize])
+    return orderedItems.slice(start, end)
+  }, [orderedItems, pagination.offset, pagination.pageSize])
 
   const pagInfo = getPaginationInfo(
     pagination.offset,
@@ -149,7 +167,7 @@ export function ServicesMarketTab({ query }: { query: string }) {
     pagination.pageSize,
   )
 
-  const hasResults = allItems.length > 0
+  const hasResults = orderedItems.length > 0
   const registryFetching = registryQuery.isFetching
   const nextDisabled =
     pagination.page + 1 >= pagInfo.pageCount &&
@@ -158,7 +176,7 @@ export function ServicesMarketTab({ query }: { query: string }) {
 
   async function handleNextPage() {
     const nextOffset = (pagination.page + 1) * pagination.pageSize
-    if (nextOffset >= allItems.length && registryQuery.hasNextPage) {
+    if (nextOffset >= orderedItems.length && registryQuery.hasNextPage) {
       await registryQuery.fetchNextPage()
     }
     pagination.nextPage()
@@ -185,7 +203,7 @@ export function ServicesMarketTab({ query }: { query: string }) {
     <>
       <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
         {paginatedItems.length > 0 ? (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4">
+          <FluidCardGrid>
             {paginatedItems.map((item) => {
               const isFeatured = featuredItems.some((featured) => featured.id === item.id)
               return (
@@ -198,7 +216,7 @@ export function ServicesMarketTab({ query }: { query: string }) {
                 />
               )
             })}
-          </div>
+          </FluidCardGrid>
         ) : registryFailed ? (
           <p className="mb-3 flex items-center gap-2 text-xs text-muted-foreground">
             <RefreshCwIcon className="size-3.5" aria-hidden />
@@ -322,8 +340,15 @@ function ServiceMarketCard({
             {t("clientPluginInstalled")}
           </Button>
         ) : (
-          <Button size="sm" className="shrink-0" disabled={busy} onClick={onInstall}>
-            {t("clientPluginInstall")}
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            className="shrink-0 text-muted-foreground hover:bg-transparent hover:text-foreground"
+            disabled={busy}
+            aria-label={t("clientPluginInstall")}
+            onClick={onInstall}
+          >
+            <DownloadIcon />
           </Button>
         )
       }

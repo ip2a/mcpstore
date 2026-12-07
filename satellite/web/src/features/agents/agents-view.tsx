@@ -11,6 +11,7 @@ import {
 } from "@/components/shared/workspace-toolbar"
 import { WorkspaceTabsList } from "@/components/shared/workspace-tabs-list"
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import { ServiceListCard } from "@/components/shared/service-list-card"
@@ -290,38 +291,34 @@ function ScopeDetailPanel({
         </DialogContent>
       </Dialog>
 
-      <ScrollPane
-        className="min-h-0 flex-1"
-        innerClassName={cn(
-          WORKSPACE_LIST_INSET_CLASSNAME,
-          "grid grid-cols-[repeat(auto-fill,minmax(min(100%,16rem),16rem))] gap-4",
-        )}
-      >
-        {scopeError ? (
-          <PageError
-            className="col-span-full"
-            title={t("agentScopeFailedToLoad")}
-            message={scopeErrorMessage}
-            onRefresh={loadAgentScope}
-          />
-        ) : loadingScopeServices ? (
-          <PageSkeleton className="col-span-full" />
-        ) : scopeServices.length ? (
-          scopeServices.map((service) => (
-            <ServiceListCard
-              key={service.instance_id}
-              service={service}
-              onSelect={() => onOpenService(service)}
+      <ScrollPane className="min-h-0 flex-1" innerClassName={WORKSPACE_LIST_INSET_CLASSNAME}>
+        <FluidCardGrid>
+          {scopeError ? (
+            <PageError
+              className="col-span-full"
+              title={t("agentScopeFailedToLoad")}
+              message={scopeErrorMessage}
+              onRefresh={loadAgentScope}
             />
-          ))
-        ) : (
-          <PageEmpty
-            className="col-span-full"
-            title={t("noServices")}
-            description={t("noServicesDescription")}
-            onRefresh={loadAgentScope}
-          />
-        )}
+          ) : loadingScopeServices ? (
+            <PageSkeleton className="col-span-full" />
+          ) : scopeServices.length ? (
+            scopeServices.map((service) => (
+              <ServiceListCard
+                key={service.instance_id}
+                service={service}
+                onSelect={() => onOpenService(service)}
+              />
+            ))
+          ) : (
+            <PageEmpty
+              className="col-span-full"
+              title={t("noServices")}
+              description={t("noServicesDescription")}
+              onRefresh={loadAgentScope}
+            />
+          )}
+        </FluidCardGrid>
       </ScrollPane>
 
       {selectedScope.type === "agent" ? (
