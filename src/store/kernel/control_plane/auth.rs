@@ -66,9 +66,9 @@ impl ControlPlane {
             crate::auth::AuthConfig::OAuthAuthorizationCode(config) => {
                 Ok(Some(config.redirect_uri))
             }
-            crate::auth::AuthConfig::OAuthClientCredentials(_) | crate::auth::AuthConfig::None => {
-                Ok(None)
-            }
+            crate::auth::AuthConfig::OAuthClientCredentials(_)
+            | crate::auth::AuthConfig::OAuthJwtBearer(_)
+            | crate::auth::AuthConfig::None => Ok(None),
         }
     }
 

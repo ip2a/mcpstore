@@ -1059,6 +1059,7 @@ fn extension_for_scope(scope: &ScopeRef) -> McpStoreExtension {
         scopes,
         lifecycle: None,
         handshake_mode: None,
+        protocol_version: None,
         revision: 1,
         extra: Map::new(),
     }

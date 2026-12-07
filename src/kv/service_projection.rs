@@ -60,7 +60,8 @@ impl MCPStore {
             let auth = match config.auth {
                 crate::auth::AuthConfig::None => AuthState::NotRequired,
                 crate::auth::AuthConfig::OAuthAuthorizationCode(_)
-                | crate::auth::AuthConfig::OAuthClientCredentials(_) => AuthState::Unauthenticated,
+                | crate::auth::AuthConfig::OAuthClientCredentials(_)
+                | crate::auth::AuthConfig::OAuthJwtBearer(_) => AuthState::Unauthenticated,
             };
             // effective_config is the base config for connections, without _mcpstore extensions;
             // lifecycle must be resolved from the definition (same source as resolved_instance_lifecycle).

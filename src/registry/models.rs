@@ -38,6 +38,7 @@ pub struct ServiceDefinition {
     pub scopes: ScopeDeclarations,
     pub lifecycle: Option<ServiceLifecycleConfig>,
     pub handshake_mode: Option<crate::config::HandshakeMode>,
+    pub protocol_version: Option<crate::config::ProtocolVersionPin>,
     pub base_revision: u64,
     pub metadata: Map<String, Value>,
     pub added_time: i64,
