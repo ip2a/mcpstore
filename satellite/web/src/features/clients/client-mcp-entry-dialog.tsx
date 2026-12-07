@@ -75,7 +75,8 @@ function isLosslessValue(value: unknown): boolean {
   if (typeof value === "number")
     return Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))
   if (typeof value === "bigint" || value instanceof Date) return false
-  if (value !== null && typeof value === "object") return Object.values(value).every(isLosslessValue)
+  if (value !== null && typeof value === "object")
+    return Object.values(value).every(isLosslessValue)
   return true
 }
 
@@ -398,7 +399,7 @@ export function ClientMcpEntryDialog({
       }
       if (!isLosslessValue(value)) throw new Error(t("clientDocumentUnsupportedValue"))
 
-      let updated
+      let updated: ClientDocument
       if (nextName === item.name) {
         updated = await saveClientDocument(
           client.id,
@@ -549,9 +550,7 @@ export function ClientMcpEntryDialog({
                   <p
                     className={cn(
                       "mt-1 text-xs",
-                      enabled
-                        ? "text-emerald-600 dark:text-emerald-500"
-                        : "text-muted-foreground",
+                      enabled ? "text-emerald-600 dark:text-emerald-500" : "text-muted-foreground",
                     )}
                   >
                     {t(enabled ? "statusConnected" : "statusDisconnected")}

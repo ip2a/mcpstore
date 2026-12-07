@@ -7,11 +7,7 @@ import {
   type ServiceConfigFields,
   type ServiceConfigFormat,
 } from "@/features/services/service-config-draft"
-import {
-  getServiceScopeDescriptor,
-  saveServiceClientSecret,
-  updateServiceScope,
-} from "@/lib/api"
+import { getServiceScopeDescriptor, saveServiceClientSecret, updateServiceScope } from "@/lib/api"
 import type { ServiceInstance } from "@/lib/api"
 
 export function useEditServiceForm({
@@ -74,9 +70,7 @@ export function useEditServiceForm({
           })
           setConfigFields((fields) => ({ ...fields, oauthClientSecret: "" }))
         } catch (err) {
-          toast.warning(
-            err instanceof Error ? err.message : "Saving the client secret failed",
-          )
+          toast.warning(err instanceof Error ? err.message : "Saving the client secret failed")
         }
       }
 

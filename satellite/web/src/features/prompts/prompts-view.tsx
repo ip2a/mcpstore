@@ -199,11 +199,7 @@ function PromptsTabContent({
 
   if (error) {
     return (
-      <PageError
-        title={t("promptsFailedToLoad")}
-        message={errorMessage}
-        onRefresh={loadPrompts}
-      />
+      <PageError title={t("promptsFailedToLoad")} message={errorMessage} onRefresh={loadPrompts} />
     )
   }
 

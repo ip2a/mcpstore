@@ -52,7 +52,13 @@ import { queryKeys } from "@/lib/query-keys"
 import { cn } from "@/lib/utils"
 
 type Format = NonNullable<ClientDocument["format"]>
-type Draft = { action: "add" | "edit"; name: string; text: string; revision: string; entry_id?: string }
+type Draft = {
+  action: "add" | "edit"
+  name: string
+  text: string
+  revision: string
+  entry_id?: string
+}
 type FormatTab = "json" | "toml" | "mcp"
 
 function isEntry(value: unknown): value is Record<string, unknown> {
@@ -64,7 +70,8 @@ function isLosslessValue(value: unknown): boolean {
   if (typeof value === "number")
     return Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))
   if (typeof value === "bigint" || value instanceof Date) return false
-  if (value !== null && typeof value === "object") return Object.values(value).every(isLosslessValue)
+  if (value !== null && typeof value === "object")
+    return Object.values(value).every(isLosslessValue)
   return true
 }
 
@@ -151,7 +158,11 @@ export function ClientDocumentDialog({
   })
   const doc = query.data
   const [draft, setDraft] = useState<Draft | null>(null)
-  const [deleting, setDeleting] = useState<{ name: string; revision: string; entry_id: string } | null>(null)
+  const [deleting, setDeleting] = useState<{
+    name: string
+    revision: string
+    entry_id: string
+  } | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const [stale, setStale] = useState(false)
@@ -227,7 +238,13 @@ export function ClientDocumentDialog({
           : JSON.parse(draft.text)
       if (!isEntry(value)) throw new Error(t("clientDocumentObjectRequired"))
       if (!isLosslessValue(value)) throw new Error(t("clientDocumentUnsupportedValue"))
-      void save({ action: draft.action, name, value, revision: draft.revision, entry_id: draft.entry_id })
+      void save({
+        action: draft.action,
+        name,
+        value,
+        revision: draft.revision,
+        entry_id: draft.entry_id,
+      })
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }
@@ -243,9 +260,11 @@ export function ClientDocumentDialog({
     selectedEntry && isEntry(selectedEntry.value)
       ? { name: selectedEntry.name, value: selectedEntry.value }
       : null
-  const native = previewEntry && (key
-    ? { [key]: { [previewEntry.name]: previewEntry.value } }
-    : { [previewEntry.name]: previewEntry.value })
+  const native =
+    previewEntry &&
+    (key
+      ? { [key]: { [previewEntry.name]: previewEntry.value } }
+      : { [previewEntry.name]: previewEntry.value })
   const tomlPreviewText = native ? serialize(native, "toml") : null
   const jsonPreviewText = native ? serialize(native, "json") : null
 
@@ -276,10 +295,7 @@ export function ClientDocumentDialog({
             {query.isPending ? (
               <PageSkeleton />
             ) : (
-              <AgentStatusPanel
-                client={client}
-                entryCount={doc ? items.length : null}
-              />
+              <AgentStatusPanel client={client} entryCount={doc ? items.length : null} />
             )}
           </div>
 
@@ -350,12 +366,7 @@ export function ClientDocumentDialog({
                       {t("clientDocumentTabMcp")}
                     </TabsTrigger>
                   </TabsList>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={busy}
-                    onClick={() => void reload()}
-                  >
+                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => void reload()}>
                     {t("refresh")}
                   </Button>
                 </div>
@@ -415,7 +426,11 @@ export function ClientDocumentDialog({
                   ) : null}
 
                   <section className="flex flex-col gap-2">
-                    {doc.diagnostics.map((message) => <p key={message} className="text-xs text-muted-foreground">{message}</p>)}
+                    {doc.diagnostics.map((message) => (
+                      <p key={message} className="text-xs text-muted-foreground">
+                        {message}
+                      </p>
+                    ))}
                     {items.map((item) => (
                       <div
                         key={item.id}
@@ -430,7 +445,12 @@ export function ClientDocumentDialog({
                           onClick={() => setSelectedId(item.id)}
                         >
                           {item.name}
-                          <span className="block truncate text-xs text-muted-foreground" title={sourceLabel(item, t)}>{sourceLabel(item, t)}</span>
+                          <span
+                            className="block truncate text-xs text-muted-foreground"
+                            title={sourceLabel(item, t)}
+                          >
+                            {sourceLabel(item, t)}
+                          </span>
                         </button>
                         <Button
                           size="icon-sm"
@@ -459,15 +479,17 @@ export function ClientDocumentDialog({
                       </div>
                     ))}
 
-                    {writable && <button
-                      type="button"
-                      disabled={busy || stale}
-                      aria-label={t("clientDocumentAdd")}
-                      className="flex items-center justify-center gap-1 rounded-md border border-dashed px-2 py-1.5 text-muted-foreground transition-colors hover:border-border hover:bg-muted/40 hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
-                      onClick={() => startDraft("add", "")}
-                    >
-                      <PlusIcon className="size-4" />
-                    </button>}
+                    {writable && (
+                      <button
+                        type="button"
+                        disabled={busy || stale}
+                        aria-label={t("clientDocumentAdd")}
+                        className="flex items-center justify-center gap-1 rounded-md border border-dashed px-2 py-1.5 text-muted-foreground transition-colors hover:border-border hover:bg-muted/40 hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+                        onClick={() => startDraft("add", "")}
+                      >
+                        <PlusIcon className="size-4" />
+                      </button>
+                    )}
                   </section>
                 </TabsContent>
               </Tabs>

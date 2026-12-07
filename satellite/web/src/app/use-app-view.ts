@@ -66,13 +66,18 @@ export function useAppView(services: ServiceInstance[]) {
       return
     }
     if (view.name === "clients" && view.entryName && view.clientId) {
-      navigate(pathForView({ name: "clients", clientId: view.clientId, workspace: view.workspace }), {
-        replace: location.key === "default",
-      })
+      navigate(
+        pathForView({ name: "clients", clientId: view.clientId, workspace: view.workspace }),
+        {
+          replace: location.key === "default",
+        },
+      )
       return
     }
     if (view.name === "clients" && view.clientId) {
-      navigate(pathForView({ name: "clients", workspace: view.workspace }), { replace: location.key === "default" })
+      navigate(pathForView({ name: "clients", workspace: view.workspace }), {
+        replace: location.key === "default",
+      })
       return
     }
     if (view.name === "instance" && view.origin?.kind === "scope") {

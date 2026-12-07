@@ -15,11 +15,7 @@ const CREDENTIAL_HEADER_NAMES = new Set([
  * credential header). Explicit configuration is never switched to a different
  * mechanism by the panel. */
 export function hasExplicitCredentials(effectiveConfig: unknown): boolean {
-  if (
-    !effectiveConfig ||
-    typeof effectiveConfig !== "object" ||
-    Array.isArray(effectiveConfig)
-  ) {
+  if (!effectiveConfig || typeof effectiveConfig !== "object" || Array.isArray(effectiveConfig)) {
     return false
   }
   const config = effectiveConfig as { auth?: unknown; headers?: unknown }
@@ -28,7 +24,5 @@ export function hasExplicitCredentials(effectiveConfig: unknown): boolean {
   if (!headers || typeof headers !== "object" || Array.isArray(headers)) {
     return false
   }
-  return Object.keys(headers).some((name) =>
-    CREDENTIAL_HEADER_NAMES.has(name.trim().toLowerCase()),
-  )
+  return Object.keys(headers).some((name) => CREDENTIAL_HEADER_NAMES.has(name.trim().toLowerCase()))
 }

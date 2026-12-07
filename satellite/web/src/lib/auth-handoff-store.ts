@@ -28,7 +28,10 @@ const EMPTY: AuthHandoffEntry = {
 const entries = new Map<string, AuthHandoffEntry>()
 const listeners = new Set<() => void>()
 
-export function authHandoffKey(addr: { service_name: string; scope: unknown }, host: string): string {
+export function authHandoffKey(
+  addr: { service_name: string; scope: unknown },
+  host: string,
+): string {
   return JSON.stringify([host, addr.service_name, addr.scope])
 }
 

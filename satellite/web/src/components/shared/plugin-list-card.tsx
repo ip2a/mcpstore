@@ -31,8 +31,7 @@ export type PluginItem = {
 
 function AgentPluginIcon({ plugin }: { plugin: PluginItem }) {
   const [broken, setBroken] = useState(false)
-  const localSrc =
-    plugin.installed && plugin.icon ? appApiUrl(`/plugins/${plugin.id}/icon`) : null
+  const localSrc = plugin.installed && plugin.icon ? appApiUrl(`/plugins/${plugin.id}/icon`) : null
   const remoteSrc = plugin.iconUrl?.trim() || null
   const src = !broken ? localSrc || remoteSrc : null
 
@@ -123,7 +122,9 @@ export function PluginListCard({
       body={<p className="line-clamp-2">{description || t("noDescription")}</p>}
       footer={
         <div className="flex min-w-0 items-center gap-2 font-mono text-xs tabular-nums">
-          {plugin.version ? <span className="truncate text-muted-foreground">{plugin.version}</span> : null}
+          {plugin.version ? (
+            <span className="truncate text-muted-foreground">{plugin.version}</span>
+          ) : null}
           {plugin.kind === "agent" ? (
             <span
               className={cn(

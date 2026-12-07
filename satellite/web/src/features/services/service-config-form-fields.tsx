@@ -161,7 +161,9 @@ export function ServiceConfigFormFields({
             <FieldLabel htmlFor="config-auth-method">{t("authMethodLabel")}</FieldLabel>
             <Select
               value={fields.authMethod}
-              onValueChange={(value) => updateFields(switchAuthMethod(fields, value as AuthMethodSelection))}
+              onValueChange={(value) =>
+                updateFields(switchAuthMethod(fields, value as AuthMethodSelection))
+              }
             >
               <SelectTrigger id="config-auth-method" className="w-full">
                 <SelectValue />
@@ -317,7 +319,9 @@ function OAuthAdvancedFields({
 
       {fields.oauthStrategy === "prereg" ? (
         <Field>
-          <FieldLabel htmlFor="config-oauth-client-secret">{t("oauthClientSecretLabel")}</FieldLabel>
+          <FieldLabel htmlFor="config-oauth-client-secret">
+            {t("oauthClientSecretLabel")}
+          </FieldLabel>
           <Input
             id="config-oauth-client-secret"
             type="password"
@@ -344,9 +348,7 @@ function OAuthAdvancedFields({
             type="url"
             value={fields.oauthClientMetadataUrl}
             placeholder="https://client.example/mcpstore.json"
-            onChange={(event) =>
-              onFieldsChange({ oauthClientMetadataUrl: event.target.value })
-            }
+            onChange={(event) => onFieldsChange({ oauthClientMetadataUrl: event.target.value })}
           />
           <span className="text-xs text-muted-foreground">{t("oauthClientMetadataUrlHint")}</span>
         </Field>

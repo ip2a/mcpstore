@@ -293,31 +293,31 @@ function ScopeDetailPanel({
 
       <ScrollPane className="min-h-0 flex-1" innerClassName={WORKSPACE_LIST_INSET_CLASSNAME}>
         <FluidCardGrid>
-        {scopeError ? (
-          <PageError
-            className="col-span-full"
-            title={t("agentScopeFailedToLoad")}
-            message={scopeErrorMessage}
-            onRefresh={loadAgentScope}
-          />
-        ) : loadingScopeServices ? (
-          <PageSkeleton className="col-span-full" />
-        ) : scopeServices.length ? (
-          scopeServices.map((service) => (
-            <ServiceListCard
-              key={service.instance_id}
-              service={service}
-              onSelect={() => onOpenService(service)}
+          {scopeError ? (
+            <PageError
+              className="col-span-full"
+              title={t("agentScopeFailedToLoad")}
+              message={scopeErrorMessage}
+              onRefresh={loadAgentScope}
             />
-          ))
-        ) : (
-          <PageEmpty
-            className="col-span-full"
-            title={t("noServices")}
-            description={t("noServicesDescription")}
-            onRefresh={loadAgentScope}
-          />
-        )}
+          ) : loadingScopeServices ? (
+            <PageSkeleton className="col-span-full" />
+          ) : scopeServices.length ? (
+            scopeServices.map((service) => (
+              <ServiceListCard
+                key={service.instance_id}
+                service={service}
+                onSelect={() => onOpenService(service)}
+              />
+            ))
+          ) : (
+            <PageEmpty
+              className="col-span-full"
+              title={t("noServices")}
+              description={t("noServicesDescription")}
+              onRefresh={loadAgentScope}
+            />
+          )}
         </FluidCardGrid>
       </ScrollPane>
 

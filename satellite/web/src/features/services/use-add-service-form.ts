@@ -120,9 +120,7 @@ export function useAddServiceForm({
           })
           setConfigFields((fields) => ({ ...fields, oauthClientSecret: "" }))
         } catch (err) {
-          toast.warning(
-            err instanceof Error ? err.message : "Saving the client secret failed",
-          )
+          toast.warning(err instanceof Error ? err.message : "Saving the client secret failed")
         }
       }
 

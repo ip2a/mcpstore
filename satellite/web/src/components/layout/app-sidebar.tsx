@@ -42,9 +42,7 @@ function SidebarItem({
       aria-label={ariaLabel ?? label}
       className={cn(
         "flex items-center text-left text-sm transition-colors",
-        rail
-          ? "size-10 justify-center rounded-md p-0"
-          : "gap-2 rounded-md px-3 py-2",
+        rail ? "size-10 justify-center rounded-md p-0" : "gap-2 rounded-md px-3 py-2",
         active
           ? "bg-muted font-medium text-foreground"
           : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
@@ -134,6 +132,7 @@ function ElasticResizeHandle({
   return (
     <div
       {...handleProps}
+      role="separator"
       aria-label="Resize sidebar"
       className="absolute inset-y-0 right-0 z-20 w-3 translate-x-1/2 cursor-ew-resize touch-none outline-none [-webkit-tap-highlight-color:transparent]"
     >

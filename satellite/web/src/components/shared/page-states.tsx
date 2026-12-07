@@ -76,10 +76,7 @@ export function PageError({
   const { t } = useI18n()
 
   return (
-    <Empty
-      role="alert"
-      className={cn("min-h-0 flex-1 border-0 bg-transparent", className)}
-    >
+    <Empty role="alert" className={cn("min-h-0 flex-1 border-0 bg-transparent", className)}>
       <EmptyHeader>
         <EmptyMedia variant="icon">
           <ServerOffIcon />

@@ -66,7 +66,12 @@ import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 import { queryKeys } from "@/lib/query-keys"
 import { useUiStore } from "@/stores/ui-store"
-import { type ColorMode, paletteChoices, setPalette, useThemePalettes } from "@/stores/theme-palettes"
+import {
+  type ColorMode,
+  paletteChoices,
+  setPalette,
+  useThemePalettes,
+} from "@/stores/theme-palettes"
 
 const compactInputGroupClass = "w-20 shrink-0"
 
@@ -569,7 +574,9 @@ function PluginMarketSettingsSection({
   const [draftValue, setDraftValue] = useState("")
 
   function openEdit(field: PluginMarketEditField) {
-    setDraftValue(field === "marketUrls" ? draft.plugins.marketUrls.join("\n") : draft.plugins.proxy)
+    setDraftValue(
+      field === "marketUrls" ? draft.plugins.marketUrls.join("\n") : draft.plugins.proxy,
+    )
     setEditing(field)
   }
 
@@ -609,7 +616,12 @@ function PluginMarketSettingsSection({
             >
               {draft.plugins.marketUrls.join("  ·  ")}
             </span>
-            <Button type="button" size="sm" variant="outline" onClick={() => openEdit("marketUrls")}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => openEdit("marketUrls")}
+            >
               {t("edit")}
             </Button>
           </div>

@@ -147,16 +147,13 @@ export async function patchServiceScopeAuth(input: {
     input.scope.type === "store"
       ? "scope=store"
       : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
-  return api(
-    `/services/${encodeURIComponent(input.serviceName)}/scopes/auth?${query}`,
-    {
-      method: "PUT",
-      body: JSON.stringify({
-        auth: input.auth,
-        ...(input.authMethod ? { auth_method: input.authMethod } : {}),
-      }),
-    },
-  )
+  return api(`/services/${encodeURIComponent(input.serviceName)}/scopes/auth?${query}`, {
+    method: "PUT",
+    body: JSON.stringify({
+      auth: input.auth,
+      ...(input.authMethod ? { auth_method: input.authMethod } : {}),
+    }),
+  })
 }
 
 /** Saves the OAuth client secret for a pre-registered client into the system
@@ -170,28 +167,21 @@ export async function saveServiceClientSecret(input: {
     input.scope.type === "store"
       ? "scope=store"
       : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
-  return api(
-    `/services/${encodeURIComponent(input.serviceName)}/auth/client-secret?${query}`,
-    {
-      method: "POST",
-      body: JSON.stringify({ client_secret: input.clientSecret }),
-    },
-  )
+  return api(`/services/${encodeURIComponent(input.serviceName)}/auth/client-secret?${query}`, {
+    method: "POST",
+    body: JSON.stringify({ client_secret: input.clientSecret }),
+  })
 }
 
 /** Removes a previously saved OAuth client secret from the system keyring. */
-export async function clearServiceClientSecret(input: {
-  serviceName: string
-  scope: ScopeRef
-}) {
+export async function clearServiceClientSecret(input: { serviceName: string; scope: ScopeRef }) {
   const query =
     input.scope.type === "store"
       ? "scope=store"
       : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
-  return api(
-    `/services/${encodeURIComponent(input.serviceName)}/auth/client-secret?${query}`,
-    { method: "DELETE" },
-  )
+  return api(`/services/${encodeURIComponent(input.serviceName)}/auth/client-secret?${query}`, {
+    method: "DELETE",
+  })
 }
 
 /**

@@ -218,9 +218,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
                   <Alert className="border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400">
                     <TriangleAlertIcon />
                     <AlertTitle>{t("clientPluginMarketUnreachable")}</AlertTitle>
-                    <AlertDescription>
-                      {t("clientPluginMarketUnreachableHint")}
-                    </AlertDescription>
+                    <AlertDescription>{t("clientPluginMarketUnreachableHint")}</AlertDescription>
                   </Alert>
                 </div>
                 {visiblePlugins.length ? (

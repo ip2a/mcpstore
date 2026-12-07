@@ -230,31 +230,28 @@ export function useElasticSidebarWidth() {
     }
   }, [])
 
-  const onPointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0 || dragRef.current) return
-      event.preventDefault()
-      const aside = asideRef.current
-      if (!aside) return
-      const rect = aside.getBoundingClientRect()
-      const pointer = event.clientX - rect.left
-      const position = displayRef.current
-      dragRef.current = {
-        id: event.pointerId,
-        type: event.pointerType,
-        start: targetRef.current,
-        offset: pointer - position,
-        raw: position,
-        pointer,
-        time: performance.now(),
-      }
-      targetRef.current = legal(position)
-      velocityRef.current = 0
-      event.currentTarget.setPointerCapture(event.pointerId)
-      setDragging(true)
-    },
-    [],
-  )
+  const onPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || dragRef.current) return
+    event.preventDefault()
+    const aside = asideRef.current
+    if (!aside) return
+    const rect = aside.getBoundingClientRect()
+    const pointer = event.clientX - rect.left
+    const position = displayRef.current
+    dragRef.current = {
+      id: event.pointerId,
+      type: event.pointerType,
+      start: targetRef.current,
+      offset: pointer - position,
+      raw: position,
+      pointer,
+      time: performance.now(),
+    }
+    targetRef.current = legal(position)
+    velocityRef.current = 0
+    event.currentTarget.setPointerCapture(event.pointerId)
+    setDragging(true)
+  }, [])
 
   const onLostPointerCapture = useCallback(() => {
     release()

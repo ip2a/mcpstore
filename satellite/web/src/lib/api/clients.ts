@@ -123,7 +123,9 @@ export type ClientDocumentChange = { name: string; revision: string; entry_id?: 
 )
 
 export function listClients(workspace?: string): Promise<ClientInventory[]> {
-  return appApi<{ clients: ClientInventory[] }>(`/clients${buildQuery({ workspace })}`).then((payload) => payload.clients)
+  return appApi<{ clients: ClientInventory[] }>(`/clients${buildQuery({ workspace })}`).then(
+    (payload) => payload.clients,
+  )
 }
 
 export function getClientVersion(clientId: string): Promise<string | null> {
@@ -133,11 +135,20 @@ export function getClientVersion(clientId: string): Promise<string | null> {
 }
 
 export function getClientDocument(client: string, workspace?: string): Promise<ClientDocument> {
-  return appApi(`/clients/${encodeURIComponent(client)}/document${buildQuery({ workspace })}`, { cache: "no-store" })
+  return appApi(`/clients/${encodeURIComponent(client)}/document${buildQuery({ workspace })}`, {
+    cache: "no-store",
+  })
 }
 
-export function saveClientDocument(client: string, change: ClientDocumentChange, workspace?: string): Promise<ClientDocument> {
-  return appApi(`/clients/${encodeURIComponent(client)}/document${buildQuery({ workspace })}`, { method: "POST", body: JSON.stringify(change) })
+export function saveClientDocument(
+  client: string,
+  change: ClientDocumentChange,
+  workspace?: string,
+): Promise<ClientDocument> {
+  return appApi(`/clients/${encodeURIComponent(client)}/document${buildQuery({ workspace })}`, {
+    method: "POST",
+    body: JSON.stringify(change),
+  })
 }
 
 export function wireClient(client: string): Promise<WiredEntry> {

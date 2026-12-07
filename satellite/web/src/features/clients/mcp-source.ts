@@ -11,5 +11,7 @@ export function sourceLabel(item: ClientMcpItem, t: (key: string) => string) {
     item.project,
     item.path,
     item.readers.length > 1 ? item.readers.join(" / ") : null,
-  ].filter(Boolean).join(" · ")
+  ]
+    .filter(Boolean)
+    .join(" · ")
 }

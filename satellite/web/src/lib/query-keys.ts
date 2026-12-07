@@ -68,7 +68,8 @@ export const queryKeys = {
     ] as const,
   clients: ["clients"] as const,
   clientVersion: (clientId: string) => ["clients", clientId, "version"] as const,
-  clientDocument: (id: string, workspace?: string) => ["client-document", id, workspace ?? null] as const,
+  clientDocument: (id: string, workspace?: string) =>
+    ["client-document", id, workspace ?? null] as const,
   clientPlugins: ["clients", "plugins"] as const,
   clientPluginMarket: ["clients", "plugins", "market"] as const,
   servicesMarketFeatured: ["clients", "plugins", "market", "services"] as const,

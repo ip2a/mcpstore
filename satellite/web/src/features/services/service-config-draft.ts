@@ -12,12 +12,7 @@ export const HANDSHAKE_MODES: HandshakeMode[] = ["auto", "discover", "initialize
 /** Authentication method intent (mirrors the backend `AuthMethod` enum).
  * `auto` stays `auto` after a login materializes an OAuth grant — the grant
  * is the resolved artifact, not a rewrite of the method. */
-export type AuthMethodSelection =
-  | "auto"
-  | "none"
-  | "bearer"
-  | "oauth"
-  | "client_credentials"
+export type AuthMethodSelection = "auto" | "none" | "bearer" | "oauth" | "client_credentials"
 
 /** Registration strategy for the interactive OAuth flow (mirrors the backend
  * `ClientRegistrationMode` plus the identity it pairs with). */
@@ -31,13 +26,7 @@ export const OAUTH_CLIENT_AUTH_METHODS: OAuthClientAuthMethod[] = [
   "client_secret_post",
 ]
 
-const AUTH_METHODS: Set<string> = new Set([
-  "auto",
-  "none",
-  "bearer",
-  "oauth",
-  "client_credentials",
-])
+const AUTH_METHODS: Set<string> = new Set(["auto", "none", "bearer", "oauth", "client_credentials"])
 
 export type ServiceConfigFields = {
   transport: ServiceConfigTransport
@@ -140,16 +129,11 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 function headerRecord(value: unknown): Record<string, string> {
   if (!isRecord(value)) return {}
-  return Object.fromEntries(
-    Object.entries(value).map(([key, item]) => [key, String(item ?? "")]),
-  )
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, String(item ?? "")]))
 }
 
 /** Case-insensitive lookup of a header name in a header record. */
-export function findHeader(
-  headers: Record<string, string>,
-  name: string,
-): string | null {
+export function findHeader(headers: Record<string, string>, name: string): string | null {
   const lower = name.toLowerCase()
   for (const key of Object.keys(headers)) {
     if (key.trim().toLowerCase() === lower) return key
@@ -165,10 +149,7 @@ function parseScopeList(text: string): string[] {
   return text.trim().split(/\s+/).filter(Boolean)
 }
 
-function normalizeAuthMethod(
-  value: unknown,
-  authType: unknown,
-): AuthMethodSelection {
+function normalizeAuthMethod(value: unknown, authType: unknown): AuthMethodSelection {
   if (typeof value === "string" && AUTH_METHODS.has(value)) {
     return value as AuthMethodSelection
   }
@@ -202,7 +183,10 @@ function fieldsHaveGrantIdentity(fields: ServiceConfigFields): boolean {
  * `oauthAdvanced`; identity, scopes, and client auth method come from the
  * dedicated fields. */
 function buildAuthorizationCodeAuth(fields: ServiceConfigFields): Record<string, unknown> {
-  const auth: Record<string, unknown> = { type: "oauth_authorization_code", ...fields.oauthAdvanced }
+  const auth: Record<string, unknown> = {
+    type: "oauth_authorization_code",
+    ...fields.oauthAdvanced,
+  }
   delete auth.client_id
   delete auth.client_metadata_url
   delete auth.client_registration
@@ -309,8 +293,7 @@ export function configToFields(config: Record<string, unknown>): ServiceConfigFi
   const authType = auth?.type
   const authMethod = normalizeAuthMethod(config.auth_method, authType)
   const headers = headerRecord(config.headers)
-  const mcpstore =
-    config._mcpstore && isRecord(config._mcpstore) ? config._mcpstore : undefined
+  const mcpstore = config._mcpstore && isRecord(config._mcpstore) ? config._mcpstore : undefined
 
   // The bearer method owns the Authorization header: carve it out of the
   // generic headers editor so the dedicated token field is the single source.
@@ -458,9 +441,7 @@ export function serviceInstanceToFields(service: ServiceInstance): ServiceConfig
   // The backend reports "http" (ServerConfig.transport); the historical UI
   // name for the same transport is "streamable-http". Anything else is stdio.
   const transport: ServiceConfigTransport =
-    transportRaw === "streamable-http" || transportRaw === "http"
-      ? "streamable-http"
-      : "stdio"
+    transportRaw === "streamable-http" || transportRaw === "http" ? "streamable-http" : "stdio"
 
   const fields = configToFields({
     ...(service.effective_config || {}),
@@ -488,9 +469,10 @@ export type AuthPlanEntry = {
  * happen on connect / first sign-in, plus local blockers (mirroring the
  * backend's own validation rules) and warnings. The preview never claims
  * remote discovery results — it plans, it does not probe. */
-export function getAuthPlan(
-  fields: ServiceConfigFields,
-): { entries: AuthPlanEntry[]; hasBlocker: boolean } {
+export function getAuthPlan(fields: ServiceConfigFields): {
+  entries: AuthPlanEntry[]
+  hasBlocker: boolean
+} {
   const entries: AuthPlanEntry[] = []
   const headers = parseKvLines(fields.headersText)
   const authorizationKey = findHeader(headers, "authorization")
@@ -505,11 +487,7 @@ export function getAuthPlan(
   switch (fields.authMethod) {
     case "auto": {
       entries.push({ kind: "step", key: "authPlanAutoStep1" })
-      if (
-        fields.resolvedGrant ||
-        fieldsHaveGrantIdentity(fields) ||
-        fields.oauthScopes.trim()
-      ) {
+      if (fields.resolvedGrant || fieldsHaveGrantIdentity(fields) || fields.oauthScopes.trim()) {
         entries.push({ kind: "step", key: "authPlanAutoStep2" })
       }
       entries.push({ kind: "step", key: "authPlanAutoStep3" })

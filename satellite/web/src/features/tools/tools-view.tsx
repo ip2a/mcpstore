@@ -246,9 +246,7 @@ function ToolsTabContent({
   const { t } = useI18n()
 
   if (error) {
-    return (
-      <PageError title={t("toolsFailedToLoad")} message={errorMessage} onRefresh={loadTools} />
-    )
+    return <PageError title={t("toolsFailedToLoad")} message={errorMessage} onRefresh={loadTools} />
   }
 
   if (loading && !tools.length) {

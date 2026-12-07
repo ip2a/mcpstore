@@ -53,12 +53,7 @@ type Translate = ReturnType<typeof useI18n>["t"]
 /** The user's authentication method intent, derived from the effective
  * config (`auth_method` field + grant type). Mirrors the backend
  * `AuthMethod` enum; absent field = Auto. */
-export type EffectiveAuthMethod =
-  | "auto"
-  | "none"
-  | "bearer"
-  | "oauth"
-  | "client_credentials"
+export type EffectiveAuthMethod = "auto" | "none" | "bearer" | "oauth" | "client_credentials"
 
 export function effectiveAuthMethod(effectiveConfig: unknown): EffectiveAuthMethod {
   if (!isRecord(effectiveConfig)) return "auto"
@@ -329,8 +324,7 @@ function ServiceAuthActionsView({
   const canUpgrade = auth.status === "scope_upgrade_required" && Boolean(auth.required_scope)
   // A 403 insufficient_scope challenge without a scope string still deserves
   // a next step: re-run the interactive login with the configured scopes.
-  const canReauthorize =
-    auth.status === "scope_upgrade_required" && !Boolean(auth.required_scope)
+  const canReauthorize = auth.status === "scope_upgrade_required" && !auth.required_scope
   const hasMeta =
     Boolean(auth.scopes?.length) ||
     Boolean(auth.required_scope) ||
@@ -668,13 +662,7 @@ function ProtectedServiceGuidance({
   )
 }
 
-function GuidanceLine({
-  icon,
-  children,
-}: {
-  icon: ReactNode
-  children: ReactNode
-}) {
+function GuidanceLine({ icon, children }: { icon: ReactNode; children: ReactNode }) {
   return (
     <p className="flex items-start gap-2 text-sm text-muted-foreground">
       {icon}

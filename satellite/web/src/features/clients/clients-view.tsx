@@ -1,12 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 
-import {
-  ChevronDownIcon,
-  ChevronRightIcon,
-  PencilIcon,
-  PlusIcon,
-  Trash2Icon,
-} from "lucide-react"
+import { ChevronDownIcon, ChevronRightIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { toast } from "sonner"
@@ -18,10 +12,7 @@ import { PanelCard } from "@/components/shared/panel-card"
 import { WORKSPACE_TOOLBAR_CLASSNAME } from "@/components/shared/workspace-toolbar"
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
 import { ScrollPane } from "@/components/shared/scroll-pane"
-import {
-  WorkspaceBreadcrumb,
-  WorkspacePageHeader,
-} from "@/components/shared/workspace-page-header"
+import { WorkspaceBreadcrumb, WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -31,8 +22,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -72,7 +69,10 @@ function mcpEntryConfigLine(value: unknown): string | null {
   if (!isEntry(value)) return null
   if (typeof value.command === "string" && value.command.trim()) {
     const args = Array.isArray(value.args)
-      ? value.args.map((item) => String(item ?? "")).filter(Boolean).join(" ")
+      ? value.args
+          .map((item) => String(item ?? ""))
+          .filter(Boolean)
+          .join(" ")
       : ""
     return [value.command.trim(), args].filter(Boolean).join(" ")
   }
@@ -152,7 +152,10 @@ export function ClientsView({
 
   const clients = data ?? EMPTY_CLIENTS
   const refreshing = isFetching || pluginsQuery.isFetching || marketQuery.isFetching
-  const installedIds = useMemo(() => new Set(pluginsQuery.data?.plugins.map((plugin) => plugin.id)), [pluginsQuery.data])
+  const installedIds = useMemo(
+    () => new Set(pluginsQuery.data?.plugins.map((plugin) => plugin.id)),
+    [pluginsQuery.data],
+  )
   const selectedClient = clientId
     ? (clients.find((client) => client.id === clientId) ?? null)
     : null
@@ -176,13 +179,17 @@ export function ClientsView({
       item: ClientMcpItem
       value: Record<string, unknown>
     }) =>
-      saveClientDocument(client.id, {
-        action: "edit",
-        name: item.name,
-        entry_id: item.id,
-        value,
-        revision: item.revision ?? doc.revision,
-      }, workspace),
+      saveClientDocument(
+        client.id,
+        {
+          action: "edit",
+          name: item.name,
+          entry_id: item.id,
+          value,
+          revision: item.revision ?? doc.revision,
+        },
+        workspace,
+      ),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["client-document"] })
       void queryClient.invalidateQueries({ queryKey: queryKeys.clients })
@@ -231,11 +238,7 @@ export function ClientsView({
   )
 
   // Sticky list order: activate/deactivate keeps position until next enter.
-  const orderedClients = useStickyListOrder(
-    installedClients,
-    (client) => client.id,
-    compareClients,
-  )
+  const orderedClients = useStickyListOrder(installedClients, (client) => client.id, compareClients)
 
   const filteredClients = useMemo(() => {
     const normalized = query.trim().toLowerCase()
@@ -271,16 +274,13 @@ export function ClientsView({
   }, [filteredClients, query])
 
   const listedClients =
-    showRemaining || remainingClients.length === 0
-      ? filteredClients
-      : visibleClients
+    showRemaining || remainingClients.length === 0 ? filteredClients : visibleClients
 
   // Market entries detected on this machine that still need a plugin install.
   const detectedNotInstalledCount = useMemo(
     () =>
-      (marketQuery.data?.plugins ?? []).filter(
-        (entry) => Boolean(entry.detect) && !entry.installed,
-      ).length,
+      (marketQuery.data?.plugins ?? []).filter((entry) => Boolean(entry.detect) && !entry.installed)
+        .length,
     [marketQuery.data?.plugins],
   )
 
@@ -463,7 +463,9 @@ export function ClientsView({
                         client={client}
                         onOpen={() => onNavigate?.({ clientId: client.id })}
                         onDelete={() => setDeletingClient(client)}
-                        onToggle={(enabled) => lifecycle.mutate({ client, action: enabled ? "activate" : "deactivate" })}
+                        onToggle={(enabled) =>
+                          lifecycle.mutate({ client, action: enabled ? "activate" : "deactivate" })
+                        }
                       />
                     ))}
                     {remainingClients.length > 0 ? (
@@ -489,13 +491,23 @@ export function ClientsView({
                 )}
               </SettingsSection>
 
-              {shared.size > 0 && <SettingsSection title={t("clientMcpCommon")}>
-                {Array.from(shared.values()).map((item) => <SettingsRow key={item.id} title={item.name}
-                  description={sourceLabel(item, t)}>
-                  <Button size="sm" variant="outline" onClick={() =>
-                    onNavigate?.({ clientId: item.readers[0], entryName: item.id })}>{t("clientsServers")}</Button>
-                </SettingsRow>)}
-              </SettingsSection>}
+              {shared.size > 0 && (
+                <SettingsSection title={t("clientMcpCommon")}>
+                  {Array.from(shared.values()).map((item) => (
+                    <SettingsRow key={item.id} title={item.name} description={sourceLabel(item, t)}>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
+                          onNavigate?.({ clientId: item.readers[0], entryName: item.id })
+                        }
+                      >
+                        {t("clientsServers")}
+                      </Button>
+                    </SettingsRow>
+                  ))}
+                </SettingsSection>
+              )}
               <SettingsSection title={t("clientsAddCardLabel")}>
                 <SettingsRow
                   title={t("clientsAddCardLabel")}
@@ -570,17 +582,29 @@ export function ClientsView({
         </AlertDialogContent>
       </AlertDialog>
 
-      <AlertDialog open={deletingClient !== null} onOpenChange={(open) => { if (!open) setDeletingClient(null) }}>
+      <AlertDialog
+        open={deletingClient !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeletingClient(null)
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{t("clientsDeleteTitle", { client: deletingClient?.label })}</AlertDialogTitle>
+            <AlertDialogTitle>
+              {t("clientsDeleteTitle", { client: deletingClient?.label })}
+            </AlertDialogTitle>
             <AlertDialogDescription>{t("clientsDeleteHint")}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => {
-              if (deletingClient) lifecycle.mutate({ client: deletingClient, action: "delete" })
-            }}>{t("delete")}</AlertDialogAction>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (deletingClient) lifecycle.mutate({ client: deletingClient, action: "delete" })
+              }}
+            >
+              {t("delete")}
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -696,6 +720,7 @@ function ClientSettingsRow({
       </div>
       <div className="flex shrink-0 items-center gap-2">
         <div
+          role="group"
           className="flex items-center gap-2"
           onClick={(event) => event.stopPropagation()}
           onKeyDown={(event) => event.stopPropagation()}
@@ -748,11 +773,7 @@ function WorkspacePathDialog({
           <DialogTitle>{t("clientMcpWorkspaceDialogTitle")}</DialogTitle>
         </DialogHeader>
         <div className="flex h-[min(60vh,28rem)] min-h-0 flex-col overflow-hidden">
-          <PathBrowser
-            active={open}
-            initialPath={path}
-            onPathChange={setPath}
-          />
+          <PathBrowser active={open} initialPath={path} onPathChange={setPath} />
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>

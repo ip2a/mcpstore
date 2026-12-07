@@ -313,9 +313,7 @@ function ServicesScopeContent({
   }
 
   if (error && services.length === 0) {
-    return (
-      <PageError title={t("dashboardFailedToLoad")} message={error} onRefresh={onRefresh} />
-    )
+    return <PageError title={t("dashboardFailedToLoad")} message={error} onRefresh={onRefresh} />
   }
 
   if (loading && filteredServices.length === 0) {

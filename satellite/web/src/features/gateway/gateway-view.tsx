@@ -566,7 +566,10 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
   return (
     <details className="group border-t border-border/60 pt-2 open:pb-0">
       <summary className="flex cursor-pointer list-none items-center gap-2 text-[11px] text-muted-foreground marker:content-none [&::-webkit-details-marker]:hidden">
-        <span aria-hidden className="text-muted-foreground/70 transition-transform group-open:rotate-90">
+        <span
+          aria-hidden
+          className="text-muted-foreground/70 transition-transform group-open:rotate-90"
+        >
           ▸
         </span>
         <span>{t("gatewayFlowTimingTitle")}</span>
@@ -641,7 +644,10 @@ const NARRATIVE_KIND_LABEL_KEYS = {
   resource: "gatewayCallKindResource",
 } as const
 
-type TranslateFn = (key: string, vars?: Record<string, string | number | null | undefined>) => string
+type TranslateFn = (
+  key: string,
+  vars?: Record<string, string | number | null | undefined>,
+) => string
 
 /** Subtitle mirrors the full narrative beats (request → route → mapping → result). */
 function latestCallSubtitle(
@@ -876,9 +882,7 @@ function CallFlowDiagram({
                     "inline-flex max-w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs font-medium",
                     onOpenScope && "hover:bg-muted/50",
                   )}
-                  onClick={
-                    onOpenScope ? () => onOpenScope(scopeIdFromWired(entry)) : undefined
-                  }
+                  onClick={onOpenScope ? () => onOpenScope(scopeIdFromWired(entry)) : undefined}
                 >
                   <CallerLogo clientId={entry.client_id} label={label} />
                   <span className="truncate">{label}</span>

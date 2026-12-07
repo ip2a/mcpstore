@@ -59,17 +59,34 @@ export function useClientLifecycle() {
   const queryClient = useQueryClient()
   const { t } = useI18n()
   return useMutation({
-    mutationFn: async ({ client, action }: { client: ClientInventory; action: "activate" | "deactivate" | "delete" }) => {
+    mutationFn: async ({
+      client,
+      action,
+    }: {
+      client: ClientInventory
+      action: "activate" | "deactivate" | "delete"
+    }) => {
       if (action === "activate") return wireClient(client.id)
       if (action === "deactivate") return unwireClient(client.id)
       return uninstallClientPlugin(client.id)
     },
     onSuccess: async (_, { client, action }) => {
-      const message = { activate: "clientsWireOk", deactivate: "clientsUnwireOk", delete: "clientsDeleteOk" }[action]
+      const message = {
+        activate: "clientsWireOk",
+        deactivate: "clientsUnwireOk",
+        delete: "clientsDeleteOk",
+      }[action]
       toast.success(t(message, { client: client.label }))
-      await Promise.all([queryKeys.clients, queryKeys.gatewayStatus, queryKeys.gatewayProjection, queryKeys.scopes, queryKeys.agents, queryKeys.agentConfig(client.id)].map(
-        (queryKey) => queryClient.invalidateQueries({ queryKey }),
-      ))
+      await Promise.all(
+        [
+          queryKeys.clients,
+          queryKeys.gatewayStatus,
+          queryKeys.gatewayProjection,
+          queryKeys.scopes,
+          queryKeys.agents,
+          queryKeys.agentConfig(client.id),
+        ].map((queryKey) => queryClient.invalidateQueries({ queryKey })),
+      )
     },
     onError: (error) => toast.error(error.message),
   })

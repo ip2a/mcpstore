@@ -33,10 +33,7 @@ import { Field, FieldLabel } from "@/components/ui/field"
 import { Spinner } from "@/components/ui/spinner"
 import { useScopeServicesQuery, useScopesQuery } from "@/features/agents/queries"
 import { getAgentId } from "@/features/agents/model"
-import {
-  useGatewayStatusQuery,
-  useWiredClientsQuery,
-} from "@/features/clients/queries"
+import { useGatewayStatusQuery, useWiredClientsQuery } from "@/features/clients/queries"
 import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
 import {
   deriveServiceDisplayStatus,
@@ -153,9 +150,7 @@ export function ScopeView(props: {
   // connecting/disconnecting; otherwise one fetch on mount/refresh.
   const liveServicesQuery = useScopeServicesQuery(selectedScope ?? { type: "all" }, {
     enabled:
-      selectedScope == null ||
-      selectedScope.type !== "agent" ||
-      Boolean(selectedScope.agent_id),
+      selectedScope == null || selectedScope.type !== "agent" || Boolean(selectedScope.agent_id),
     ...serviceListLiveQueryOptions,
   })
 
@@ -469,9 +464,7 @@ function ScopeServiceRow({
   const title = service.display_name?.trim() || service.service_name
   const endpoint = getServiceEndpointLabel(service)
   const blurb =
-    service.description?.trim() ||
-    String(service.effective_config?.description || "").trim() ||
-    ""
+    service.description?.trim() || String(service.effective_config?.description || "").trim() || ""
   const configLine = blurb || endpoint || service.service_name
   const status = deriveServiceDisplayStatus(service.state)
   const toolCount = service.tool_count ?? service.tools?.length ?? 0
