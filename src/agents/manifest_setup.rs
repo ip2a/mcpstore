@@ -2,9 +2,14 @@
 //! the store needs to detect a coding client and manage its MCP configuration.
 //! No per-client Rust code: adding a client is adding a manifest.
 //!
-//! This host speaks spec 3 only: `[[documents]]` with `[[documents.locators]]`
-//! plus named `[import_profiles.*]` / `[gateway_profiles.*]`. A v2 `[config]` /
-//! `[gateway]` manifest is an unknown-field error, never a compatibility path.
+//! This host speaks spec 4 only: `[[documents]]` with literal-key
+//! `[[documents.locators]]` plus named `[import_profiles.*]` /
+//! `[gateway_profiles.*]`. A v2 `[config]` / `[gateway]` manifest or a v3
+//! `{ capture = ... }` table segment is an unknown-field error, never a
+//! compatibility path. Per-project tables a client aggregates inside one
+//! file (e.g. `projects.*.mcpServers`) are not declared at all: the host
+//! discovers them by scanning each parsed document for well-known entry
+//! table names, and they stay read-only.
 //!
 //! Legacy call points that still need one writer (import, wiring, bare add)
 //! are served by the manifest's **primary locator**: the first locator whose
@@ -22,7 +27,7 @@ use crate::agents::{as_object, build_service, reject_unsupported, ClientSetup};
 use crate::client_config::{string_map, ConfigFormat};
 use crate::{Error, FailureCode, Result, ServerConfig};
 
-/// Plugin manifest parsed from `plugin.toml`, protocol version 3.
+/// Plugin manifest parsed from `plugin.toml`, protocol version 4.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginManifest {
@@ -80,16 +85,9 @@ pub struct DocumentSection {
     pub locators: Vec<Locator>,
 }
 
-/// One path segment inside a document: a literal key, or a capture that
-/// traverses one level of object members (e.g. `projects.<each>.mcpServers`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-pub enum TableSegment {
-    Literal(String),
-    Capture { capture: String },
-}
-
-/// Identity of each resolved entry-table instance.
+/// Identity of each resolved entry-table instance. Manifests declare only
+/// `user` and `project_shared`; `ProjectLocal` is produced exclusively by the
+/// host's well-known-table scan over parsed documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
@@ -98,18 +96,19 @@ pub enum Scope {
     ProjectShared,
 }
 
-/// Names one entry table inside a document.
+/// Names one entry table inside a document: a literal key path from the
+/// document root to the name-to-entry object.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Locator {
     pub id: String,
-    pub table: Vec<TableSegment>,
+    pub table: Vec<String>,
     pub scope: Scope,
     /// Allow creating the missing document file on explicit add.
     #[serde(default)]
     pub create_file: bool,
     /// Allow creating missing literal containers along the table path on
-    /// explicit add; never creates captured keys.
+    /// explicit add.
     #[serde(default)]
     pub create_container: bool,
     #[serde(default)]
@@ -269,11 +268,11 @@ impl ManifestSetup {
         })?;
 
         let id = &manifest.plugin.id;
-        if manifest.plugin.spec_version != 3 {
+        if manifest.plugin.spec_version != 4 {
             return Err(Error::new(
                 FailureCode::Internal,
                 format!(
-                    "plugin {id}: unsupported spec_version {}, want 3",
+                    "plugin {id}: unsupported spec_version {}, want 4",
                     manifest.plugin.spec_version
                 ),
             ));
@@ -365,16 +364,11 @@ impl ManifestSetup {
                         ),
                     ));
                 }
-                if locator.scope == Scope::ProjectLocal
-                    && !locator
-                        .table
-                        .iter()
-                        .any(|segment| matches!(segment, TableSegment::Capture { .. }))
-                {
+                if locator.scope == Scope::ProjectLocal {
                     return Err(Error::new(
                         FailureCode::Internal,
                         format!(
-                            "plugin {id}: locator {} has scope project_local and needs a {{ capture = ... }} table segment",
+                            "plugin {id}: locator {} declares scope project_local; per-project tables are discovered by the host scan, not declared",
                             locator.id
                         ),
                     ));
@@ -433,8 +427,7 @@ impl ManifestSetup {
                     .map(move |(li, locator)| (di, li, locator))
             })
             .find(|(di, _, locator)| {
-                manifest.documents[*di].workspace_file.is_none()
-                    && matches!(locator.table.first(), Some(TableSegment::Literal(_)))
+                manifest.documents[*di].workspace_file.is_none() && !locator.table.is_empty()
             })
             .map(|(di, li, _)| (di, li));
         let primary_locator = primary.map(|(di, li)| &manifest.documents[di].locators[li]);
@@ -443,14 +436,7 @@ impl ManifestSetup {
             .map(|name| &manifest.import_profiles[name].supported_fields)
             .map(|fields| leak_strs(fields))
             .unwrap_or(&[]);
-        let servers_key = primary_locator
-            .map(|locator| match &locator.table[0] {
-                TableSegment::Literal(key) => leak_str(key),
-                TableSegment::Capture { .. } => {
-                    unreachable!("primary locator is selected for a literal first key")
-                }
-            })
-            .unwrap_or_default();
+        let servers_key = primary_locator.map(|locator| leak_str(&locator.table[0])).unwrap_or_default();
 
         Ok(Self {
             id: leak_str(id),
@@ -751,7 +737,7 @@ mod tests {
 [plugin]
 id = "alpha"
 label = "Alpha"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 
 [[documents]]
@@ -783,7 +769,7 @@ config_paths = ["~/.evidence/alpha.json"]
 [plugin]
 id = "beta"
 label = "Beta"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 
 [[documents]]
@@ -811,7 +797,7 @@ cli_commands = ["beta-cli"]
 [plugin]
 id = "gamma"
 label = "Gamma"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 
 [discover]
@@ -819,13 +805,13 @@ config_paths = ["~/.evidence/gamma.json"]
 config_dirs = ["~/.gamma"]
 "#;
 
-    /// Claude-shaped: one file, two scopes — a user table and a capture over
-    /// every project's private table.
-    const CAPTURE_AGENT: &str = r#"
+    /// Claude-shaped: one writable user table plus a workspace document; the
+    /// per-project tables in the same file are left to the host scan.
+    const SCAN_AGENT: &str = r#"
 [plugin]
 id = "scoped"
 label = "Scoped"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 
 [[documents]]
@@ -841,11 +827,6 @@ candidates = ["~/.claude.json"]
   create_container = true
   import_profile = "default"
   gateway_profile = "default"
-
-  [[documents.locators]]
-  id = "project_local"
-  table = ["projects", { capture = "project" }, "mcpServers"]
-  scope = "project_local"
 
 [[documents]]
 id = "shared"
@@ -906,8 +887,8 @@ config_paths = ["~/.claude.json"]
     }
 
     #[test]
-    fn capture_manifest_parses_with_user_primary() {
-        let setup = ManifestSetup::from_toml(CAPTURE_AGENT).unwrap();
+    fn scan_manifest_parses_with_user_primary() {
+        let setup = ManifestSetup::from_toml(SCAN_AGENT).unwrap();
         assert_eq!(setup.servers_key(), "mcpServers");
         assert_eq!(setup.format(), ConfigFormat::Json);
         assert_eq!(
@@ -924,7 +905,7 @@ config_paths = ["~/.claude.json"]
 
     #[test]
     fn v2_manifests_are_rejected() {
-        // Spec 2 top-level sections are unknown fields in spec 3.
+        // Spec 2 top-level sections are unknown fields in spec 4.
         let v2 = r#"
 [plugin]
 id = "old"
@@ -944,10 +925,16 @@ config_paths = ["~/old.json"]
         assert!(err.to_string().contains("unknown field"), "{err}");
 
         // Even without v2 sections, the version itself is refused.
-        let version_only = DETECT_ONLY.replace("spec_version = 3", "spec_version = 2");
+        let version_only = DETECT_ONLY.replace("spec_version = 4", "spec_version = 2");
         let err = ManifestSetup::from_toml(&version_only).unwrap_err();
         assert!(err.to_string().contains("spec_version 2"), "{err}");
-        assert!(err.to_string().contains("want 3"), "{err}");
+        assert!(err.to_string().contains("want 4"), "{err}");
+
+        // A v3 manifest is equally foreign: the version itself is refused.
+        let v3 = DETECT_ONLY.replace("spec_version = 4", "spec_version = 3");
+        let err = ManifestSetup::from_toml(&v3).unwrap_err();
+        assert!(err.to_string().contains("spec_version 3"), "{err}");
+        assert!(err.to_string().contains("want 4"), "{err}");
     }
 
     #[test]
@@ -1035,14 +1022,15 @@ config_paths = ["~/old.json"]
 
     #[test]
     fn locator_scope_contracts_are_enforced() {
-        let no_capture = CAPTURE_AGENT.replace(
-            "  table = [\"projects\", { capture = \"project\" }, \"mcpServers\"]",
-            "  table = [\"projects\", \"mcpServers\"]",
+        // project_local is host-discovered in v4; declaring it is an error.
+        let declared_local = SCAN_AGENT.replace(
+            "  id = \"user\"\n  table = [\"mcpServers\"]\n  scope = \"user\"",
+            "  id = \"user\"\n  table = [\"mcpServers\"]\n  scope = \"project_local\"",
         );
-        let err = ManifestSetup::from_toml(&no_capture).unwrap_err();
-        assert!(err.to_string().contains("capture"), "{err}");
+        let err = ManifestSetup::from_toml(&declared_local).unwrap_err();
+        assert!(err.to_string().contains("discovered by the host scan"), "{err}");
 
-        let shared_without_workspace = CAPTURE_AGENT.replace(
+        let shared_without_workspace = SCAN_AGENT.replace(
             "workspace_file = \".mcp.json\"",
             "candidates = [\"~/shared.json\"]",
         );
@@ -1066,7 +1054,7 @@ config_paths = ["~/old.json"]
 [plugin]
 id = "x"
 label = "X"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 
 [[documents]]
@@ -1130,7 +1118,7 @@ config_paths = ["~/x.json"]
 [plugin]
 id = "x"
 label = "X"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 
 [[documents]]
@@ -1169,7 +1157,7 @@ config_paths = ["~/x.json"]
 [plugin]
 id = "x"
 label = "X"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 
 [[documents]]
@@ -1224,7 +1212,7 @@ config_paths = ["~/x.json"]
 [plugin]
 id = "x"
 label = "X"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 
 [[documents]]

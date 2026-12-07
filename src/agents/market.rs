@@ -5,7 +5,7 @@
 //! applies only to those market fetches and zip downloads — never to gateway,
 //! MCP upstreams, or the MCP services registry. A refresh tries the cached
 //! `base_url` first (sticky), then the configured sources in order; the first
-//! source whose index fetches and validates (spec 3, versions, digests
+//! source whose index fetches and validates (spec 4, versions, digests
 //! present) wins and is persisted whole to `.market-catalog.json` — that file
 //! plus its fetch time is the daemon's catalog, and every listing surface
 //! (CLI, RPC, panel, UI) reads it. Nothing fetches on list. Installs and
@@ -98,7 +98,7 @@ fn market_http_client() -> Result<reqwest::Client> {
 
 /// Protocol version this engine speaks. Anything else is an error, never a
 /// compatibility path.
-pub const SPEC_VERSION: u32 = 3;
+pub const SPEC_VERSION: u32 = 4;
 
 /// One entry of the market index.
 #[derive(Debug, Clone, Deserialize, Serialize)]

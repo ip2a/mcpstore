@@ -1,7 +1,8 @@
 //! Entry-level document management for one client's MCP configuration.
 //!
 //! Reads return source-qualified items across all declared documents. The
-//! compatibility `entries` projection keeps its captured project prefixes.
+//! compatibility `entries` projection keeps its scan-discovered project
+//! prefixes.
 //!
 //! Mutations are host-owned. An `entry_id` selects the concrete file + table address
 //! that produced the row; without one, `add` still lands on the primary
@@ -819,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn read_enumerates_user_and_captured_project_tables() {
+    fn read_enumerates_user_and_scanned_project_tables() {
         let home = home_guard("read-scoped");
         write_document(
             &home.scoped(),
@@ -831,6 +832,8 @@ mod tests {
   }
 }"#,
         );
+        // Without a selected workspace, scan-discovered project tables stay
+        // hidden; only the declared user table is visible.
         let view = read_document("scoped", URL).unwrap();
         assert_eq!(
             view["path"].as_str().unwrap(),
@@ -838,8 +841,11 @@ mod tests {
         );
         assert_eq!(view["servers_key"], "mcpServers");
         assert_eq!(view["entries"]["demo"]["command"], "node");
-        assert_eq!(view["entries"]["/work/a::alpha"]["command"], "bun");
-        assert_eq!(view["entries"]["/work/b::beta"]["url"], "http://x/mcp");
+        assert_eq!(view["entries"].as_object().unwrap().len(), 1);
+        let items = view["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["origin"], "declared");
+        assert_eq!(items[0]["writable"], true);
         // Omitting a workspace skips only the workspace source.
         let diagnostics = view["diagnostics"].as_array().unwrap();
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
@@ -847,11 +853,10 @@ mod tests {
             diagnostics[0].as_str().unwrap().contains("workspace"),
             "{diagnostics:?}"
         );
-        // A bare mutation without entry_id stays on the primary user table;
-        // source-selected project rows use mutate_document_in_workspace.
+        // A bare mutation without entry_id stays on the primary user table.
         let revision = view["revision"].as_str().unwrap();
         let error =
-            mutate_document("scoped", URL, "delete", "/work/a::alpha", None, revision).unwrap_err();
+            mutate_document("scoped", URL, "delete", "ghost", None, revision).unwrap_err();
         assert!(
             error.message().contains("does not exist"),
             "{}",
@@ -863,10 +868,67 @@ mod tests {
             "edit",
             "demo",
             Some(serde_json::json!({"command": "deno"})),
-            revision,
+            &revision,
         )
         .unwrap();
         assert_eq!(edited["entries"]["demo"]["command"], "deno");
+    }
+
+    #[test]
+    fn scan_surfaces_project_tables_read_only_when_workspace_selected() {
+        let home = home_guard("read-scanned");
+        let a = home.root.join("project.a");
+        fs::create_dir_all(&a).unwrap();
+        write_document(
+            &home.scoped(),
+            &serde_json::json!({
+                "mcpServers": {"demo": {"command": "node"}},
+                "projects": {
+                    a.to_str().unwrap(): {"mcpServers": {"alpha": {"command": "bun"}}},
+                    "/somewhere/else": {"mcpServers": {"beta": {"command": "deno"}}}
+                }
+            })
+            .to_string(),
+        );
+        let view = read_document_in_workspace("scoped", URL, Some(&a)).unwrap();
+        assert_eq!(
+            view["entries"]["demo"]["command"],
+            "node",
+            "user entries stay visible"
+        );
+        assert_eq!(
+            view["entries"][format!("{}::alpha", a.to_str().unwrap())]["command"],
+            "bun"
+        );
+        let items = view["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "other projects stay hidden: {items:?}");
+        let local = items
+            .iter()
+            .find(|item| item["scope"] == "project_local")
+            .unwrap();
+        assert_eq!(local["name"], "alpha");
+        assert_eq!(local["project"], a.to_str().unwrap());
+        assert_eq!(local["origin"], "scan");
+        assert_eq!(local["writable"], false);
+        // Scan rows are never a write target, even by id.
+        let error = mutate_document_in_workspace(
+            "scoped",
+            URL,
+            "delete",
+            "alpha",
+            None,
+            view["revision"].as_str().unwrap(),
+            Some(&a),
+            Some(local["id"].as_str().unwrap()),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("does not belong to a known document table"),
+            "{}",
+            error.message()
+        );
     }
 
     #[test]
@@ -901,7 +963,8 @@ mod tests {
         assert_eq!(row("user")["readers"], json!(["scoped", "scoped-reader"]));
         assert_eq!(row("user")["writable"], true);
         assert_eq!(row("project_local")["project"], a.to_str().unwrap());
-        assert_eq!(row("project_local")["readers"], json!(["scoped"]));
+        // Both plugins read the file, so both see the scanned project table.
+        assert_eq!(row("project_local")["readers"], json!(["scoped", "scoped-reader"]));
         assert_eq!(row("project_shared")["writable"], true);
         assert_ne!(row("user")["id"], row("project_local")["id"]);
         assert_ne!(row("project_local")["id"], row("project_shared")["id"]);

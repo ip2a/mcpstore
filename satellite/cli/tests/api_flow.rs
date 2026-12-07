@@ -73,7 +73,7 @@ async fn panel_inventory_and_editor_resolve_the_same_workspace_entries(
 [plugin]
 id = "{id}"
 label = "{id}"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 [discover]
 config_paths = ["~/client.json"]
@@ -85,10 +85,6 @@ candidates = ["~/client.json"]
 id = "global"
 table = ["servers"]
 scope = "user"
-[[documents.locators]]
-id = "private"
-table = ["projects", {{capture = "project"}}, "servers"]
-scope = "project_local"
 [[documents]]
 id = "project"
 format = "json"
@@ -170,7 +166,8 @@ scope = "project_shared"
             assert_eq!(summary["name"], "same");
             assert_eq!(summary["readers"], json!(["reader", "writer"]));
             assert!(summary.get("value").is_none());
-            assert_eq!(summary["writable"], true);
+            // Scan-discovered rows are read-only for every reader.
+            assert_eq!(summary["writable"], item["origin"] == "declared");
         }
     }
     let change = |item: &Value| {
@@ -205,16 +202,11 @@ scope = "project_shared"
         .query(&scope)
         .json(&change(project_local))
         .send()
-        .await?
-        .error_for_status()?
-        .json::<Value>()
         .await?;
-    assert_eq!(local_edit["data"]["items"].as_array().unwrap().len(), 3);
-    let after_local: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
-    assert_eq!(
-        after_local["projects"][project.to_str().unwrap()]["servers"]["same"]["url"],
-        "updated"
-    );
+    // Scan-discovered project rows are read-only: the host refuses the edit
+    // and the file stays byte-identical.
+    assert!(local_edit.status().is_client_error());
+    assert_eq!(std::fs::read(&file)?, original);
     let doc_after = client
         .get(&url)
         .query(&scope)

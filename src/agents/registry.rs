@@ -315,7 +315,7 @@ pub fn install_for_tests() {
 [plugin]
 id = "alpha"
 label = "Alpha"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 description = "Synthetic JSON test client (mcpServers)."
 
@@ -352,7 +352,7 @@ config_dirs = ["~/.alpha"]
 [plugin]
 id = "beta"
 label = "Beta"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 description = "Synthetic TOML test client (mcp_servers)."
 
@@ -389,7 +389,7 @@ config_dirs = ["~/.beta"]
 [plugin]
 id = "gamma"
 label = "Gamma"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 description = "Synthetic JSON test client (mcp, array commands)."
 
@@ -426,7 +426,7 @@ config_paths = ["~/gamma.json"]
 [plugin]
 id = "delta"
 label = "Delta"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 description = "Synthetic JSON test client (no gateway)."
 
@@ -452,16 +452,16 @@ config_dirs = ["~/.delta"]
 "#,
         ),
         (
-            // Claude-shaped: one file, two scopes — a user table plus a
-            // capture over per-project tables, and a workspace document.
+            // Claude-shaped: a writable user table plus a workspace document;
+            // per-project tables in the same file are left to the host scan.
             "scoped",
             r#"
 [plugin]
 id = "scoped"
 label = "Scoped"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
-description = "Synthetic two-scope test client (capture locator)."
+description = "Synthetic two-scope test client (scan-discovered projects)."
 
 [[documents]]
 id = "user_state"
@@ -477,10 +477,6 @@ candidates = ["~/scoped.json"]
   import_profile = "default"
   gateway_profile = "default"
 
-  [[documents.locators]]
-  id = "project_local"
-  table = ["projects", { capture = "project" }, "mcpServers"]
-  scope = "project_local"
 [[documents]]
 id = "shared"
 format = "json"
@@ -508,7 +504,7 @@ config_paths = ["~/scoped.json"]
 [plugin]
 id = "no-create"
 label = "No Create"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 description = "Synthetic test client (writable but non-creating)."
 
@@ -536,7 +532,7 @@ config_paths = ["~/no-create.json"]
 [plugin]
 id = "scoped-reader"
 label = "Scoped Reader"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 [[documents]]
 id = "shared-user"
@@ -556,7 +552,7 @@ config_paths = ["~/scoped-reader-marker"]
 [plugin]
 id = "detected-only"
 label = "Detected Only"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 [discover]
 config_paths = ["~/detect-marker"]
@@ -586,7 +582,7 @@ mod tests {
 [plugin]
 id = "{id}"
 label = "Test {id}"
-spec_version = 3
+spec_version = 4
 plugin_version = "1.0.0"
 
 [[documents]]

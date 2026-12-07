@@ -6,9 +6,14 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use super::{content_hash, invalid, io_message, parse_document, require_url};
-use crate::agents::manifest_setup::{DocumentSection, Locator, Scope, TableSegment};
+use crate::agents::manifest_setup::{DocumentSection, Scope};
 use crate::agents::ClientSetup;
 use crate::{Error, FailureCode, Result};
+
+/// Entry-table key names the host scans for on top of declared locators.
+/// Clients keep aggregating per-project tables under these few keys, so the
+/// manifest never has to describe them; scan rows are always read-only.
+const WELL_KNOWN_TABLES: [&str; 4] = ["mcpServers", "mcp_servers", "mcp", "servers"];
 
 /// Read all native MCP definitions declared for this client in the selected local workspace.
 pub fn read_document_in_workspace(
@@ -349,16 +354,42 @@ fn enumerate(
         }
         for locator in &source.document.locators {
             let detail = client == Some(source.setup.id());
+            let project = match locator.scope {
+                Scope::User | Scope::ProjectLocal => None,
+                Scope::ProjectShared => {
+                    workspace.as_deref().and_then(Path::to_str).map(str::to_owned)
+                }
+            };
+            let kind = RowKind {
+                scope: match locator.scope {
+                    Scope::User => "user",
+                    Scope::ProjectShared => "project_shared",
+                    // Manifests cannot declare project_local (host scan only).
+                    Scope::ProjectLocal => continue,
+                },
+                project,
+                writable: true,
+                origin: "declared",
+            };
             let mut state = TableReader {
                 source,
-                locator,
                 workspace: workspace.as_deref(),
                 report,
                 readers: &mut readers,
                 detail,
             };
-            state.visit(parsed, &locator.table, &mut Vec::new(), None);
+            state.visit(parsed, &locator.table, &mut Vec::new(), kind);
         }
+        // Well-known-table scan over the same snapshot: undeclared nested
+        // tables (Claude's `projects.*.mcpServers` shape) surface read-only.
+        let mut state = TableReader {
+            source,
+            workspace: workspace.as_deref(),
+            report,
+            readers: &mut readers,
+            detail: client == Some(source.setup.id()),
+        };
+        state.scan(parsed, &mut Vec::new());
     }
     for report in reports.values_mut() {
         for item in &mut report.items {
@@ -378,9 +409,17 @@ impl Report {
     }
 }
 
+/// How a reported entry row was produced: a declared locator (potentially
+/// writable) or the host's well-known-table scan (always read-only).
+struct RowKind {
+    scope: &'static str,
+    project: Option<String>,
+    writable: bool,
+    origin: &'static str,
+}
+
 struct TableReader<'a, 's> {
     source: &'a Source<'s>,
-    locator: &'a Locator,
     workspace: Option<&'a Path>,
     report: &'a mut Report,
     readers: &'a mut HashMap<String, BTreeSet<&'static str>>,
@@ -388,56 +427,98 @@ struct TableReader<'a, 's> {
 }
 
 impl TableReader<'_, '_> {
-    fn visit(
-        &mut self,
-        node: &Value,
-        segments: &[TableSegment],
-        address: &mut Vec<String>,
-        capture: Option<&str>,
-    ) {
+    /// Walk a declared locator's literal key path down to its entry table.
+    fn visit(&mut self, node: &Value, segments: &[String], address: &mut Vec<String>, kind: RowKind) {
         match segments.split_first() {
             None => match node.as_object() {
                 None => self.invalid_table(),
                 Some(map) => {
                     self.report.read_any = true;
                     for (name, value) in map {
-                        self.entry(address, capture, name, value);
+                        self.entry(address, name, value, &kind);
                     }
                 }
             },
-            Some((TableSegment::Literal(key), rest)) => {
-                if let Some(next) = node.get(key) {
+            Some((key, rest)) => match node.get(key) {
+                Some(next) => {
                     address.push(key.clone());
-                    self.visit(next, rest, address, capture);
+                    self.visit(next, rest, address, kind);
                     address.pop();
-                } else if node.is_object() {
-                    self.report.read_any = true;
-                } else {
-                    self.invalid_table();
+                }
+                None if node.is_object() => self.report.read_any = true,
+                None => self.invalid_table(),
+            },
+        }
+    }
+
+    /// Scan a parsed document for well-known entry tables the manifest did
+    /// not declare. A root-level table reports as user scope (or the
+    /// workspace scope for workspace files); a table nested under a member
+    /// key reports as project-local bound to that key, shown only when the
+    /// selected workspace matches. Scan rows never write.
+    fn scan(&mut self, node: &Value, address: &mut Vec<String>) {
+        let Some(map) = node.as_object() else {
+            return;
+        };
+        let shared_workspace = self
+            .workspace
+            .and_then(Path::to_str)
+            .filter(|_| self.source.document.workspace_file.is_some());
+        for (key, value) in map {
+            if WELL_KNOWN_TABLES.contains(&key.as_str()) {
+                if let Some(members) = value.as_object() {
+                    // The table key belongs to the address so scan rows share
+                    // ids with a declared locator over the same table.
+                    address.push(key.clone());
+                    match address.len() {
+                        1 => {
+                            let kind = match shared_workspace {
+                                Some(project) => RowKind {
+                                    scope: "project_shared",
+                                    project: Some(project.to_owned()),
+                                    writable: false,
+                                    origin: "scan",
+                                },
+                                None => RowKind {
+                                    scope: "user",
+                                    project: None,
+                                    writable: false,
+                                    origin: "scan",
+                                },
+                            };
+                            self.report.read_any = true;
+                            for (name, entry_value) in members {
+                                self.entry(address, name, entry_value, &kind);
+                            }
+                        }
+                        _ => {
+                            let parent = address[address.len() - 2].clone();
+                            let selected = self
+                                .workspace
+                                .is_some_and(|root| same_project(root, &parent));
+                            if selected {
+                                let kind = RowKind {
+                                    scope: "project_local",
+                                    project: Some(parent),
+                                    writable: false,
+                                    origin: "scan",
+                                };
+                                self.report.read_any = true;
+                                for (name, entry_value) in members {
+                                    self.entry(address, name, entry_value, &kind);
+                                }
+                            }
+                        }
+                    }
+                    address.pop();
+                    // A reported table's members are entries, not nested docs.
+                    continue;
                 }
             }
-            Some((TableSegment::Capture { .. }, rest)) => {
-                let Some(members) = node.as_object() else {
-                    self.invalid_table();
-                    return;
-                };
-                let mut matched = false;
-                for (member, next) in members {
-                    if self.locator.scope == Scope::ProjectLocal
-                        && self
-                            .workspace
-                            .is_some_and(|root| !same_project(root, member))
-                    {
-                        continue;
-                    }
-                    matched = true;
-                    address.push(member.clone());
-                    self.visit(next, rest, address, Some(member));
-                    address.pop();
-                }
-                if !matched {
-                    self.report.read_any = true;
-                }
+            if value.is_object() {
+                address.push(key.clone());
+                self.scan(value, address);
+                address.pop();
             }
         }
     }
@@ -446,43 +527,43 @@ impl TableReader<'_, '_> {
         self.report.error(
             self.source.document,
             self.source.primary,
-            &invalid(format!(
-                "locator {}: the entry table must be an object",
-                self.locator.id
-            )),
+            &invalid("the entry table must be an object"),
         );
     }
 
-    fn entry(&mut self, address: &[String], capture: Option<&str>, name: &str, value: &Value) {
+    fn entry(&mut self, address: &[String], name: &str, value: &Value, kind: &RowKind) {
         let source = self.source;
         let id = entry_id(&source.identity, address, name);
         self.readers
             .entry(id.clone())
             .or_default()
             .insert(source.setup.id());
+        let compat = kind
+            .project
+            .as_ref()
+            .filter(|_| kind.scope == "project_local")
+            .map_or_else(|| name.to_owned(), |key| format!("{key}::{name}"));
         if self.detail {
-            let key = capture.map_or_else(|| name.to_owned(), |key| format!("{key}::{name}"));
             self.report
                 .entries
-                .entry(key)
+                .entry(compat)
                 .or_insert_with(|| value.clone());
         }
         if let Some(index) = self.report.item_indexes.get(&id) {
-            self.report.items[*index]["writable"] = Value::Bool(true);
+            // Only a declared locator may make a row writable.
+            if kind.writable {
+                self.report.items[*index]["writable"] = Value::Bool(true);
+            }
             return;
         }
-        let (scope, project) = match self.locator.scope {
-            Scope::User => ("user", None),
-            Scope::ProjectLocal => ("project_local", capture),
-            Scope::ProjectShared => ("project_shared", self.workspace.and_then(Path::to_str)),
-        };
         let mut item = json!({
             "id": id,
             "name": name,
             "path": source.path.display().to_string(),
-            "scope": scope,
-            "project": project,
-            "writable": true,
+            "scope": kind.scope,
+            "project": kind.project,
+            "writable": kind.writable,
+            "origin": kind.origin,
             "revision": source.revision,
             "format": source.document.format,
         });
@@ -535,9 +616,7 @@ pub(super) fn resolve_entry_mutation(
         }
         let parsed = parse_document(&document.format, &document.format, &snapshot.bytes)?;
         for locator in &document.locators {
-            if let Some(address) =
-                find_entry_address(&parsed, &locator.table, name, workspace.as_deref(), locator)
-            {
+            if let Some(address) = find_entry_address(&parsed, &locator.table, name) {
                 if entry_id(&identity, &address, name) == selected_id {
                     return Ok(EntryMutationTarget {
                         path,
@@ -555,39 +634,16 @@ pub(super) fn resolve_entry_mutation(
     ))
 }
 
-fn find_entry_address(
-    node: &Value,
-    segments: &[TableSegment],
-    name: &str,
-    workspace: Option<&Path>,
-    locator: &Locator,
-) -> Option<Vec<String>> {
+fn find_entry_address(node: &Value, segments: &[String], name: &str) -> Option<Vec<String>> {
     match segments.split_first() {
         None => node
             .as_object()
             .filter(|map| map.contains_key(name))
             .map(|_| Vec::new()),
-        Some((TableSegment::Literal(key), rest)) => {
-            let next = node.get(key)?;
-            let mut address = find_entry_address(next, rest, name, workspace, locator)?;
+        Some((key, rest)) => {
+            let mut address = find_entry_address(node.get(key)?, rest, name)?;
             address.insert(0, key.clone());
             Some(address)
-        }
-        Some((TableSegment::Capture { .. }, rest)) => {
-            let members = node.as_object()?;
-            for (member, next) in members {
-                if locator.scope == Scope::ProjectLocal
-                    && workspace.is_some_and(|root| !same_project(root, member))
-                {
-                    continue;
-                }
-                if let Some(mut address) = find_entry_address(next, rest, name, workspace, locator)
-                {
-                    address.insert(0, member.clone());
-                    return Some(address);
-                }
-            }
-            None
         }
     }
 }
