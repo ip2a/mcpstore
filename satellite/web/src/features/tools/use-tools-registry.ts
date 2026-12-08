@@ -7,17 +7,18 @@ import {
   listInstanceTools,
   setInstanceToolPolicy,
   type AgentItem,
+  type ScopeView,
   type ServiceInstance,
   type ToolInfo,
   type ToolVisibilityFilter,
 } from "@/lib/api"
 
 function countActiveToolFilters(filters: {
-  scope: "store" | "agent"
+  scope: ScopeView
   visibilityFilter: ToolVisibilityFilter
 }) {
   let count = 0
-  if (filters.scope !== "store") count++
+  if (filters.scope.type !== "all") count++
   if (filters.visibilityFilter !== "available") count++
   return count
 }
@@ -36,7 +37,7 @@ export function useToolsRegistry({
     agents,
     services,
     // biome-ignore lint/correctness/useHookAtTopLevel: invoked unconditionally at the top of useMcpRegistryEntries during render
-    useScopeQuery: (scope, agentId) => useScopeToolsQuery(scope, agentId, visibilityFilter),
+    useScopeQuery: (view) => useScopeToolsQuery(view, visibilityFilter),
     matchQuery: matchesToolQuery,
     noun: "tools",
   })
@@ -58,11 +59,12 @@ export function useToolsRegistry({
     await reload()
   }
 
-  const activeFilterCount = countActiveToolFilters({ scope: registry.scope, visibilityFilter })
-
   return {
     ...registry,
-    activeFilterCount,
+    activeFilterCount: countActiveToolFilters({
+      scope: registry.selectedScope,
+      visibilityFilter,
+    }),
     clearToolPolicy,
     loadTools: reload,
     setToolAvailability,

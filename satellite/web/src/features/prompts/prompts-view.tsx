@@ -24,6 +24,7 @@ import {
   type RegistrySortBy,
 } from "@/features/mcp-registry/mcp-registry-filter-dialog"
 import { useServiceTabsPrefsMutation } from "@/features/mcp-registry/use-service-tabs-prefs-mutation"
+import { scopeLabelFromView } from "@/features/mcp-registry/scope-view"
 import { usePromptsRegistry } from "@/features/prompts/use-prompts-registry"
 import { useI18n } from "@/lib/i18n-context"
 import type { AgentItem, PromptInfo, ServiceInstance } from "@/lib/api"
@@ -46,13 +47,12 @@ export function PromptsView(props: {
     loadPrompts,
     loading,
     query,
-    scope,
+    selectedScope,
     scopeInstances,
     serviceTabsPrefs,
-    setAgentId,
     setInstanceId,
     setQuery,
-    setScope,
+    setSelectedScope,
     visiblePrompts,
   } = usePromptsRegistry({ agents: props.agents, services: props.services })
 
@@ -100,7 +100,7 @@ export function PromptsView(props: {
                 store: t("store"),
                 all: t("filterAll"),
               })
-            : breadcrumbUppercase(scope === "agent" ? agentId || t("agent") : t("store")),
+            : breadcrumbUppercase(scopeLabelFromView(selectedScope, t)),
           onClick: () => setInstanceId("all"),
         },
         { label: serviceTabLabel },
@@ -115,8 +115,7 @@ export function PromptsView(props: {
         crumbs={listCrumbs}
         subtitle={t("promptRegistryDescription", {
           count: visiblePrompts.length,
-          scope:
-            scope === "agent" ? t("agentScopeLabel", { agentId: agentId || "-" }) : t("storeScope"),
+          scope: scopeLabelFromView(selectedScope, t),
         })}
       />
 
@@ -143,12 +142,11 @@ export function PromptsView(props: {
                 agentIds={agentIds}
                 hideServiceFilter
                 instanceId={instanceId}
-                onAgentIdChange={setAgentId}
                 onInstanceIdChange={setInstanceId}
-                onScopeChange={setScope}
+                onSelectedScopeChange={setSelectedScope}
                 onServiceTabsPrefsChange={(prefs) => void saveServiceTabsPrefs(prefs)}
                 onSort={setSortBy}
-                scope={scope}
+                selectedScope={selectedScope}
                 scopeInstances={scopeInstances}
                 serviceTabsPrefs={serviceTabsPrefs}
                 sortBy={sortBy}
@@ -208,9 +206,7 @@ function PromptsTabContent({
   }
 
   if (!prompts.length) {
-    return (
-      <PageEmpty title={t("noPromptsFound")} />
-    )
+    return <PageEmpty title={t("noPromptsFound")} />
   }
 
   return (

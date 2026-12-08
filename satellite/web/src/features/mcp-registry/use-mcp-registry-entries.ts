@@ -3,7 +3,7 @@ import { toast } from "sonner"
 import type { UseQueryResult } from "@tanstack/react-query"
 
 import { useMcpRegistryScope } from "@/features/mcp-registry/use-mcp-registry-scope"
-import type { AgentItem, ScopeCatalogPage, ServiceInstance } from "@/lib/api"
+import type { AgentItem, ScopeCatalogPage, ScopeView, ServiceInstance } from "@/lib/api"
 
 /**
  * Shared list engine for the tools/resources/prompts registries: scope
@@ -20,15 +20,12 @@ export function useMcpRegistryEntries<T extends { instance_id: string }>({
 }: {
   agents: AgentItem[]
   services: ServiceInstance[]
-  useScopeQuery: (
-    scope: "store" | "agent",
-    agentId: string,
-  ) => UseQueryResult<ScopeCatalogPage<T>, Error>
+  useScopeQuery: (view: ScopeView) => UseQueryResult<ScopeCatalogPage<T>, Error>
   matchQuery: (instance: ServiceInstance, entry: T, query: string) => boolean
   noun: string
 }) {
   const scopeState = useMcpRegistryScope({ agents, services })
-  const entryQuery = useScopeQuery(scopeState.scope, scopeState.agentId)
+  const entryQuery = useScopeQuery(scopeState.selectedScope)
   const instanceById = useMemo(
     () => new Map(scopeState.scopeInstances.map((instance) => [instance.instance_id, instance])),
     [scopeState.scopeInstances],
@@ -45,26 +42,21 @@ export function useMcpRegistryEntries<T extends { instance_id: string }>({
   // Only show error if the catalog query or the service list itself failed.
   // Backend may skip individual instances (disconnected / auth pending); those
   // are expected and not surfaced as a page warning.
-  // Agent services are only meaningful under agent scope; ignore their error /
-  // fetching state while on store so a disabled-query force-refetch cannot
-  // paint a Missing agent_id failure over a healthy store catalog.
-  const agentScopeActive = scopeState.scope === "agent" && Boolean(scopeState.agentId)
-  const queryError =
-    entryQuery.error ?? (agentScopeActive ? scopeState.agentServicesQuery.error : null)
+  const queryError = entryQuery.error ?? scopeState.scopeServicesQuery.error
   const errorMessage = queryError
     ? queryError instanceof Error
       ? queryError.message
       : String(queryError)
     : `Failed to load ${noun}`
-  const loading =
-    entryQuery.isFetching || (agentScopeActive && scopeState.agentServicesQuery.isFetching)
+  const loading = entryQuery.isFetching || scopeState.scopeServicesQuery.isFetching
 
   async function reload() {
     try {
       // refetch() ignores enabled:false — never force agent-scoped calls without an id.
+      if (scopeState.selectedScope.type === "agent" && !scopeState.selectedScope.agent_id) return
       const results = await Promise.allSettled([
-        ...(agentScopeActive ? [scopeState.agentServicesQuery.refetch()] : []),
-        ...(agentScopeActive || scopeState.scope === "store" ? [entryQuery.refetch()] : []),
+        scopeState.scopeServicesQuery.refetch(),
+        entryQuery.refetch(),
       ])
       const rejected = results.find(
         (result): result is PromiseRejectedResult => result.status === "rejected",

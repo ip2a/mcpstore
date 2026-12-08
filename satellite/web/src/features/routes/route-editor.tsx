@@ -53,6 +53,8 @@ type Props = {
   scope: ScopeRef
   existingRoute?: RouteFields
   onSuccess?: () => void
+  /** Hide fields already edited via InlineRouteField on the tool detail page. */
+  advancedOnly?: boolean
 }
 
 function sameScope(a: ScopeRef, b: ScopeRef) {
@@ -78,6 +80,7 @@ export function RouteEditor({
   scope,
   existingRoute,
   onSuccess,
+  advancedOnly = false,
 }: Props) {
   const { t } = useI18n()
   const client = useQueryClient()
@@ -174,9 +177,11 @@ export function RouteEditor({
     for (const field of supportedFields) {
       if (rule && field in rule) body[field] = (rule as Record<string, unknown>)[field]
     }
-    if (displayName !== (rule?.display_name || "")) body.display_name = displayName
-    if (description !== (rule?.description || "")) body.description = description
-    if (enabled !== (rule?.enabled !== false)) body.enabled = enabled
+    if (!advancedOnly) {
+      if (displayName !== (rule?.display_name || "")) body.display_name = displayName
+      if (description !== (rule?.description || "")) body.description = description
+      if (enabled !== (rule?.enabled !== false)) body.enabled = enabled
+    }
     if (kind === "resource" || kind === "resource_template") {
       const old =
         (rule as ResourceRouteRule | ResourceTemplateRouteRule | undefined)?.mime_type || ""
@@ -235,22 +240,28 @@ export function RouteEditor({
         </CollapsibleTrigger>
         <CollapsibleContent className="space-y-4 pt-3">
           <div className="grid gap-3">
-            <div className="grid gap-1.5">
-              <Label htmlFor={`route-name-${componentKey}`}>{t("routeDisplayName")}</Label>
-              <Input
-                id={`route-name-${componentKey}`}
-                value={displayName}
-                onChange={(event) => setDisplayName(event.target.value)}
-              />
-            </div>
-            <div className="grid gap-1.5">
-              <Label htmlFor={`route-description-${componentKey}`}>{t("routeDescription")}</Label>
-              <Textarea
-                id={`route-description-${componentKey}`}
-                value={description}
-                onChange={(event) => setDescription(event.target.value)}
-              />
-            </div>
+            {advancedOnly ? null : (
+              <>
+                <div className="grid gap-1.5">
+                  <Label htmlFor={`route-name-${componentKey}`}>{t("routeDisplayName")}</Label>
+                  <Input
+                    id={`route-name-${componentKey}`}
+                    value={displayName}
+                    onChange={(event) => setDisplayName(event.target.value)}
+                  />
+                </div>
+                <div className="grid gap-1.5">
+                  <Label htmlFor={`route-description-${componentKey}`}>
+                    {t("routeDescription")}
+                  </Label>
+                  <Textarea
+                    id={`route-description-${componentKey}`}
+                    value={description}
+                    onChange={(event) => setDescription(event.target.value)}
+                  />
+                </div>
+              </>
+            )}
             <div className="grid gap-1.5">
               <Label htmlFor={`route-icons-${componentKey}`}>{t("routeIcons")}</Label>
               <Textarea
@@ -271,16 +282,22 @@ export function RouteEditor({
                 />
               </div>
             ) : null}
-            <div className="flex items-center justify-between rounded-md border px-3 py-2">
-              <Label htmlFor={`route-enabled-${componentKey}`}>{t("routeEnabled")}</Label>
-              <Switch
-                id={`route-enabled-${componentKey}`}
-                checked={enabled}
-                onCheckedChange={setEnabled}
-              />
-            </div>
+            {advancedOnly ? null : (
+              <div className="flex items-center justify-between rounded-md border px-3 py-2">
+                <Label htmlFor={`route-enabled-${componentKey}`}>{t("routeEnabled")}</Label>
+                <Switch
+                  id={`route-enabled-${componentKey}`}
+                  checked={enabled}
+                  onCheckedChange={setEnabled}
+                />
+              </div>
+            )}
             {kind === "tool" ? (
-              <RouteArgumentsEditor arguments_={arguments_} onChange={setArguments} />
+              <RouteArgumentsEditor
+                arguments_={arguments_}
+                onChange={setArguments}
+                hideRename={advancedOnly}
+              />
             ) : null}
           </div>
           <div className="flex gap-2">
@@ -321,9 +338,11 @@ export function RouteEditor({
 function RouteArgumentsEditor({
   arguments_,
   onChange,
+  hideRename = false,
 }: {
   arguments_: ToolArgumentRoute[]
   onChange: (next: ToolArgumentRoute[]) => void
+  hideRename?: boolean
 }) {
   const { t } = useI18n()
   function update(index: number, patch: Partial<ToolArgumentRoute>) {
@@ -354,11 +373,14 @@ function RouteArgumentsEditor({
           {t("addArgument")}
         </Button>
       </div>
-      <p className="text-xs text-muted-foreground">{t("routeArgumentsHint")}</p>
+      <p className="text-xs text-muted-foreground">
+        {hideRename ? t("routeArgumentsAdvancedHint") : t("routeArgumentsHint")}
+      </p>
       {arguments_.map((argument, index) => (
         <ArgumentRow
           key={argument.original_name ? String(argument.original_name) : `row-${index}`}
           argument={argument}
+          hideRename={hideRename}
           onUpdate={(patch) => update(index, patch)}
           onDelete={() => onChange(arguments_.filter((_, i) => i !== index))}
         />
@@ -369,10 +391,12 @@ function RouteArgumentsEditor({
 
 function ArgumentRow({
   argument,
+  hideRename = false,
   onUpdate,
   onDelete,
 }: {
   argument: ToolArgumentRoute
+  hideRename?: boolean
   onUpdate: (patch: Partial<ToolArgumentRoute>) => void
   onDelete: () => void
 }) {
@@ -383,7 +407,7 @@ function ArgumentRow({
   )
   return (
     <div className="grid gap-2 rounded-md border p-2">
-      <div className="grid grid-cols-2 gap-2">
+      {hideRename ? (
         <div className="grid gap-1">
           <Label className="text-xs">{t("argOriginalName")}</Label>
           <Input
@@ -392,15 +416,26 @@ function ArgumentRow({
             onChange={(event) => onUpdate({ original_name: event.target.value })}
           />
         </div>
-        <div className="grid gap-1">
-          <Label className="text-xs">{t("argNewName")}</Label>
-          <Input
-            className="h-8 font-mono text-xs"
-            value={String(argument.new_name ?? "")}
-            onChange={(event) => onUpdate({ new_name: event.target.value || null })}
-          />
+      ) : (
+        <div className="grid grid-cols-2 gap-2">
+          <div className="grid gap-1">
+            <Label className="text-xs">{t("argOriginalName")}</Label>
+            <Input
+              className="h-8 font-mono text-xs"
+              value={String(argument.original_name ?? "")}
+              onChange={(event) => onUpdate({ original_name: event.target.value })}
+            />
+          </div>
+          <div className="grid gap-1">
+            <Label className="text-xs">{t("argNewName")}</Label>
+            <Input
+              className="h-8 font-mono text-xs"
+              value={String(argument.new_name ?? "")}
+              onChange={(event) => onUpdate({ new_name: event.target.value || null })}
+            />
+          </div>
         </div>
-      </div>
+      )}
       <div className="grid grid-cols-[1fr_auto] items-end gap-2">
         <div className="grid gap-1">
           <Label className="text-xs">{t("argDefaultValue")}</Label>

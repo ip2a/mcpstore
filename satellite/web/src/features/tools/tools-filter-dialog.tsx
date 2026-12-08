@@ -30,10 +30,24 @@ import {
 } from "@/features/mcp-registry/service-tabs-prefs"
 import { Switch } from "@/components/ui/switch"
 import { useI18n } from "@/lib/i18n-context"
-import type { ServiceInstance, ToolVisibilityFilter } from "@/lib/api"
+import type { ScopeView, ServiceInstance, ToolVisibilityFilter } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
 export type ToolSortBy = "name" | "service"
+
+function scopeSelectValue(scope: ScopeView): "all" | "store" | "agent" {
+  return scope.type
+}
+
+function scopeFromDraft(
+  draft: "all" | "store" | "agent",
+  agentId: string,
+  fallbackAgentId: string,
+): ScopeView {
+  if (draft === "all") return { type: "all" }
+  if (draft === "store") return { type: "store" }
+  return { type: "agent", agent_id: agentId || fallbackAgentId }
+}
 
 export function ToolsFilterDialog(props: {
   activeFilterCount: number
@@ -41,14 +55,13 @@ export function ToolsFilterDialog(props: {
   agentIds: string[]
   hideServiceFilter?: boolean
   instanceId: string
-  onAgentIdChange: (value: string) => void
   onClearPolicy?: () => void
   onInstanceIdChange: (value: string) => void
-  onScopeChange: (value: "store" | "agent") => void
   onServiceTabsPrefsChange?: (value: ServiceTabsPrefs) => void
   onSort?: (value: ToolSortBy) => void
+  onSelectedScopeChange: (value: ScopeView) => void
   onVisibilityFilterChange: (value: ToolVisibilityFilter) => void
-  scope: "store" | "agent"
+  selectedScope: ScopeView
   scopeInstances: ServiceInstance[]
   serviceTabsPrefs?: ServiceTabsPrefs
   sortBy?: ToolSortBy | null
@@ -57,7 +70,7 @@ export function ToolsFilterDialog(props: {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const [draftVisibility, setDraftVisibility] = useState(props.visibilityFilter)
-  const [draftScope, setDraftScope] = useState(props.scope)
+  const [draftScopeKind, setDraftScopeKind] = useState(scopeSelectValue(props.selectedScope))
   const [draftAgentId, setDraftAgentId] = useState(props.agentId)
   const [draftInstanceId, setDraftInstanceId] = useState(props.instanceId)
   const [pendingSort, setPendingSort] = useState<ToolSortBy | null>(null)
@@ -67,7 +80,7 @@ export function ToolsFilterDialog(props: {
 
   function beginDraft() {
     setDraftVisibility(props.visibilityFilter)
-    setDraftScope(props.scope)
+    setDraftScopeKind(scopeSelectValue(props.selectedScope))
     setDraftAgentId(props.agentId)
     setDraftInstanceId(props.instanceId)
     setPendingSort(props.sortBy ?? null)
@@ -80,13 +93,14 @@ export function ToolsFilterDialog(props: {
   }
 
   function confirm() {
-    // Agent scope requires an id; fall back to first agent or store.
     const nextAgentId =
-      draftScope === "agent" ? draftAgentId || props.agentIds[0] || "" : draftAgentId
-    const nextScope = draftScope === "agent" && !nextAgentId ? "store" : draftScope
+      draftScopeKind === "agent" ? draftAgentId || props.agentIds[0] || "" : draftAgentId
+    const nextScope =
+      draftScopeKind === "agent" && !nextAgentId
+        ? ({ type: "all" } as ScopeView)
+        : scopeFromDraft(draftScopeKind, nextAgentId, props.agentIds[0] || "")
     props.onVisibilityFilterChange(draftVisibility)
-    props.onScopeChange(nextScope)
-    props.onAgentIdChange(nextAgentId)
+    props.onSelectedScopeChange(nextScope)
     if (!props.hideServiceFilter) props.onInstanceIdChange(draftInstanceId)
     if (pendingSort) props.onSort?.(pendingSort)
     props.onServiceTabsPrefsChange?.(draftServiceTabs)
@@ -95,7 +109,7 @@ export function ToolsFilterDialog(props: {
 
   function resetDraft() {
     setDraftVisibility("available")
-    setDraftScope("store")
+    setDraftScopeKind("all")
     setDraftAgentId("")
     setDraftInstanceId("all")
     setPendingSort(null)
@@ -104,8 +118,7 @@ export function ToolsFilterDialog(props: {
 
   const draftFilterCount =
     (draftVisibility !== "available" ? 1 : 0) +
-    (draftScope !== "store" ? 1 : 0) +
-    (draftScope === "agent" && draftAgentId ? 1 : 0) +
+    (draftScopeKind !== "all" ? 1 : 0) +
     (!props.hideServiceFilter && draftInstanceId !== "all" ? 1 : 0)
 
   return (
@@ -156,10 +169,10 @@ export function ToolsFilterDialog(props: {
               <Field>
                 <FieldLabel>{t("scope")}</FieldLabel>
                 <Select
-                  value={draftScope}
+                  value={draftScopeKind}
                   onValueChange={(value) => {
-                    const next = value as "store" | "agent"
-                    setDraftScope(next)
+                    const next = value as "all" | "store" | "agent"
+                    setDraftScopeKind(next)
                     if (next !== "agent") setDraftAgentId("")
                   }}
                 >
@@ -168,6 +181,7 @@ export function ToolsFilterDialog(props: {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectGroup>
+                      <SelectItem value="all">{t("filterAll")}</SelectItem>
                       <SelectItem value="store">{t("store")}</SelectItem>
                       <SelectItem value="agent">{t("agent")}</SelectItem>
                     </SelectGroup>
@@ -179,7 +193,7 @@ export function ToolsFilterDialog(props: {
                 <Select
                   value={draftAgentId || "none"}
                   onValueChange={(value) => setDraftAgentId(value === "none" ? "" : value)}
-                  disabled={draftScope !== "agent"}
+                  disabled={draftScopeKind !== "agent"}
                 >
                   <SelectTrigger className="w-full">
                     <SelectValue placeholder={t("agent")} />
@@ -197,7 +211,7 @@ export function ToolsFilterDialog(props: {
                 </Select>
               </Field>
               {props.hideServiceFilter ? null : (
-                <Field>
+                <Field className="col-span-full">
                   <FieldLabel>{t("service")}</FieldLabel>
                   <Select value={draftInstanceId} onValueChange={setDraftInstanceId}>
                     <SelectTrigger className="w-full">

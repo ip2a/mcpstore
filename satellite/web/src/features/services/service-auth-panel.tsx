@@ -29,6 +29,7 @@ import { isSafeAuthUrl } from "@/lib/safe-auth-url"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { useServiceAuthQuery } from "@/features/services/queries"
+import { SettingsRow } from "@/features/settings/settings-section"
 import { isDesktopShell } from "@/features/settings/updater"
 import {
   logoutInstanceAuthorization,
@@ -47,6 +48,7 @@ import { useI18n } from "@/lib/i18n-context"
 import { hasExplicitCredentials } from "@/features/services/credential-headers"
 import { useQueryClient } from "@tanstack/react-query"
 import { isRecord } from "@/features/services/service-config-draft"
+import { cn } from "@/lib/utils"
 
 type Translate = ReturnType<typeof useI18n>["t"]
 
@@ -192,15 +194,20 @@ function ServiceAuthStatusView({
   t,
   authQuery,
   auth,
+  compact = false,
 }: {
   service?: ServiceInstance
   t: Translate
   authQuery: ReturnType<typeof useServiceAuthQuery>
   auth: AuthStatusView | undefined
+  /** Inherit the settings-row subtitle size instead of body text. */
+  compact?: boolean
 }) {
+  const text = compact ? "" : "text-sm"
+
   if (authQuery.isLoading) {
     return (
-      <span className="inline-flex items-center gap-2 text-sm text-muted-foreground">
+      <span className={cn("inline-flex items-center gap-2 text-muted-foreground", text)}>
         <Spinner /> {t("loadingAuthenticationStatus")}
       </span>
     )
@@ -208,7 +215,7 @@ function ServiceAuthStatusView({
 
   if (authQuery.error || !auth) {
     return (
-      <span className="text-sm text-destructive">
+      <span className={cn("text-destructive", text)}>
         {authQuery.error instanceof Error
           ? authQuery.error.message
           : t("authenticationStatusUnavailable")}
@@ -222,7 +229,7 @@ function ServiceAuthStatusView({
     auth.status === "not_required" && service?.state?.failure?.code === "connection_auth_required"
 
   return (
-    <span className="inline-flex flex-wrap items-center gap-2 text-sm">
+    <span className={cn("inline-flex flex-wrap items-center gap-2", text)}>
       <span>{challenged ? t("oauthLoginRequiredState") : authStatusLabel(auth.status, t)}</span>
       {auth.flow ? (
         <span className="font-mono text-xs text-muted-foreground">{auth.flow}</span>
@@ -683,12 +690,10 @@ export function ServiceAuthConnectionFields({
 
   return render({
     statusField: (
-      <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] items-start gap-3 px-4 py-3.5 text-sm">
-        <span className="pt-0.5 text-xs text-muted-foreground">{t("authentication")}</span>
-        <div className="min-w-0 text-sm text-foreground">
-          <ServiceAuthStatusView service={service} {...controller} />
-        </div>
-      </div>
+      <SettingsRow
+        title={t("authentication")}
+        description={<ServiceAuthStatusView service={service} {...controller} compact />}
+      />
     ),
     actions: <ServiceAuthActionsView service={service} controller={controller} />,
   })

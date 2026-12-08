@@ -1,8 +1,36 @@
-import { MetaLine } from "@/components/shared/meta-line"
+import type { ReactNode } from "react"
+
+import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
 import { useI18n } from "@/lib/i18n-context"
 import { formatDateTime } from "@/lib/format"
 import { findToolStatus, getToolOutputSchema, getToolSchema } from "@/lib/tool-info"
 import type { ServiceInstance, ServiceState, ToolInfo } from "@/lib/api"
+import { cn } from "@/lib/utils"
+
+function DetailField({
+  label,
+  value,
+  mono = true,
+}: {
+  label: string
+  value: ReactNode
+  mono?: boolean
+}) {
+  const empty = value == null || value === ""
+  const body = empty ? "—" : value
+  return (
+    <SettingsRow
+      title={label}
+      description={
+        typeof body === "string" && !mono ? (
+          body
+        ) : (
+          <span className={cn("break-words", mono && !empty && "font-mono text-[13px]")}>{body}</span>
+        )
+      }
+    />
+  )
+}
 
 export function ToolServiceDetailGrid({
   tool,
@@ -33,126 +61,82 @@ export function ToolServiceDetailGrid({
     service.scope.type === "store" ? t("store") : `${t("agent")} ${service.scope.agent_id}`
 
   return (
-    <div className="@container flex flex-col gap-4">
-      <div className="grid gap-2 text-sm @min-[32rem]:grid-cols-2">
-        <MetaLine
-          label={t("params")}
-          value={`${paramCount} · ${t("schemaFields")}`}
-          valueClassName="font-mono"
-        />
-        <MetaLine
+    <div className="flex flex-col gap-6">
+      <SettingsSection title={t("tool")}>
+        {tool.description ? (
+          <DetailField label={t("description")} value={tool.description} mono={false} />
+        ) : null}
+        <DetailField label={t("params")} value={`${paramCount} · ${t("schemaFields")}`} mono={false} />
+        <DetailField
           label={t("required")}
           value={`${schema.required?.length || 0} · ${t("mandatory")}`}
-          valueClassName="font-mono"
+          mono={false}
         />
-        <MetaLine
+        <DetailField
           label={t("output")}
           value={`${outputParamCount} · ${t("schemaFields")}`}
-          valueClassName="font-mono"
+          mono={false}
         />
-        <MetaLine
-          label={t("source")}
-          value={`${sourceLabel} · ${t("service")}`}
-          valueClassName="font-mono"
-        />
+        <DetailField label={t("source")} value={`${sourceLabel} · ${t("service")}`} mono={false} />
         {statusReport ? (
           <>
-            <MetaLine
+            <DetailField
               label={t("health")}
               value={t("healthServiceRuntime", { status: statusReport.health || "-" })}
-              valueClassName="font-mono capitalize"
+              mono={false}
             />
-            <MetaLine
+            <DetailField
               label={t("toolStatusLabel")}
               value={t("toolStatusAvailability", {
                 status: toolStatus?.availability || t("unknown"),
               })}
-              valueClassName="font-mono capitalize"
+              mono={false}
             />
-            <MetaLine
-              label={t("tool")}
-              value={toolStatus?.name || tool.name}
-              valueClassName="font-mono"
-            />
+            <DetailField label={t("tool")} value={toolStatus?.name || tool.name} />
           </>
         ) : null}
-        <MetaLine label="Instance ID" value={service.instance_id} valueClassName="font-mono" />
-        <MetaLine label={t("service")} value={service.service_name} valueClassName="font-mono" />
-        <MetaLine label={t("scope")} value={scopeLabel} valueClassName="font-mono" />
-        <MetaLine
-          label={t("status")}
-          value={service.state.readiness.status}
-          valueClassName="font-mono"
-        />
-        <MetaLine label={t("transport")} value={service.transport} valueClassName="font-mono" />
-        <MetaLine label={t("command")} value={service.command || "-"} valueClassName="font-mono" />
-        {configArgs ? (
-          <MetaLine label={t("args")} value={configArgs} valueClassName="font-mono" />
-        ) : null}
-        <MetaLine
-          label={t("endpoint")}
-          value={String(service.url || service.command || "-")}
-          valueClassName="font-mono"
-        />
-        <MetaLine
-          label={t("added")}
-          value={formatDateTime(service.added_time)}
-          valueClassName="font-mono"
-        />
-        <MetaLine
-          label={t("toolCount")}
-          value={String(service.tools.length)}
-          valueClassName="font-mono"
-        />
-      </div>
+      </SettingsSection>
+
+      <SettingsSection title={t("service")}>
+        <DetailField label="Instance ID" value={service.instance_id} />
+        <DetailField label={t("service")} value={service.service_name} />
+        <DetailField label={t("scope")} value={scopeLabel} mono={false} />
+        <DetailField label={t("status")} value={service.state.readiness.status} mono={false} />
+        <DetailField label={t("transport")} value={service.transport} />
+        <DetailField label={t("command")} value={service.command || "—"} />
+        {configArgs ? <DetailField label={t("args")} value={configArgs} /> : null}
+        <DetailField label={t("endpoint")} value={String(service.url || service.command || "—")} />
+        <DetailField label={t("added")} value={formatDateTime(service.added_time)} />
+        <DetailField label={t("toolCount")} value={String(service.tools.length)} mono={false} />
+      </SettingsSection>
 
       {statusReport ? (
-        <div className="border-t pt-4">
-          <p className="mb-3 text-sm font-medium">{t("runtimeStatus")}</p>
-          <div className="grid gap-2 text-sm @min-[32rem]:grid-cols-2">
-            <MetaLine
-              label={t("health")}
-              value={statusReport.health}
-              valueClassName="font-mono capitalize"
+        <SettingsSection title={t("runtimeStatus")}>
+          <DetailField label={t("health")} value={statusReport.health} mono={false} />
+          <DetailField label={t("lastCheck")} value={formatDateTime(statusReport.last_observed_at)} />
+          <DetailField label={t("status")} value={statusReport.recovery.status} mono={false} />
+          <DetailField
+            label={t("errorRate")}
+            value={statusReport.health_metrics.error_rate ?? "—"}
+          />
+          <DetailField
+            label={t("latencyP95")}
+            value={statusReport.health_metrics.latency_p95_ms ?? "—"}
+          />
+          <DetailField
+            label={t("latencyP99")}
+            value={statusReport.health_metrics.latency_p99_ms ?? "—"}
+          />
+          {toolStatus ? <DetailField label={t("tool")} value={toolStatus.name} /> : null}
+          {statusReport.failure ? (
+            <SettingsRow
+              title={t("currentError")}
+              description={
+                <span className="break-words text-destructive">{statusReport.failure.message}</span>
+              }
             />
-            <MetaLine
-              label={t("lastCheck")}
-              value={formatDateTime(statusReport.last_observed_at)}
-              valueClassName="font-mono"
-            />
-            <MetaLine
-              label={t("status")}
-              value={statusReport.recovery.status}
-              valueClassName="font-mono capitalize"
-            />
-            <MetaLine
-              label={t("errorRate")}
-              value={statusReport.health_metrics.error_rate ?? "-"}
-              valueClassName="font-mono"
-            />
-            <MetaLine
-              label={t("latencyP95")}
-              value={statusReport.health_metrics.latency_p95_ms ?? "-"}
-              valueClassName="font-mono"
-            />
-            <MetaLine
-              label={t("latencyP99")}
-              value={statusReport.health_metrics.latency_p99_ms ?? "-"}
-              valueClassName="font-mono"
-            />
-            {toolStatus ? (
-              <MetaLine label={t("tool")} value={toolStatus.name} valueClassName="font-mono" />
-            ) : null}
-            {statusReport.failure ? (
-              <MetaLine
-                label={t("currentError")}
-                value={statusReport.failure.message}
-                destructive
-                valueClassName="font-mono"
-              />
-            ) : null}
-          </div>
-        </div>
+          ) : null}
+        </SettingsSection>
       ) : null}
     </div>
   )

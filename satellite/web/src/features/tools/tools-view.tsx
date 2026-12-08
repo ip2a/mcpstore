@@ -20,6 +20,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
 import { useServiceTabsPrefsMutation } from "@/features/mcp-registry/use-service-tabs-prefs-mutation"
+import { scopeLabelFromView } from "@/features/mcp-registry/scope-view"
 import { ToolsFilterDialog, type ToolSortBy } from "@/features/tools/tools-filter-dialog"
 import { useToolsRegistry } from "@/features/tools/use-tools-registry"
 import { useI18n } from "@/lib/i18n-context"
@@ -46,13 +47,12 @@ export function ToolsView(props: {
     loadTools,
     loading,
     query,
-    scope,
+    selectedScope,
     instanceId,
     scopeInstances,
     serviceTabsPrefs,
-    setAgentId,
     setQuery,
-    setScope,
+    setSelectedScope,
     setInstanceId,
     clearToolPolicy,
     setVisibilityFilter,
@@ -60,36 +60,28 @@ export function ToolsView(props: {
     visibleTools,
   } = useToolsRegistry({ agents: props.agents, services: props.services })
 
-  // Breadcrumb / deep-link: switch scope filter then land on the service tab once.
+  // Breadcrumb / deep-link: land on the service tab once it is visible.
   const focusInstanceId = props.focusInstanceId
   const onFocusConsumed = props.onFocusConsumed
   useEffect(() => {
     if (!focusInstanceId) return
-    const focused = props.services.find((service) => service.instance_id === focusInstanceId)
-    if (focused?.scope.type === "agent") {
-      if (scope !== "agent" || agentId !== focused.scope.agent_id) {
-        setScope("agent")
-        setAgentId(focused.scope.agent_id)
-        return
+    if (!scopeInstances.some((instance) => instance.instance_id === focusInstanceId)) {
+      // Narrowed scope filter may hide it — widen to All first.
+      if (selectedScope.type !== "all") {
+        setSelectedScope({ type: "all" })
       }
-    } else if (focused && scope !== "store") {
-      setScope("store")
       return
     }
-    if (!scopeInstances.some((instance) => instance.instance_id === focusInstanceId)) return
     if (instanceId !== focusInstanceId) setInstanceId(focusInstanceId)
     onFocusConsumed?.()
   }, [
-    agentId,
     focusInstanceId,
     instanceId,
     onFocusConsumed,
-    props.services,
-    scope,
     scopeInstances,
-    setAgentId,
+    selectedScope.type,
     setInstanceId,
-    setScope,
+    setSelectedScope,
   ])
 
   const sortedTools = useMemo(() => {
@@ -136,7 +128,7 @@ export function ToolsView(props: {
                 store: t("store"),
                 all: t("filterAll"),
               })
-            : breadcrumbUppercase(scope === "agent" ? agentId || t("agent") : t("store")),
+            : breadcrumbUppercase(scopeLabelFromView(selectedScope, t)),
           onClick: () => setInstanceId("all"),
         },
         { label: serviceTabLabel },
@@ -151,8 +143,7 @@ export function ToolsView(props: {
         crumbs={listCrumbs}
         subtitle={t("toolRegistryDescription", {
           count: visibleTools.length,
-          scope:
-            scope === "agent" ? t("agentScopeLabel", { agentId: agentId || "-" }) : t("storeScope"),
+          scope: scopeLabelFromView(selectedScope, t),
         })}
       />
 
@@ -179,7 +170,6 @@ export function ToolsView(props: {
                 agentIds={agentIds}
                 hideServiceFilter
                 instanceId={instanceId}
-                onAgentIdChange={setAgentId}
                 onClearPolicy={
                   instanceId !== "all"
                     ? () => {
@@ -191,11 +181,11 @@ export function ToolsView(props: {
                     : undefined
                 }
                 onInstanceIdChange={setInstanceId}
-                onScopeChange={setScope}
+                onSelectedScopeChange={setSelectedScope}
                 onServiceTabsPrefsChange={(prefs) => void saveServiceTabsPrefs(prefs)}
                 onSort={setSortBy}
                 onVisibilityFilterChange={setVisibilityFilter}
-                scope={scope}
+                selectedScope={selectedScope}
                 scopeInstances={scopeInstances}
                 serviceTabsPrefs={serviceTabsPrefs}
                 sortBy={sortBy}
@@ -254,9 +244,7 @@ function ToolsTabContent({
   }
 
   if (!tools.length) {
-    return (
-      <PageEmpty title={t("noToolsFound")} />
-    )
+    return <PageEmpty title={t("noToolsFound")} />
   }
 
   return (

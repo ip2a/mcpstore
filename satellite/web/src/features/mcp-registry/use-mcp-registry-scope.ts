@@ -1,34 +1,32 @@
 import { useEffect, useMemo, useState } from "react"
 
 import { getAgentId } from "@/features/agents/model"
-import { useAgentServicesQuery } from "@/features/agents/queries"
+import { useScopeServicesQuery } from "@/features/agents/queries"
 import {
   filterAndSortScopeInstances,
   parseServiceTabsPrefs,
   type ServiceTabsPrefs,
 } from "@/features/mcp-registry/service-tabs-prefs"
 import { useSettingsMetaQuery } from "@/features/settings/queries"
-import type { AgentItem, ServiceInstance } from "@/lib/api"
+import type { AgentItem, ScopeView, ServiceInstance } from "@/lib/api"
 
-export function countActiveMcpRegistryFilters(filters: { scope: "store" | "agent" }) {
-  let count = 0
-  if (filters.scope !== "store") count++
-  return count
+export function countActiveMcpRegistryFilters(filters: { scope: ScopeView }) {
+  return filters.scope.type !== "all" ? 1 : 0
 }
 
 export function useMcpRegistryScope({
   agents,
-  services,
+  services: _services,
 }: {
   agents: AgentItem[]
   services: ServiceInstance[]
 }) {
   const agentIds = agents.map(getAgentId).filter(Boolean)
-  const [scope, setScope] = useState<"store" | "agent">("store")
-  const [agentId, setAgentId] = useState(agentIds[0] || "")
+  // Primitives start from All scopes; service tabs are the primary filter.
+  const [selectedScope, setSelectedScope] = useState<ScopeView>({ type: "all" })
   const [instanceId, setInstanceId] = useState("all")
   const [query, setQuery] = useState("")
-  const agentServicesQuery = useAgentServicesQuery(scope === "agent" ? agentId : "")
+  const scopeServicesQuery = useScopeServicesQuery(selectedScope)
   const metaQuery = useSettingsMetaQuery()
 
   const serviceTabsPrefs: ServiceTabsPrefs = useMemo(
@@ -37,10 +35,10 @@ export function useMcpRegistryScope({
   )
 
   // Default: ALL − disconnected − error (− connecting). Sort by prefs.
-  const scopeInstances = useMemo(() => {
-    const raw = scope === "agent" ? agentServicesQuery.data || [] : services
-    return filterAndSortScopeInstances(raw, serviceTabsPrefs)
-  }, [agentServicesQuery.data, scope, serviceTabsPrefs, services])
+  const scopeInstances = useMemo(
+    () => filterAndSortScopeInstances(scopeServicesQuery.data || [], serviceTabsPrefs),
+    [scopeServicesQuery.data, serviceTabsPrefs],
+  )
 
   const selectedInstances =
     instanceId === "all"
@@ -48,12 +46,8 @@ export function useMcpRegistryScope({
       : scopeInstances.filter((instance) => instance.instance_id === instanceId)
 
   useEffect(() => {
-    if (!agentId && agentIds[0]) setAgentId(agentIds[0])
-  }, [agentId, agentIds])
-
-  useEffect(() => {
     setInstanceId("all")
-  }, [scope, agentId])
+  }, [selectedScope])
 
   useEffect(() => {
     if (
@@ -64,22 +58,21 @@ export function useMcpRegistryScope({
     }
   }, [instanceId, scopeInstances])
 
-  const activeFilterCount = countActiveMcpRegistryFilters({ scope })
+  const activeFilterCount = countActiveMcpRegistryFilters({ scope: selectedScope })
 
   return {
     activeFilterCount,
-    agentId,
+    agentId: selectedScope.type === "agent" ? selectedScope.agent_id : "",
     agentIds,
-    agentServicesQuery,
     instanceId,
     query,
-    scope,
+    selectedScope,
     scopeInstances,
+    scopeServicesQuery,
     selectedInstances,
     serviceTabsPrefs,
-    setAgentId,
     setInstanceId,
     setQuery,
-    setScope,
+    setSelectedScope,
   }
 }

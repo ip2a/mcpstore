@@ -1,13 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react"
 
 import {
-  ClipboardIcon,
   EyeIcon,
   LayoutTemplateIcon,
   PanelRightCloseIcon,
   PanelRightIcon,
 } from "lucide-react"
-import { toast } from "sonner"
 import { JsonBlock } from "@/components/shared/json-block"
 import { MetricGrid, MetricTile } from "@/components/shared/metric-grid"
 import { PageEmpty, PageError } from "@/components/shared/page-states"
@@ -28,7 +26,6 @@ import {
   ResourcePlaygroundAside,
 } from "@/components/shared/resource-detail-playground"
 import { toolDetailPlaygroundGrid } from "@/components/shared/tool-detail-section-layout"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -64,7 +61,7 @@ import { formatServiceLaunchLine } from "@/lib/service-info"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 import { RouteEditor } from "@/features/routes/route-editor"
-import { SettingsSection } from "@/features/settings/settings-section"
+import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
 
 export type CatalogTab = "tools" | "resources" | "prompts"
 export type ServiceDetailTab = "service" | CatalogTab
@@ -92,10 +89,6 @@ export function ServicePreviewActions({
   resourceSubTab,
   loading,
   service,
-  selectedTool,
-  selectedResource,
-  selectedTemplate,
-  selectedPrompt,
   onRefresh,
   onConnect,
   onDisconnect,
@@ -115,10 +108,6 @@ export function ServicePreviewActions({
   resourceSubTab: ResourceSubTab
   loading: boolean
   service: ServiceInstance
-  selectedTool: ToolInfo | null
-  selectedResource: ResourceInfo | null
-  selectedTemplate: ResourceTemplateInfo | null
-  selectedPrompt: PromptInfo | null
   onRefresh: () => void
   onConnect: () => void
   onDisconnect: () => void
@@ -135,23 +124,6 @@ export function ServicePreviewActions({
   className?: string
 }) {
   const { t } = useI18n()
-
-  const copyPayload =
-    activeTab === "service"
-      ? service
-      : activeTab === "tools"
-        ? selectedTool
-        : activeTab === "resources"
-          ? resourceSubTab === "templates"
-            ? selectedTemplate
-            : selectedResource
-          : selectedPrompt
-
-  async function onCopy() {
-    if (!copyPayload) return
-    await navigator.clipboard.writeText(JSON.stringify(copyPayload, null, 2))
-    toast.success(t("copied"))
-  }
 
   return (
     <div className={cn("flex shrink-0 flex-wrap items-center justify-end gap-2", className)}>
@@ -176,25 +148,16 @@ export function ServicePreviewActions({
           {t("details")}
         </Button>
       ) : null}
-      {activeTab === "resources" &&
-      resourceSubTab === "items" &&
-      selectedResource &&
-      onReadResource ? (
+      {activeTab === "resources" && resourceSubTab === "items" && onReadResource ? (
         <Button size="sm" onClick={onReadResource} disabled={readingResource}>
           {readingResource ? <Spinner data-icon="inline-start" /> : null}
           {readingResource ? t("reading") : t("read")}
         </Button>
       ) : null}
-      {activeTab === "prompts" && selectedPrompt && onGetPrompt ? (
+      {activeTab === "prompts" && onGetPrompt ? (
         <Button size="sm" onClick={onGetPrompt} disabled={gettingPrompt}>
           {gettingPrompt ? <Spinner data-icon="inline-start" /> : null}
           {gettingPrompt ? t("executing") : t("get")}
-        </Button>
-      ) : null}
-      {activeTab === "service" && copyPayload ? (
-        <Button size="sm" variant="outline" onClick={onCopy}>
-          <ClipboardIcon data-icon="inline-start" />
-          {t("copy")}
         </Button>
       ) : null}
       <Button size="sm" variant="outline" onClick={onRefresh} disabled={loading}>
@@ -230,14 +193,15 @@ export function ServiceDetailField({
   last?: boolean
 }) {
   const empty = value == null || value === ""
-  return (
-    <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] items-start gap-3 px-4 py-3.5 text-sm">
-      <span className="pt-0.5 text-xs text-muted-foreground">{label}</span>
-      <div className={cn("min-w-0 break-words text-foreground", mono && "font-mono text-[13px]")}>
-        {empty ? <span className="text-muted-foreground">—</span> : value}
-      </div>
-    </div>
-  )
+  const body = empty ? "—" : value
+  const description =
+    typeof body === "string" && !mono ? (
+      body
+    ) : (
+      <div className={cn("break-words", mono && !empty && "font-mono text-[13px]")}>{body}</div>
+    )
+
+  return <SettingsRow title={label} description={description} />
 }
 
 export function ServiceOverviewPane({
@@ -305,16 +269,11 @@ export function ServiceOverviewPane({
           />
           <ServiceDetailField label={t("protocolVersion")} value={service.mcp.protocolVersion} />
           {capabilityLabels.length ? (
-            <div className="grid grid-cols-[7.5rem_minmax(0,1fr)] items-start gap-3 px-4 py-3.5 text-sm">
-              <span className="pt-0.5 text-xs text-muted-foreground">{t("capabilities")}</span>
-              <div className="flex min-w-0 flex-wrap gap-1.5">
-                {capabilityLabels.map((label) => (
-                  <Badge key={label} variant="outline">
-                    {label}
-                  </Badge>
-                ))}
-              </div>
-            </div>
+            <ServiceDetailField
+              label={t("capabilities")}
+              value={capabilityLabels.join(" · ")}
+              mono={false}
+            />
           ) : null}
           {service.mcp.instructions ? (
             <ServiceDetailField

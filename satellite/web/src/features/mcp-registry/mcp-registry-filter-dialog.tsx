@@ -30,10 +30,24 @@ import {
 } from "@/features/mcp-registry/service-tabs-prefs"
 import { Switch } from "@/components/ui/switch"
 import { useI18n } from "@/lib/i18n-context"
-import type { ServiceInstance } from "@/lib/api"
+import type { ScopeView, ServiceInstance } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
 export type RegistrySortBy = "name" | "service"
+
+function scopeSelectValue(scope: ScopeView): "all" | "store" | "agent" {
+  return scope.type
+}
+
+function scopeFromDraft(
+  draft: "all" | "store" | "agent",
+  agentId: string,
+  fallbackAgentId: string,
+): ScopeView {
+  if (draft === "all") return { type: "all" }
+  if (draft === "store") return { type: "store" }
+  return { type: "agent", agent_id: agentId || fallbackAgentId }
+}
 
 export function McpRegistryFilterDialog(props: {
   activeFilterCount: number
@@ -42,19 +56,18 @@ export function McpRegistryFilterDialog(props: {
   description?: string
   hideServiceFilter?: boolean
   instanceId: string
-  onAgentIdChange: (value: string) => void
   onInstanceIdChange: (value: string) => void
-  onScopeChange: (value: "store" | "agent") => void
+  onSelectedScopeChange: (value: ScopeView) => void
   onServiceTabsPrefsChange?: (value: ServiceTabsPrefs) => void
   onSort?: (value: RegistrySortBy) => void
-  scope: "store" | "agent"
+  selectedScope: ScopeView
   scopeInstances: ServiceInstance[]
   serviceTabsPrefs?: ServiceTabsPrefs
   sortBy?: RegistrySortBy | null
 }) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
-  const [draftScope, setDraftScope] = useState(props.scope)
+  const [draftScopeKind, setDraftScopeKind] = useState(scopeSelectValue(props.selectedScope))
   const [draftAgentId, setDraftAgentId] = useState(props.agentId)
   const [draftInstanceId, setDraftInstanceId] = useState(props.instanceId)
   const [pendingSort, setPendingSort] = useState<RegistrySortBy | null>(null)
@@ -63,7 +76,7 @@ export function McpRegistryFilterDialog(props: {
   )
 
   function beginDraft() {
-    setDraftScope(props.scope)
+    setDraftScopeKind(scopeSelectValue(props.selectedScope))
     setDraftAgentId(props.agentId)
     setDraftInstanceId(props.instanceId)
     setPendingSort(props.sortBy ?? null)
@@ -76,12 +89,13 @@ export function McpRegistryFilterDialog(props: {
   }
 
   function confirm() {
-    // Agent scope requires an id; fall back to first agent or store.
     const nextAgentId =
-      draftScope === "agent" ? draftAgentId || props.agentIds[0] || "" : draftAgentId
-    const nextScope = draftScope === "agent" && !nextAgentId ? "store" : draftScope
-    props.onScopeChange(nextScope)
-    props.onAgentIdChange(nextAgentId)
+      draftScopeKind === "agent" ? draftAgentId || props.agentIds[0] || "" : draftAgentId
+    const nextScope =
+      draftScopeKind === "agent" && !nextAgentId
+        ? ({ type: "all" } as ScopeView)
+        : scopeFromDraft(draftScopeKind, nextAgentId, props.agentIds[0] || "")
+    props.onSelectedScopeChange(nextScope)
     if (!props.hideServiceFilter) props.onInstanceIdChange(draftInstanceId)
     if (pendingSort) props.onSort?.(pendingSort)
     props.onServiceTabsPrefsChange?.(draftServiceTabs)
@@ -89,7 +103,7 @@ export function McpRegistryFilterDialog(props: {
   }
 
   function resetDraft() {
-    setDraftScope("store")
+    setDraftScopeKind("all")
     setDraftAgentId("")
     setDraftInstanceId("all")
     setPendingSort(null)
@@ -97,8 +111,7 @@ export function McpRegistryFilterDialog(props: {
   }
 
   const draftFilterCount =
-    (draftScope !== "store" ? 1 : 0) +
-    (draftScope === "agent" && draftAgentId ? 1 : 0) +
+    (draftScopeKind !== "all" ? 1 : 0) +
     (!props.hideServiceFilter && draftInstanceId !== "all" ? 1 : 0)
 
   const description = props.description ?? t("filterDescription")
@@ -133,10 +146,10 @@ export function McpRegistryFilterDialog(props: {
               <Field>
                 <FieldLabel>{t("scope")}</FieldLabel>
                 <Select
-                  value={draftScope}
+                  value={draftScopeKind}
                   onValueChange={(value) => {
-                    const next = value as "store" | "agent"
-                    setDraftScope(next)
+                    const next = value as "all" | "store" | "agent"
+                    setDraftScopeKind(next)
                     if (next !== "agent") setDraftAgentId("")
                   }}
                 >
@@ -145,6 +158,7 @@ export function McpRegistryFilterDialog(props: {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectGroup>
+                      <SelectItem value="all">{t("filterAll")}</SelectItem>
                       <SelectItem value="store">{t("store")}</SelectItem>
                       <SelectItem value="agent">{t("agent")}</SelectItem>
                     </SelectGroup>
@@ -156,7 +170,7 @@ export function McpRegistryFilterDialog(props: {
                 <Select
                   value={draftAgentId || "none"}
                   onValueChange={(value) => setDraftAgentId(value === "none" ? "" : value)}
-                  disabled={draftScope !== "agent"}
+                  disabled={draftScopeKind !== "agent"}
                 >
                   <SelectTrigger className="w-full">
                     <SelectValue placeholder={t("agent")} />

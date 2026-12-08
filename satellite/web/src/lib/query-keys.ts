@@ -37,12 +37,12 @@ export const queryKeys = {
   instancePrompts: (addr: ServiceAddress) => [...queryKeys.instance(addr), "prompts"] as const,
   // Scope-wide catalog pages (one request per scope). Nested under "scopes" so
   // the existing invalidateQueries({ queryKey: ["scopes"] }) covers them.
-  scopeTools: (scope: "store" | "agent", agentId: string, filter: string) =>
-    ["scopes", ...hostSeg(), "tools", scope, agentId, filter] as const,
-  scopePrompts: (scope: "store" | "agent", agentId: string) =>
-    ["scopes", ...hostSeg(), "prompts", scope, agentId] as const,
-  scopeResources: (scope: "store" | "agent", agentId: string) =>
-    ["scopes", ...hostSeg(), "resources", scope, agentId] as const,
+  scopeTools: (view: ScopeView, filter: string) =>
+    ["scopes", ...hostSeg(), "tools", ...viewSeg(view), filter] as const,
+  scopePrompts: (view: ScopeView) =>
+    ["scopes", ...hostSeg(), "prompts", ...viewSeg(view)] as const,
+  scopeResources: (view: ScopeView) =>
+    ["scopes", ...hostSeg(), "resources", ...viewSeg(view)] as const,
   get agents() {
     return ["agents", ...hostSeg()] as const
   },

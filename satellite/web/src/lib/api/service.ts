@@ -135,44 +135,43 @@ export async function listInstanceTools(
 }
 
 function catalogScopeQuery(
-  scope: "store" | "agent",
-  agentId: string,
+  view: ScopeView,
   extra?: Record<string, string | number | boolean | null | undefined>,
 ): string {
-  const base = scope === "agent" ? { scope: "agent", agent_id: agentId } : { scope: "store" }
+  const base =
+    view.type === "agent"
+      ? { scope: "agent", agent_id: view.agent_id }
+      : { scope: view.type }
   return buildQuery({ ...base, ...extra })
 }
 
 /** One request for the whole scope's tool catalog (backend scope aggregation). */
 export async function listScopeTools(
-  scope: "store" | "agent",
-  agentId: string,
+  view: ScopeView,
   filter: ToolVisibilityFilter = "available",
 ): Promise<ScopeCatalogPage<ScopedToolInfo>> {
   const data = await api<{ tools: ScopedToolInfo[]; skipped_instances?: number }>(
-    `/tools/list${catalogScopeQuery(scope, agentId, { filter })}`,
+    `/tools/list${catalogScopeQuery(view, { filter })}`,
   )
   return { entries: data.tools, skippedInstances: data.skipped_instances ?? 0 }
 }
 
 /** One request for the whole scope's prompt catalog (backend scope aggregation). */
 export async function listScopePrompts(
-  scope: "store" | "agent",
-  agentId: string,
+  view: ScopeView,
 ): Promise<ScopeCatalogPage<ScopedPromptInfo>> {
   const data = await api<{ prompts: ScopedPromptInfo[]; skipped_instances?: number }>(
-    `/prompts/list${catalogScopeQuery(scope, agentId)}`,
+    `/prompts/list${catalogScopeQuery(view)}`,
   )
   return { entries: data.prompts, skippedInstances: data.skipped_instances ?? 0 }
 }
 
 /** One request for the whole scope's resource catalog (backend scope aggregation). */
 export async function listScopeResources(
-  scope: "store" | "agent",
-  agentId: string,
+  view: ScopeView,
 ): Promise<ScopeCatalogPage<ScopedResourceInfo>> {
   const data = await api<{ resources: ScopedResourceInfo[]; skipped_instances?: number }>(
-    `/resources/list${catalogScopeQuery(scope, agentId)}`,
+    `/resources/list${catalogScopeQuery(view)}`,
   )
   return { entries: data.resources, skippedInstances: data.skipped_instances ?? 0 }
 }

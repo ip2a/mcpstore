@@ -24,6 +24,7 @@ import {
   type RegistrySortBy,
 } from "@/features/mcp-registry/mcp-registry-filter-dialog"
 import { useServiceTabsPrefsMutation } from "@/features/mcp-registry/use-service-tabs-prefs-mutation"
+import { scopeLabelFromView } from "@/features/mcp-registry/scope-view"
 import { useResourcesRegistry } from "@/features/resources/use-resources-registry"
 import { useI18n } from "@/lib/i18n-context"
 import type { AgentItem, ResourceInfo, ServiceInstance } from "@/lib/api"
@@ -46,13 +47,12 @@ export function ResourcesView(props: {
     loadResources,
     loading,
     query,
-    scope,
+    selectedScope,
     scopeInstances,
     serviceTabsPrefs,
-    setAgentId,
     setInstanceId,
     setQuery,
-    setScope,
+    setSelectedScope,
     visibleResources,
   } = useResourcesRegistry({ agents: props.agents, services: props.services })
 
@@ -100,7 +100,7 @@ export function ResourcesView(props: {
                 store: t("store"),
                 all: t("filterAll"),
               })
-            : breadcrumbUppercase(scope === "agent" ? agentId || t("agent") : t("store")),
+            : breadcrumbUppercase(scopeLabelFromView(selectedScope, t)),
           onClick: () => setInstanceId("all"),
         },
         { label: serviceTabLabel },
@@ -115,8 +115,7 @@ export function ResourcesView(props: {
         crumbs={listCrumbs}
         subtitle={t("resourceRegistryDescription", {
           count: visibleResources.length,
-          scope:
-            scope === "agent" ? t("agentScopeLabel", { agentId: agentId || "-" }) : t("storeScope"),
+          scope: scopeLabelFromView(selectedScope, t),
         })}
       />
 
@@ -143,12 +142,11 @@ export function ResourcesView(props: {
                 agentIds={agentIds}
                 hideServiceFilter
                 instanceId={instanceId}
-                onAgentIdChange={setAgentId}
                 onInstanceIdChange={setInstanceId}
-                onScopeChange={setScope}
+                onSelectedScopeChange={setSelectedScope}
                 onServiceTabsPrefsChange={(prefs) => void saveServiceTabsPrefs(prefs)}
                 onSort={setSortBy}
-                scope={scope}
+                selectedScope={selectedScope}
                 scopeInstances={scopeInstances}
                 serviceTabsPrefs={serviceTabsPrefs}
                 sortBy={sortBy}
@@ -212,9 +210,7 @@ function ResourcesTabContent({
   }
 
   if (!resources.length) {
-    return (
-      <PageEmpty title={t("noResourcesFound")} />
-    )
+    return <PageEmpty title={t("noResourcesFound")} />
   }
 
   return (
@@ -222,7 +218,7 @@ function ResourcesTabContent({
       <FluidCardGrid>
         {resources.map(({ instance, resource }) => (
           <ResourceListCard
-            key={`${instance.instance_id}:${resource.uri || resource.name}`}
+            key={`${instance.instance_id}:${resource.uri}`}
             instance={instance}
             resource={resource}
             onSelect={() => onOpenResource(instance.instance_id, resource.uri)}

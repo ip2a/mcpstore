@@ -42,7 +42,7 @@ export function SettingsSection({
   )
 }
 
-/** One settings row: title + description on the left, control on the right. */
+/** One settings row: title + description on the left, optional control on the right. */
 export function SettingsRow({
   title,
   description,
@@ -51,7 +51,7 @@ export function SettingsRow({
 }: {
   title: string
   description?: ReactNode
-  children: ReactNode
+  children?: ReactNode
   className?: string
 }) {
   return (
@@ -66,7 +66,7 @@ export function SettingsRow({
           )
         ) : null}
       </div>
-      <div className="flex shrink-0 items-center">{children}</div>
+      {children != null ? <div className="flex shrink-0 items-center">{children}</div> : null}
     </div>
   )
 }
