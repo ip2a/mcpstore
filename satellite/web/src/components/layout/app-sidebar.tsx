@@ -225,14 +225,14 @@ export function AppSidebar({
       >
         {sections.map((section, index) => (
           <div
-            key={section.labelKey}
+            key={index}
             className={cn("flex flex-col gap-0.5 pb-1", rail && "items-center pb-1.5")}
           >
-            {!rail ? (
+            {!rail && section.labelKey ? (
               <SidebarGroupLabel className={index === 0 ? "pt-0" : undefined}>
                 {t(section.labelKey)}
               </SidebarGroupLabel>
-            ) : index > 0 ? (
+            ) : rail && index > 0 ? (
               <div className="my-1 h-px w-6 bg-border/60" aria-hidden="true" />
             ) : null}
             {section.items.map((item) => {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import {
   AlertCircleIcon,
   CheckIcon,
@@ -10,7 +10,6 @@ import {
 import { toast } from "sonner"
 
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
-import { MarkIcon } from "@/components/shared/mark-icon"
 import { PanelCard } from "@/components/shared/panel-card"
 import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import {
@@ -97,10 +96,10 @@ export function GatewayView({
     .filter((client) => client.wired)
     .map((client) => client.label)
   const labelById = new Map((clients.data ?? []).map((client) => [client.id, client.label]))
-  const recent = [...records].slice(-5)
-  const selected =
-    (selectedCallId ? records.find((record) => record.call_id === selectedCallId) : null) ?? latest
-  const followingLatest = !selectedCallId || selected?.call_id === latest?.call_id
+  const [pausedRecords, setPausedRecords] = useState<GatewayRequestRecord[] | null>(null)
+  const followingLatest = pausedRecords === null
+  const recent = pausedRecords ?? records
+  const selected = pausedRecords?.find((record) => record.call_id === selectedCallId) ?? latest
 
   const defaultPort = meta.data?.settings?.gateway?.port
   useEffect(() => {
@@ -227,8 +226,14 @@ export function GatewayView({
               labelById={labelById}
               onOpenAgents={onOpenAgents}
               onOpenScope={onOpenScope}
-              onSelectCall={(callId) => setSelectedCallId(callId)}
-              onSelectLatest={() => setSelectedCallId(null)}
+              onSelectCall={(callId) => {
+                setPausedRecords(recent)
+                setSelectedCallId(callId)
+              }}
+              onSelectLatest={() => {
+                setPausedRecords(null)
+                setSelectedCallId(null)
+              }}
               recent={recent}
               selectedCallId={selected?.call_id ?? null}
               wired={wired.data ?? []}
@@ -836,7 +841,7 @@ function CallFlowDiagram({
   onOpenScope,
   onSelectCall,
   onSelectLatest,
-  recent,
+  recent: records,
   selectedCallId,
   wired,
 }: {
@@ -851,6 +856,29 @@ function CallFlowDiagram({
   wired: WiredEntry[]
 }) {
   const { t } = useI18n()
+
+  const band = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(0)
+  const [hasEarlier, setHasEarlier] = useState(false)
+  const hasRecords = records.length > 0
+  useLayoutEffect(() => {
+    const el = band.current
+    if (!hasRecords || !el) return
+    const measure = () => setWidth(el.clientWidth)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [hasRecords])
+  const cardWidth = 188
+  const columns = Math.max(1, Math.floor(width / cardWidth))
+  const recent = records.slice(-2 * columns)
+  useLayoutEffect(() => {
+    const el = band.current
+    if (!el) return
+    if (followingLatest) el.scrollLeft = el.scrollWidth
+    setHasEarlier(el.scrollLeft > 1)
+  }, [followingLatest, records, width])
 
   return (
     <div className="flex w-full min-w-0 shrink-0 flex-col gap-3">
@@ -902,7 +930,7 @@ function CallFlowDiagram({
               className="text-xs font-medium text-muted-foreground hover:text-foreground"
               onClick={onSelectLatest}
             >
-              {t("gatewayFlowLatestLink")} ↓
+              {t("gatewayFlowResume")} →
             </button>
           ) : (
             <span className="text-xs text-muted-foreground">{t("gatewayFlowLatestLink")} ↓</span>
@@ -914,142 +942,124 @@ function CallFlowDiagram({
             {t("gatewayFlowWaitingFirst")}
           </div>
         ) : (
-          <div className="relative grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
-            <div
-              aria-hidden
-              className="pointer-events-none absolute top-[4.25rem] right-3 left-3 hidden h-px bg-border/70 lg:block"
-            />
-            {recent.map((record) => {
-              const selected = record.call_id === selectedCallId
-              const active = isGatewayRequestActive(record)
-              const callerLabel = record.caller
-                ? (labelById.get(record.caller) ?? record.caller)
-                : t("gatewayCallDirect")
-              const routedName = record.upstream_name || record.name
-              return (
-                <button
-                  key={record.call_id}
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => onSelectCall(record.call_id)}
-                  className={cn(
-                    "relative flex min-h-[11.5rem] min-w-0 flex-col gap-2 rounded-xl border bg-card p-2.5 text-left shadow-xs outline-none transition-colors",
-                    "focus-visible:ring-[3px] focus-visible:ring-ring/50",
-                    selected
-                      ? "border-foreground/40 bg-muted/40 ring-1 ring-foreground/15"
-                      : "border-border/70 hover:bg-muted/20",
-                    active && "ring-1 ring-orange-400/60",
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
+          <div
+            ref={band}
+            onScroll={({ currentTarget: el }) => {
+              setHasEarlier(el.scrollLeft > 1)
+              if (
+                followingLatest &&
+                selectedCallId &&
+                el.scrollWidth - el.clientWidth - el.scrollLeft > 1
+              )
+                onSelectCall(selectedCallId)
+            }}
+            className={cn(
+              "flex min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+              hasEarlier && "[mask-image:linear-gradient(to_right,transparent,black_14px)]",
+            )}
+          >
+            <div className="flex min-w-full">
+              {recent.map((record, index) => {
+                const selected = record.call_id === selectedCallId
+                const active = isGatewayRequestActive(record)
+                const serviceTitle = record.service_name || t("gatewayFlowEmptyService")
+                const lastVisible = index === recent.length - 1
+                return (
+                  <button
+                    key={record.call_id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => {
+                      if (record.call_id !== selectedCallId) onSelectCall(record.call_id)
+                    }}
+                    style={{ width: cardWidth }}
+                    className={cn(
+                      "relative flex shrink-0 flex-col items-stretch border-b-2 border-r border-border/60 px-2.5 pt-2.5 pb-2.5 text-left outline-none transition-colors",
+                      index === 0 && "border-l",
+                      selected
+                        ? "border-b-foreground/50 bg-muted/50"
+                        : "border-b-transparent hover:bg-muted/25",
+                      "focus-visible:ring-[3px] focus-visible:ring-ring/50",
+                    )}
+                  >
                     <time
-                      className="font-mono text-[11px] tabular-nums text-muted-foreground"
+                      className={cn(
+                        "truncate font-mono text-[11px] tabular-nums",
+                        selected ? "text-foreground" : "text-muted-foreground",
+                      )}
                       dateTime={new Date(record.at_unix_ms).toISOString()}
                     >
                       {formatFlowClock(record.at_unix_ms)}
                     </time>
-                    <span
-                      className={cn(
-                        "relative z-10 flex size-5 items-center justify-center rounded-full border bg-card",
-                        active
-                          ? "border-orange-400 text-orange-500"
-                          : record.success
-                            ? "border-emerald-500/40 text-emerald-600 dark:text-emerald-400"
-                            : "border-destructive/40 text-destructive",
-                      )}
-                    >
-                      {active ? (
-                        <CircleIcon className="size-2.5 fill-current" />
-                      ) : record.success ? (
-                        <CheckIcon className="size-3" />
-                      ) : (
-                        <XIcon className="size-3" />
-                      )}
-                    </span>
-                  </div>
 
-                  <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                    <FlowStage
-                      icon={<CallerLogo clientId={record.caller} label={callerLabel} />}
-                      title={callerLabel}
-                      detail={record.name}
-                      monoDetail
-                    />
-                    <FlowStageRail />
-                    <FlowStage
-                      icon={<MarkIcon className="size-5" />}
-                      title="mcpstore"
-                      detail={
-                        record.phase === "routing"
+                    <div aria-hidden className="relative -mx-2.5 my-2 flex h-4 items-center pl-2.5">
+                      <div
+                        className={cn(
+                          "absolute top-1/2 h-px bg-border",
+                          index === 0 ? "left-2.5" : "left-0",
+                          lastVisible ? "right-auto w-2.5" : "right-0",
+                        )}
+                      />
+                      <span
+                        className={cn(
+                          "relative z-10 flex size-4 shrink-0 items-center justify-center rounded-full border bg-card",
+                          active
+                            ? "border-orange-400 text-orange-500"
+                            : record.success
+                              ? "border-emerald-600/50 text-emerald-600 dark:text-emerald-400"
+                              : "border-destructive/50 text-destructive",
+                        )}
+                      >
+                        {active ? (
+                          <CircleIcon className="size-2 fill-current" />
+                        ) : record.success ? (
+                          <CheckIcon className="size-2.5" />
+                        ) : (
+                          <XIcon className="size-2.5" />
+                        )}
+                      </span>
+                    </div>
+
+                    <span
+                      className="truncate font-mono text-[13px] font-semibold tracking-tight"
+                      title={record.name}
+                    >
+                      {record.name}
+                    </span>
+                    <span className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                      <DefaultServiceIcon className="size-3.5 shrink-0" />
+                      <span className="truncate" title={serviceTitle}>
+                        {serviceTitle}
+                      </span>
+                    </span>
+
+                    <span className="mt-auto flex items-baseline justify-between gap-x-1.5 pt-2.5 text-[11px]">
+                      <span
+                        className={cn(
+                          "truncate",
+                          active
+                            ? "text-orange-600 dark:text-orange-400"
+                            : record.success
+                              ? "text-muted-foreground"
+                              : "text-destructive",
+                        )}
+                      >
+                        {active
                           ? t("gatewayFlowCalling")
-                          : record.upstream_name && record.upstream_name !== record.name
-                            ? `${record.name} → ${routedName}`
-                            : routedName
-                      }
-                      monoDetail
-                    />
-                    <FlowStageRail />
-                    <FlowStage
-                      icon={<DefaultServiceIcon className="size-5" />}
-                      title={record.service_name || t("gatewayFlowEmptyService")}
-                      detail={
-                        active
-                          ? t("gatewayFlowCalling")
-                          : `${record.success ? "✓" : "✗"} ${record.duration_ms} ms`
-                      }
-                      detailClassName={
-                        active
-                          ? "text-orange-600 dark:text-orange-400"
                           : record.success
-                            ? "text-emerald-700 dark:text-emerald-400"
-                            : "text-destructive"
-                      }
-                    />
-                  </div>
-                </button>
-              )
-            })}
+                            ? t("gatewayFlowSucceeded")
+                            : t("gatewayFlowFailed")}
+                      </span>
+                      <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
+                        {active ? "—" : `${record.duration_ms} ms`}
+                      </span>
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
           </div>
         )}
-      </div>
-    </div>
-  )
-}
-
-function FlowStageRail() {
-  return <div aria-hidden className="mx-2 h-2 w-px self-start bg-border/80" />
-}
-
-function FlowStage({
-  detail,
-  detailClassName,
-  icon,
-  monoDetail,
-  title,
-}: {
-  detail: string
-  detailClassName?: string
-  icon: ReactNode
-  monoDetail?: boolean
-  title: string
-}) {
-  return (
-    <div className="flex min-w-0 items-start gap-2">
-      <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-md bg-muted/40 text-muted-foreground">
-        {icon}
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-xs font-semibold leading-tight">{title}</div>
-        <div
-          className={cn(
-            "truncate text-[11px] leading-tight text-muted-foreground",
-            monoDetail && "font-mono",
-            detailClassName,
-          )}
-          title={detail}
-        >
-          {detail}
-        </div>
       </div>
     </div>
   )

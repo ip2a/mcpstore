@@ -73,8 +73,8 @@ const NAV_ENTRIES: NavEntry[] = [
   { view: "settings", labelKey: "settings", icon: SettingsIcon, group: "config" },
 ]
 
-const NAV_GROUP_ORDER: { key: NavGroupKey; labelKey: I18nKey }[] = [
-  { key: "work", labelKey: "navGroupWork" },
+const NAV_GROUP_ORDER: { key: NavGroupKey; labelKey: I18nKey | null }[] = [
+  { key: "work", labelKey: null },
   { key: "primitives", labelKey: "navGroupPrimitives" },
   { key: "observability", labelKey: "navGroupObservability" },
   { key: "extensions", labelKey: "navGroupExtensions" },
@@ -87,7 +87,7 @@ export type NavItem = {
   icon: NavIcon
 }
 
-export type NavSection = { labelKey: I18nKey; items: NavItem[] }
+export type NavSection = { labelKey: I18nKey | null; items: NavItem[] }
 
 function navItem(t: (key: I18nKey) => string, { labelKey, icon, view }: NavEntry): NavItem {
   return { view: { name: view }, label: t(labelKey), icon }
