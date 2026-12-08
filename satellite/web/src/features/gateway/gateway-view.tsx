@@ -10,6 +10,9 @@ import {
 import { toast } from "sonner"
 
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
+import { MarkIcon } from "@/components/shared/mark-icon"
+import { McpIcon } from "@/components/shared/mcp-icon"
+import { useScopeServicesQuery } from "@/features/agents/queries"
 import { PanelCard } from "@/components/shared/panel-card"
 import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import {
@@ -50,6 +53,8 @@ import {
   useGatewayRequestFlow,
 } from "@/features/gateway/use-gateway-request-flow"
 import { appApiUrl } from "@/lib/api/client"
+import { formatMessageParts, type I18nKey } from "@/lib/i18n-core"
+import type { ReactNode } from "react"
 import { useI18n } from "@/lib/i18n-context"
 import {
   startMcpHub,
@@ -244,13 +249,6 @@ export function GatewayView({
             <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden py-1">
               <div className="shrink-0 space-y-0.5">
                 <h3 className="text-base font-semibold">{t("gatewayFlowLatestTitle")}</h3>
-                <p className="line-clamp-2 text-sm text-muted-foreground">
-                  {latestCallSubtitle(
-                    selected,
-                    selected?.caller ? labelById.get(selected.caller) : undefined,
-                    t,
-                  )}
-                </p>
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                 <LatestCallNarrative
@@ -569,7 +567,7 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
   const hasTiming = done || points.some((point) => point.value != null)
 
   return (
-    <details className="group border-t border-border/60 pt-2 open:pb-0">
+    <details open className="group border-t border-border/60 pt-2 open:pb-0">
       <summary className="flex cursor-pointer list-none items-center gap-2 text-[11px] text-muted-foreground marker:content-none [&::-webkit-details-marker]:hidden">
         <span
           aria-hidden
@@ -653,18 +651,6 @@ type TranslateFn = (
   key: string,
   vars?: Record<string, string | number | null | undefined>,
 ) => string
-
-/** Subtitle mirrors the full narrative beats (request → route → mapping → result). */
-function latestCallSubtitle(
-  record: GatewayRequestRecord | null,
-  callerLabel: string | undefined,
-  t: TranslateFn,
-): string {
-  if (!record) return t("gatewayFlowLatestEmpty")
-  return buildNarrativeSteps(record, callerLabel, t)
-    .map((step) => step.text)
-    .join(" · ")
-}
 
 function buildNarrativeSteps(
   record: GatewayRequestRecord,
@@ -766,6 +752,7 @@ function LatestCallNarrative({
   record: GatewayRequestRecord | null
 }) {
   const { t } = useI18n()
+  const services = useScopeServicesQuery({ type: "all" }, { enabled: Boolean(record?.instance_id) })
   if (!record) {
     return (
       <div className="flex h-full min-h-[7rem] items-center justify-center rounded-lg border border-dashed border-border bg-muted/30 px-4" />
@@ -773,6 +760,18 @@ function LatestCallNarrative({
   }
 
   const steps = buildNarrativeSteps(record, callerLabel, t)
+  const agentName = callerLabel ?? record.caller
+  const service = services.data?.find((item) => item.instance_id === record.instance_id)
+  const brand = (
+    <span className="inline-flex items-center gap-1 align-middle font-semibold text-amber-700 dark:text-amber-400">
+      <MarkIcon />
+      mcpstore
+    </span>
+  )
+  const routeTemplate = t("gatewayFlowNarrativeRouted", {
+    service: "{service}",
+    upstream: "{upstream}",
+  }).replace(/^mcpstore/, "{brand}")
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-muted/30 text-foreground">
@@ -797,7 +796,53 @@ function LatestCallNarrative({
                     step.kind === "muted" && "text-muted-foreground",
                   )}
                 >
-                  {step.text}
+                  {step.key === "request" &&
+                  record.caller &&
+                  agentName &&
+                  step.text.startsWith(agentName) ? (
+                    <>
+                      <span className="inline-flex items-center gap-1 align-middle font-semibold text-blue-700 dark:text-blue-400">
+                        <CallerLogo
+                          key={record.caller}
+                          clientId={record.caller}
+                          label={agentName}
+                        />
+                        {agentName}
+                      </span>
+                      {step.text.slice(agentName.length)}
+                    </>
+                  ) : step.key === "route" &&
+                    record.phase !== "routing" &&
+                    record.upstream_name !== null ? (
+                    routeTemplate.split(/(\{brand\}|\{service\}|\{upstream\})/).map((part) => {
+                      if (part === "{brand}") return <span key="brand">{brand}</span>
+                      if (part === "{upstream}") return record.upstream_name
+                      if (part !== "{service}") return part
+                      return (
+                        record.service_name && (
+                          <span
+                            key="service"
+                            className="inline-flex items-center gap-1 align-middle font-semibold text-blue-700 dark:text-blue-400"
+                          >
+                            <McpIcon
+                              key={service?.instance_id}
+                              icons={service?.mcp?.serverInfo?.icons}
+                              fallback={<DefaultServiceIcon className="size-4" />}
+                              className="size-4"
+                            />
+                            {record.service_name}
+                          </span>
+                        )
+                      )
+                    })
+                  ) : step.key === "route" && step.text.startsWith("mcpstore") ? (
+                    <>
+                      {brand}
+                      {step.text.slice("mcpstore".length)}
+                    </>
+                  ) : (
+                    step.text
+                  )}
                 </span>
               </li>
             )

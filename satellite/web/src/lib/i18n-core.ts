@@ -15,16 +15,32 @@ export function resolveLanguage(language: UiLanguage | undefined): ResolvedLangu
   return browserLanguage()
 }
 
+type MessageValues = Record<string, string | number | null | undefined>
+
+/** Interpolate the template once; inserted values are never interpreted as placeholders. */
+export function formatMessageParts<T>(
+  template: string,
+  values: MessageValues,
+  render: (slot: string, text: string, offset: number) => T,
+): (string | T)[] {
+  const parts: (string | T)[] = []
+  let end = 0
+  for (const match of template.matchAll(/\{(\w+)\}/g)) {
+    const [token, slot] = match
+    parts.push(template.slice(end, match.index))
+    parts.push(Object.hasOwn(values, slot) ? render(slot, String(values[slot] ?? ""), match.index) : token)
+    end = match.index + token.length
+  }
+  parts.push(template.slice(end))
+  return parts
+}
+
 export function translate(
   language: ResolvedLanguage,
   key: string,
   vars?: Record<string, string | number | null | undefined>,
 ) {
-  let text: string =
+  const text: string =
     dictionaries[language][key as I18nKey] || dictionaries.en[key as I18nKey] || key
-  if (!vars) return text
-  for (const [name, value] of Object.entries(vars)) {
-    text = text.replaceAll(`{${name}}`, String(value ?? ""))
-  }
-  return text
+  return vars ? formatMessageParts(text, vars, (_, value) => value).join("") : text
 }
