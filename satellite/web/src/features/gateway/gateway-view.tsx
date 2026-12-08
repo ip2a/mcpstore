@@ -3,6 +3,7 @@ import {
   AlertCircleIcon,
   CheckIcon,
   CircleIcon,
+  DnaIcon,
   ScrollTextIcon,
   SettingsIcon,
   StickyNotesIcon,
@@ -13,6 +14,7 @@ import {
 import { toast } from "sonner"
 
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
+import { CallPayloadDetails } from "./call-payload-details"
 import { MarkIcon } from "@/components/shared/mark-icon"
 import { McpIcon } from "@/components/shared/mcp-icon"
 import { useScopeServicesQuery } from "@/features/agents/queries"
@@ -430,10 +432,7 @@ function LaunchSettingsDialog({
                 </TabsTrigger>
               </TabsList>
 
-              <TabsContent
-                value="preview"
-                className="flex min-h-0 flex-1 flex-col overflow-hidden"
-              >
+              <TabsContent value="preview" className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <CodeBlock
                   variant="response"
                   className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border-0 bg-[#1d1e22] p-0.5 text-white shadow-[0_4px_30px_rgba(0,0,0,0.5)]"
@@ -449,7 +448,12 @@ function LaunchSettingsDialog({
                       />
                     </CodeBlockActions>
                   </CodeBlockHeader>
-                  <CodeBlockBody variant="response" fill bare className="bg-transparent p-0 text-white">
+                  <CodeBlockBody
+                    variant="response"
+                    fill
+                    bare
+                    className="bg-transparent p-0 text-white"
+                  >
                     <div className="min-h-0 flex-1 overflow-auto px-2.5 pb-2.5 font-mono text-sm leading-relaxed text-[#b6cea8] whitespace-pre-wrap [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                       {previewText}
                     </div>
@@ -460,8 +464,8 @@ function LaunchSettingsDialog({
               <TabsContent value="edit" className="min-h-0 flex-1 overflow-hidden">
                 <div className="flex h-full min-h-0 flex-col overflow-x-hidden overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                   <div className="flex flex-col gap-4">
-                  <div className="flex flex-col gap-1.5">
-                    <Label>{t("gatewayTransport")}</Label>
+                    <div className="flex flex-col gap-1.5">
+                      <Label>{t("gatewayTransport")}</Label>
                       <Select
                         value={options.transport}
                         onValueChange={(value) =>
@@ -621,14 +625,18 @@ function LaunchSettingsDialog({
 }
 
 /** Session-log line roles (prefix glyph + color only; copy unchanged). */
-type NarrativeKind = "muted" | "emphasis" | "ok" | "error" | "detail"
+type NarrativeKind = "muted" | "emphasis" | "ok" | "error" | "detail" | "mapping"
 
-const NARRATIVE_PREFIX: Record<NarrativeKind, { glyph: string; className: string }> = {
+const NARRATIVE_PREFIX: Record<
+  NarrativeKind,
+  { glyph: string; className: string; icon?: React.ComponentType<{ className?: string }> }
+> = {
   muted: { glyph: "·", className: "text-muted-foreground" },
   detail: { glyph: "│", className: "text-muted-foreground" },
   emphasis: { glyph: "→", className: "text-sky-600 dark:text-sky-400" },
   ok: { glyph: "✓", className: "text-emerald-600 dark:text-emerald-400" },
   error: { glyph: "✗", className: "text-destructive" },
+  mapping: { glyph: "", className: "text-pink-600 dark:text-pink-400", icon: DnaIcon },
 }
 
 function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
@@ -774,7 +782,7 @@ function buildNarrativeSteps(record: GatewayRequestRecord): NarrativeStep[] {
         : "gatewayFlowNarrativePassThrough"
     steps.push({
       key: mappingKey,
-      kind: record.namespace_applied || record.name_mapped ? "detail" : "muted",
+      kind: record.namespace_applied || record.name_mapped ? "mapping" : "muted",
     })
   } else {
     steps.push(
@@ -854,7 +862,7 @@ function LatestCallNarrative({
       <span
         key={`${slot}-${offset}`}
         className={cn(
-          "inline-flex items-center gap-1 align-middle font-semibold [&>*]:size-[16px] [&>*]:shrink-0",
+          "font-semibold [&>*]:mr-1 [&>*]:inline-block [&>*]:size-[16px] [&>*]:shrink-0 [&>*]:align-middle",
           primitive
             ? "text-pink-700 dark:text-pink-400"
             : slot === "brand"
@@ -874,13 +882,17 @@ function LatestCallNarrative({
         <ul className="flex flex-col gap-1">
           {steps.map((step) => {
             const prefix = NARRATIVE_PREFIX[step.kind]
+            const PrefixIcon = prefix.icon
             return (
               <li key={step.key} className="flex items-start gap-2.5">
                 <span
                   aria-hidden
-                  className={cn("w-3 shrink-0 select-none text-center", prefix.className)}
+                  className={cn(
+                    "flex h-5 w-4 shrink-0 select-none items-center justify-center text-center",
+                    prefix.className,
+                  )}
                 >
-                  {prefix.glyph}
+                  {PrefixIcon ? <PrefixIcon className="size-3.5 shrink-0" /> : prefix.glyph}
                 </span>
                 <span
                   className={cn(
@@ -898,7 +910,7 @@ function LatestCallNarrative({
           })}
           {record.error ? (
             <li className="flex items-start gap-2.5">
-              <span aria-hidden className="w-3 shrink-0 select-none text-center text-destructive">
+              <span aria-hidden className="flex h-5 w-4 shrink-0 select-none items-center justify-center text-center text-destructive">
                 ✗
               </span>
               <span className="min-w-0 break-words text-destructive">{record.error}</span>
@@ -908,6 +920,11 @@ function LatestCallNarrative({
 
         <div className="mt-3">
           <TimingBreakdown record={record} />
+          <CallPayloadDetails
+            key={record.call_id}
+            callId={record.call_id}
+            active={isGatewayRequestActive(record)}
+          />
         </div>
       </div>
     </div>

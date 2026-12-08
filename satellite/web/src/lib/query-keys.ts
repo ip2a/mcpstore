@@ -107,6 +107,7 @@ export const queryKeys = {
   },
   gatewayFrameSessionsPage: (face: string, limit: number, offset: number) =>
     ["gateway", ...hostSeg(), "frames-sessions", face, limit, offset] as const,
+  gatewayCallFrames: (callId: string) => ["gateway", ...hostSeg(), "call-frames", callId] as const,
   gatewayFrameHistory: (sessionId: string) =>
     ["gateway", ...hostSeg(), "frames-history", sessionId] as const,
   gatewayFramesRecent: (face: string, limit: number) =>
