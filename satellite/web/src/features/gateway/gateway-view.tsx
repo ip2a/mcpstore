@@ -1,10 +1,13 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   AlertCircleIcon,
   CheckIcon,
   CircleIcon,
+  ScrollTextIcon,
   SettingsIcon,
+  StickyNotesIcon,
   TerminalIcon,
+  WrenchIcon,
   XIcon,
 } from "lucide-react"
 import { toast } from "sonner"
@@ -28,10 +31,18 @@ import { Spinner } from "@/components/ui/spinner"
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import {
+  CodeBlock,
+  CodeBlockActions,
+  CodeBlockBody,
+  CodeBlockCopyButton,
+  CodeBlockHeader,
+} from "@/components/ui/code-block"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
@@ -42,6 +53,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   useClientsQuery,
   useGatewayStatusQuery,
@@ -357,154 +369,252 @@ function LaunchSettingsDialog({
 }) {
   const { t } = useI18n()
   const [persistPort, setPersistPort] = useState(true)
+  const [activeTab, setActiveTab] = useState("preview")
   const isHttp = options.transport === "streamable-http"
+
+  const previewText = useMemo(() => {
+    if (options.transport === "stdio") return JSON.stringify({ transport: "stdio" }, null, 2)
+    const host = options.host || "127.0.0.1"
+    const port = options.port ?? 1230
+    const path = options.path || "/mcp"
+    return JSON.stringify(
+      { transport: "streamable-http", url: `http://${host}:${port}${path}` },
+      null,
+      2,
+    )
+  }, [options.transport, options.host, options.port, options.path])
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[min(85vh,720px)] overflow-y-auto sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>{t("gatewaySettings")}</DialogTitle>
+      <DialogContent
+        className={cn(
+          "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
+          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
+        )}
+      >
+        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
+          <DialogTitle className="truncate font-mono">{t("gatewaySettings")}</DialogTitle>
+          <DialogDescription className="sr-only">
+            {t("gatewayWorkspaceDescription", { count: 0 })}
+          </DialogDescription>
         </DialogHeader>
-        <div className="flex flex-col gap-4">
-          <div className="flex flex-col gap-1.5">
-            <Label>{t("gatewayTransport")}</Label>
-            <Select
-              value={options.transport}
-              onValueChange={(value) =>
-                setOptions((prev) => ({
-                  ...prev,
-                  transport: value as McpHubOptions["transport"],
-                }))
-              }
-            >
-              <SelectTrigger className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="streamable-http">streamable-http</SelectItem>
-                <SelectItem value="stdio">stdio</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
 
-          <div className="flex flex-col gap-1.5">
-            <Label>{t("gatewayScope")}</Label>
-            <Select
-              value={options.scope ?? "store"}
-              onValueChange={(value) =>
-                setOptions((prev) => ({ ...prev, scope: value as "store" | "agent" }))
-              }
-            >
-              <SelectTrigger className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="store">{t("gatewayScopeStore")}</SelectItem>
-                <SelectItem value="agent">{t("gatewayScopeAgent")}</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-
-          {options.scope === "agent" ? (
-            <div className="flex flex-col gap-1.5">
-              <Label>{t("gatewayAgentId")}</Label>
-              <Input
-                value={options.agentId ?? ""}
-                onChange={(event) =>
-                  setOptions((prev) => ({ ...prev, agentId: event.target.value }))
-                }
-                placeholder="agent-id"
-              />
+        <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[640px]:grid-cols-[auto_minmax(0,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:pb-4">
+          <div className="flex min-h-0 pt-4 @min-[640px]:h-full @min-[640px]:w-auto @min-[640px]:max-w-full @min-[640px]:aspect-[1/1.618]">
+            <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 text-center">
+              <span aria-hidden className="flex size-16 shrink-0 items-center justify-center">
+                <MarkIcon className="size-16 text-foreground" />
+              </span>
+              <div className="min-w-0 w-full">
+                <p className="truncate font-mono text-base font-semibold">mcpstore</p>
+                <p className="mt-1 text-xs text-muted-foreground">{t("gatewaySettings")}</p>
+              </div>
             </div>
-          ) : null}
-
-          {isHttp ? (
-            <>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="flex flex-col gap-1.5">
-                  <Label>{t("gatewayHost")}</Label>
-                  <Input
-                    value={options.host ?? ""}
-                    onChange={(event) =>
-                      setOptions((prev) => ({ ...prev, host: event.target.value }))
-                    }
-                    placeholder="127.0.0.1"
-                  />
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <Label>{t("gatewayPort")}</Label>
-                  <Input
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={options.port ?? ""}
-                    onChange={(event) =>
-                      setOptions((prev) => ({
-                        ...prev,
-                        port: event.target.value ? Number(event.target.value) : undefined,
-                      }))
-                    }
-                    placeholder="1230"
-                  />
-                </div>
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <Label>{t("gatewayPath")}</Label>
-                <Input
-                  value={options.path ?? ""}
-                  onChange={(event) =>
-                    setOptions((prev) => ({ ...prev, path: event.target.value }))
-                  }
-                  placeholder="/mcp"
-                />
-              </div>
-              <div className="flex items-center justify-between gap-2 rounded-md border border-dashed px-3 py-2">
-                <Label htmlFor="gateway-persist-port" className="text-sm font-normal">
-                  {t("gatewayPersistPort")}
-                </Label>
-                <Switch
-                  id="gateway-persist-port"
-                  checked={persistPort}
-                  onCheckedChange={setPersistPort}
-                />
-              </div>
-            </>
-          ) : null}
-
-          <div className="flex flex-col gap-1.5">
-            <Label>{t("gatewayInstanceId")}</Label>
-            <Input
-              value={options.instanceId ?? ""}
-              onChange={(event) =>
-                setOptions((prev) => ({ ...prev, instanceId: event.target.value || undefined }))
-              }
-              placeholder={t("gatewayInstanceIdPlaceholder")}
-            />
           </div>
 
-          <div className="flex flex-col gap-1.5">
-            <Label>{t("gatewaySessionKey")}</Label>
-            <Input
-              value={options.sessionKey ?? ""}
-              onChange={(event) =>
-                setOptions((prev) => ({ ...prev, sessionKey: event.target.value || undefined }))
-              }
-              placeholder={t("gatewaySessionKeyPlaceholder")}
-            />
-          </div>
+          <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[640px]:h-full @min-[640px]:max-h-none">
+            <Tabs
+              value={activeTab}
+              onValueChange={setActiveTab}
+              className="flex min-h-0 flex-1 flex-col gap-3 @min-[640px]:gap-4"
+            >
+              <TabsList
+                variant="line"
+                className="h-9 w-fit max-w-full shrink-0 justify-start overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+              >
+                <TabsTrigger value="preview" className="flex-none">
+                  Preview
+                </TabsTrigger>
+                <TabsTrigger value="edit" className="flex-none">
+                  {t("edit")}
+                </TabsTrigger>
+              </TabsList>
 
-          {/*
-            Management-tool expose toggles used to live here. That capability is NOT
-            part of the gateway: it belongs to a future standalone "mcpstore management
-            MCP" (Settings → Management MCP). Do not re-attach expose flags to hub start.
-          */}
+              <TabsContent
+                value="preview"
+                className="flex min-h-0 flex-1 flex-col overflow-hidden"
+              >
+                <CodeBlock
+                  variant="response"
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border-0 bg-[#1d1e22] p-0.5 text-white shadow-[0_4px_30px_rgba(0,0,0,0.5)]"
+                >
+                  <CodeBlockHeader
+                    variant="response"
+                    className="shrink-0 border-0 bg-transparent px-2.5 py-2.5 text-[#d4d4d4]"
+                  >
+                    <CodeBlockActions>
+                      <CodeBlockCopyButton
+                        value={previewText}
+                        className="text-[#d4d4d4] hover:bg-[#6e7281] hover:text-white"
+                      />
+                    </CodeBlockActions>
+                  </CodeBlockHeader>
+                  <CodeBlockBody variant="response" fill bare className="bg-transparent p-0 text-white">
+                    <div className="min-h-0 flex-1 overflow-auto px-2.5 pb-2.5 font-mono text-sm leading-relaxed text-[#b6cea8] whitespace-pre-wrap [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                      {previewText}
+                    </div>
+                  </CodeBlockBody>
+                </CodeBlock>
+              </TabsContent>
+
+              <TabsContent value="edit" className="min-h-0 flex-1 overflow-hidden">
+                <div className="flex h-full min-h-0 flex-col overflow-x-hidden overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="flex flex-col gap-4">
+                  <div className="flex flex-col gap-1.5">
+                    <Label>{t("gatewayTransport")}</Label>
+                      <Select
+                        value={options.transport}
+                        onValueChange={(value) =>
+                          setOptions((prev) => ({
+                            ...prev,
+                            transport: value as McpHubOptions["transport"],
+                          }))
+                        }
+                      >
+                        <SelectTrigger className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="streamable-http">streamable-http</SelectItem>
+                          <SelectItem value="stdio">stdio</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <Label>{t("gatewayScope")}</Label>
+                      <Select
+                        value={options.scope ?? "store"}
+                        onValueChange={(value) =>
+                          setOptions((prev) => ({ ...prev, scope: value as "store" | "agent" }))
+                        }
+                      >
+                        <SelectTrigger className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="store">{t("gatewayScopeStore")}</SelectItem>
+                          <SelectItem value="agent">{t("gatewayScopeAgent")}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    {options.scope === "agent" ? (
+                      <div className="flex flex-col gap-1.5">
+                        <Label>{t("gatewayAgentId")}</Label>
+                        <Input
+                          value={options.agentId ?? ""}
+                          onChange={(event) =>
+                            setOptions((prev) => ({ ...prev, agentId: event.target.value }))
+                          }
+                          placeholder="agent-id"
+                        />
+                      </div>
+                    ) : null}
+
+                    {isHttp ? (
+                      <>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div className="flex flex-col gap-1.5">
+                            <Label>{t("gatewayHost")}</Label>
+                            <Input
+                              value={options.host ?? ""}
+                              onChange={(event) =>
+                                setOptions((prev) => ({ ...prev, host: event.target.value }))
+                              }
+                              placeholder="127.0.0.1"
+                            />
+                          </div>
+                          <div className="flex flex-col gap-1.5">
+                            <Label>{t("gatewayPort")}</Label>
+                            <Input
+                              type="number"
+                              min={1}
+                              max={65535}
+                              value={options.port ?? ""}
+                              onChange={(event) =>
+                                setOptions((prev) => ({
+                                  ...prev,
+                                  port: event.target.value ? Number(event.target.value) : undefined,
+                                }))
+                              }
+                              placeholder="1230"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex flex-col gap-1.5">
+                          <Label>{t("gatewayPath")}</Label>
+                          <Input
+                            value={options.path ?? ""}
+                            onChange={(event) =>
+                              setOptions((prev) => ({ ...prev, path: event.target.value }))
+                            }
+                            placeholder="/mcp"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2 rounded-md border border-dashed px-3 py-2">
+                          <Label htmlFor="gateway-persist-port" className="text-sm font-normal">
+                            {t("gatewayPersistPort")}
+                          </Label>
+                          <Switch
+                            id="gateway-persist-port"
+                            checked={persistPort}
+                            onCheckedChange={setPersistPort}
+                          />
+                        </div>
+                      </>
+                    ) : null}
+
+                    <div className="flex flex-col gap-1.5">
+                      <Label>{t("gatewayInstanceId")}</Label>
+                      <Input
+                        value={options.instanceId ?? ""}
+                        onChange={(event) =>
+                          setOptions((prev) => ({
+                            ...prev,
+                            instanceId: event.target.value || undefined,
+                          }))
+                        }
+                        placeholder={t("gatewayInstanceIdPlaceholder")}
+                      />
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <Label>{t("gatewaySessionKey")}</Label>
+                      <Input
+                        value={options.sessionKey ?? ""}
+                        onChange={(event) =>
+                          setOptions((prev) => ({
+                            ...prev,
+                            sessionKey: event.target.value || undefined,
+                          }))
+                        }
+                        placeholder={t("gatewaySessionKeyPlaceholder")}
+                      />
+                    </div>
+
+                    {/*
+                      Management-tool expose toggles used to live here. That capability is NOT
+                      part of the gateway: it belongs to a future standalone "mcpstore management
+                      MCP" (Settings → Management MCP). Do not re-attach expose flags to hub start.
+                    */}
+                  </div>
+                </div>
+              </TabsContent>
+            </Tabs>
+          </aside>
         </div>
-        <DialogFooter>
-          <Button disabled={busy} onClick={() => onStart(options, isHttp && persistPort)}>
-            {busy ? <Spinner data-icon="inline-start" /> : null}
-            {busy ? t("gatewayStarting") : t("gatewayStart")}
-          </Button>
-        </DialogFooter>
+
+        <div className="shrink-0 border-t px-5 py-3.5">
+          <DialogFooter className="sm:justify-between">
+            <div className="flex flex-col-reverse gap-2 sm:flex-row">
+              <Button disabled={busy} onClick={() => onStart(options, isHttp && persistPort)}>
+                {busy ? <Spinner data-icon="inline-start" /> : null}
+                {busy ? t("gatewayStarting") : t("gatewayStart")}
+              </Button>
+            </div>
+          </DialogFooter>
+        </div>
       </DialogContent>
     </Dialog>
   )
@@ -641,50 +751,20 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
   )
 }
 
-const NARRATIVE_KIND_LABEL_KEYS = {
-  tool: "gatewayCallKindTool",
-  prompt: "gatewayCallKindPrompt",
-  resource: "gatewayCallKindResource",
+const NARRATIVE_PRIMITIVES = {
+  tool: { labelKey: "gatewayCallKindTool", icon: WrenchIcon },
+  prompt: { labelKey: "gatewayCallKindPrompt", icon: ScrollTextIcon },
+  resource: { labelKey: "gatewayCallKindResource", icon: StickyNotesIcon },
 } as const
 
-type TranslateFn = (
-  key: string,
-  vars?: Record<string, string | number | null | undefined>,
-) => string
+type NarrativeStep = { key: Extract<I18nKey, `gatewayFlowNarrative${string}`>; kind: NarrativeKind }
 
-function buildNarrativeSteps(
-  record: GatewayRequestRecord,
-  callerLabel: string | undefined,
-  t: TranslateFn,
-): { key: string; kind: NarrativeKind; text: string }[] {
-  const caller = record.caller ? (callerLabel ?? record.caller) : t("gatewayCallDirect")
-  const steps: { key: string; kind: NarrativeKind; text: string }[] = [
-    {
-      key: "request",
-      kind: "muted",
-      text: t("gatewayFlowNarrativeRequest", {
-        caller,
-        kind: t(NARRATIVE_KIND_LABEL_KEYS[record.kind]),
-        name: record.name,
-      }),
-    },
-  ]
-
+function buildNarrativeSteps(record: GatewayRequestRecord): NarrativeStep[] {
+  const steps: NarrativeStep[] = [{ key: "gatewayFlowNarrativeRequest", kind: "muted" }]
   if (record.phase === "routing") {
-    steps.push({
-      key: "route",
-      kind: "emphasis",
-      text: t("gatewayFlowNarrativeRouting", { name: record.name }),
-    })
+    steps.push({ key: "gatewayFlowNarrativeRouting", kind: "emphasis" })
   } else if (record.upstream_name !== null) {
-    steps.push({
-      key: "route",
-      kind: "emphasis",
-      text: t("gatewayFlowNarrativeRouted", {
-        service: record.service_name,
-        upstream: record.upstream_name,
-      }),
-    })
+    steps.push({ key: "gatewayFlowNarrativeRouted", kind: "emphasis" })
     const mappingKey = record.namespace_applied
       ? record.name_mapped
         ? "gatewayFlowNarrativeNamespaceAndMapping"
@@ -693,54 +773,34 @@ function buildNarrativeSteps(
         ? "gatewayFlowNarrativeNameMapped"
         : "gatewayFlowNarrativePassThrough"
     steps.push({
-      key: "mapping",
+      key: mappingKey,
       kind: record.namespace_applied || record.name_mapped ? "detail" : "muted",
-      text: t(mappingKey, { name: record.name, upstream: record.upstream_name }),
     })
   } else {
-    steps.push({
-      key: "route",
-      kind: record.phase === "failed" ? "error" : "detail",
-      text: t(
-        record.phase === "failed"
-          ? "gatewayFlowNarrativeRouteFailed"
-          : "gatewayFlowNarrativeRouteMissing",
-      ),
-    })
+    steps.push(
+      record.phase === "failed"
+        ? { key: "gatewayFlowNarrativeRouteFailed", kind: "error" }
+        : { key: "gatewayFlowNarrativeRouteMissing", kind: "detail" },
+    )
   }
-
-  if (record.phase === "routing") {
-    steps.push({
-      key: "result",
-      kind: "muted",
-      text: t("gatewayFlowNarrativeCallWaiting"),
-    })
-  } else if (record.phase === "calling_upstream") {
-    steps.push({
-      key: "result",
-      kind: "emphasis",
-      text: t("gatewayFlowNarrativeCalling"),
-    })
-  } else if (record.phase === "succeeded") {
-    steps.push({
-      key: "result",
-      kind: "ok",
-      text: t("gatewayFlowNarrativeSucceeded", { ms: record.duration_ms }),
-    })
-  } else if (record.upstream_name === null) {
-    steps.push({
-      key: "result",
-      kind: "muted",
-      text: t("gatewayFlowNarrativeNotCalled"),
-    })
-  } else {
-    steps.push({
-      key: "result",
-      kind: "error",
-      text: t("gatewayFlowNarrativeFailed", { ms: record.duration_ms }),
-    })
+  switch (record.phase) {
+    case "routing":
+      steps.push({ key: "gatewayFlowNarrativeCallWaiting", kind: "muted" })
+      break
+    case "calling_upstream":
+      steps.push({ key: "gatewayFlowNarrativeCalling", kind: "emphasis" })
+      break
+    case "succeeded":
+      steps.push({ key: "gatewayFlowNarrativeSucceeded", kind: "ok" })
+      break
+    case "failed":
+      steps.push(
+        record.upstream_name === null
+          ? { key: "gatewayFlowNarrativeNotCalled", kind: "muted" }
+          : { key: "gatewayFlowNarrativeFailed", kind: "error" },
+      )
+      break
   }
-
   return steps
 }
 
@@ -759,19 +819,54 @@ function LatestCallNarrative({
     )
   }
 
-  const steps = buildNarrativeSteps(record, callerLabel, t)
-  const agentName = callerLabel ?? record.caller
+  const steps = buildNarrativeSteps(record)
   const service = services.data?.find((item) => item.instance_id === record.instance_id)
-  const brand = (
-    <span className="inline-flex items-center gap-1 align-middle font-semibold text-amber-700 dark:text-amber-400">
-      <MarkIcon />
-      mcpstore
-    </span>
-  )
-  const routeTemplate = t("gatewayFlowNarrativeRouted", {
-    service: "{service}",
-    upstream: "{upstream}",
-  }).replace(/^mcpstore/, "{brand}")
+  const { labelKey, icon: PrimitiveIcon } = NARRATIVE_PRIMITIVES[record.kind]
+  const values = {
+    caller: callerLabel ?? record.caller ?? t("gatewayCallDirect"),
+    brand: "mcpstore",
+    service: record.service_name,
+    upstream: record.upstream_name,
+    name: record.name,
+    kind: t(labelKey),
+    ms: record.duration_ms,
+  }
+  function renderSlot(slot: string, label: string, offset: number): ReactNode {
+    let icon: ReactNode
+    const primitive = slot === "kind" || slot === "name" || slot === "upstream"
+    if (primitive) {
+      if (!label) return label
+      icon = slot === "kind" ? null : <PrimitiveIcon aria-hidden className="size-4 shrink-0" />
+    } else if (slot === "brand") icon = <MarkIcon />
+    else if (slot === "caller" && record?.caller)
+      icon = <CallerLogo key={record.caller} clientId={record.caller} label={label} />
+    else if (slot === "service" && label)
+      icon = (
+        <McpIcon
+          key={service?.instance_id}
+          icons={service?.mcp?.serverInfo?.icons}
+          fallback={<DefaultServiceIcon className="size-4" />}
+          className="size-4"
+        />
+      )
+    else return label
+    return (
+      <span
+        key={`${slot}-${offset}`}
+        className={cn(
+          "inline-flex items-center gap-1 align-middle font-semibold [&>*]:size-[16px] [&>*]:shrink-0",
+          primitive
+            ? "text-pink-700 dark:text-pink-400"
+            : slot === "brand"
+              ? "text-amber-700 dark:text-amber-400"
+              : "text-blue-700 dark:text-blue-400",
+        )}
+      >
+        {icon}
+        {label}
+      </span>
+    )
+  }
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-muted/30 text-foreground">
@@ -796,53 +891,7 @@ function LatestCallNarrative({
                     step.kind === "muted" && "text-muted-foreground",
                   )}
                 >
-                  {step.key === "request" &&
-                  record.caller &&
-                  agentName &&
-                  step.text.startsWith(agentName) ? (
-                    <>
-                      <span className="inline-flex items-center gap-1 align-middle font-semibold text-blue-700 dark:text-blue-400">
-                        <CallerLogo
-                          key={record.caller}
-                          clientId={record.caller}
-                          label={agentName}
-                        />
-                        {agentName}
-                      </span>
-                      {step.text.slice(agentName.length)}
-                    </>
-                  ) : step.key === "route" &&
-                    record.phase !== "routing" &&
-                    record.upstream_name !== null ? (
-                    routeTemplate.split(/(\{brand\}|\{service\}|\{upstream\})/).map((part) => {
-                      if (part === "{brand}") return <span key="brand">{brand}</span>
-                      if (part === "{upstream}") return record.upstream_name
-                      if (part !== "{service}") return part
-                      return (
-                        record.service_name && (
-                          <span
-                            key="service"
-                            className="inline-flex items-center gap-1 align-middle font-semibold text-blue-700 dark:text-blue-400"
-                          >
-                            <McpIcon
-                              key={service?.instance_id}
-                              icons={service?.mcp?.serverInfo?.icons}
-                              fallback={<DefaultServiceIcon className="size-4" />}
-                              className="size-4"
-                            />
-                            {record.service_name}
-                          </span>
-                        )
-                      )
-                    })
-                  ) : step.key === "route" && step.text.startsWith("mcpstore") ? (
-                    <>
-                      {brand}
-                      {step.text.slice("mcpstore".length)}
-                    </>
-                  ) : (
-                    step.text
-                  )}
+                  {formatMessageParts(t(step.key), values, renderSlot)}
                 </span>
               </li>
             )

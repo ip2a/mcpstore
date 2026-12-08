@@ -192,6 +192,10 @@ export function getRecentFrames(
   return api(`/gateway/frames/recent${buildQuery(params)}`)
 }
 
+export function getCallFrames(callId: string): Promise<FrameRecord[]> {
+  return api(`/gateway/frames/call/${encodeURIComponent(callId)}`)
+}
+
 export function getFrameDetail(id: number): Promise<FrameRecord> {
   return api(`/gateway/frames/detail/${id}`)
 }

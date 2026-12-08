@@ -28,7 +28,9 @@ export function formatMessageParts<T>(
   for (const match of template.matchAll(/\{(\w+)\}/g)) {
     const [token, slot] = match
     parts.push(template.slice(end, match.index))
-    parts.push(Object.hasOwn(values, slot) ? render(slot, String(values[slot] ?? ""), match.index) : token)
+    parts.push(
+      Object.hasOwn(values, slot) ? render(slot, String(values[slot] ?? ""), match.index) : token,
+    )
     end = match.index + token.length
   }
   parts.push(template.slice(end))

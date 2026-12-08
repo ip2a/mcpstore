@@ -821,6 +821,15 @@ impl TelemetryLog {
         })
     }
 
+    pub fn call_frames(&self, request_id: &str) -> rusqlite::Result<Vec<FrameRecord>> {
+        let conn = self.read_conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {FRAME_COLUMNS} FROM frames WHERE request_id = ?1 AND face = 'gateway' AND ((direction = 'up' AND kind = 'request') OR (direction = 'down' AND kind IN ('response','error'))) ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([request_id], row_to_frame)?;
+        rows.collect()
+    }
+
     /// One session's frame timeline, oldest first.
     pub fn frame_history(
         &self,
