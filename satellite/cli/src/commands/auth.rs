@@ -1162,7 +1162,7 @@ mod tests {
             scopes: vec!["read".to_string()],
             required_scope: None,
             last_identity_rejected: false,
-            tool_result_challenge: false,
+            tool_result_challenge: None,
             client_secret_stored: Some(true),
             private_key_stored: None,
             trace: Vec::new(),

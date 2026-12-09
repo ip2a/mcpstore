@@ -215,7 +215,7 @@ function ServiceCardDialogBody({
   const routePaneRef = useRef<ServiceRoutePaneHandle>(null)
   const detailQuery = useServiceDetailQuery(listService, open)
   const service = detailQuery.data || listService
-  const authChallenge = useServiceAuthQuery(service).data?.tool_result_challenge === true
+  const authChallenge = useServiceAuthQuery(service).data?.tool_result_challenge != null
   const isSessionsTab = activeTab === "sessions"
   const connecting = isServiceStarting(service.state, busy, service.instance_id)
   const sessionFrames = useServiceCardSessionFrames(service.instance_id, open && isSessionsTab, {

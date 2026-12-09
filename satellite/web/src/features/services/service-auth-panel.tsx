@@ -42,6 +42,7 @@ import {
   type AuthStatusView,
   type AuthTraceStep,
   type ServiceInstance,
+  type ToolResultChallenge,
 } from "@/lib/api"
 import { getSelectedHost } from "@/lib/api/backend"
 import { queryKeys } from "@/lib/query-keys"
@@ -276,7 +277,7 @@ function ServiceAuthStatusView({
   const challenged =
     auth.status === "not_required" &&
     (service?.state?.failure?.code === "connection_auth_required" ||
-      auth.tool_result_challenge === true)
+      auth.tool_result_challenge != null)
 
   return (
     <span className={cn("inline-flex flex-wrap items-center gap-2", text)}>
@@ -609,9 +610,16 @@ function ProtectedServiceGuidance({
 
   if (method === "none") {
     return (
-      <GuidanceLine icon={<ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />}>
-        {t("authChallengeNone")}
-      </GuidanceLine>
+      <div className="flex flex-col gap-3">
+        {/* A refused tool call, when that is what asked: the method itself
+            cannot sign in, so the guidance stays "switch the method". */}
+        {auth?.tool_result_challenge ? (
+          <SignInReason challenge={auth.tool_result_challenge} />
+        ) : null}
+        <GuidanceLine icon={<ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />}>
+          {t("authChallengeNone")}
+        </GuidanceLine>
+      </div>
     )
   }
 
@@ -650,7 +658,7 @@ function ProtectedServiceGuidance({
             {t("oauthIdentityRejectedAfterLogin")}
           </GuidanceLine>
         ) : (
-          <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
+          <SignInReason challenge={auth?.tool_result_challenge} />
         )}
         <ServiceAuthHandoffError controller={controller} />
         <div className="flex flex-wrap gap-2">
@@ -748,7 +756,7 @@ function ProtectedServiceGuidance({
           {t("oauthIdentityRejectedAfterLogin")}
         </GuidanceLine>
       ) : (
-        <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
+        <SignInReason challenge={auth?.tool_result_challenge} />
       )}
       <ServiceAuthHandoffError controller={controller} />
       <div className="flex flex-wrap gap-2">
@@ -796,6 +804,24 @@ function ProtectedServiceGuidance({
         </Button>
       </div>
     </div>
+  )
+}
+
+/** Why a sign-in is needed. For a challenge carried by a tool result (the
+ * session stays open): the call that was refused and the scope it needs — and
+ * that mcpstore does not replay the call, the user runs it again. Otherwise
+ * the endpoint refused the connection itself. */
+function SignInReason({ challenge }: { challenge: ToolResultChallenge | null | undefined }) {
+  const { t } = useI18n()
+  if (!challenge) {
+    return <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
+  }
+  return (
+    <p className="break-words text-sm text-muted-foreground">
+      {challenge.scope
+        ? t("oauthToolResultChallengeScope", { tool: challenge.tool, scope: challenge.scope })
+        : t("oauthToolResultChallenge", { tool: challenge.tool })}
+    </p>
   )
 }
 

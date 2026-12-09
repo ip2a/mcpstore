@@ -437,7 +437,7 @@ async fn insufficient_scope_status_preserves_required_scope_until_lifecycle_chan
             scopes: vec!["tools.read".to_string()],
             required_scope: Some("resources.read tools.call".to_string()),
             last_identity_rejected: false,
-            tool_result_challenge: false,
+            tool_result_challenge: None,
             client_secret_stored: None,
             private_key_stored: None,
             trace: Vec::new(),

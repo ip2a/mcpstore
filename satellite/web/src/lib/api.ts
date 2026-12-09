@@ -93,6 +93,14 @@ export type AuthTraceStep = {
   detail?: string
 }
 
+/** The sign-in challenge a completed tool result carried: the call that was
+ * refused and the scope the server asked for. The challenge's other
+ * parameters are server text and never reach the view. */
+export type ToolResultChallenge = {
+  tool: string
+  scope?: string
+}
+
 export type AuthStatusView = {
   instance_id: string
   status: AuthStatus
@@ -105,8 +113,9 @@ export type AuthStatusView = {
   /** A completed tool result carried a sign-in challenge
    * (`_meta["mcp/www_authenticate"]`) while the service has no grant a
    * sign-in could start from: the session is open, but protected tools need
-   * a login. Without a grant the status reads `not_required`. */
-  tool_result_challenge?: boolean
+   * a login. Without a grant the status reads `not_required`. Absent once
+   * the same tool answers without a challenge or a grant exists. */
+  tool_result_challenge?: ToolResultChallenge | null
   /** The system keyring holds a client secret for this exact grant (client
    * identity, scopes, resource): `true` stored, `false` known absent, absent
    * when the keyring could not be read. The value itself is never returned. */

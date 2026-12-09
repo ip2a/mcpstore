@@ -11,7 +11,9 @@ use rmcp::ClientHandler;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::auth::{is_bearer_challenge, AuthConfig, AuthCoordinator, AuthStatus};
+use crate::auth::{
+    is_bearer_challenge, AuthConfig, AuthCoordinator, AuthStatus, ToolResultChallenge,
+};
 use crate::error::Result;
 use crate::error::{Error, FailureCode};
 use crate::identity::InstanceId;
@@ -319,13 +321,13 @@ async fn drive_tool_request(
 
         let ServerResult::InputRequiredResult(input_required) = response else {
             if let ServerResult::CallToolResult(result) = &response {
-                let challenges = tool_result_challenges(result);
                 note_tool_result_challenges(
                     instance_id,
                     resource,
+                    &params.name,
                     &auth_coordinator,
                     &auth,
-                    &challenges,
+                    &tool_result_challenges(result),
                 )
                 .await;
             }
@@ -649,16 +651,45 @@ fn insufficient_scope(resource: Option<&str>, challenges: &[String]) -> Option<O
     })
 }
 
+/// The challenge as the guidance shows it: the refused tool and the scope the
+/// server asked for — a scope refusal's own, else the first one named.
+fn tool_result_challenge(
+    tool: &str,
+    resource: Option<&str>,
+    challenges: &[String],
+) -> ToolResultChallenge {
+    // Server text headed for a status view: real scopes are short, anything
+    // longer is noise.
+    const MAX_SCOPE_CHARS: usize = 512;
+    let base = resource.and_then(|resource| url::Url::parse(resource).ok());
+    let scope = match insufficient_scope(resource, challenges) {
+        Some(scope) => scope,
+        None => base.as_ref().and_then(|base| {
+            challenges.iter().find_map(|challenge| {
+                rmcp::transport::auth::WWWAuthenticateParams::parse(challenge, base).scope
+            })
+        }),
+    };
+    ToolResultChallenge {
+        tool: tool.to_string(),
+        scope: scope.map(|scope| scope.chars().take(MAX_SCOPE_CHARS).collect()),
+    }
+}
+
 /// Turn a lazy sign-in refusal into auth state. The result itself still
 /// reaches the caller as it came.
 async fn note_tool_result_challenges(
     instance_id: InstanceId,
     resource: Option<&str>,
+    tool: &str,
     auth_coordinator: &AuthCoordinator,
     auth: &AuthConfig,
     challenges: &[String],
 ) {
     if challenges.is_empty() {
+        auth_coordinator
+            .clear_tool_result_challenge(instance_id, tool)
+            .await;
         return;
     }
     auth_coordinator
@@ -668,7 +699,10 @@ async fn note_tool_result_challenges(
         // No grant to sign in with, and a status that must keep reading
         // `NotRequired`: the view carries the challenge instead.
         auth_coordinator
-            .note_tool_result_challenge(instance_id)
+            .note_tool_result_challenge(
+                instance_id,
+                tool_result_challenge(tool, resource, challenges),
+            )
             .await;
     } else if let Some(scope) = insufficient_scope(resource, challenges) {
         auth_coordinator
@@ -1336,6 +1370,68 @@ mod tests {
         );
     }
 
+    /// The tool answers a grant-less service without a challenge.
+    async fn answers(coordinator: &AuthCoordinator, instance_id: InstanceId, tool: &'static str) {
+        note_tool_result_challenges(
+            instance_id,
+            Some("https://example.com/mcp"),
+            tool,
+            coordinator,
+            &AuthConfig::None,
+            &[],
+        )
+        .await;
+    }
+
+    #[test]
+    fn tool_result_challenge_names_the_refused_tool_and_its_scope() {
+        const URL: &str = "https://example.com/mcp";
+        const READ: &str = "Bearer scope=\"files.read\"";
+        // A scope refusal's scope outranks any other named scope.
+        assert_eq!(
+            tool_result_challenge(
+                "protected",
+                Some(URL),
+                &[SIGN_IN.to_string(), READ.to_string(), STEP_UP.to_string()]
+            ),
+            ToolResultChallenge {
+                tool: "protected".to_string(),
+                scope: Some("admin:write".to_string())
+            }
+        );
+        assert_eq!(
+            tool_result_challenge(
+                "protected",
+                Some(URL),
+                &[SIGN_IN.to_string(), READ.to_string()]
+            )
+            .scope
+            .as_deref(),
+            Some("files.read")
+        );
+        // No scope named, or no resource URL to read the challenge against:
+        // the refused tool alone.
+        assert_eq!(
+            tool_result_challenge("protected", Some(URL), &[SIGN_IN.to_string()]).scope,
+            None
+        );
+        assert_eq!(
+            tool_result_challenge("protected", Some("not a url"), &[STEP_UP.to_string()]).scope,
+            None
+        );
+        // Server text is capped.
+        assert_eq!(
+            tool_result_challenge(
+                "protected",
+                Some(URL),
+                &[format!("Bearer scope=\"{}\"", "s".repeat(600))]
+            )
+            .scope
+            .map(|scope| scope.len()),
+            Some(512)
+        );
+    }
+
     #[tokio::test]
     async fn in_band_challenge_reaches_the_caller_unchanged() {
         let (mut connection, server, _) = connect_fixture("execution-challenge", "challenge").await;
@@ -1386,6 +1482,7 @@ mod tests {
         note_tool_result_challenges(
             instance_id,
             Some(URL),
+            "protected",
             &coordinator,
             &AuthConfig::None,
             &[STEP_UP.to_string(), SIGN_IN.to_string()],
@@ -1395,21 +1492,64 @@ mod tests {
             .status_view(instance_id, &AuthConfig::None)
             .await;
         assert_eq!(view.status, AuthStatus::NotRequired);
-        assert!(view.tool_result_challenge);
+        // The guidance can name the refused tool and what was asked for it.
+        let challenge = ToolResultChallenge {
+            tool: "protected".to_string(),
+            scope: Some("admin:write".to_string()),
+        };
+        assert_eq!(view.tool_result_challenge, Some(challenge.clone()));
         // Kept for the next metadata discovery, as one header.
         assert_eq!(
             coordinator.remembered_challenge(instance_id, URL).await,
             Some(format!("{STEP_UP}, {SIGN_IN}"))
         );
+        // Another tool answering says nothing about it; the refused tool
+        // answering without a challenge ends the sign-in request.
+        answers(&coordinator, instance_id, "public").await;
+        assert_eq!(
+            coordinator
+                .status_view(instance_id, &AuthConfig::None)
+                .await
+                .tool_result_challenge,
+            Some(challenge)
+        );
+        answers(&coordinator, instance_id, "protected").await;
+        assert_eq!(
+            coordinator
+                .status_view(instance_id, &AuthConfig::None)
+                .await
+                .tool_result_challenge,
+            None
+        );
         // Once a grant exists the status carries the fact instead.
+        note_tool_result_challenges(
+            instance_id,
+            Some(URL),
+            "protected",
+            &coordinator,
+            &AuthConfig::None,
+            &[SIGN_IN.to_string()],
+        )
+        .await;
+        assert_eq!(
+            coordinator
+                .status_view(instance_id, &AuthConfig::None)
+                .await
+                .tool_result_challenge,
+            Some(ToolResultChallenge {
+                tool: "protected".to_string(),
+                scope: None,
+            })
+        );
         coordinator
             .initialize_status(instance_id, &grant, crate::auth::AuthMethod::OAuth)
             .await;
-        assert!(
-            !coordinator
+        assert_eq!(
+            coordinator
                 .status_view(instance_id, &grant)
                 .await
-                .tool_result_challenge
+                .tool_result_challenge,
+            None
         );
 
         // A scope refusal is a step-up, with the scope the server named.
@@ -1418,6 +1558,7 @@ mod tests {
         note_tool_result_challenges(
             instance_id,
             Some(URL),
+            "protected",
             &coordinator,
             &grant,
             &[STEP_UP.to_string()],
@@ -1441,6 +1582,7 @@ mod tests {
         note_tool_result_challenges(
             instance_id,
             Some(URL),
+            "protected",
             &coordinator,
             &grant,
             &[SIGN_IN.to_string()],

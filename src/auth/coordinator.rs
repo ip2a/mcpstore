@@ -21,7 +21,7 @@ use super::{
     AuthConfig, AuthCredentialKey, AuthError, AuthFlow, AuthMethod, AuthStatus, AuthStatusView,
     AuthorizationStart, ClientCredentialsAuthMethod, ClientSecret, KeyringClientSecretStore,
     KeyringCredentialStore, KeyringCredentials, KeyringPrivateKeyStore, KeyringStateStore,
-    PrivateKey, SystemKeyring,
+    PrivateKey, SystemKeyring, ToolResultChallenge,
 };
 
 const AUTHORIZATION_STATE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -60,12 +60,12 @@ pub struct AuthCoordinator {
     /// repeat is not the obvious fix and guidance should say so. Cleared
     /// when a new login starts or completes. In-memory only.
     identity_rejections: Arc<Mutex<HashSet<InstanceId>>>,
-    /// Instances whose last tool result carried a sign-in challenge while no
-    /// grant is configured: the session is open, protected tools need a
+    /// The sign-in challenge a tool result last carried, per instance, while
+    /// no grant is configured: the session is open, protected tools need a
     /// login, and the status cannot say so (it reads `NotRequired`). Cleared
-    /// once a grant exists, a login runs, or the instance goes away.
-    /// In-memory only.
-    tool_result_challenges: Arc<Mutex<HashSet<InstanceId>>>,
+    /// once a grant exists, a login runs, the same tool answers without a
+    /// challenge, or the instance goes away. In-memory only.
+    tool_result_challenges: Arc<Mutex<HashMap<InstanceId, ToolResultChallenge>>>,
     /// Bearer challenge from the last real handshake, keyed by instance and
     /// the exact resource URL it was issued for. Feeds rmcp's reactive
     /// metadata discovery (the challenge's resource_metadata pointer beats
@@ -100,7 +100,7 @@ impl AuthCoordinator {
             state_manager,
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             identity_rejections: Arc::new(Mutex::new(HashSet::new())),
-            tool_result_challenges: Arc::new(Mutex::new(HashSet::new())),
+            tool_result_challenges: Arc::new(Mutex::new(HashMap::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             challenges: Arc::new(Mutex::new(HashMap::new())),
             traces: Arc::new(Mutex::new(HashMap::new())),
@@ -160,7 +160,8 @@ impl AuthCoordinator {
                 .tool_result_challenges
                 .lock()
                 .await
-                .contains(&instance_id),
+                .get(&instance_id)
+                .cloned(),
             // Keyring presence needs the grant's base URL; the control plane
             // fills these in on top of this view.
             client_secret_stored: None,
@@ -216,8 +217,27 @@ impl AuthCoordinator {
     /// A completed tool result of this instance was refused with a Bearer
     /// challenge while no grant is configured. With a grant the auth status
     /// carries the same fact and this is not used.
-    pub(crate) async fn note_tool_result_challenge(&self, instance_id: InstanceId) {
-        self.tool_result_challenges.lock().await.insert(instance_id);
+    pub(crate) async fn note_tool_result_challenge(
+        &self,
+        instance_id: InstanceId,
+        challenge: ToolResultChallenge,
+    ) {
+        self.tool_result_challenges
+            .lock()
+            .await
+            .insert(instance_id, challenge);
+    }
+
+    /// The tool answered without a challenge: the sign-in it asked for is no
+    /// longer pending. Another tool's answer says nothing about it.
+    pub(crate) async fn clear_tool_result_challenge(&self, instance_id: InstanceId, tool: &str) {
+        let mut challenges = self.tool_result_challenges.lock().await;
+        if challenges
+            .get(&instance_id)
+            .is_some_and(|recorded| recorded.tool == tool)
+        {
+            challenges.remove(&instance_id);
+        }
     }
 
     async fn clear_identity_rejection(&self, instance_id: InstanceId) {
@@ -363,7 +383,7 @@ impl AuthCoordinator {
         self.tool_result_challenges
             .lock()
             .await
-            .retain(|instance_id| instance_ids.contains(instance_id));
+            .retain(|instance_id, _| instance_ids.contains(instance_id));
         self.challenges
             .lock()
             .await

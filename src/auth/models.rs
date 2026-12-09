@@ -34,9 +34,9 @@ pub struct AuthStatusView {
     /// (`_meta["mcp/www_authenticate"]`) while the service has no grant a
     /// sign-in could start from: the session is open, but protected tools
     /// need a login. Without a grant the status reads `NotRequired`, so the
-    /// challenge guidance hangs on this flag instead. In-memory only.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tool_result_challenge: bool,
+    /// challenge guidance hangs on this instead. In-memory only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_result_challenge: Option<ToolResultChallenge>,
     /// The system keyring holds a client secret for this exact grant (client
     /// identity, scopes, resource): `true` stored, `false` known absent,
     /// absent when the keyring could not be read. The value itself is never
@@ -52,6 +52,18 @@ pub struct AuthStatusView {
     /// text, tokens, or secrets ever enter it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trace: Vec<AuthTraceStep>,
+}
+
+/// The sign-in challenge a completed tool result carried, as the guidance
+/// shows it: which call was refused, and the scope the server asked for. The
+/// challenge's other parameters are server text and stay out of the view.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolResultChallenge {
+    /// The tool whose result was refused.
+    pub tool: String,
+    /// The `scope` parameter: a scope refusal's own, else the first named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// Presence of the write-only keyring material of one grant. `None` means
