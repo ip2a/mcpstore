@@ -1,4 +1,7 @@
-import { useMemo } from "react"
+import { useMemo, useState } from "react"
+import { DropdownMenu as MenuPrimitive } from "radix-ui"
+
+import "./existing-service-genie.css"
 
 import { useScopeServicesQuery, useScopesQuery } from "@/features/agents/queries"
 import { useAddServiceForm } from "@/features/services/use-add-service-form"
@@ -9,12 +12,13 @@ import {
   resolveHttpTransport,
   serviceInstanceToFields,
 } from "@/features/services/service-config-draft"
+import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
+import { McpIcon } from "@/components/shared/mcp-icon"
 import { DialogFormFooter } from "@/components/shared/dialog-form"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
-  DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
@@ -39,6 +43,7 @@ export function AddServiceForm({
   onCancel?: () => void
   showActions?: boolean
 }) {
+  const [menuBoundary, setMenuBoundary] = useState<HTMLFormElement | null>(null)
   const { t } = useI18n()
   const scopesQuery = useScopesQuery()
   const scopeOptions = useMemo(() => {
@@ -101,7 +106,14 @@ export function AddServiceForm({
           {t("fillFromExistingService")}
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="max-h-72 min-w-48 overflow-y-auto">
+      <MenuPrimitive.Content
+        side="top"
+        align="start"
+        sideOffset={8}
+        collisionBoundary={menuBoundary}
+        collisionPadding={8}
+        className="existing-service-genie"
+      >
         {storeServicesQuery.isPending ? (
           <DropdownMenuItem disabled>{t("loading")}</DropdownMenuItem>
         ) : existingServices.length === 0 ? (
@@ -109,16 +121,24 @@ export function AddServiceForm({
         ) : (
           existingServices.map((service) => (
             <DropdownMenuItem key={service.instance_id} onClick={() => fillFromExisting(service)}>
-              {service.service_name}
+              <McpIcon
+                icons={service.icons ?? service.mcp?.serverInfo?.icons}
+                className="size-5 shrink-0"
+                fallback={<DefaultServiceIcon className="size-5 shrink-0 text-muted-foreground" />}
+              />
+              <span className="min-w-0 flex-1">{service.service_name}</span>
+              <span className="max-w-[45%] shrink-0 truncate text-right text-xs text-muted-foreground">
+                by <span className="text-[#0077c2]">{service.scope.type === "store" ? "store" : service.scope.agent_id}</span>
+              </span>
             </DropdownMenuItem>
           ))
         )}
-      </DropdownMenuContent>
+      </MenuPrimitive.Content>
     </DropdownMenu>
   )
 
   return (
-    <form className={cn("@container flex min-h-0 flex-1 flex-col", className)} onSubmit={onSubmit}>
+    <form ref={setMenuBoundary} className={cn("@container flex min-h-0 flex-1 flex-col", className)} onSubmit={onSubmit}>
       <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[640px]:grid-cols-[minmax(0,25rem)_minmax(280px,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:pb-4">
         <ScrollPane className="min-h-0 pt-4 @min-[640px]:min-h-0">
           <FieldGroup className="gap-5 pr-1">
