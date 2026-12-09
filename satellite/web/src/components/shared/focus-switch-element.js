@@ -1,4 +1,4 @@
-/** Copied from local/参考项目/focus_switch.html — focus-switch custom element. */
+/** Focus-switch custom element. */
 (() => {
 'use strict';
 const QS = new URLSearchParams(location.search);
@@ -6,7 +6,7 @@ const FORCE_NOGL = QS.has('nogl');
 const FORCE_RM = QS.has('rm');
 
 /* =====================================================================
-   一、调色板：5 基础色 × 4 档 OKLab 明度（超色域逐步降饱和）= 20 色
+   Color Palette: 5 base colors × 4 levels of OKLab lightness = 20 colors
    ===================================================================== */
 const s2l = c => (c /= 255) <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 const l2s = c => c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
@@ -53,17 +53,17 @@ BASES.forEach(([hex, Ls], f) => {
   });
 });
 const hexOf = i => '#' + [0, 1, 2].map(j => PAL[i * 3 + j].toString(16).padStart(2, '0')).join('');
-// 编号：bg 0-3, surface 4-7, fg 8-11, muted 12-15, accent 16-19
+// Numbering: bg 0-3, surface 4-7, fg 8-11, muted 12-15, accent 16-19
 const B0 = 0, B1 = 1, B2 = 2, B3 = 3, S0 = 4, S1 = 5, S2 = 6, S3 = 7, F0 = 8, F1 = 9, F2 = 10, F3 = 11,
       M0 = 12, M1 = 13, M2 = 14, M3 = 15, A0 = 16, A1 = 17, A2 = 18, A3 = 19;
 document.documentElement.style.setProperty('--navy', hexOf(F0));
 const famOf = i => i >> 2, toneOf = i => i & 3;
-const DK = i => toneOf(i) > 0 ? i - 1 : (famOf(i) === 2 ? i : F3);      // 阴影：暗一档
-const LT = i => toneOf(i) < 3 ? i + 1 : (famOf(i) === 0 ? i : B3);      // 日光：亮一档
+const DK = i => toneOf(i) > 0 ? i - 1 : (famOf(i) === 2 ? i : F3);      // Shadow: one level darker
+const LT = i => toneOf(i) < 3 ? i + 1 : (famOf(i) === 0 ? i : B3);      // Daylight: one level brighter
 
 /* =====================================================================
-   材质：每种材质存 4 列（白天 / 黄昏 / 傍晚 / 夜）
-   编号 0-19 = 恒定颜色（窗外景色、屏幕等发光体），20+ = 室内材质
+   Materials: each material has 4 columns (day / dusk / evening / night)
+   Numbers 0-19 = constant colors (outdoor scenery, screens, etc.), 20+ = indoor materials
    ===================================================================== */
 const MT = new Uint8Array(256 * 4), LAMPI = new Uint8Array(256), DKT = new Uint8Array(256), LTT = new Uint8Array(256);
 const WALLISH = new Uint8Array(256);
@@ -73,7 +73,7 @@ function MAT(cols, wall) {
   const id = nMat++;
   for (let c = 0; c < 4; c++) MT[id * 4 + c] = cols[c];
   WALLISH[id] = wall ? 1 : 0;
-  LAMPI[id] = 16 + Math.min(3, toneOf(cols[0]) + (wall ? 1 : 0));   // 灯光：换成琥珀色（墙上亮一档）
+  LAMPI[id] = 16 + Math.min(3, toneOf(cols[0]) + (wall ? 1 : 0));   // Light: switch to amber (one level brighter on wall)
   return id;
 }
 const der = d => [d, DK(d), DK(DK(d)), DK(DK(DK(d)))];
@@ -119,7 +119,7 @@ const BASKETD = MAT([A1, A0, F3, F2]);
 const STEAM = MAT([B3, B3, M2, M1]);
 
 /* =====================================================================
-   像素世界缓冲：核心 192×112，四周 14 像素余量 → 220×140
+   Pixel World Buffer: core 192×112, 14 pixel margin on all sides → 220×140
    ===================================================================== */
 const OFF = 14, WW = 192 + OFF * 2, WH = 112 + OFF * 2, N = WW * WH;
 const mat = new Uint8Array(N), vari = new Uint8Array(N), emis = new Uint8Array(N);
@@ -147,7 +147,7 @@ const mix = (a, b, t) => a + (b - a) * t;
 const rnd = (a, b) => a + Math.random() * (b - a);
 const mod = (a, n) => ((a % n) + n) % n;
 
-/* 关键时刻（小时 → 列）0 白天 1 黄昏 2 傍晚 3 夜 */
+/* Key moments (hour → column) 0 day 1 dusk 2 evening 3 night */
 const KEYS = [[0, 3], [1.5, 3], [2.0, 3], [2.5, 2], [3.0, 1], [3.6, 0], [10, 0], [15, 0], [17, 1], [18, 1], [19, 2], [20.3, 3], [24, 3]];
 function columnsAt(h) {
   h = mod(h, 24);
@@ -160,7 +160,7 @@ function columnsAt(h) {
 const nightOf = h => { h = mod(h, 24); return clamp01(sstep(17.4, 20.2, h) + 1 - sstep(1.5, 3.6, h)); };
 
 /* =====================================================================
-   状态
+   State
    ===================================================================== */
 const RM_MQ = matchMedia('(prefers-reduced-motion: reduce)');
 let RM = FORCE_RM || RM_MQ.matches;
@@ -177,7 +177,7 @@ const W = {
   dust: Array.from({ length: 7 }, () => ({ u: Math.random(), w: Math.random(), ph: Math.random() * 6.28, sp: rnd(0.02, 0.05) })),
 };
 
-/* 拨杆位置 → 时钟 */
+/* Switch position → clock */
 function updateClock(dt) {
   const x = S.x;
   if (S.mode === 'fwd') {
@@ -200,12 +200,12 @@ function updateClock(dt) {
   }
   S.night = nightOf(S.h);
 }
-function clockFor(x) {   // 不改变状态，预测某位置的时钟（读屏用）
+function clockFor(x) {   // Predict clock at position without changing state (for screen reader)
   if (S.mode === 'fwd') return (S.atEnd && x >= 0.995) ? S.rightClock : (x >= 0.999 ? 21.5 : 12 + 9.5 * x);
   return mix(36, S.hLeave, x);
 }
 
-/* 故事时间线 */
+/* Story timeline */
 function story() {
   const st = {};
   const H = S.h;
@@ -260,10 +260,10 @@ function story() {
   }
   return st;
 }
-const STAGES = ['可以打扰', '进入专注', '专注', '结束专注', '休息'];
+const STAGES = ['Available', 'Entering focus', 'Focusing', 'Ending focus', 'Break'];
 
 /* =====================================================================
-   实时世界更新（30 帧）
+   Real-time World Update (30 fps)
    ===================================================================== */
 function spawnBubble(open, fast) {
   if (open) {
@@ -297,14 +297,14 @@ function codeLineAt(i) {
 }
 function updateWorld(dt, st) {
   W.t += dt;
-  // 台灯：闪两下后亮起
+  // Lamp: flash twice then turn on
   if (st.lamp && !W.lampPrev) W.flick = 0;
   W.lampPrev = st.lamp;
   if (st.lamp) {
     W.flick += dt; const f = W.flick;
     W.lampLevel = f < 0.07 ? 1 : f < 0.17 ? 0 : f < 0.24 ? 1 : f < 0.42 ? 0 : 1;
   } else W.lampLevel = 0;
-  // 打字
+  // Typing
   if (st.typing) {
     W.codeCol += st.cps * dt;
     let ln = codeLineAt(W.codeLine);
@@ -312,7 +312,7 @@ function updateWorld(dt, st) {
     W.elbowT -= dt;
     if (W.elbowT <= 0) { W.elbow ^= 1; W.elbowT = rnd(1.2, 2.4) / st.cps; }
   }
-  // 气泡
+  // Bubbles
   const open = st.o > 0.5;
   if (W.floodQ > 0) {
     W.floodT -= dt;
@@ -336,36 +336,36 @@ function updateWorld(dt, st) {
     if (b.type === 'hit' && b.t >= 0.75 && !b.hit) { b.hit = true; W.backlog++; }
   }
   W.bubbles = W.bubbles.filter(b => b.type === 'in' ? !b.done : b.t < 2.1);
-  // 手机、转头
+  // Phone, head turn
   W.buzz = Math.max(0, W.buzz - dt); W.phoneLit = Math.max(0, W.phoneLit - dt);
   W.lookCD = Math.max(0, W.lookCD - dt);
   if (W.look > 0) { W.look -= dt; if (W.look <= 0) { W.look = 0; W.unread = 0; } }
-  // 眨眼
+  // Blink
   W.blinkT -= dt;
   if (W.blinkT <= 0) { W.blink = 0.13; W.blinkT = rnd(2, 5.5); }
   W.blink = Math.max(0, W.blink - dt);
-  // 惊吓
+  // Startle
   W.startle = Math.max(0, W.startle - dt);
-  // 喝一口
+  // Sip
   if (st.sipOK) { W.sipT -= dt; if (W.sipT <= 0) { W.sip = 1.3; W.sipT = rnd(4.5, 8); } }
   else W.sip = 0;
   W.sip = Math.max(0, W.sip - dt);
-  // 鸟
+  // Bird
   W.birdT -= dt;
   if (!W.bird && W.birdT <= 0) { W.bird = { x: 17, y: rnd(23, 31) }; W.birdT = rnd(9, 16); }
   if (W.bird) { W.bird.x += 9 * dt; W.bird.y += Math.sin(W.t * 3) * 0.05; if (W.bird.x > 66) W.bird = null; }
-  // 走路速度（匆忙判断）
+  // Walking speed (hurry detection)
   W.walkSpeed = mix(W.walkSpeed, Math.abs(st.px - W.prevPx) / Math.max(dt, 1e-3), 0.3);
   W.prevPx = st.px;
   for (const d of W.dust) { d.u = mod(d.u + d.sp * dt, 1); d.ph += dt * 0.7; }
 }
 
 /* =====================================================================
-   画像素世界
+   Draw Pixel World
    ===================================================================== */
 const ROWS = [96, 98, 101, 104, 108, 112, 117, 123];
 const CLOUDS = [{ o: 0, sp: 0.55, y: 24, w: 5.5, h: 1.6 }, { o: 31, sp: 0.38, y: 30, w: 4, h: 1.2 }, { o: 50, sp: 0.7, y: 27, w: 3, h: 1 }];
-function ext(x, y) {    // 窗外：永远是白天的颜色
+function ext(x, y) {    // Outside window: always daytime colors
   let c = M3;
   if (y > 27 && bay(x, y) < (y - 27) / 9) c = B3;
   for (const cl of CLOUDS) {
@@ -378,16 +378,16 @@ function ext(x, y) {    // 窗外：永远是白天的颜色
   const nh = 42 + Math.round(2 * Math.sin(x * 0.17 + 1.3) + 1.2 * Math.sin(x * 0.45));
   if (y >= nh) c = y === nh ? S3 : S2;
   if (y >= 53) c = ((x * 7 + y * 3) % 11 === 0) ? S2 : S3;
-  // 对面房子
+  // House across the street
   if (y >= 45 && y <= 48) { const hw = y - 45; if (x >= 43 - hw && x <= 49 + hw) c = y === 45 ? A1 : A0; }
   if (y >= 49 && y <= 53 && x >= 41 && x <= 51) { c = B2; if ((x === 44 || x === 45) && (y === 50 || y === 51)) c = F2; if ((x === 48 || x === 49) && y >= 51) c = A0; if (y === 49) c = B1; }
-  // 两棵圆树
+  // Two round trees
   const t1 = ((x - 28) ** 2 + (y - 47.5) ** 2), t2 = ((x - 55.5) ** 2 + (y - 50) ** 2);
   if (x === 28 && y >= 51 && y <= 55) c = A0;
   if (x === 55 && y >= 52 && y <= 56) c = A0;
   if (t1 < 4.8 * 4.8) c = (x - 28 < -1 && y - 47.5 < 0) || ((x - 26) ** 2 + (y - 45.5) ** 2 < 4) ? S2 : S1;
   if (t2 < 3.3 * 3.3) c = ((x - 54.5) ** 2 + (y - 48.5) ** 2 < 2.2) ? S2 : S1;
-  // 偶尔飞过的鸟
+  // Occasionally passing bird
   if (W.bird) {
     const bx = Math.round(W.bird.x), by = Math.round(W.bird.y), up = (Math.floor(W.t * 6) & 1);
     if (!up && ((y === by && (x === bx - 1 || x === bx + 1)) || (y === by + 1 && x === bx))) c = F2;
@@ -427,12 +427,12 @@ function steam(bx, by, a, tall, seed) {
 
 function drawWindow(st) {
   const off = Math.round(st.o * 19);
-  // 外框（3 像素白框）
+  // Outer frame (3 pixel white frame)
   R(19, 17, 63, 65, WHITE);
   R(19, 17, 63, 17, WHITE, 3);
-  // 窗外与玻璃
+  // Outside window and glass
   for (let y = 20; y <= 62; y++) for (let x = 22; x <= 60; x++) P(x, y, ext(x, y), 0, 1);
-  // 撞玻璃的气泡（在玻璃后）
+  // Bubbles hitting glass (behind glass)
   const clipG = (X, Y) => X >= 22 && X <= 60 && Y >= 20 && Y <= 62;
   for (const b of W.bubbles) if (b.type === 'hit') {
     const t = b.t;
@@ -441,29 +441,29 @@ function drawWindow(st) {
     else { s = 1; flash = t < 0.83; sq = t >= 0.83 && t < 1.0; if (t >= 0.98) { const u = (t - 0.98) / 1.1; y += 8 * u * u + 2 * u; al = 1 - clamp01(u); } }
     drawBubble(x, y, s, sq, flash, al, clipG);
   }
-  // 玻璃上的斜向反光（只在有玻璃的部分）
+  // Diagonal reflection on glass (only on glazed parts)
   const glazed = (y) => (y >= 20 && y <= 39) || (y >= 42 - off && y <= 60 - off);
   for (let y = 20; y <= 62; y++) if (glazed(y)) for (let x = 23; x <= 59; x++) {
     const k = (x + y) % 15; if ((k === 0 || (k === 1 && (x + y) % 30 === 1)) && x < 50) VAR(x, y, 3);
   }
-  // 上扇的下横档（中梃）
+  // Bottom horizontal bar of upper sash (muntin)
   R(22, 40, 60, 41, WHITE);
-  // 下扇：往上推就是开窗
+  // Lower sash: push up to open window
   R(22, 40 - off, 60, 41 - off, WHITE); R(22, 40 - off, 60, 40 - off, WHITE, 3);
   R(22, 61 - off, 60, 62 - off, WHITE); R(22, 62 - off, 60, 62 - off, TRIM);
   R(22, 40 - off, 22, 62 - off, WHITE); R(60, 40 - off, 60, 62 - off, WHITE);
-  // 内框阴影
+  // Inner frame shadow
   for (let x = 22; x <= 60; x++) VAR(x, 20, 1);
-  // 窗台
+  // Windowsill
   R(16, 66, 66, 67, WHITE); R(16, 66, 66, 66, WHITE, 3); R(16, 67, 66, 67, TRIM);
   for (let x = 17; x <= 65; x++) VAR(x, 68, 1);
-  // 窗台上的小盆栽（开窗时被风吹得摇）
+  // Small potted plant on windowsill (sways in wind when window opens)
   const wind = RM ? 0 : st.o * (Math.sin(W.t * 4.3) * 0.8 + Math.sin(W.t * 7.1) * 0.5);
   R(39, 62, 43, 65, POT); R(39, 62, 43, 62, POT, 3); R(40, 65, 42, 65, POT, 1);
   const leaves = [[0, 61, LEAF], [2, 61, LEAF], [4, 61, LEAFL], [-1, 60, LEAFL], [1, 60, LEAF], [3, 60, LEAFL], [5, 60, LEAF],
     [0, 59, LEAFL], [2, 59, LEAF], [4, 59, LEAFL], [1, 58, LEAF], [3, 58, LEAFL], [-1, 58, LEAF], [2, 57, LEAFL], [5, 58, LEAFL], [0, 57, LEAF]];
   for (const [dx, y, m] of leaves) P(39 + dx + Math.round(wind * (61.5 - y) / 3), y, m);
-  // 百叶窗：从上往下降，每 3 行 2 行叶片 1 行日光
+  // Blinds: descend from top, every 3 rows: 2 slats 1 daylight
   R(20, 18, 62, 19, BLINDD); R(20, 18, 62, 18, BLIND);
   const L = Math.round(st.b * 43);
   for (let r = 0; r < L; r++) {
@@ -480,7 +480,7 @@ function drawWindow(st) {
 }
 
 function drawSunAndFloor(st) {
-  // 地板：木板越往前越宽
+  // Floor: wood planks get wider toward front
   for (let y = 96; y < 126; y++) {
     let r = 0; for (const rr of ROWS) if (y > rr) r++;
     const isSeam = ROWS.includes(y);
@@ -490,18 +490,18 @@ function drawSunAndFloor(st) {
       P(x, y, mod(x + offx, Lp) === 0 ? SEAM : FLOOR, (x * 13 + r * 7 + y * 3) % 29 === 0 ? 1 : 0);
     }
   }
-  // 椭圆地毯
+  // Oval rug
   for (let y = 97; y <= 111; y++) for (let x = 68; x <= 136; x++) {
     const d = Math.hypot((x - 102) / 32, (y - 104) / 6.8);
     if (d < 1) P(x, y, d > 0.84 ? RUGB : (d > 0.52 && d < 0.64) ? RUGL : RUG);
   }
-  // 日光光斑（斜），百叶窗放下后变成一条条亮线
+  // Sunlight patches (diagonal), becomes stripes when blinds are down
   const sun = (1 - S.night) * (st.o > 0.5 ? 1 : 0.92);
   if (sun > 0.02) {
     const Lb = Math.round(st.b * 43);
     for (let y = 97; y < 126; y++) {
       const f = (y - 97) / 28;
-      const v = 62 - f * 42;                       // 对应的窗户行
+      const v = 62 - f * 42;                       // Corresponding window row
       const covered = v < 20 + Lb;
       if (covered && (y - 97) % 2 === 1) continue;
       const x0 = Math.round(22 + f * 26), x1 = x0 + 37;
@@ -515,22 +515,22 @@ function drawSunAndFloor(st) {
 }
 
 function drawRoom(st) {
-  // 天花板 y<4，顶线 4–6
+  // Ceiling y<4, trim 4–6
   R(-14, -14, 205, 3, CEIL);
   R(-14, 4, 205, 5, WHITE); R(-14, 4, 205, 4, WHITE, 3); R(-14, 6, 205, 6, TRIM);
-  // 奶油色墙面
+  // Cream-colored wall
   R(-14, 7, 205, 73, WALL);
   for (let x = -14; x <= 205; x++) VAR(x, 7, 1);
-  // 白色腰板 y74–91，每 8 像素一条缝
+  // White wainscoting y74–91, seam every 8 pixels
   for (let y = 74; y <= 91; y++) for (let x = -14; x <= 205; x++) P(x, y, (mod(x, 8) === 0 && y > 75) ? TRIM : PANEL, y === 74 ? 3 : 0);
   R(-14, 75, 205, 75, TRIM);
-  // 踢脚线 92–95
+  // Baseboard 92–95
   R(-14, 92, 205, 95, BASE); R(-14, 92, 205, 92, TRIM);
   drawSunAndFloor(st);
 }
 
 function drawFrame() {
-  // 小画框 x76–92、y24–36
+  // Small picture frame x76–92, y24–36
   R(76, 24, 92, 36, DSEAM);
   R(77, 25, 91, 35, WHITE);
   for (let y = 26; y <= 34; y++) for (let x = 78; x <= 90; x++) {
@@ -544,13 +544,13 @@ function drawFrame() {
 }
 
 function drawShelf(st) {
-  // 书架 x162–190、y32–95
+  // Bookshelf x162–190, y32–95
   R(162, 32, 190, 95, DFRONT);
   R(164, 34, 188, 93, SBACK);
   for (const y of [32, 47, 63, 79]) { R(162, y, 190, y + 1, DTOP); R(162, y + 1, 190, y + 1, DFRONT); for (let x = 164; x <= 188; x++) VAR(x, y + 2, 1); }
   R(162, 94, 190, 95, DFRONT);
   R(162, 32, 163, 95, DFRONT); R(189, 32, 190, 95, DFRONT); R(190, 33, 190, 95, DSEAM);
-  // 书
+  // Books
   const books = (x0, yb, list) => {
     let x = x0;
     for (const [w, h, m, tilt] of list) {
@@ -560,15 +560,15 @@ function drawShelf(st) {
   };
   books(165, 46, [[2, 10, BK[0]], [2, 11, BK[1]], [3, 9, BK[3]], [2, 10, BK[2]], [2, 12, BK[4]], [2, 9, BK[6]], [2, 11, BK[5]], [3, 10, BK[0]], [2, 8, BK[7]]]);
   books(165, 78, [[2, 12, BK[3]], [3, 11, BK[5]], [2, 13, BK[0]], [2, 10, BK[4]]]);
-  // 篮子
+  // Basket
   R(176, 70, 187, 78, BASKET); for (let y = 71; y <= 78; y += 2) R(176, y, 187, y, BASKETD); for (let x = 176; x <= 187; x += 3) P(x, 70, BASKETD); R(176, 69, 187, 69, BASKETD);
   books(165, 93, [[3, 11, BK[1]], [2, 12, BK[6]], [2, 10, BK[2]], [3, 13, BK[3]], [2, 11, BK[0]], [2, 9, BK[5]], [3, 12, BK[4]], [2, 10, BK[7]], [2, 12, BK[1]]]);
-  // 第二层：水壶和豆子罐
+  // Second shelf: kettle and bean jar
   R(165, 56, 171, 62, KETTLE); R(166, 55, 170, 55, KETTLE); R(167, 54, 169, 54, KETTLED); R(165, 62, 171, 62, KETTLED);
   R(166, 57, 166, 60, KETTLE, 3); P(172, 57, KETTLED); P(173, 56, KETTLED); P(164, 58, KETTLED); P(163, 59, KETTLED); P(164, 60, KETTLED);
   R(176, 56, 179, 62, JAR); R(176, 58, 179, 62, BEANS); P(177, 59, BEANS, 1); P(178, 61, BEANS, 1); R(176, 55, 179, 55, DSEAM); P(176, 56, JAR, 3);
   steam(173, 55, st.kettle, 10, 1.7);
-  // 顶上一盆垂着藤的绿植
+  // Trailing plant on top shelf
   R(175, 27, 181, 31, POT); R(174, 26, 182, 26, POT, 3);
   const plant = [[173, 25], [174, 24], [176, 23], [177, 22], [178, 24], [180, 23], [181, 22], [183, 24], [184, 25], [175, 25], [179, 25], [182, 25], [176, 24], [178, 21]];
   for (const [x, y] of plant) { P(x, y, LEAF); P(x, y + 1, LEAFL); }
@@ -580,7 +580,7 @@ function drawShelf(st) {
 }
 
 function drawCup(x0, yb, steamA, seed) {
-  // 杯子 4 宽 x0..x0+3，底 yb
+  // Cup 4 pixels wide x0..x0+3, bottom at yb
   R(x0, yb - 4, x0 + 3, yb, WHITE); R(x0 + 3, yb - 4, x0 + 3, yb, TRIM);
   R(x0 + 1, yb - 4, x0 + 2, yb - 4, BEANS);
   P(x0 + 4, yb - 3, WHITE); P(x0 + 5, yb - 2, WHITE); P(x0 + 4, yb - 1, WHITE);
@@ -588,8 +588,8 @@ function drawCup(x0, yb, steamA, seed) {
 }
 
 function drawDesk(st) {
-  // 书桌面 y70、x68–157，左侧一条桌腿，右侧三格抽屉柜
-  for (let y = 73; y <= 95; y++) for (let x = 72; x <= 133; x++) VAR(x, y, 1);   // 桌下阴影
+  // Desk surface y70, x68–157, left leg, right three-drawer cabinet
+  for (let y = 73; y <= 95; y++) for (let x = 72; x <= 133; x++) VAR(x, y, 1);   // Shadow under desk
   R(68, 70, 157, 70, DTOP); R(68, 71, 157, 72, DFRONT); R(68, 72, 157, 72, DSEAM);
   R(69, 73, 71, 95, DFRONT); R(71, 73, 71, 95, DSEAM);
   R(134, 73, 156, 95, DFRONT);
@@ -597,11 +597,11 @@ function drawDesk(st) {
   R(134, 73, 134, 95, DSEAM);
   for (const y of [76, 83, 91]) R(143, y, 147, y, DTOP);
   for (let x = 66; x <= 158; x++) { VAR(x, 96, 1); VAR(x, 97, 1); }
-  // 小画框已画；显示器 x113–136、y47–61，下面有支架
+  // Small picture frame already drawn; monitor x113–136, y47–61, with stand below
   R(112, 46, 137, 62, DARK); R(112, 46, 137, 46, DARK2);
   R(123, 63, 126, 67, DARK); R(124, 63, 124, 67, DARK2); R(119, 68, 130, 69, DARK); R(119, 68, 130, 68, DARK2);
   drawScreen(st);
-  // 台灯 x147：底座、立杆、斜臂，灯罩 y52–55
+  // Desk lamp x147: base, pole, angled arm, shade y52–55
   R(144, 68, 150, 69, LAMPB); R(145, 67, 149, 67, LAMPB);
   R(147, 50, 147, 66, LAMPB); P(147, 49, DARK);
   P(146, 50, LAMPB); P(145, 51, LAMPB); P(144, 51, LAMPB);
@@ -610,16 +610,16 @@ function drawDesk(st) {
   R(141, 52, 144, 52, sh); R(140, 53, 145, 53, sh); R(139, 54, 146, 54, sh); R(138, 55, 147, 55, shd);
   if (!on) { R(141, 52, 144, 52, SHADE, 3); R(138, 55, 147, 55, SHADE, 1); }
   if (on) { R(140, 56, 145, 56, B3, 0, 3); R(141, 57, 144, 57, A3, 0, 3); }
-  // 手机 x73
+  // Phone x73
   const jit = (W.buzz > 0 && !RM) ? ((Math.floor(W.t * 30) & 1) ? 1 : -1) : 0;
   const phx = 72 + jit;
   R(phx, 68, phx + 4, 69, DARK); R(phx, 68, phx + 4, 68, DARK2);
   if (W.phoneLit > 0) R(phx + 1, 68, phx + 3, 68, B3, 0, 2); else R(phx + 1, 68, phx + 3, 68, F0);
   if (W.unread > 0) { P(phx + 5, 67, A1, 0, 2); }
-  // 杯子 x82
+  // Cup x82
   const sipping = W.sip > 0.15 && W.sip < 1.15 && st.seated && !RM;
   if (st.cup === 'desk' && !sipping) drawCup(81, 69, st.cupSteam, 0.4);
-  // 耳机放在 x140
+  // Headphones at x140
   if (st.hp === 'desk' && st.reach < 0.95) drawHeadphonesDesk(140, 68);
 }
 function drawHeadphonesDesk(cx, yb) {
@@ -664,13 +664,13 @@ function drawPersonSeated(st) {
   const ht = 47 - (st.lean ? 1 : 0) - (startled ? 2 : 0);
   const look = W.look > 0 && st.hp !== 'head' && !startled;
   const hx = 92 + (look ? -1 : 0);
-  // 上衣：橄榄绿
+  // Jacket: olive green
   R(89, ht + 10, 103, ht + 10, SHIRT);
   R(88, ht + 11, 104, 72, SHIRT);
   R(88, ht + 11, 88, 72, SHIRTD); R(104, ht + 11, 104, 72, SHIRTD);
   R(96, ht + 13, 96, ht + 17, SHIRTD);
   R(93, ht + 10, 99, ht + 10, SHIRTD);
-  // 手臂
+  // Arms
   const u = st.arms;
   const typing = st.typing && !RM;
   if (u > 0) {
@@ -684,7 +684,7 @@ function drawPersonSeated(st) {
     R(87, ht + 12, 87, ht + 16 + eL, SHIRT); P(86, ht + 16 + eL, SHIRTD); P(86, ht + 15 + eL, SHIRT);
     R(105, ht + 12, 105, ht + 16 + eR, SHIRT); P(106, ht + 16 + eR, SHIRTD); P(106, ht + 15 + eR, SHIRT);
   }
-  // 伸手拿耳机 / 戴耳机
+  // Reach for headphones / wearing headphones
   if (st.reach > 0) {
     const tx = mix(105, 139, st.reach), ty = mix(ht + 14, 64, st.reach);
     line(105, ht + 12, tx, ty, SHIRT); P(tx, ty, SKIN); P(tx + 1, ty, SKIN);
@@ -694,16 +694,16 @@ function drawPersonSeated(st) {
     line(105, ht + 12, tx, ty + 2, SHIRT); P(tx, ty + 1, SKIN);
     R(tx - 2, ty - 2, tx + 2, ty - 2, WHITE); R(tx - 3, ty - 1, tx - 2, ty + 1, WHITE); R(tx + 2, ty - 1, tx + 3, ty + 1, WHITE);
   }
-  // 喝一口
+  // Sip
   const sipping = W.sip > 0.15 && W.sip < 1.15 && !RM;
   if (sipping) { line(88, ht + 12, 90, ht + 8, SHIRT); P(91, ht + 7, SKIN); R(89, ht + 4, 91, ht + 7, WHITE); P(91, ht + 4, BEANS); }
-  // 脖子
+  // Neck
   R(95, ht + 9, 97, ht + 9, SKIND);
-  // 后脑：9 像素宽黑发，带一点高光
+  // Back of head: 9 pixels wide black hair with slight highlight
   const rows = [[2, 6], [1, 7], [0, 8], [0, 8], [0, 8], [0, 8], [0, 8], [0, 8], [1, 7]];
   rows.forEach(([a, b], r) => R(hx + a, ht + r, hx + b, ht + r, HAIR));
   P(hx + 3, ht + 1, HAIRHI); P(hx + 4, ht + 1, HAIRHI); P(hx + 2, ht + 2, HAIRHI); P(hx + 5, ht + 0, HAIRHI);
-  // 两侧耳朵
+  // Ears on both sides
   if (look) {
     R(hx, ht + 4, hx + 1, ht + 7, SKIN); P(hx - 1, ht + 5, SKIN); P(hx, ht + 8, SKIND);
     P(hx + 1, ht + 4, W.blink > 0 ? SKIN : F0);
@@ -711,14 +711,14 @@ function drawPersonSeated(st) {
   } else {
     P(hx - 1, ht + 4, SKIN); P(hx - 1, ht + 5, SKIND); P(hx + 9, ht + 4, SKIN); P(hx + 9, ht + 5, SKIND);
   }
-  // 灰蓝色亮边（房间暗、屏幕是主要光源）
+  // Gray-blue highlight edge (room dark, screen is main light source)
   if (S.night > 0.5 && st.screen) {
     P(hx + 7, ht + 1, M2); for (let r = 2; r <= 7; r++) P(hx + 8, ht + r, M2); P(hx + 7, ht + 8, M2);
     P(102, ht + 10, M2); P(103, ht + 10, M2); P(104, ht + 11, M2); P(104, ht + 12, M2); P(105, ht + 12, M2);
   }
-  // 耳机：白色，头梁 + 两个耳罩
+  // Headphones: white, headband + two ear cups
   if (st.hp === 'head') {
-    if (startled) {          // 滑到脖子上
+    if (startled) {          // Slid down to neck
       R(hx, ht + 10, hx + 8, ht + 10, WHITE);
       R(hx - 2, ht + 9, hx - 1, ht + 11, WHITE); R(hx + 9, ht + 9, hx + 10, ht + 11, WHITE); P(hx - 1, ht + 10, TRIM); P(hx + 9, ht + 10, TRIM);
     } else {
@@ -730,12 +730,12 @@ function drawPersonSeated(st) {
     const y = ht - 8;
     R(hx + 1, y, hx + 7, y, WHITE); R(hx - 1, y + 1, hx, y + 3, WHITE); R(hx + 8, y + 1, hx + 9, y + 3, WHITE);
   }
-  // 惊吓："！"
+  // Startle: "!"
   if (startled) { R(96, ht - 7, 96, ht - 5, A1, 0, 4); P(96, ht - 3, A1, 0, 4); }
 }
 
 function drawChair() {
-  // 办公椅中心 x96（在人前面）
+  // Office chair center x96 (in front of person)
   R(90, 66, 102, 79, DARK); R(89, 67, 103, 78, DARK); R(91, 66, 101, 66, DARK2); R(89, 67, 89, 78, DARK2);
   R(92, 69, 100, 69, DARK2);
   R(86, 80, 106, 81, DARK); R(86, 80, 106, 80, DARK2);
@@ -755,26 +755,26 @@ function drawPersonStanding(st) {
   const amp = st.walking ? (hurry ? 4 : 3) : 0;
   const ph = st.px * (hurry ? 0.5 : 0.62);
   const sw = Math.round(Math.sin(ph) * amp);
-  // 后腿
+  // Back leg
   const hipY = y0 + 28;
   const leg = (dx, m) => { line(px - 1, hipY, px - 1 + dx, y0 + 56, m); line(px, hipY, px + dx, y0 + 56, m); P(px - 1 + dx, y0 + 57, F0); P(px + dx, y0 + 57, F0); P(px + dx + f, y0 + 57, F0); };
   leg(-sw * f, PANTSD);
-  // 后臂
+  // Back arm
   const armSw = Math.round(Math.sin(ph) * (amp ? amp * 0.8 : 0));
   if (!(st.cup === 'hand' || st.reachK)) line(px - f, y0 + 11, px - f + armSw * f, y0 + 24, SHIRTD);
-  // 身体
+  // Body
   R(px - 2, y0 + 9, px + 1, y0 + 9, SHIRT);
   R(px - 3, y0 + 10, px + 2, y0 + 28, SHIRT);
   R(f > 0 ? px - 3 : px + 2, y0 + 10, f > 0 ? px - 3 : px + 2, y0 + 28, SHIRTD);
   R(px - 3, y0 + 27, px + 2, y0 + 28, PANTS);
   leg(sw * f, PANTS);
-  // 头
+  // Head
   HEAD.forEach((row, r) => { for (let c = 0; c < 6; c++) { const ch = row[c]; if (ch === '.') continue;
     let m = ch === 'H' ? HAIR : ch === 'E' ? SKIND : SKIN; if (ch === 'O') m = W.blink > 0 ? SKIN : F0;
     P(X(c), y0 + r, m); } });
   P(X(1), y0 + 1, HAIRHI);
   R(px - 1, y0 + 8, px, y0 + 8, SKIND);
-  // 前臂
+  // Forearm
   if (st.cup === 'hand') {
     line(px, y0 + 11, px, y0 + 18, SHIRT); line(px, y0 + 18, px + 3 * f, y0 + 18, SHIRT); P(px + 4 * f, y0 + 18, SKIN);
     const cx = f > 0 ? px + 4 : px - 7;
@@ -837,10 +837,10 @@ function drawWorld(st) {
   drawBubblesIn();
 }
 
-/* 解析：抖动选列 + 照明变体 → RGBA；同时累加光场 */
+/* Resolve: dithered column selection + lighting variants → RGBA; also accumulate light field */
 const GC = 72, CELL = WW / GC, GR = Math.ceil(WH / CELL);
 const LG = new Float32Array(GC * GR * 3), LT1 = new Float32Array(GC * GR * 3), LT2 = new Float32Array(GC * GR * 3), LOUT = new Float32Array(GC * GR * 4);
-const EW = [0, 0.05, 0.42, 4.0, 2.2];   // 1 天光 2 屏幕 3 台灯 4 手机/闪光
+const EW = [0, 0.05, 0.42, 4.0, 2.2];   // 1 daylight 2 screen 3 desk lamp 4 phone/flash
 const lampInfo = { x: 0, y: 0, i: 0 };
 function resolve(h) {
   const [c0, c1, tt] = columnsAt(h);
@@ -866,7 +866,7 @@ function resolve(h) {
   if (lw > 0) { lampInfo.x = lx / lw + 0.5; lampInfo.y = ly / lw + 0.5; }
   else if (!lampInfo.x) { lampInfo.x = 142.5 + OFF; lampInfo.y = 56 + OFF; }
   lampInfo.i = W.lampLevel;
-  // 两次半径 1 + 两次半径 3 × 0.55
+  // Two passes radius 1 + two passes radius 3 × 0.55
   const area = CELL * CELL;
   for (let k = 0; k < LG.length; k++) LG[k] /= area;
   boxBlur(LG, LT1, 1); boxBlur(LT1, LT1, 1);
@@ -898,7 +898,7 @@ function renderWorld(st) {
 }
 
 /* =====================================================================
-   WebGL2 合成
+   WebGL2 Compositing
    ===================================================================== */
 const VS = `#version 300 es
 in vec2 aP; void main(){ gl_Position = vec4(aP,0.0,1.0); }`;
@@ -938,7 +938,7 @@ void main(){
   vec2 hsW=uCap.zw-uShell;
   float dW=sdSt(p,hsW);
   vec2 lp=uLamp.xy;
-  // ---- 外面：一大一小两层柔影 + 台灯漏光 ----
+  // ---- Outside: two layers of soft shadow (large and small) + desk lamp glow ----
   float s1=1.0-smoothstep(-0.08*capH,0.115*capH,sdSt(p-vec2(0.0,0.035*capH),uCap.zw));
   float s2=1.0-smoothstep(-0.015*capH,0.035*capH,sdSt(p-vec2(0.0,0.014*capH),uCap.zw));
   float sa=1.0-(1.0-0.16*s1)*(1.0-0.30*s2);
@@ -946,7 +946,7 @@ void main(){
   float edgeF=1.0-smoothstep(0.07*capH,0.155*capH,dC);
   ga=clamp(ga,0.0,0.6)*edgeF; sa*=edgeF;
   vec4 outside=vec4(uLampCol*ga, ga+sa*(1.0-ga));
-  // ---- 外壳 ----
+  // ---- Shell ----
   float t=clamp(-dC/uShell,0.0,1.0);
   vec2 g=gSt(p,uCap.zw);
   float th=t*3.14159265;
@@ -961,11 +961,11 @@ void main(){
   float fill=smoothstep(0.55,1.0,dot(r,normalize(vec3(0.1,0.88,0.45))));
   float fr=0.06+0.94*pow(1.0-clamp(n.z,0.0,1.0),3.0);
   sc+= vec3(1.0,0.99,0.97)*(box*0.80+fill*0.10)*mix(0.30,1.0,fr);
-  sc*= mix(1.0,0.66,smoothstep(0.5,1.0,t));             // 靠窗一侧压暗，凹陷感
+  sc*= mix(1.0,0.66,smoothstep(0.5,1.0,t));             // Darken window side, create concave feel
   sc*= mix(1.0,0.86,smoothstep(0.35,0.0,t)*smoothstep(0.0,0.6,g.y));
   vec3 toL=vec3(lp-fp,0.55*capH); float dl=length(toL);
   sc+= uLampCol*uLamp.z*0.65*max(dot(n,toL/dl),0.0)*exp(-length(fp-lp)/(0.55*capH));
-  // ---- 窗口 ----
+  // ---- Window ----
   vec3 bg=scene(fp);
   vec2 lc=uLens.xy, lr=uLens.zw; float lmin=min(lr.x,lr.y);
   vec2 q=(fp-lc)/lr; float d=length(q);
@@ -973,11 +973,11 @@ void main(){
   vec2 qs=(fp-lc-vec2(0.0,so))/(lr*(1.0+0.03*uLift));
   float dsd=(length(qs)-1.0)*lmin;
   bg*=1.0-(1.0-smoothstep(-sb,sb,dsd))*(0.30+0.12*uLift);
-  bg*=1.0-0.40*smoothstep(-0.04*capH,0.01*capH,sdSt(p-vec2(0.0,0.03*capH),hsW));   // 上沿内阴影
-  bg*=1.0-0.38*exp(dW/(0.012*capH));                                                // 一圈暗边
+  bg*=1.0-0.40*smoothstep(-0.04*capH,0.01*capH,sdSt(p-vec2(0.0,0.03*capH),hsW));   // Upper edge inner shadow
+  bg*=1.0-0.38*exp(dW/(0.012*capH));                                                // Ring of dark edge
   float dg=(p.x*0.55+p.y)/capH;
   float hl=smoothstep(-0.62,-0.30,dg)*(1.0-smoothstep(-0.30,0.02,dg));
-  bg=bg+(1.0-bg)*hl*0.075;                                                           // 大面积很淡的斜向高光
+  bg=bg+(1.0-bg)*hl*0.075;                                                           // Large area subtle diagonal highlight
   vec3 win=bg;
   if(d<1.0+2.0/lmin){
     float sd, ds=0.0;
@@ -990,10 +990,10 @@ void main(){
     lens.g=scene(lc+dir*sd*lr).g;
     lens.b=scene(lc+dir*sd*(1.0+k*0.5)*lr).b;
     float rim=smoothstep(0.70,0.92,d)*(1.0-smoothstep(0.93,1.0,d));
-    lens+=vec3(1.0,0.97,0.90)*rim*pow(clamp(dir.y,0.0,1.0),1.6)*0.32;            // 下沿内侧聚光
+    lens+=vec3(1.0,0.97,0.90)*rim*pow(clamp(dir.y,0.0,1.0),1.6)*0.32;            // Lower edge inner spotlight
     float tr=1.0-smoothstep(0.0,0.45,length((q-vec2(-0.06,-0.60))*vec2(0.75,1.6)));
-    lens=lens+(1.0-lens)*tr*0.20;                                                 // 上方柔和反光
-    lens*=1.0-0.45*smoothstep(0.80,1.0,d);                                        // 边缘靠变暗显厚度
+    lens=lens+(1.0-lens)*tr*0.20;                                                 // Soft reflection above
+    lens*=1.0-0.45*smoothstep(0.80,1.0,d);                                        // Darken edges to show thickness
     lens*=1.0+0.03*uLift;
     float a=clamp((1.0-d)*lmin+0.5,0.0,1.0);
     win=mix(bg,lens,a);
@@ -1007,7 +1007,7 @@ void main(){
 }`;
 
 /* =====================================================================
-   组件
+   Component
    ===================================================================== */
 class FocusSwitch extends HTMLElement {
   connectedCallback() {
@@ -1017,7 +1017,7 @@ class FocusSwitch extends HTMLElement {
     this.btn.type = 'button';
     this.btn.setAttribute('role', 'switch');
     this.btn.setAttribute('aria-checked', 'false');
-    this.btn.setAttribute('aria-label', '专注模式');
+    this.btn.setAttribute('aria-label', 'Focus mode');
     this.live = document.createElement('div');
     this.live.className = 'sr'; this.live.setAttribute('aria-live', 'polite'); this.live.setAttribute('role', 'status');
     this.append(this.canvas, this.btn, this.live);
@@ -1073,7 +1073,7 @@ class FocusSwitch extends HTMLElement {
     const W_ = Math.max(2, Math.round(rect.width * dpr)), H_ = Math.max(2, Math.round(rect.height * dpr));
     this.canvas.width = W_; this.canvas.height = H_;
     this.canvas.style.width = (W_ / dpr) + 'px'; this.canvas.style.height = (H_ / dpr) + 'px';
-    // 尺寸
+    // Dimensions
     const capH = H_ / 1.32, capW = capH * 1.85, cx = W_ / 2, cy = H_ / 2;
     const shell = capH * 0.046;
     const winH = capH - 2 * shell, winW = capW - 2 * shell;
@@ -1178,14 +1178,14 @@ class FocusSwitch extends HTMLElement {
       if (S.x > 1) { S.x = 1; S.v = Math.min(0, S.v); }
       if (Math.abs(S.target - S.x) < 1e-4 && Math.abs(S.v) < 1e-3) { S.x = S.target; S.v = 0; }
     }
-    // 到端点再弹一下
+    // Bounce once at endpoint
     const atEnd = !S.dragging && (S.x <= 0.002 || S.x >= 0.998);
     if (atEnd && !S.settledArrive) { S.settledArrive = true; if (!RM) S.sv -= Math.min(3, Math.abs(this.arrV || 0)) * 2.2; }
     if (!atEnd) S.settledArrive = false;
     this.arrV = S.v;
-    // 透镜浮起
+    // Lens lift
     S.lift += ((S.dragging ? 1 : 0) - S.lift) * (1 - Math.exp(-14 * dt));
-    // 欠阻尼弹簧拉伸
+    // Underdamped spring stretch
     if (RM) { S.s = 0; S.sv = 0; }
     else {
       const sT = Math.abs(S.v) * 0.42;
@@ -1206,11 +1206,11 @@ class FocusSwitch extends HTMLElement {
   }
   kick() { if (!this.running && this.visible && !document.hidden) { this.running = true; this.last = performance.now(); requestAnimationFrame(this.loop.bind(this)); } }
   loop(now) {
-    if (!this.visible || document.hidden) { this.running = false; return; }   // 移出屏幕就暂停
+    if (!this.visible || document.hidden) { this.running = false; return; }   // Pause when out of screen
     const dt = Math.min(0.05, Math.max(0, (now - this.last) / 1000)); this.last = now;
     this.tick(dt);
     this.draw(now / 1000);
-    if (RM && this.isSettled() && !this.pendingTap && !(S.mode === 'fwd' && S.atEnd && S.rightClock < 23.4)) { this.running = false; return; }  // 减弱动效：静止时停止绘制
+    if (RM && this.isSettled() && !this.pendingTap && !(S.mode === 'fwd' && S.atEnd && S.rightClock < 23.4)) { this.running = false; return; }  // Reduced motion: stop drawing when static
     requestAnimationFrame(this.loop.bind(this));
   }
   tick(dt) {
@@ -1300,7 +1300,7 @@ if (!customElements.get('focus-switch')) {
   customElements.define('focus-switch', FocusSwitch);
 }
 
-/* 测试钩子 */
+/* Test hooks */
 window.__focus = {
   get el() { return document.querySelector('focus-switch'); },
   get mode() { const el = this.el; return el && el.mode; },

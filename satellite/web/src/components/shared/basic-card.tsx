@@ -5,7 +5,7 @@ import { cn } from "@/lib/utils"
 /** Media size inside the 32×32 icon slot (slot is owned by BasicCard). */
 export const basicCardIconClassName = "size-[30px]"
 
-/** Basic card (基础卡牌): layout-only list card shell. Owns position, size, type, spacing. */
+/** Basic card: layout-only list card shell. Owns position, size, type, spacing. */
 export function BasicCard({
   className,
   icon,

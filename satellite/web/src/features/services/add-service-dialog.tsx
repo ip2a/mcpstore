@@ -52,7 +52,12 @@ export function AddServiceDialog(props: {
           </Button>
         </DialogTrigger>
       ) : null}
-      <DialogContent className="@container flex max-h-[85dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
+      <DialogContent
+        className={cn(
+          "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
+          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
+        )}
+      >
         <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
           <DialogTitle>{t("navAddService")}</DialogTitle>
         </DialogHeader>

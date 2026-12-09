@@ -61,7 +61,7 @@ function rubber(value: number) {
 }
 
 /**
- * Elastic right-edge resize for the left sidebar — physics from local/弹性面板缩放.html
+ * Elastic right-edge resize for the left sidebar — physics from elastic panel scaling demo
  * (rubber + spring). No visible handle glyph.
  */
 export function useElasticSidebarWidth() {
