@@ -1,36 +1,15 @@
 import type { ReactNode } from "react"
 
-import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
+import { InfoPanel, InfoRow } from "@/features/settings/settings-section"
 import { useI18n } from "@/lib/i18n-context"
 import { formatDateTime } from "@/lib/format"
 import { findToolStatus, getToolOutputSchema, getToolSchema } from "@/lib/tool-info"
 import type { ServiceInstance, ServiceState, ToolInfo } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
-function DetailField({
-  label,
-  value,
-  mono = true,
-}: {
-  label: string
-  value: ReactNode
-  mono?: boolean
-}) {
-  const empty = value == null || value === ""
-  const body = empty ? "—" : value
+function DetailValue({ children, mono = true }: { children: ReactNode; mono?: boolean }) {
   return (
-    <SettingsRow
-      title={label}
-      description={
-        typeof body === "string" && !mono ? (
-          body
-        ) : (
-          <span className={cn("break-words", mono && !empty && "font-mono text-[13px]")}>
-            {body}
-          </span>
-        )
-      }
-    />
+    <span className={cn("[overflow-wrap:anywhere]", mono && "font-mono text-sm")}>{children}</span>
   )
 }
 
@@ -64,88 +43,113 @@ export function ToolServiceDetailGrid({
 
   return (
     <div className="flex flex-col gap-6">
-      <SettingsSection title={t("tool")}>
+      <InfoPanel title={t("tool")}>
         {tool.description ? (
-          <DetailField label={t("description")} value={tool.description} mono={false} />
+          <InfoRow label={t("description")}>
+            <DetailValue mono={false}>{tool.description}</DetailValue>
+          </InfoRow>
         ) : null}
-        <DetailField
-          label={t("params")}
-          value={`${paramCount} · ${t("schemaFields")}`}
-          mono={false}
-        />
-        <DetailField
-          label={t("required")}
-          value={`${schema.required?.length || 0} · ${t("mandatory")}`}
-          mono={false}
-        />
-        <DetailField
-          label={t("output")}
-          value={`${outputParamCount} · ${t("schemaFields")}`}
-          mono={false}
-        />
-        <DetailField label={t("source")} value={`${sourceLabel} · ${t("service")}`} mono={false} />
+        <InfoRow label={t("params")}>
+          <DetailValue mono={false}>{`${paramCount} · ${t("schemaFields")}`}</DetailValue>
+        </InfoRow>
+        <InfoRow label={t("required")}>
+          <DetailValue
+            mono={false}
+          >{`${schema.required?.length || 0} · ${t("mandatory")}`}</DetailValue>
+        </InfoRow>
+        <InfoRow label={t("output")}>
+          <DetailValue mono={false}>{`${outputParamCount} · ${t("schemaFields")}`}</DetailValue>
+        </InfoRow>
+        <InfoRow label={t("source")}>
+          <DetailValue mono={false}>{`${sourceLabel} · ${t("service")}`}</DetailValue>
+        </InfoRow>
         {statusReport ? (
           <>
-            <DetailField
-              label={t("health")}
-              value={t("healthServiceRuntime", { status: statusReport.health || "-" })}
-              mono={false}
-            />
-            <DetailField
-              label={t("toolStatusLabel")}
-              value={t("toolStatusAvailability", {
-                status: toolStatus?.availability || t("unknown"),
-              })}
-              mono={false}
-            />
-            <DetailField label={t("tool")} value={toolStatus?.name || tool.name} />
+            <InfoRow label={t("health")}>
+              <DetailValue mono={false}>
+                {t("healthServiceRuntime", { status: statusReport.health || "-" })}
+              </DetailValue>
+            </InfoRow>
+            <InfoRow label={t("toolStatusLabel")}>
+              <DetailValue mono={false}>
+                {t("toolStatusAvailability", {
+                  status: toolStatus?.availability || t("unknown"),
+                })}
+              </DetailValue>
+            </InfoRow>
+            <InfoRow label={t("tool")}>
+              <DetailValue>{toolStatus?.name || tool.name}</DetailValue>
+            </InfoRow>
           </>
         ) : null}
-      </SettingsSection>
+      </InfoPanel>
 
-      <SettingsSection title={t("service")}>
-        <DetailField label="Instance ID" value={service.instance_id} />
-        <DetailField label={t("service")} value={service.service_name} />
-        <DetailField label={t("scope")} value={scopeLabel} mono={false} />
-        <DetailField label={t("status")} value={service.state.readiness.status} mono={false} />
-        <DetailField label={t("transport")} value={service.transport} />
-        <DetailField label={t("command")} value={service.command || "—"} />
-        {configArgs ? <DetailField label={t("args")} value={configArgs} /> : null}
-        <DetailField label={t("endpoint")} value={String(service.url || service.command || "—")} />
-        <DetailField label={t("added")} value={formatDateTime(service.added_time)} />
-        <DetailField label={t("toolCount")} value={String(service.tools.length)} mono={false} />
-      </SettingsSection>
+      <InfoPanel title={t("service")}>
+        <InfoRow label="Instance ID">
+          <DetailValue>{service.instance_id}</DetailValue>
+        </InfoRow>
+        <InfoRow label={t("service")}>
+          <DetailValue>{service.service_name}</DetailValue>
+        </InfoRow>
+        <InfoRow label={t("scope")}>
+          <DetailValue mono={false}>{scopeLabel}</DetailValue>
+        </InfoRow>
+        <InfoRow label={t("status")}>
+          <DetailValue mono={false}>{service.state.readiness.status}</DetailValue>
+        </InfoRow>
+        <InfoRow label={t("transport")}>
+          <DetailValue>{service.transport}</DetailValue>
+        </InfoRow>
+        <InfoRow label={t("command")}>
+          <DetailValue>{service.command || "—"}</DetailValue>
+        </InfoRow>
+        {configArgs ? (
+          <InfoRow label={t("args")}>
+            <DetailValue>{configArgs}</DetailValue>
+          </InfoRow>
+        ) : null}
+        <InfoRow label={t("endpoint")}>
+          <DetailValue>{String(service.url || service.command || "—")}</DetailValue>
+        </InfoRow>
+        <InfoRow label={t("added")}>
+          <DetailValue>{formatDateTime(service.added_time)}</DetailValue>
+        </InfoRow>
+        <InfoRow label={t("toolCount")}>
+          <DetailValue mono={false}>{String(service.tools.length)}</DetailValue>
+        </InfoRow>
+      </InfoPanel>
 
       {statusReport ? (
-        <SettingsSection title={t("runtimeStatus")}>
-          <DetailField label={t("health")} value={statusReport.health} mono={false} />
-          <DetailField
-            label={t("lastCheck")}
-            value={formatDateTime(statusReport.last_observed_at)}
-          />
-          <DetailField label={t("status")} value={statusReport.recovery.status} mono={false} />
-          <DetailField
-            label={t("errorRate")}
-            value={statusReport.health_metrics.error_rate ?? "—"}
-          />
-          <DetailField
-            label={t("latencyP95")}
-            value={statusReport.health_metrics.latency_p95_ms ?? "—"}
-          />
-          <DetailField
-            label={t("latencyP99")}
-            value={statusReport.health_metrics.latency_p99_ms ?? "—"}
-          />
-          {toolStatus ? <DetailField label={t("tool")} value={toolStatus.name} /> : null}
-          {statusReport.failure ? (
-            <SettingsRow
-              title={t("currentError")}
-              description={
-                <span className="break-words text-destructive">{statusReport.failure.message}</span>
-              }
-            />
+        <InfoPanel title={t("runtimeStatus")}>
+          <InfoRow label={t("health")}>
+            <DetailValue mono={false}>{statusReport.health}</DetailValue>
+          </InfoRow>
+          <InfoRow label={t("lastCheck")}>
+            <DetailValue>{formatDateTime(statusReport.last_observed_at)}</DetailValue>
+          </InfoRow>
+          <InfoRow label={t("status")}>
+            <DetailValue mono={false}>{statusReport.recovery.status}</DetailValue>
+          </InfoRow>
+          <InfoRow label={t("errorRate")}>
+            <DetailValue>{statusReport.health_metrics.error_rate ?? "—"}</DetailValue>
+          </InfoRow>
+          <InfoRow label={t("latencyP95")}>
+            <DetailValue>{statusReport.health_metrics.latency_p95_ms ?? "—"}</DetailValue>
+          </InfoRow>
+          <InfoRow label={t("latencyP99")}>
+            <DetailValue>{statusReport.health_metrics.latency_p99_ms ?? "—"}</DetailValue>
+          </InfoRow>
+          {toolStatus ? (
+            <InfoRow label={t("tool")}>
+              <DetailValue>{toolStatus.name}</DetailValue>
+            </InfoRow>
           ) : null}
-        </SettingsSection>
+          {statusReport.failure ? (
+            <InfoRow label={t("currentError")}>
+              <span className="break-words text-destructive">{statusReport.failure.message}</span>
+            </InfoRow>
+          ) : null}
+        </InfoPanel>
       ) : null}
     </div>
   )

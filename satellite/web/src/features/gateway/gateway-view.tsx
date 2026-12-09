@@ -30,8 +30,6 @@ import {
   WORKSPACE_TABS_CLASSNAME,
   WORKSPACE_TOOLBAR_CLASSNAME,
 } from "@/components/shared/workspace-toolbar"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import {
@@ -203,27 +201,37 @@ export function GatewayView({
       <PanelCard className={WORKSPACE_PANEL_CLASSNAME}>
         <div className={WORKSPACE_TABS_CLASSNAME}>
           <div className={WORKSPACE_TOOLBAR_CLASSNAME}>
-            <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-              {t("gatewayFlowOverviewBlurb")}
-            </p>
-            <div className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2">
-              {status.data?.running ? (
-                <Badge variant="default">{t("homeRunning")}</Badge>
-              ) : starting ? (
-                <Badge variant="secondary">{t("gatewayStarting")}</Badge>
+            <div className="min-w-0 flex-1">
+              {busy === "stop" ? (
+                <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <Spinner />
+                  {t("gatewayStopping")}
+                </div>
+              ) : starting || failed || busy === "start" ? (
+                <GatewayBootProgress boot={busy === "start" && !starting ? null : boot} failed={failed && busy !== "start"} />
               ) : (
-                <Badge variant="destructive">
-                  {failed ? t("gatewayBootFailed") : t("gatewayStopped")}
-                </Badge>
+                <p className="truncate text-sm text-muted-foreground" title={t("gatewayFlowOverviewBlurb")}>
+                  {t("gatewayFlowOverviewBlurb")}
+                </p>
               )}
+            </div>
+            <div className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2">
+              <span role="status" className="flex items-center gap-2 whitespace-nowrap text-sm text-muted-foreground">
+                <span
+                  aria-hidden="true"
+                  className={cn("size-2 rounded-full", status.data?.running ? "bg-emerald-500" : starting ? "bg-amber-500" : failed ? "bg-destructive" : "bg-muted-foreground")}
+                />
+                {status.data?.running ? t("homeRunning") : starting ? t("gatewayStarting") : failed ? t("gatewayBootFailed") : t("gatewayStopped")}
+              </span>
               <Button
+                aria-label={t("gatewaySettings")}
+                title={t("gatewaySettings")}
                 disabled={busy !== null || starting}
-                size="sm"
-                variant="outline"
+                size="icon-sm"
+                variant="ghost"
                 onClick={() => setSettingsOpen(true)}
               >
-                <SettingsIcon data-icon="inline-start" />
-                {t("gatewaySettings")}
+                <SettingsIcon />
               </Button>
               {status.data?.running || starting ? (
                 <Button disabled={busy !== null} size="sm" variant="outline" onClick={handleStop}>
@@ -242,8 +250,6 @@ export function GatewayView({
               )}
             </div>
           </div>
-
-          {starting || failed ? <GatewayBootProgress boot={boot} failed={failed} /> : null}
 
           <div
             className={cn(
@@ -305,16 +311,12 @@ function GatewayBootProgress({ boot, failed }: { boot?: GatewayBoot | null; fail
   const { t } = useI18n()
   if (failed) {
     return (
-      <Alert
-        variant="destructive"
-        className="shrink-0 rounded-none border-x-0 border-t-0 px-4 py-2"
-      >
-        <AlertCircleIcon />
-        <AlertTitle>{t("gatewayBootFailed")}</AlertTitle>
-        <AlertDescription className="line-clamp-2">
-          {boot?.error || t("gatewayBootFailedDescription")}
-        </AlertDescription>
-      </Alert>
+      <div role="alert" className="flex items-center gap-2 text-xs text-destructive">
+        <AlertCircleIcon className="size-4 shrink-0" />
+        <span className="truncate" title={boot?.error || t("gatewayBootFailedDescription")}>
+          {t("gatewayBootFailed")}: {boot?.error || t("gatewayBootFailedDescription")}
+        </span>
+      </div>
     )
   }
   if (!boot) {
@@ -322,7 +324,7 @@ function GatewayBootProgress({ boot, failed }: { boot?: GatewayBoot | null; fail
       <div
         role="status"
         aria-live="polite"
-        className="flex shrink-0 items-center gap-2 border-b bg-muted/20 px-4 py-2 text-xs"
+        className="flex items-center gap-2 text-xs"
       >
         <Spinner />
         {t("gatewayStarting")}
@@ -334,13 +336,14 @@ function GatewayBootProgress({ boot, failed }: { boot?: GatewayBoot | null; fail
     <div
       role="status"
       aria-live="polite"
-      className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b bg-muted/20 px-4 py-2 text-xs"
+      className="@container/progress flex min-w-0 items-center gap-3 overflow-hidden whitespace-nowrap text-xs"
     >
       {BOOT_STEP_LABEL_KEYS.map((labelKey, index) => (
         <span
           key={labelKey}
           className={cn(
-            "flex items-center gap-2",
+            "items-center gap-2",
+            index === currentStep ? "flex" : "hidden @lg/progress:flex",
             index === currentStep
               ? "text-foreground"
               : index < currentStep
@@ -1012,6 +1015,10 @@ function LatestCallNarrative({
             key={record.call_id}
             callId={record.call_id}
             active={isGatewayRequestActive(record)}
+            targetName={record.name || record.upstream_name || t("unknown")}
+            targetKind={t(labelKey)}
+            targetIcon={<PrimitiveIcon aria-hidden className="size-16" />}
+            serviceName={record.service_name}
           />
         </div>
       </div>

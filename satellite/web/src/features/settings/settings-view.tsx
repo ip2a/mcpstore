@@ -1,4 +1,3 @@
-import type { ReactNode } from "react"
 import { useEffect, useMemo, useRef, useState } from "react"
 
 import { useQueryClient } from "@tanstack/react-query"
@@ -28,7 +27,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
-import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
+import {
+  InfoPanel,
+  InfoRow,
+  SettingsRow,
+  SettingsSection,
+} from "@/features/settings/settings-section"
 import { Label } from "@/components/ui/label"
 import { InputGroup, InputGroupInput, InputGroupTextarea } from "@/components/ui/input-group"
 import { Textarea } from "@/components/ui/textarea"
@@ -90,15 +94,6 @@ function formatUptime(seconds: number): string {
   if (hours > 0) return `${hours}h ${minutes}m`
   if (minutes > 0) return `${minutes}m`
   return `${total}s`
-}
-
-function DaemonInfoRow({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="grid grid-cols-[min(38%,10rem)_minmax(0,1fr)] items-baseline gap-4">
-      <dt className="text-sm text-muted-foreground">{label}</dt>
-      <dd className="min-w-0 text-base leading-6 [overflow-wrap:anywhere]">{children}</dd>
-    </div>
-  )
 }
 
 export function SettingsView() {
@@ -431,59 +426,52 @@ export function SettingsView() {
                     </SettingsRow>
                   </SettingsSection>
 
-                  <div className="flex flex-col gap-3">
-                    <h3 className="px-0.5 text-base font-semibold">{t("daemonDiagnostics")}</h3>
-                    <dl className="grid gap-y-2.5 rounded-xl border border-border/60 bg-card px-5 py-4">
-                      <DaemonInfoRow label={t("tableStatus")}>
-                        <span className="inline-flex items-center gap-1.5">
-                          <span
-                            className={
-                              daemonStatusQuery.data?.running
-                                ? "size-2 rounded-full bg-emerald-500"
-                                : "size-2 rounded-full bg-muted-foreground"
-                            }
-                            aria-hidden
-                          />
-                          {daemonStatusQuery.data?.running
-                            ? t("daemonRunning")
-                            : t("daemonStopped")}
-                        </span>
-                      </DaemonInfoRow>
-                      <DaemonInfoRow label={t("daemonVersion")}>
-                        <span className="font-mono">{daemonStatusQuery.data?.version || "—"}</span>
-                      </DaemonInfoRow>
-                      <DaemonInfoRow label={t("daemonUptime")}>
-                        <span className="font-mono">
-                          {daemonStatusQuery.data?.running
-                            ? formatUptime(daemonStatusQuery.data.uptime_s)
-                            : "—"}
-                        </span>
-                      </DaemonInfoRow>
-                      <DaemonInfoRow label={t("daemonPid")}>
-                        <span className="font-mono">
-                          {daemonStatusQuery.data?.pid?.toString() || "—"}
-                        </span>
-                      </DaemonInfoRow>
-                      <DaemonInfoRow label={t("daemonId")}>
-                        <span className="font-mono text-xs break-all">
-                          {daemonStatusQuery.data?.node_id || "—"}
-                        </span>
-                      </DaemonInfoRow>
-                      <DaemonInfoRow label={t("daemonProfile")}>
-                        <span className="font-mono">
-                          {daemonStatusQuery.data?.node_mode || "—"}
-                        </span>
-                      </DaemonInfoRow>
-                      <DaemonInfoRow label={t("daemonServerUrl")}>
-                        <span className="font-mono break-all">
-                          {daemonStatusQuery.data?.server_url || "—"}
-                        </span>
-                      </DaemonInfoRow>
-                      <DaemonInfoRow label={t("daemonDeviceName")}>
-                        <span>{daemonStatusQuery.data?.device_name || "—"}</span>
-                      </DaemonInfoRow>
-                    </dl>
-                  </div>
+                  <InfoPanel title={t("daemonDiagnostics")}>
+                    <InfoRow label={t("tableStatus")}>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className={
+                            daemonStatusQuery.data?.running
+                              ? "size-2 rounded-full bg-emerald-500"
+                              : "size-2 rounded-full bg-muted-foreground"
+                          }
+                          aria-hidden
+                        />
+                        {daemonStatusQuery.data?.running ? t("daemonRunning") : t("daemonStopped")}
+                      </span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonVersion")}>
+                      <span className="font-mono">{daemonStatusQuery.data?.version || "—"}</span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonUptime")}>
+                      <span className="font-mono">
+                        {daemonStatusQuery.data?.running
+                          ? formatUptime(daemonStatusQuery.data.uptime_s)
+                          : "—"}
+                      </span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonPid")}>
+                      <span className="font-mono">
+                        {daemonStatusQuery.data?.pid?.toString() || "—"}
+                      </span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonId")}>
+                      <span className="font-mono text-xs break-all">
+                        {daemonStatusQuery.data?.node_id || "—"}
+                      </span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonProfile")}>
+                      <span className="font-mono">{daemonStatusQuery.data?.node_mode || "—"}</span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonServerUrl")}>
+                      <span className="font-mono break-all">
+                        {daemonStatusQuery.data?.server_url || "—"}
+                      </span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonDeviceName")}>
+                      <span>{daemonStatusQuery.data?.device_name || "—"}</span>
+                    </InfoRow>
+                  </InfoPanel>
                 </section>
               </ScrollPane>
             </TabsContent>

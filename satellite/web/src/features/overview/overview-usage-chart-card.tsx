@@ -364,7 +364,7 @@ export function OverviewUsageChartCard({ className }: { className?: string }) {
           )}
         </ChartContainer>
 
-        <aside className="min-h-0 min-w-0 overflow-y-auto border-t pt-4 @2xl:border-t-0 @2xl:border-l @2xl:pt-0 @2xl:pl-4">
+        <aside className="min-h-0 min-w-0 overflow-y-auto border-t pt-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden @2xl:border-t-0 @2xl:border-l @2xl:pt-0 @2xl:pl-4">
           <div className="flex items-baseline justify-between gap-2 border-b pb-2">
             <h3 className="text-sm font-semibold">Top {split === "service" ? "services" : split === "method" ? "methods" : "primitives"}</h3>
             <span className="text-xs text-muted-foreground">{split === "primitive" ? "Calls" : "Frames"}</span>
@@ -372,20 +372,12 @@ export function OverviewUsageChartCard({ className }: { className?: string }) {
           {leadingTotal === 0 ? (
             <p className="py-4 text-sm text-muted-foreground">No activity in this period</p>
           ) : (
-            <ol className="flex flex-col gap-1 pt-2">
-              {ranking.map((s, index) => (
-                <li key={s.key} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 rounded-lg px-3 py-4 first:bg-muted/50">
-                  <span
-                    aria-hidden="true"
-                    className={cn("row-span-2 grid size-7 place-items-center rounded-md font-mono text-xs tabular-nums", index === 0 ? "bg-foreground text-background" : "bg-muted text-muted-foreground")}
-                  >
-                    {String(index + 1).padStart(2, "0")}
-                  </span>
-                  <span title={s.key} className="truncate text-sm font-medium">{s.key}</span>
-                  <span className="text-base font-semibold tracking-tight tabular-nums">{s.total.toLocaleString()}</span>
-                  <div aria-hidden="true" className="col-span-2 col-start-2 h-1 overflow-hidden rounded-full bg-muted">
-                    <div className="h-full rounded-full" style={{ width: `${(s.total / leadingTotal) * 100}%`, backgroundColor: s.color }} />
-                  </div>
+            <ol className="divide-y divide-border/50">
+              {ranking.map((s) => (
+                <li key={s.key} className="flex min-h-16 items-center gap-3 py-4">
+                  <span aria-hidden="true" className="size-2 shrink-0 rounded-sm" style={{ backgroundColor: s.color }} />
+                  <span title={s.key} className="min-w-0 flex-1 truncate text-sm">{s.key}</span>
+                  <span className="text-sm font-medium tabular-nums">{s.total.toLocaleString()}</span>
                 </li>
               ))}
             </ol>

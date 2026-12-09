@@ -71,6 +71,49 @@ export function SettingsRow({
   )
 }
 
+/** Title outside the frame plus a borderless key→value grid inside one bordered card. */
+export function InfoPanel({
+  title,
+  children,
+  className,
+}: {
+  title?: string
+  children: ReactNode
+  className?: string
+}) {
+  return (
+    <div className={cn("flex flex-col gap-3", className)}>
+      {title ? <h3 className="px-0.5 text-base font-semibold">{title}</h3> : null}
+      <dl className="grid gap-y-2.5 rounded-xl border border-border/60 bg-card px-5 py-4">
+        {children}
+      </dl>
+    </div>
+  )
+}
+
+/** One key→value row for `InfoPanel`: muted label on the left, value on the right. */
+export function InfoRow({
+  label,
+  children,
+  className,
+}: {
+  label: string
+  children: ReactNode
+  className?: string
+}) {
+  return (
+    <div
+      className={cn(
+        "grid grid-cols-[min(38%,10rem)_minmax(0,1fr)] items-baseline gap-4",
+        className,
+      )}
+    >
+      <dt className="text-sm text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 text-base leading-6 [overflow-wrap:anywhere]">{children}</dd>
+    </div>
+  )
+}
+
 /** Footer row on a settings card. Same height as the clients "show remaining" row. */
 export function SettingsCardAddRow({
   label = "Add",
