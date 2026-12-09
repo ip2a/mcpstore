@@ -59,6 +59,8 @@ release-assets/
 # assembled platform binaries; the entry package's wrapper is source and stays tracked
 satellite/npm/packages/*/bin/
 !satellite/npm/packages/mcpstore/bin/
+# license files the release copies into the entry package
+satellite/npm/packages/mcpstore/licenses/
 *.tgz
 .obsidian/
 .specstory/

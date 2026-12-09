@@ -8,10 +8,25 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# The Apache-2.0 code vendored from mcpfs, and the files that state its terms
+# and where it came from. The entry package carries them beside its binaries.
+VENDORED = ROOT / "satellite" / "cli" / "src" / "commands" / "fs" / "upstream"
+VENDORED_NOTICES = ("LICENSE", "NOTICE", "UPSTREAM.md")
+ENTRY_PACKAGE = ROOT / "satellite" / "npm" / "packages" / "mcpstore"
+
 
 def load_platforms() -> list[dict[str, str]]:
     data = tomllib.loads((ROOT / "satellite" / "platforms.toml").read_text(encoding="utf-8"))
     return data["platforms"]
+
+
+def copy_notices() -> None:
+    target_dir = ENTRY_PACKAGE / "licenses"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for name in VENDORED_NOTICES:
+        target = target_dir / f"mcpfs-{name}"
+        shutil.copy2(VENDORED / name, target)
+        print(f"[ok] wrote {target.relative_to(ROOT)}")
 
 
 def copy_binary(dist_root: Path, platform: dict[str, str]) -> None:
@@ -41,6 +56,7 @@ def main() -> None:
 
     for platform in load_platforms():
         copy_binary(dist_root, platform)
+    copy_notices()
 
 
 if __name__ == "__main__":
