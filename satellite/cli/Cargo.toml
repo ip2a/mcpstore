@@ -57,6 +57,7 @@ rmcp = { version = "=3.12.1", features = ["auth", "auth-client-credentials-jwt",
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 blake3 = "1"
+sha2 = "0.10"
 subtle = "2.6"
 
 [dev-dependencies]
