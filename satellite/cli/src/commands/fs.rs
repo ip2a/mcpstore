@@ -33,6 +33,7 @@ pub(crate) const EXAMPLES: &str = r#"Examples:
     echo '{"city": "Oslo"}' | ./tools/alpha_lookup
     ./tools/alpha_lookup --city Paris | tr a-z A-Z
     ./tools/alpha_shapes --shape structured | python3 -c 'import json, sys; print(json.load(sys.stdin)["flag"])'
+    mcpstore fs invoke ./tools/alpha_lookup -- --city Paris
 
   Windows PowerShell, inside the directory (the same tools, as .ps1 files):
     ./search.ps1 lookup
@@ -40,10 +41,10 @@ pub(crate) const EXAMPLES: &str = r#"Examples:
     '{"city": "Oslo"}' | ./tools/alpha_lookup.ps1
     Get-Content ../args.json -Raw | ./tools/alpha_lookup.ps1
     ./tools/alpha_lookup.ps1 --city Paris | ForEach-Object { $_.ToUpper() }
+    mcpstore fs invoke ./tools/alpha_lookup.ps1 -- --city Paris
 
-  The entries' own calls, written out, in either shell (args.json and
-  prompt-args.json are JSON objects kept beside the directory):
-    mcpstore fs invoke ./tools/alpha_lookup -- --city Paris
+  A prompt with its arguments, in either shell (args.json and prompt-args.json
+  are JSON objects kept beside the directory):
     mcpstore fs render ./prompts/alpha_summary.json --args-file ../prompt-args.json
 "#;
 
