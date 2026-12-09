@@ -306,7 +306,11 @@ export function ServiceResourceDetailPane({
     <div className={cn(toolDetailPlaygroundGrid, !playgroundOpen && "@min-[42rem]:grid-cols-1")}>
       <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
         <ScrollPane className="min-h-0 flex-1">
-          <ResourceDetailDocHeader resource={resource} />
+          <ResourceDetailDocHeader
+            resource={resource}
+            serviceName={service.service_name}
+            scope={service.scope}
+          />
           <ResourceDetailDocBody
             resource={resource}
             serviceName={service.service_name}
@@ -420,7 +424,11 @@ export function ServicePromptDetailPane({
     <div className={cn(toolDetailPlaygroundGrid, !playgroundOpen && "@min-[42rem]:grid-cols-1")}>
       <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
         <ScrollPane className="min-h-0 flex-1">
-          <PromptDetailDocHeader prompt={prompt} />
+          <PromptDetailDocHeader
+            prompt={prompt}
+            serviceName={service.service_name}
+            scope={service.scope}
+          />
           <PromptDetailDocBody
             prompt={prompt}
             promptArgs={promptArgs}

@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react"
 import { PencilIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { DIALOG_SIZE } from "@/components/shared/dialog-size"
 import {
   Dialog,
   DialogClose,
@@ -38,13 +39,16 @@ type Props = {
    * Saved together with the text field on confirm.
    */
   enabledValue?: boolean
+  /** Label for the enable/disable switch; defaults to the tool wording. */
+  enabledSwitchLabel?: string
+  /** Text for an empty original value; defaults to the description wording. */
+  emptyOriginalText?: string
   /** Return `false` to keep the dialog open (e.g. validation failed). */
   onSave: (next: string, extras?: InlineRouteSaveExtras) => Promise<boolean | void> | boolean | void
   children?: ReactNode
 }
 
-const FILTER_DIALOG_SIZE =
-  "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]"
+const FILTER_DIALOG_SIZE = DIALOG_SIZE
 
 /** Hover-reveal pencil → dialog edit. Overridden values render green. */
 export function InlineRouteField({
@@ -58,6 +62,8 @@ export function InlineRouteField({
   className,
   textClassName,
   enabledValue,
+  enabledSwitchLabel,
+  emptyOriginalText,
   onSave,
   children,
 }: Props) {
@@ -93,7 +99,7 @@ export function InlineRouteField({
 
   const display = children ?? value
   const editable = !disabled
-  const originalText = baseline.trim() || t("noDescription")
+  const originalText = baseline.trim() || emptyOriginalText || t("noDescription")
 
   return (
     <>
@@ -125,12 +131,11 @@ export function InlineRouteField({
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className={FILTER_DIALOG_SIZE}>
-          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[480px]:px-5">
+          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
             <DialogTitle>{label}</DialogTitle>
           </DialogHeader>
 
-          {/* Filter dialog is often ~637px wide — @min-[640px] never hits; use 480px. */}
-          <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden px-4 py-4 @min-[480px]:grid-cols-2 @min-[480px]:gap-5 @min-[480px]:px-5">
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden px-4 py-4 @min-[560px]:grid-cols-2 @min-[560px]:gap-5 @min-[560px]:px-5">
             <div
               className={cn(
                 "flex min-w-0 flex-col gap-2",
@@ -157,7 +162,7 @@ export function InlineRouteField({
               {showEnabledSwitch ? (
                 <div className="flex items-center justify-between gap-3 pt-1">
                   <Label htmlFor="inline-route-disable" className="text-sm font-normal">
-                    {t("routeDisableTool")}
+                    {enabledSwitchLabel ?? t("routeDisableTool")}
                   </Label>
                   <Switch
                     id="inline-route-disable"

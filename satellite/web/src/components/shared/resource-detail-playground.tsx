@@ -21,6 +21,8 @@ import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { TypographyH2, TypographyLead } from "@/components/ui/typography"
 import { RouteEditor } from "@/features/routes/route-editor"
+import { InlineRouteField } from "@/features/routes/inline-route-field"
+import { routeIconsText, useRouteInline } from "@/features/routes/use-route-inline"
 import {
   readInstanceResource,
   type ResourceInfo,
@@ -46,23 +48,59 @@ export function buildResourceCliCommand(input: { instanceId: string; uri: string
 export function ResourceDetailDocHeader({
   resource,
   className,
+  serviceName,
+  scope,
 }: {
   resource: ResourceInfo
   className?: string
+  serviceName?: string
+  scope?: ScopeRef
 }) {
+  const { t } = useI18n()
+  const route = useRouteInline("resource", serviceName, resource.uri, scope)
   const title = resource.title?.trim() || resource.name || resource.uri
 
   return (
     <header className={cn("shrink-0 space-y-3 border-b pb-4", className)}>
       <TypographyH2 className="min-w-0 border-b-0 pb-0 break-words font-mono text-xl">
-        {title}
+        <InlineRouteField
+          value={resource.name || ""}
+          originalValue={route.nameOverridden ? undefined : resource.name || ""}
+          overridden={route.nameOverridden}
+          label={t("routeDisplayName")}
+          disabled={!route.enabled}
+          busy={route.busy}
+          enabledValue={route.enabled ? route.routeEnabled : undefined}
+          enabledSwitchLabel={t("routeEnabled")}
+          className="w-full"
+          textClassName="font-mono text-xl font-semibold tracking-tight"
+          onSave={route.saveDisplayName}
+        >
+          {title}
+        </InlineRouteField>
       </TypographyH2>
-      <ToolDescriptionBlock
-        description={resource.description}
-        showLabel={false}
-        omitStructuredSections
-        className="text-foreground"
-      />
+      {route.enabled ? (
+        <InlineRouteField
+          value={resource.description || ""}
+          originalValue={route.descriptionOverridden ? undefined : resource.description || ""}
+          overridden={route.descriptionOverridden}
+          label={t("routeDescription")}
+          multiline
+          busy={route.busy}
+          className="w-full"
+          textClassName="break-words text-sm leading-relaxed"
+          onSave={route.saveDescription}
+        >
+          {resource.description?.trim() || t("noDescription")}
+        </InlineRouteField>
+      ) : (
+        <ToolDescriptionBlock
+          description={resource.description}
+          showLabel={false}
+          omitStructuredSections
+          className="text-foreground"
+        />
+      )}
     </header>
   )
 }
@@ -79,7 +117,9 @@ export function ResourceDetailDocBody({
   className?: string
 }) {
   const { t } = useI18n()
+  const route = useRouteInline("resource", serviceName, resource.uri, scope)
   const mimeType = resourceMimeType(resource)
+  const iconsText = routeIconsText(resource.icons)
   const annotations = resource.annotations ?? null
   const meta = resource._meta ?? null
   const fields: Array<{ label: string; value: string; mono?: boolean }> = [
@@ -89,7 +129,6 @@ export function ResourceDetailDocBody({
   if (resource.title?.trim() && resource.title.trim() !== resource.name) {
     fields.push({ label: t("titleLabel"), value: resource.title.trim() })
   }
-  if (mimeType) fields.push({ label: t("mimeType"), value: mimeType, mono: true })
 
   return (
     <div className={cn("min-w-0 space-y-6 pb-1 pt-4", className)}>
@@ -102,6 +141,54 @@ export function ResourceDetailDocBody({
               <dd className={cn("break-all text-sm", field.mono && "font-mono")}>{field.value}</dd>
             </div>
           ))}
+          {serviceName && scope ? (
+            <>
+              <div className="grid gap-1 border-b pb-4 last:border-b-0 last:pb-0">
+                <dt className="font-mono text-xs uppercase text-muted-foreground">
+                  {t("routeMimeType")}
+                </dt>
+                <dd className="break-all font-mono text-sm">
+                  <InlineRouteField
+                    value={mimeType}
+                    originalValue={route.mimeOverridden ? undefined : mimeType}
+                    overridden={route.mimeOverridden}
+                    label={t("routeMimeType")}
+                    emptyOriginalText="—"
+                    busy={route.busy}
+                    textClassName="break-all"
+                    onSave={route.saveMimeType}
+                  >
+                    {mimeType || <span className="italic text-muted-foreground">—</span>}
+                  </InlineRouteField>
+                </dd>
+              </div>
+              <div className="grid gap-1 border-b pb-4 last:border-b-0 last:pb-0">
+                <dt className="font-mono text-xs uppercase text-muted-foreground">
+                  {t("routeIcons")}
+                </dt>
+                <dd className="break-all text-sm font-mono">
+                  <InlineRouteField
+                    value={iconsText}
+                    originalValue={route.iconsOverridden ? undefined : iconsText}
+                    overridden={route.iconsOverridden}
+                    label={t("routeIcons")}
+                    emptyOriginalText="—"
+                    multiline
+                    busy={route.busy}
+                    textClassName="break-all"
+                    onSave={route.saveIcons}
+                  >
+                    {iconsText || <span className="italic text-muted-foreground">—</span>}
+                  </InlineRouteField>
+                </dd>
+              </div>
+            </>
+          ) : mimeType ? (
+            <div className="grid gap-1 border-b pb-4 last:border-b-0 last:pb-0">
+              <dt className="font-mono text-xs uppercase text-muted-foreground">{t("mimeType")}</dt>
+              <dd className="break-all font-mono text-sm">{mimeType}</dd>
+            </div>
+          ) : null}
         </dl>
       </section>
 

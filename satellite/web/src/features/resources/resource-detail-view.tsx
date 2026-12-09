@@ -185,7 +185,11 @@ export function ResourceDetailView(props: {
             >
               <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
                 <ScrollPane className="min-h-0 flex-1">
-                  <ResourceDetailDocHeader resource={resource} />
+                  <ResourceDetailDocHeader
+                    resource={resource}
+                    serviceName={instance.service_name}
+                    scope={instance.scope}
+                  />
                   <ResourceDetailDocBody
                     resource={resource}
                     serviceName={instance.service_name}

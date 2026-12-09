@@ -66,6 +66,14 @@ export function App() {
     },
     [setView, view],
   )
+  const handlePromptNameChange = useCallback(
+    (promptName: string) => {
+      if (view.name !== "prompt") return
+      if (view.promptName === promptName) return
+      setView({ name: "prompt", instanceId: view.instanceId, promptName }, { replace: true })
+    },
+    [setView, view],
+  )
   const { busy, runAction } = useAppActions(refresh)
   const {
     closeToolDetail,
@@ -222,6 +230,7 @@ export function App() {
                     promptName={view.promptName}
                     services={services}
                     onBack={goBack}
+                    onPromptNameChange={handlePromptNameChange}
                   />
                 ) : view.name === "scope" ? (
                   <ScopeView
