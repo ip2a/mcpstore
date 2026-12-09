@@ -55,7 +55,7 @@ struct Sweep {
     by_pid: HashMap<u32, ProcessResourceSample>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ProcessResourceMonitor {
     /// Kept across queries so CPU% has a delta window to compare against.
     system: Mutex<System>,
@@ -63,6 +63,19 @@ pub(crate) struct ProcessResourceMonitor {
     /// PIDs observed at least once; the first observation of a tree reports
     /// `cpu_percent: None` instead of a fake 0%.
     seen: Mutex<HashSet<Pid>>,
+    /// Cache window for one sweep. Tests shorten it to force fresh sweeps.
+    sweep_ttl: Duration,
+}
+
+impl Default for ProcessResourceMonitor {
+    fn default() -> Self {
+        Self {
+            system: Mutex::new(System::new()),
+            sweep: Mutex::new(Sweep::default()),
+            seen: Mutex::new(HashSet::new()),
+            sweep_ttl: SWEEP_CACHE_TTL,
+        }
+    }
 }
 
 impl ProcessResourceMonitor {
@@ -79,7 +92,7 @@ impl ProcessResourceMonitor {
             let sweep = self.sweep.lock().unwrap();
             let fresh = sweep
                 .at
-                .is_some_and(|at| at.elapsed() < SWEEP_CACHE_TTL)
+                .is_some_and(|at| at.elapsed() < self.sweep_ttl)
                 && wanted.iter().all(|pid| sweep.by_pid.contains_key(pid));
             if fresh {
                 return wanted
@@ -170,14 +183,16 @@ mod tests {
             .expect("spawn sleep");
         let pid = child.id().expect("pid before wait");
 
-        let monitor = ProcessResourceMonitor::default();
+        let mut monitor = ProcessResourceMonitor::default();
         let first = monitor.sample_trees(&[pid]).remove(&pid).expect("tree");
         assert_eq!(first.pid, pid);
         assert_eq!(first.cpu_percent, None, "first observation has no window");
         assert!(first.rss_bytes > 0, "RSS must be non-zero");
         assert!(first.uptime_secs < 30);
 
-        // Second sample: the delta window exists, CPU becomes a real value.
+        // Second sample (cache bypassed): the delta window exists, CPU
+        // becomes a real value.
+        monitor.sweep_ttl = std::time::Duration::ZERO;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let second = monitor.sample_trees(&[pid]).remove(&pid).expect("tree");
         assert!(
@@ -197,7 +212,8 @@ mod tests {
 
     /// A wrapper that keeps a live grandchild: tree aggregation must include
     /// it (`sh -c` with a backgrounded child + wait defeats the exec shortcut
-    /// single-command shells use).
+    /// single-command shells use). The child is forked asynchronously, so the
+    /// tree is polled until it appears.
     #[tokio::test]
     async fn aggregates_wrapper_descendants() {
         let mut child = tokio::process::Command::new("sh")
@@ -207,13 +223,18 @@ mod tests {
             .expect("spawn wrapper");
         let pid = child.id().expect("pid before wait");
 
-        let monitor = ProcessResourceMonitor::default();
-        let tree = monitor.sample_trees(&[pid]).remove(&pid).expect("tree");
-        assert!(
-            !tree.child_pids.is_empty(),
-            "wrapper must report its children, got {:?}",
-            tree.child_pids
-        );
+        let mut monitor = ProcessResourceMonitor::default();
+        monitor.sweep_ttl = std::time::Duration::ZERO;
+        let mut tree = None;
+        for _ in 0..40 {
+            let sample = monitor.sample_trees(&[pid]).remove(&pid).expect("tree");
+            if !sample.child_pids.is_empty() {
+                tree = Some(sample);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let tree = tree.expect("wrapper must report its children eventually");
         assert!(tree.rss_bytes > 0);
 
         let _ = child.kill().await;

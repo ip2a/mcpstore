@@ -334,6 +334,14 @@ export type ServiceInstance = {
   icons?: unknown
   /** List enrichment: tools.len() — prefer over re-fetching /tools/list for counts. */
   tool_count?: number
+  /** List enrichment: live stdio process usage (absent for HTTP services and exited processes). */
+  process?: {
+    pid: number
+    cpu_percent: number | null
+    rss_bytes: number
+    uptime_secs: number
+    child_pids: number[]
+  } | null
 }
 
 export type AgentItem = {

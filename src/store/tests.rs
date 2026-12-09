@@ -5800,6 +5800,83 @@ async fn db_load_does_not_rewrite_cached_agent_relations() {
 }
 
 #[tokio::test]
+async fn service_state_and_list_expose_stdio_process_resources() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some(format!("proc-res-{}", uuid::Uuid::new_v4())),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("satellite/cli/tests/fixtures/execution_mcp_server.py")
+        .canonicalize()
+        .unwrap();
+    let config = {
+        let mut config = stdio_config();
+        config.command = Some("python3".to_string());
+        config.args = vec![fixture.to_string_lossy().to_string()];
+        config
+    };
+    store.add_service("proc-res", config).await.unwrap();
+    let instance_id = store_instance_id("proc-res");
+    store.connect_service(instance_id).await.unwrap();
+
+    // State read: process block present, CPU window not yet established on
+    // the first-ever sample.
+    let state = store.service_state(instance_id).await.unwrap();
+    let process = state
+        .get("process")
+        .expect("stdio service_state must carry a process block");
+    assert!(process.get("pid").and_then(serde_json::Value::as_u64).is_some());
+    assert!(
+        process.get("rss_bytes").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0,
+        "RSS must be non-zero: {process}"
+    );
+    assert_eq!(
+        process.get("cpu_percent").and_then(serde_json::Value::as_f64),
+        None,
+        "first sample has no CPU window yet"
+    );
+
+    // List rows carry the same enrichment.
+    let services = store.list_services().await.unwrap();
+    let row = services
+        .iter()
+        .find(|service| service.get("service_name").and_then(serde_json::Value::as_str) == Some("proc-res"))
+        .expect("proc-res in list");
+    assert!(row.get("process").is_some(), "list row must carry process block");
+
+    // HTTP services never report a process block.
+    let http_config = ServerConfig {
+        url: Some("http://127.0.0.1:9/mcp".to_string()),
+        transport: Some("http".to_string()),
+        ..ServerConfig::default()
+    };
+    store.add_service("http-svc", http_config).await.unwrap();
+    let http_state = store
+        .service_state(store_instance_id("http-svc"))
+        .await
+        .unwrap();
+    assert!(
+        http_state.get("process").is_none(),
+        "HTTP service must not carry a process block"
+    );
+
+    // Disconnected stdio service: PID gone with the process.
+    store.disconnect_service(instance_id).await.unwrap();
+    let after = store.service_state(instance_id).await.unwrap();
+    assert!(
+        after.get("process").is_none(),
+        "process block must disappear after disconnect"
+    );
+
+    std::fs::remove_file(path).ok();
+}
+
+#[tokio::test]
 async fn embedded_tool_hot_path_baseline() {
     let path = temp_config_path();
     let store = MCPStore::setup_with_options(StoreOptions {

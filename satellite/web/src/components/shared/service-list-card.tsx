@@ -14,6 +14,17 @@ function serviceToolCount(service: ServiceInstance) {
   return service.tool_count ?? service.tools?.length ?? 0
 }
 
+function serviceProcessLabel(service: ServiceInstance): string | null {
+  const process = service.process
+  if (!process) return null
+  const mb = Math.round(process.rss_bytes / (1024 * 1024))
+  const parts = [
+    process.cpu_percent != null ? `${process.cpu_percent.toFixed(1)}% cpu` : null,
+    `${mb} mb`,
+  ].filter((part): part is string => Boolean(part))
+  return parts.length ? parts.join(" · ") : null
+}
+
 export function ServiceListCard({
   className,
   onSelect,
@@ -50,6 +61,7 @@ export function ServiceListCard({
   const resolvedToolCount = toolCount ?? serviceToolCount(service)
   const metaParts = [
     resolvedToolCount > 0 ? t("serviceRowToolCount", { count: resolvedToolCount }) : null,
+    connected ? serviceProcessLabel(service) : null,
   ].filter((part): part is string => Boolean(part))
 
   const icons = service.icons ?? service.mcp?.serverInfo?.icons
