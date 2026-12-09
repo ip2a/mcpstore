@@ -1845,7 +1845,16 @@ async fn spawn_gateway(
     daemon: &std::sync::Arc<TestDaemon>,
     args: &[String],
 ) -> Result<GatewayChild, Box<dyn std::error::Error>> {
-    let port = reserve_local_port();
+    spawn_gateway_on(daemon, reserve_local_port(), args).await
+}
+
+/// Start the daemon's gateway proxy on a chosen port: a URL a published
+/// directory was bound to is re-served by starting on that port again.
+async fn spawn_gateway_on(
+    daemon: &std::sync::Arc<TestDaemon>,
+    port: u16,
+    args: &[String],
+) -> Result<GatewayChild, Box<dyn std::error::Error>> {
     let mut url = reqwest::Url::parse(&format!("{}/gateway/start", daemon.core_url))?;
     let mut query = vec![("port", port.to_string())];
     let mut index = 0;
@@ -1937,4 +1946,587 @@ async fn connect_http_client(
     }
 
     Err(format!("streamable-http MCP handshake timed out: {last_error}").into())
+}
+
+// ---- FS catalog: the surface `mcpstore fs` publishes a directory from ----
+
+/// Unpadded base64url, as a published directory writes the binding header.
+fn base64url(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let bytes = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let packed = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
+        out.push(ALPHABET[(packed >> 18 & 63) as usize] as char);
+        out.push(ALPHABET[(packed >> 12 & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(packed >> 6 & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(packed & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// The `mcpstore-fs-binding` header a directory of this scope sends.
+fn fs_binding_header(scope: &ScopeRef, client_id: Option<&str>) -> String {
+    let document = serde_json::json!({ "scope": scope, "client_id": client_id });
+    base64url(&serde_json::to_vec(&document).expect("binding serializes"))
+}
+
+/// One POST to a mount, carrying a binding assertion when given.
+async fn post_mount(
+    url: &str,
+    binding: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> Result<(reqwest::StatusCode, serde_json::Value), Box<dyn std::error::Error>> {
+    let mut request = reqwest::Client::new()
+        .post(url)
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(binding) = binding {
+        request = request.header("mcpstore-fs-binding", binding);
+    }
+    if let Some(body) = &body {
+        request = request.json(body);
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    let event_stream = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    let text = response.text().await?;
+    let json = if event_stream {
+        let data = text
+            .lines()
+            .find_map(|line| line.strip_prefix("data:"))
+            .ok_or("event stream carried no data line")?;
+        serde_json::from_str(data.trim())?
+    } else {
+        serde_json::from_str(&text)?
+    };
+    Ok((status, json))
+}
+
+async fn fs_catalog(
+    mount_url: &str,
+    binding: Option<&str>,
+) -> Result<(reqwest::StatusCode, serde_json::Value), Box<dyn std::error::Error>> {
+    post_mount(&format!("{mount_url}/fs-catalog"), binding, None).await
+}
+
+fn greet_call(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "greet", "arguments": { "name": name } },
+    })
+}
+
+/// Text of the single text block a `greet` call returned.
+fn greeted(response: &serde_json::Value) -> &str {
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no greeting in {response}"))
+}
+
+/// Catalog items of one kind, keyed by their public key.
+fn items_of<'a>(
+    catalog: &'a serde_json::Value,
+    kind: &str,
+) -> std::collections::BTreeMap<String, &'a serde_json::Value> {
+    catalog["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["kind"] == kind)
+        .map(|item| (item["key"].as_str().expect("key").to_string(), item))
+        .collect()
+}
+
+/// An MCP list the mount served, keyed by its public key.
+fn served_by(
+    list: &[serde_json::Value],
+    key_field: &str,
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    list.iter()
+        .map(|entry| {
+            (
+                entry[key_field].as_str().expect("key").to_string(),
+                entry.clone(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn gateway_fs_catalog_matches_the_mount_and_pins_its_binding() -> TestResult {
+    run_test_with_timeout(
+        "gateway_fs_catalog_matches_the_mount_and_pins_its_binding",
+        gateway_fs_catalog_matches_the_mount_and_pins_its_binding_inner(),
+    )
+    .await
+}
+
+/// The FS catalog of a wired client mount states exactly what the mount's own
+/// lists serve — public keys, public ownership, original keys — and nothing
+/// private. Reading it publishes nothing. A request asserting that surface is
+/// served; one asserting another scope is refused before any tool runs.
+async fn gateway_fs_catalog_matches_the_mount_and_pins_its_binding_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    // Two services of agent:claude share `greet`, the README and `explain`:
+    // the tool keeps one public name with two owners; the others get two keys.
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "demo",
+            "claude",
+            &[
+                ("MCPSTORE_FIXTURE_TEMPLATE", "1".to_string()),
+                ("MCPSTORE_FIXTURE_EXTRA_PROMPTS", "9".to_string()),
+                ("MCPSTORE_PRIVATE_TOKEN", "FS_ENV_SECRET".to_string()),
+            ],
+        )),
+        "add agent demo",
+    );
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "mirror",
+            "claude",
+            &[("MCPSTORE_FIXTURE_LABEL", "mirror".to_string())],
+        )),
+        "add agent mirror",
+    );
+    // The wired ledger decides the mount's exposure: search is on here.
+    std::fs::write(
+        temp_dir.join("gateway-wired.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "entries": [{
+                "client_id": "claude",
+                "applied_at_unix_ms": 0,
+                "expose": {
+                    "session_state": false,
+                    "tool": false,
+                    "prompt": false,
+                    "resource": false,
+                    "openapi": false,
+                    "service": false,
+                    "kv": false,
+                    "search": true,
+                },
+            }]
+        }))?,
+    )?;
+
+    let store_args = vec![
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ];
+    let daemon = TestDaemon::start(&store_args).await?;
+    daemon
+        .connect_service("demo", "scope=agent&agent_id=claude")
+        .await?;
+    daemon
+        .connect_service("mirror", "scope=agent&agent_id=claude")
+        .await?;
+    let gateway_child = spawn_gateway(&daemon, &[]).await?;
+    let mount_url = format!("http://127.0.0.1:{}/mcp/claude", gateway_child.port);
+    let client = match connect_http_client(&mount_url).await {
+        Ok(client) => client,
+        Err(error) => {
+            let stderr_output = gateway_child.shutdown().await;
+            return Err(format!(
+                "client mount handshake failed: {error}; stderr:\n{stderr_output}"
+            )
+            .into());
+        }
+    };
+    let tools = wait_for_mount_tools(&client, &["greet".to_string()], 15).await?;
+    assert_eq!(tools, vec!["greet".to_string()]);
+
+    let claude = ScopeRef::Agent {
+        agent_id: "claude".to_string(),
+    };
+    let binding = fs_binding_header(&claude, Some("claude"));
+
+    // Read first. Ten prompts exist, yet no search helper is in the catalog
+    // until the mount's own list serves them: reading publishes nothing.
+    let (status, catalog) = fs_catalog(&mount_url, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        catalog["binding"],
+        serde_json::json!({ "scope": claude, "client_id": "claude" })
+    );
+    assert_eq!(catalog["services"], serde_json::json!(["demo", "mirror"]));
+    assert_eq!(
+        items_of(&catalog, "tool")["greet"]["display_services"],
+        serde_json::json!(["demo", "mirror"])
+    );
+
+    let resources = items_of(&catalog, "resource");
+    assert_eq!(resources.len(), 2);
+    let owners = resources
+        .values()
+        .map(|item| item["display_services"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        owners,
+        vec![serde_json::json!(["demo"]), serde_json::json!(["mirror"])]
+    );
+    for (key, item) in &resources {
+        assert!(
+            key.starts_with("mcpstore://gateway/") && key.ends_with("fixture:%2F%2Fdocs%2Freadme"),
+            "{key}"
+        );
+        assert_eq!(item["layout_key"], "fixture://docs/readme");
+    }
+
+    let templates = items_of(&catalog, "resource_template");
+    assert_eq!(templates.len(), 1, "only demo declares a template");
+    let (key, template) = templates.first_key_value().expect("template");
+    assert!(
+        key.contains("/template/") && key.ends_with("fixture:%2F%2Fdocs%2F%7Bname%7D"),
+        "{key}"
+    );
+    assert_eq!(template["layout_key"], "fixture://docs/{name}");
+    assert_eq!(template["display_services"], serde_json::json!(["demo"]));
+
+    let prompts = items_of(&catalog, "prompt");
+    assert_eq!(prompts.len(), 11);
+    let duplicated: Vec<&serde_json::Value> = prompts
+        .values()
+        .filter(|item| item["layout_key"] == "explain")
+        .copied()
+        .collect();
+    assert_eq!(duplicated.len(), 2);
+    for item in duplicated {
+        assert!(item["key"].as_str().unwrap().ends_with("__explain"));
+    }
+    for (key, item) in &prompts {
+        if item["layout_key"] != "explain" {
+            assert_eq!(item["key"], *key);
+            assert_eq!(item["display_services"], serde_json::json!(["demo"]));
+        }
+    }
+
+    // Every descriptor is what the mount's own list serves.
+    let served = [
+        (
+            serde_json::to_value(client.list_all_tools().await?)?,
+            "name",
+            "tool",
+        ),
+        (
+            serde_json::to_value(client.list_all_resources().await?)?,
+            "uri",
+            "resource",
+        ),
+        (
+            serde_json::to_value(client.list_all_resource_templates().await?)?,
+            "uriTemplate",
+            "resource_template",
+        ),
+        (
+            serde_json::to_value(client.list_all_prompts().await?)?,
+            "name",
+            "prompt",
+        ),
+    ];
+    for (list, key_field, kind) in served {
+        let descriptors: std::collections::BTreeMap<String, serde_json::Value> =
+            items_of(&catalog, kind)
+                .into_iter()
+                .map(|(key, item)| (key, item["descriptor"].clone()))
+                .collect();
+        assert_eq!(
+            descriptors,
+            served_by(list.as_array().expect("list"), key_field),
+            "{kind}"
+        );
+    }
+    let fixture = fixture_script().to_string_lossy().into_owned();
+    for secret in [
+        "FS_ENV_SECRET",
+        "MCPSTORE_PRIVATE_TOKEN",
+        "Authorization",
+        "PYTHONPATH",
+        fixture.as_str(),
+    ] {
+        assert!(
+            !catalog.to_string().contains(secret),
+            "fs catalog leaked sensitive configuration marker: {secret}"
+        );
+    }
+
+    // Listing the ten prompts through the mount activated search_prompt: only
+    // now is the helper part of the catalog, under a new digest.
+    let (status, activated) = fs_catalog(&mount_url, Some(&binding)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        activated["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter(|item| item["kind"] == "tool")
+            .map(|item| item["key"].as_str().expect("key"))
+            .collect::<Vec<_>>(),
+        vec!["greet", "search_prompt"]
+    );
+    assert_eq!(
+        items_of(&activated, "tool")["search_prompt"]["display_services"],
+        serde_json::json!([])
+    );
+    assert_ne!(activated["digest"], catalog["digest"]);
+    let (_, again) = fs_catalog(&mount_url, None).await?;
+    assert_eq!(again, activated);
+
+    // A directory of the whole store is another surface: refused on reads
+    // and on calls, naming the mount that actually serves.
+    let store_binding = fs_binding_header(&ScopeRef::Store, None);
+    let serving = serde_json::json!({ "scope": claude, "client_id": "claude" });
+    for (status, refused) in [
+        fs_catalog(&mount_url, Some(&store_binding)).await?,
+        post_mount(
+            &mount_url,
+            Some(&store_binding),
+            Some(greet_call("Refused")),
+        )
+        .await?,
+    ] {
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(refused["error"]["code"], "fs_binding_mismatch");
+        assert_eq!(refused["error"]["mount"], serving);
+    }
+    let (status, refused) =
+        post_mount(&mount_url, Some("%%%"), Some(greet_call("Refused"))).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["error"]["code"], "fs_binding_invalid");
+
+    // The directory's own calls run, asserted or not.
+    for binding in [Some(binding.as_str()), None] {
+        let (status, served) = post_mount(&mount_url, binding, Some(greet_call("Bound"))).await?;
+        assert_eq!(status, StatusCode::OK, "{served}");
+        let text = greeted(&served);
+        assert!(
+            text == "Hello, Bound!" || text == "mirror: Hello, Bound!",
+            "{text}"
+        );
+    }
+
+    // The descriptor sits behind the mount's own guards: POST-only, and only
+    // on a mount that exists.
+    let response = reqwest::Client::new()
+        .get(format!("{mount_url}/fs-catalog"))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        response
+            .headers()
+            .get("allow")
+            .and_then(|value| value.to_str().ok()),
+        Some("POST")
+    );
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/mcp/inactive/fs-catalog",
+            gateway_child.port
+        ))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    client.cancel().await?;
+    let _ = gateway_child.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts() -> TestResult {
+    run_test_with_timeout(
+        "gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts",
+        gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts_inner(),
+    )
+    .await
+}
+
+/// A scope with an instance that cannot be listed has no catalog: the
+/// descriptor names the failure instead of serving a partial surface. A mount
+/// narrowed to one instance describes nothing, and runs nothing of a scope's
+/// directory either.
+async fn gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_args(&config_path, "demo", &[])),
+        "add demo",
+    );
+    // Registered but never connectable: every scope page skips it.
+    let dead_args = vec![
+        "add".to_string(),
+        "dead".to_string(),
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+        "--transport".to_string(),
+        "stdio".to_string(),
+        "--".to_string(),
+        "definitely-not-a-real-binary-xyz".to_string(),
+    ];
+    assert_success(&run_cli(&dead_args), "add dead");
+
+    let store_args = vec![
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ];
+    let daemon = TestDaemon::start(&store_args).await?;
+    daemon.connect_service("demo", "scope=store").await?;
+
+    let scope_child = spawn_gateway(&daemon, &[]).await?;
+    let (status, refused) =
+        fs_catalog(&format!("http://127.0.0.1:{}/mcp", scope_child.port), None).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["error"]["code"], "fs_catalog_partial");
+    assert_eq!(
+        refused["error"]["details"],
+        serde_json::json!({ "kind": "resource", "skipped_instances": 1 })
+    );
+    let _ = scope_child.shutdown().await;
+
+    let instance_id = ServiceInstanceKey::new("demo", ScopeRef::Store).instance_id();
+    let instance_child = spawn_gateway(
+        &daemon,
+        &["--instance-id".to_string(), instance_id.to_string()],
+    )
+    .await?;
+    let instance_url = format!("http://127.0.0.1:{}/mcp", instance_child.port);
+    let (status, refused) = fs_catalog(&instance_url, None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(refused["error"]["code"], "fs_catalog_narrowed");
+
+    // A whole-store directory must not run against the narrowed view.
+    let store_binding = fs_binding_header(&ScopeRef::Store, None);
+    for (status, refused) in [
+        fs_catalog(&instance_url, Some(&store_binding)).await?,
+        post_mount(&instance_url, Some(&store_binding), Some(greet_call("Old"))).await?,
+    ] {
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(refused["error"]["code"], "fs_binding_mismatch");
+        assert_eq!(refused["error"]["mount"], serde_json::Value::Null);
+    }
+    let _ = instance_child.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_fs_binding_does_not_survive_a_recycled_mount_url() -> TestResult {
+    run_test_with_timeout(
+        "gateway_fs_binding_does_not_survive_a_recycled_mount_url",
+        gateway_fs_binding_does_not_survive_a_recycled_mount_url_inner(),
+    )
+    .await
+}
+
+/// A gateway URL reused for another scope is a different surface: the old
+/// directory's reads and calls are refused there, never run against the new
+/// scope, while the new scope's own traffic is served.
+async fn gateway_fs_binding_does_not_survive_a_recycled_mount_url_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    for (args, step) in [
+        (
+            fixture_add_args(
+                &config_path,
+                "demo",
+                &[("MCPSTORE_FIXTURE_LABEL", "store".to_string())],
+            ),
+            "add store demo",
+        ),
+        (
+            fixture_add_agent_args(
+                &config_path,
+                "demo",
+                "research",
+                &[("MCPSTORE_FIXTURE_LABEL", "research".to_string())],
+            ),
+            "add research demo",
+        ),
+    ] {
+        assert_success(&run_cli(&args), step);
+    }
+
+    let store_args = vec![
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ];
+    let daemon = TestDaemon::start(&store_args).await?;
+    daemon.connect_service("demo", "scope=store").await?;
+    daemon
+        .connect_service("demo", "scope=agent&agent_id=research")
+        .await?;
+
+    let port = reserve_local_port();
+    let mount_url = format!("http://127.0.0.1:{port}/mcp");
+    let store_child = spawn_gateway_on(&daemon, port, &[]).await?;
+    let (status, catalog) = fs_catalog(&mount_url, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        catalog["binding"],
+        serde_json::json!({ "scope": ScopeRef::Store, "client_id": null })
+    );
+    let store_binding = fs_binding_header(&ScopeRef::Store, None);
+    let (status, served) =
+        post_mount(&mount_url, Some(&store_binding), Some(greet_call("Store"))).await?;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    assert_eq!(greeted(&served), "store: Hello, Store!");
+    let _ = store_child.shutdown().await;
+
+    // Same URL, re-served as the generic mount of agent:research.
+    let research_child = spawn_gateway_on(
+        &daemon,
+        port,
+        &[
+            "--scope".to_string(),
+            "agent".to_string(),
+            "--agent".to_string(),
+            "research".to_string(),
+        ],
+    )
+    .await?;
+    let research = ScopeRef::Agent {
+        agent_id: "research".to_string(),
+    };
+    let research_binding = fs_binding_header(&research, None);
+    let serving = serde_json::json!({ "scope": research, "client_id": null });
+    for (status, refused) in [
+        fs_catalog(&mount_url, Some(&store_binding)).await?,
+        post_mount(&mount_url, Some(&store_binding), Some(greet_call("Old"))).await?,
+    ] {
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(refused["error"]["code"], "fs_binding_mismatch");
+        assert_eq!(refused["error"]["mount"], serving);
+    }
+    let (status, catalog) = fs_catalog(&mount_url, Some(&research_binding)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["binding"], serving);
+    let (status, served) =
+        post_mount(&mount_url, Some(&research_binding), Some(greet_call("New"))).await?;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    assert_eq!(greeted(&served), "research: Hello, New!");
+    let (status, served) = post_mount(&mount_url, None, Some(greet_call("New"))).await?;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    assert_eq!(greeted(&served), "research: Hello, New!");
+    let _ = research_child.shutdown().await;
+    Ok(())
 }

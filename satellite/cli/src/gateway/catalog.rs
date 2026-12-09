@@ -1,5 +1,121 @@
-use super::tools::{read_required_instance_id, read_required_string};
+use super::tools::{map_store_error, read_required_instance_id, read_required_string};
 use super::*;
+
+/// One native catalog kind a mount lists next to its tools. The list handlers
+/// and the FS catalog read the same page through the same projection, so a
+/// published directory describes exactly what MCP clients are served.
+#[derive(Clone, Copy)]
+pub(super) enum DiscoveryKind {
+    Resources,
+    Templates,
+    Prompts,
+}
+
+/// A native catalog page of the mount's own view, routed but not yet
+/// projected. Each payload still carries its original key (`uri`,
+/// `uriTemplate`, `name`) next to the ownership a typed MCP model drops:
+/// `instance_id` and the display `service_name`.
+pub(super) struct DiscoveryPage {
+    pub(super) kind: DiscoveryKind,
+    pub(super) payloads: Vec<Value>,
+    /// Instances the scope view skipped because they failed. Session and
+    /// instance views fail instead of skipping.
+    pub(super) skipped_instances: usize,
+}
+
+impl DiscoveryKind {
+    pub(super) const ALL: [Self; 3] = [Self::Resources, Self::Templates, Self::Prompts];
+
+    /// Payload field carrying the key: the original before projection, the
+    /// routed one after it.
+    pub(super) fn key_field(self) -> &'static str {
+        match self {
+            Self::Resources => "uri",
+            Self::Templates => "uriTemplate",
+            Self::Prompts => "name",
+        }
+    }
+
+    /// Name of the typed model in error messages.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Resources => "resource",
+            Self::Templates => "resource template",
+            Self::Prompts => "prompt",
+        }
+    }
+
+    /// The discovery column a complete page of this kind publishes to.
+    pub(super) fn entry_kind(self) -> EntryKind {
+        match self {
+            Self::Resources => EntryKind::Resource,
+            Self::Templates => EntryKind::ResourceTemplate,
+            Self::Prompts => EntryKind::Prompt,
+        }
+    }
+
+    /// Read the page through the mount's own view — business session, single
+    /// instance or whole scope — and apply the service routes: a disabled
+    /// service drops out, an overridden one carries its display name.
+    pub(super) async fn read(self, server: &GatewayServer) -> Result<DiscoveryPage, ErrorData> {
+        let store = &server.store;
+        let (payloads, skipped_instances) = if let Some(session_key) = server.session_key.as_deref()
+        {
+            let payloads = match self {
+                Self::Resources => store.list_resources_in_session(session_key).await,
+                Self::Templates => store.list_resource_templates_in_session(session_key).await,
+                Self::Prompts => store.list_prompts_in_session(session_key).await,
+            }
+            .map_err(map_store_error)?;
+            (payloads, 0)
+        } else if let Some(instance_id) = server.instance_id {
+            let payloads = match self {
+                Self::Resources => store.list_resources_for_instance(instance_id).await,
+                Self::Templates => {
+                    store
+                        .list_resource_templates_for_instance(instance_id)
+                        .await
+                }
+                Self::Prompts => store.list_prompts_for_instance(instance_id).await,
+            }
+            .map_err(map_store_error)?;
+            (payloads, 0)
+        } else {
+            let page = match self {
+                Self::Resources => store.list_resources_scoped_page(&server.scope).await,
+                Self::Templates => {
+                    store
+                        .list_resource_templates_scoped_page(&server.scope)
+                        .await
+                }
+                Self::Prompts => store.list_prompts_scoped_page(&server.scope).await,
+            }
+            .map_err(map_store_error)?;
+            (page.entries, page.skipped_instances)
+        };
+        let routes = service_route_map(store).await.map_err(map_store_error)?;
+        let payloads = apply_service_routes(payloads, &routes)?;
+        Ok(DiscoveryPage {
+            kind: self,
+            payloads,
+            skipped_instances,
+        })
+    }
+}
+
+impl DiscoveryPage {
+    /// The public projection of this page, exactly what the list handler
+    /// serves: gateway URIs for resources and templates, namespaced names for
+    /// prompts that repeat an original name.
+    pub(super) fn project(self) -> Result<Self, ErrorData> {
+        let payloads = match self.kind {
+            DiscoveryKind::Resources => project_catalog_uris(self.payloads, "uri", false)?,
+            DiscoveryKind::Templates => project_catalog_uris(self.payloads, "uriTemplate", true)?,
+            DiscoveryKind::Prompts => project_prompt_names(self.payloads)?,
+        };
+        Ok(Self { payloads, ..self })
+    }
+}
 
 pub(super) fn project_prompt_names(mut payloads: Vec<Value>) -> Result<Vec<Value>, ErrorData> {
     let names = catalog_name_counts(&payloads, "name")
