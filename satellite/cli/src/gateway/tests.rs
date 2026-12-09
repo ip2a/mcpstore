@@ -99,6 +99,64 @@ mod tests {
         server.cancel().await.unwrap();
     }
 
+    /// A tool projection refresh landing while a native catalog list is in
+    /// flight (the watcher sees a service reach Running right after a client
+    /// starts listing) must not drop the completed page: nothing lists it
+    /// again, so its search helper would stay off for the whole session.
+    #[tokio::test]
+    async fn discovery_rows_survive_a_tool_projection_refresh() {
+        let store = MCPStore::setup_with_options(StoreOptions {
+            store: Some(JsonStoreConfig::memory()),
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        let catalog = GatewayCatalog::blank(Arc::clone(&store), ScopeRef::Store, None, None);
+        let capture = catalog.discovery_capture().await.unwrap();
+        catalog.refresh_projection().await;
+        catalog
+            .publish_discovery(capture, EntryKind::Resource, Vec::new().into())
+            .await;
+        let rows = catalog.search_rows();
+        assert!(rows.resources.is_some(), "the completed page was dropped");
+    }
+
+    /// Membership shapes the projection: a page captured before a service
+    /// was added is not the catalog of the mount that serves it.
+    #[tokio::test]
+    async fn discovery_rows_are_dropped_when_the_authority_moves() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let store_path = std::env::temp_dir().join(format!("gateway-discovery-{nanos}.json"));
+        std::fs::write(&store_path, b"{}").unwrap();
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(store_path.to_string_lossy().into_owned()),
+            store: Some(JsonStoreConfig::memory()),
+            namespace: Some(format!("gateway-discovery-{nanos}")),
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        let catalog = GatewayCatalog::blank(Arc::clone(&store), ScopeRef::Store, None, None);
+        let capture = catalog.discovery_capture().await.unwrap();
+        store
+            .add_service(
+                "late",
+                mcpstore::ServerConfig {
+                    command: Some("mcpstore-no-such-binary-xyz".to_string()),
+                    ..mcpstore::ServerConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+        catalog
+            .publish_discovery(capture, EntryKind::Resource, Vec::new().into())
+            .await;
+        let rows = catalog.search_rows();
+        assert!(rows.resources.is_none(), "a page of the previous membership was kept");
+        std::fs::remove_file(&store_path).ok();
+    }
+
     #[test]
     fn duplicate_prompt_names_are_stably_projected_and_routed() {
         let first = ServiceInstanceKey::new("first service", ScopeRef::Store).instance_id();

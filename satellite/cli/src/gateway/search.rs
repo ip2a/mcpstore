@@ -71,9 +71,6 @@ pub(super) struct Entry {
 /// clears the column instead of serving stale rows.
 #[derive(Default, Clone)]
 pub(super) struct DiscoveryRows {
-    /// Catalog generation the rows were published against; late responses
-    /// from older generations are dropped.
-    pub generation: u64,
     pub prompts: Option<Arc<[Entry]>>,
     pub resources: Option<Arc<[Entry]>>,
     pub templates: Option<Arc<[Entry]>>,

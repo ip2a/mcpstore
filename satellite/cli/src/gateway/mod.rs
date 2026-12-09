@@ -842,13 +842,11 @@ impl SearchState {
     }
 }
 
-/// Authority snapshot taken before a native catalog list: the catalog
-/// generation plus the deterministic fingerprint of membership and shaping
-/// routes. The list result may only publish when both still match at
-/// publish time.
+/// Authority snapshot taken before a native catalog list: the
+/// deterministic fingerprint of membership and shaping routes. The list
+/// result may only publish while it still matches.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DiscoveryCapture {
-    generation: u64,
     fingerprint: u64,
 }
 
@@ -1064,11 +1062,10 @@ impl GatewayCatalog {
         self.refresh_helpers(false);
     }
 
-    /// Authority snapshot to take before a native catalog list: generation
-    /// plus the deterministic fingerprint of membership and shaping routes.
+    /// Authority snapshot to take before a native catalog list: the
+    /// deterministic fingerprint of membership and shaping routes.
     async fn discovery_capture(&self) -> Result<DiscoveryCapture, BoxErr> {
         Ok(DiscoveryCapture {
-            generation: self.generation.load(Ordering::Acquire),
             fingerprint: self.discovery_fingerprint().await?,
         })
     }
@@ -1133,11 +1130,13 @@ impl GatewayCatalog {
     }
 
     /// Publish one discovery column captured from a completed native catalog
-    /// list. The capture's generation must still be current and the authority
-    /// fingerprint unchanged — stale captures are dropped, old generations
-    /// never resurrect entries. When the effective helper set moves, the
-    /// snapshot is swapped and listen tasks are poked to forward
-    /// tools list-changed.
+    /// list. The authority fingerprint must be unchanged — a capture taken
+    /// under another membership or route set is dropped. The tool projection
+    /// generation is no concern here: prompt and resource rows carry their
+    /// own validity, and a refresh landing mid-list (a service reaching
+    /// Running while a client is listing) must not lose the page — nothing
+    /// lists it again. When the effective helper set moves, the snapshot is
+    /// swapped and listen tasks are poked to forward tools list-changed.
     async fn publish_discovery(
         &self,
         capture: DiscoveryCapture,
@@ -1162,16 +1161,8 @@ impl GatewayCatalog {
             );
             return;
         }
-        if self.generation.load(Ordering::Acquire) != capture.generation {
-            tracing::debug!(
-                kind = kind.as_str(),
-                "catalog generation moved during the list; discovery rows dropped"
-            );
-            return;
-        }
         {
             let mut rows = self.search.rows.lock().unwrap();
-            rows.generation = capture.generation;
             match kind {
                 EntryKind::Prompt => {
                     rows.prompts = Some(entries);
