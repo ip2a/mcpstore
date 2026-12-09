@@ -50,6 +50,7 @@ import { hasExplicitCredentials } from "@/features/services/credential-headers"
 import { useQueryClient } from "@tanstack/react-query"
 import { FieldCollapsible } from "@/components/shared/field-collapsible"
 import { cn } from "@/lib/utils"
+import { authFailureHintKey, isAuthFailure } from "@/features/services/auth-failure-hint"
 import {
   configToFields,
   isRecord,
@@ -112,7 +113,15 @@ function missingKeyringCredentialKey(
   return null
 }
 
-function authStatusLabel(status: AuthStatus, t: Translate) {
+/** A non-interactive grant (client credentials, jwt-bearer) has no login:
+ * the status says the service is not authenticated instead of asking for a
+ * sign-in that does not exist. */
+const MACHINE_FLOWS: ReadonlySet<string> = new Set(["client_credentials", "jwt_bearer"])
+
+function authStatusLabel(status: AuthStatus, flow: string | undefined, t: Translate) {
+  if (status === "unauthenticated" && flow && MACHINE_FLOWS.has(flow)) {
+    return t("authStatusMachineUnauthenticated")
+  }
   const labels: Record<AuthStatus, string> = {
     not_required: t("authStatusNotRequired"),
     unauthenticated: t("authStatusUnauthenticated"),
@@ -268,7 +277,9 @@ function ServiceAuthStatusView({
 
   return (
     <span className={cn("inline-flex flex-wrap items-center gap-2", text)}>
-      <span>{challenged ? t("oauthLoginRequiredState") : authStatusLabel(auth.status, t)}</span>
+      <span>
+        {challenged ? t("oauthLoginRequiredState") : authStatusLabel(auth.status, auth.flow, t)}
+      </span>
       {auth.flow ? (
         <span className="font-mono text-xs text-muted-foreground">{auth.flow}</span>
       ) : null}
@@ -283,12 +294,16 @@ function ServiceAuthHandoffError({
 }) {
   const { t, handoffKey, handoff } = controller
   if (!handoff.error) return null
+  const hintKey = authFailureHintKey(handoff.error)
 
   return (
     <div className="flex items-start justify-between gap-2 rounded-md border border-destructive/40 p-3 text-sm">
-      <p role="alert" className="break-words text-destructive">
-        {handoff.error}
-      </p>
+      <div className="flex min-w-0 flex-col gap-1">
+        <p role="alert" className="break-words text-destructive">
+          {handoff.error}
+        </p>
+        {hintKey ? <p className="break-words text-muted-foreground">{t(hintKey)}</p> : null}
+      </div>
       <Button
         size="icon-xs"
         variant="ghost"
@@ -297,6 +312,26 @@ function ServiceAuthHandoffError({
       >
         <XIcon />
       </Button>
+    </div>
+  )
+}
+
+/** The failure of the last connection attempt, once it is an authentication
+ * matter: the message and, for a failure with a known next step, that step.
+ * A 401 challenge is left to the challenge guidance, which is more specific. */
+function ServiceAuthFailure({ service }: { service: ServiceInstance }) {
+  const { t } = useI18n()
+  const failure = service.state?.failure
+  if (!failure || !isAuthFailure(service) || failure.code === "connection_auth_required") {
+    return null
+  }
+  const hintKey = authFailureHintKey(failure.message)
+  return (
+    <div className="flex flex-col gap-1 rounded-md border border-destructive/40 p-3 text-sm">
+      <p role="alert" className="break-words text-destructive">
+        {failure.message}
+      </p>
+      {hintKey ? <p className="break-words text-muted-foreground">{t(hintKey)}</p> : null}
     </div>
   )
 }
@@ -783,7 +818,12 @@ export function ServiceAuthConnectionFields({
         description={<ServiceAuthStatusView service={service} {...controller} compact />}
       />
     ),
-    actions: <ServiceAuthActionsView service={service} controller={controller} />,
+    actions: (
+      <>
+        <ServiceAuthFailure service={service} />
+        <ServiceAuthActionsView service={service} controller={controller} />
+      </>
+    ),
   })
 }
 
@@ -793,6 +833,7 @@ export function ServiceAuthPanel({ service }: { service: ServiceInstance }) {
   return (
     <div className="flex flex-col gap-3">
       <ServiceAuthStatusView service={service} {...controller} />
+      <ServiceAuthFailure service={service} />
       <ServiceAuthActionsView service={service} controller={controller} />
     </div>
   )

@@ -30,6 +30,7 @@ import {
   ServiceRoutePane,
   type ServiceRoutePaneHandle,
 } from "@/features/services/service-route-pane"
+import { isAuthFailure } from "@/features/services/auth-failure-hint"
 import { ServiceAuthPanel } from "@/features/services/service-auth-panel"
 import { ServiceConfigFormFields } from "@/features/services/service-config-form-fields"
 import {
@@ -302,7 +303,7 @@ function ServiceCardDialogBody({
           </DialogDescription>
         </DialogHeader>
 
-        {service.state?.failure?.code === "connection_auth_required" && (
+        {isAuthFailure(service) && (
           <div className="shrink-0 border-b px-5 py-3" aria-live="polite">
             <ServiceAuthPanel service={service} />
           </div>
@@ -320,7 +321,10 @@ function ServiceCardDialogBody({
                     <PageSkeleton />
                   ) : sessionFrames.noSession ? (
                     <p className="m-auto px-2 text-center text-xs text-muted-foreground">
-                      {connecting || connectWatchFromMs
+                      {/* The watch keeps "Connecting" between the click and the
+                      starting phase; a recorded failure means the attempt is
+                      over and the banner above says why. */}
+                      {connecting || (connectWatchFromMs && !service.state?.failure)
                         ? t("connecting")
                         : t("gatewayFramesEmptyUpstream")}
                     </p>

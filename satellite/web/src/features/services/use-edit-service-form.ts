@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react"
+import { useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
 import {
@@ -14,6 +15,7 @@ import type { ServiceInstance } from "@/lib/api"
 import { useI18n } from "@/lib/i18n-context"
 import { useServiceAuthQuery } from "@/features/services/queries"
 import { persistKeyringEdits } from "@/features/services/keyring-credentials"
+import { queryKeys } from "@/lib/query-keys"
 
 export function useEditServiceForm({
   onCancel,
@@ -24,11 +26,20 @@ export function useEditServiceForm({
   onUpdated: () => Promise<void>
   service: ServiceInstance
 }) {
-  const initialFields = useMemo(() => serviceInstanceToFields(service), [service])
+  // The four saved-config members the form is seeded from, kept apart from the
+  // service object: the detail query polls while the service connects, and
+  // reseeding on every state refresh would wipe the edit in progress (a typed
+  // keyring value cannot be recovered).
+  const { effective_config: savedConfig, transport, command, url } = service
+  const initialFields = useMemo(
+    () => serviceInstanceToFields({ effective_config: savedConfig, transport, command, url }),
+    [savedConfig, transport, command, url],
+  )
   const [configFields, setConfigFields] = useState<ServiceConfigFields>(initialFields)
   const [previewFormat, setPreviewFormat] = useState<ServiceConfigFormat>("json")
   const [submitting, setSubmitting] = useState(false)
   const { t } = useI18n()
+  const queryClient = useQueryClient()
   // The form shows whether the keyring already holds a value for the grant
   // being saved; an unreadable or not-yet-loaded status is "unknown", never
   // "absent". An edit that moves the slot leaves the stored value behind.
@@ -73,7 +84,6 @@ export function useEditServiceForm({
         ...(descriptor?.lifecycle ? { lifecycle: descriptor.lifecycle } : {}),
       })
       toast.success("Service updated")
-
       // The keyring values are transient (never serialized into the config):
       // apply their edits after the descriptor save, which keyed their slot.
       // Best-effort — a keyring failure must not undo the saved service.
@@ -83,6 +93,16 @@ export function useEditServiceForm({
         t,
       )
       setConfigFields((fields) => ({ ...fields, ...pending }))
+      // The stored-value flags belong to the slot of the saved grant, and the
+      // keyring writes just changed them. The status query stays fresh for
+      // 30 s: refetch it, or the next form shows the old presence (a saved
+      // value as absent, a removed one as stored).
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.instanceAuth({
+          service_name: service.service_name,
+          scope: service.scope,
+        }),
+      })
 
       await onUpdated()
       onCancel()

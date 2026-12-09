@@ -544,7 +544,9 @@ export function serializeConfigFields(
   return `${stringifyToml(config)}\n`
 }
 
-export function serviceInstanceToFields(service: ServiceInstance): ServiceConfigFields {
+export function serviceInstanceToFields(
+  service: Pick<ServiceInstance, "effective_config" | "transport" | "command" | "url">,
+): ServiceConfigFields {
   const transportRaw = getServiceTransport(service)
   // The backend reports "http" (ServerConfig.transport); the historical UI
   // name for the same transport is "streamable-http". Anything else is stdio.
@@ -665,7 +667,8 @@ const KEYRING_NAME_KEYS: Record<KeyringCredential, string> = {
 }
 
 /** One keyring value of the plan: the pending edit, else the stored value,
- * else a warning that the grant has nothing to authenticate with. */
+ * else a warning that the grant has nothing to authenticate with (a service
+ * being added is simply asked to enter it). */
 function keyringPlanEntry(
   fields: ServiceConfigFields,
   credential: KeyringCredential,
@@ -686,6 +689,9 @@ function keyringPlanEntry(
       if (stored) return { kind: "step", key: "authPlanKeyringStored", nameKey }
       // An unreadable keyring says nothing: no warning either way.
       if (keyring && stored === undefined) return null
+      // A service being added has no slot yet: nothing is missing, the value
+      // is simply still waiting to be entered.
+      if (!keyring) return { kind: "warning", key: "authPlanKeyringEnter", nameKey }
       return { kind: "warning", key: "authPlanKeyringMissing", nameKey }
   }
 }
