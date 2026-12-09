@@ -19,7 +19,7 @@ use crate::transport::{McpStoreOAuthClient, ObservedHttpClient};
 
 use super::coordinator::test_state_manager;
 
-use super::test_support::test_keyring;
+use super::test_support::{closed_keyring, test_keyring};
 
 fn instance_id(name: &str) -> crate::identity::InstanceId {
     ServiceInstanceKey::new(name, ScopeRef::Store).instance_id()
@@ -435,6 +435,8 @@ async fn insufficient_scope_status_preserves_required_scope_until_lifecycle_chan
             scopes: vec!["tools.read".to_string()],
             required_scope: Some("resources.read tools.call".to_string()),
             last_identity_rejected: false,
+            client_secret_stored: None,
+            private_key_stored: None,
             trace: Vec::new(),
         }
     );
@@ -507,6 +509,116 @@ async fn authorization_code_without_credentials_returns_structured_auth_required
     assert_eq!(
         coordinator.status(instance_id).await,
         AuthStatus::Unauthenticated
+    );
+}
+
+#[tokio::test]
+async fn keyring_credentials_report_presence_per_grant_and_clear_individually() {
+    let instance_id = instance_id("keyring-presence");
+    let coordinator = AuthCoordinator::for_tests(test_keyring(), test_state_manager()).unwrap();
+    let base_url = "https://mcp.example/mcp";
+    let auth = authorization_code_config();
+    let scoped: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_authorization_code",
+        "client_id": "client-1",
+        "redirect_uri": "http://127.0.0.1:8787/oauth/callback",
+        "scopes": ["tools.read", "tools.call"]
+    }))
+    .unwrap();
+    let dynamic: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_authorization_code",
+        "client_registration": "dynamic"
+    }))
+    .unwrap();
+    let absent = KeyringCredentials {
+        client_secret: Some(false),
+        private_key: Some(false),
+    };
+    async fn stored(
+        coordinator: &AuthCoordinator,
+        instance_id: crate::identity::InstanceId,
+        auth: &AuthConfig,
+    ) -> KeyringCredentials {
+        coordinator
+            .stored_keyring_credentials(instance_id, "https://mcp.example/mcp", auth)
+            .await
+    }
+
+    // Grants without an explicit identity slot can hold no key material.
+    assert_eq!(
+        stored(&coordinator, instance_id, &AuthConfig::None).await,
+        KeyringCredentials::ABSENT
+    );
+    assert_eq!(
+        stored(&coordinator, instance_id, &dynamic).await,
+        KeyringCredentials::ABSENT
+    );
+    assert_eq!(stored(&coordinator, instance_id, &auth).await, absent);
+
+    coordinator
+        .save_client_secret(instance_id, base_url, &auth, ClientSecret::new("s3cret"))
+        .await
+        .unwrap();
+    coordinator
+        .save_private_key(
+            instance_id,
+            base_url,
+            &auth,
+            PrivateKey::new(b"KEY".to_vec()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(&coordinator, instance_id, &auth).await,
+        KeyringCredentials {
+            client_secret: Some(true),
+            private_key: Some(true)
+        }
+    );
+
+    // The slot is grant-exact: another scope set never sees this material.
+    assert_eq!(stored(&coordinator, instance_id, &scoped).await, absent);
+
+    coordinator
+        .clear_client_secret(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(&coordinator, instance_id, &auth).await,
+        KeyringCredentials {
+            client_secret: Some(false),
+            private_key: Some(true)
+        }
+    );
+    coordinator
+        .clear_private_key(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(stored(&coordinator, instance_id, &auth).await, absent);
+    // Removing an absent key is not an error.
+    coordinator
+        .clear_private_key(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unreadable_keyring_leaves_credential_presence_unknown() {
+    let instance_id = instance_id("keyring-closed");
+    let coordinator = AuthCoordinator::for_tests(closed_keyring(), test_state_manager()).unwrap();
+
+    assert_eq!(
+        coordinator
+            .stored_keyring_credentials(
+                instance_id,
+                "https://mcp.example/mcp",
+                &authorization_code_config()
+            )
+            .await,
+        KeyringCredentials {
+            client_secret: None,
+            private_key: None
+        }
     );
 }
 

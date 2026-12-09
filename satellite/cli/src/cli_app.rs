@@ -154,6 +154,8 @@ impl Commands {
                 AuthAction::ScopeUpgrade(args) => args.store.config_path.as_deref(),
                 AuthAction::SetClientSecret(args) => args.store.config_path.as_deref(),
                 AuthAction::SetPrivateKey(args) => args.store.config_path.as_deref(),
+                AuthAction::ClearClientSecret(args) => args.store.config_path.as_deref(),
+                AuthAction::ClearPrivateKey(args) => args.store.config_path.as_deref(),
             },
             Self::Config { action, .. } => match action {
                 Some(
@@ -1016,6 +1018,36 @@ mod tests {
                 assert_eq!(args.timeout, 120);
             }
             _ => panic!("Expected to parse as auth login command"),
+        }
+    }
+
+    #[test]
+    fn parses_auth_clear_credential_commands() {
+        let instance_id = "127ce370-1ed6-5b00-9713-e88d01b3010d";
+        for (command, expected) in [
+            ("clear-client-secret", "client_secret"),
+            ("clear-private-key", "private_key"),
+        ] {
+            let cli =
+                Cli::try_parse_from(["mcpstore", "auth", command, instance_id, "--output", "json"])
+                    .unwrap();
+            match cli.command {
+                Commands::Auth(commands::auth::AuthArgs { action }) => {
+                    let cleared = match &action {
+                        commands::auth::AuthAction::ClearClientSecret(args) => {
+                            assert_eq!(args.output.output, commands::auth::OutputFormat::Json);
+                            "client_secret"
+                        }
+                        commands::auth::AuthAction::ClearPrivateKey(args) => {
+                            assert_eq!(args.output.output, commands::auth::OutputFormat::Json);
+                            "private_key"
+                        }
+                        _ => panic!("Expected a clear-credential command for {command}"),
+                    };
+                    assert_eq!(cleared, expected);
+                }
+                _ => panic!("Expected to parse as auth command for {command}"),
+            }
         }
     }
 

@@ -246,6 +246,16 @@ pub(crate) async fn execute(
                 .await?;
             Ok(json!({"stored": true}))
         }
+        KernelOperation::AuthClearClientSecret => {
+            let instance_id = instance_id(&payload)?;
+            store.clear_oauth_client_secret(instance_id).await?;
+            Ok(json!({"stored": false}))
+        }
+        KernelOperation::AuthClearPrivateKey => {
+            let instance_id = instance_id(&payload)?;
+            store.clear_oauth_private_key(instance_id).await?;
+            Ok(json!({"stored": false}))
+        }
         KernelOperation::ResourcesList => {
             let instance_id = instance_id(&payload)?;
             resolve_daemon_runtime(store, instance_id, &payload).await?;

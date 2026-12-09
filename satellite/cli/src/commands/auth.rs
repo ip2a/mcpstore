@@ -313,6 +313,8 @@ pub enum AuthAction {
     ScopeUpgrade(AuthScopeUpgradeArgs),
     SetClientSecret(AuthInstanceArgs),
     SetPrivateKey(AuthPrivateKeyArgs),
+    ClearClientSecret(AuthInstanceArgs),
+    ClearPrivateKey(AuthInstanceArgs),
 }
 
 impl AuthAction {
@@ -321,7 +323,9 @@ impl AuthAction {
             Self::Status(args)
             | Self::Refresh(args)
             | Self::Logout(args)
-            | Self::SetClientSecret(args) => args.output.output,
+            | Self::SetClientSecret(args)
+            | Self::ClearClientSecret(args)
+            | Self::ClearPrivateKey(args) => args.output.output,
             Self::Login(args) => args.flow_output.output.output,
             Self::ScopeUpgrade(args) => args.flow_output.output.output,
             Self::SetPrivateKey(args) => args.output.output,
@@ -441,6 +445,26 @@ pub async fn run(
             set_client_secret(args, embedded, endpoint.clone()).await
         }
         AuthAction::SetPrivateKey(args) => set_private_key(args, embedded, endpoint.clone()).await,
+        AuthAction::ClearClientSecret(args) => {
+            clear_credential(
+                args,
+                embedded,
+                endpoint.clone(),
+                KernelOperation::AuthClearClientSecret,
+                "client_secret",
+            )
+            .await
+        }
+        AuthAction::ClearPrivateKey(args) => {
+            clear_credential(
+                args,
+                embedded,
+                endpoint.clone(),
+                KernelOperation::AuthClearPrivateKey,
+                "private_key",
+            )
+            .await
+        }
     };
     match (output, result) {
         (OutputFormat::Json, Err(error)) => {
@@ -610,7 +634,7 @@ async fn set_client_secret(
             }),
         )
         .await?;
-    print_credential_stored(output, "client_secret")
+    print_credential_state(output, "client_secret", true)
 }
 
 async fn set_private_key(
@@ -633,7 +657,27 @@ async fn set_private_key(
             }),
         )
         .await?;
-    print_credential_stored(output, "private_key")
+    print_credential_state(output, "private_key", true)
+}
+
+async fn clear_credential(
+    args: AuthInstanceArgs,
+    embedded: bool,
+    endpoint: Option<crate::daemon::client::DaemonEndpoint>,
+    operation: KernelOperation,
+    credential: &str,
+) -> Result<(), BoxErr> {
+    let output = args.output.output;
+    let mut access = loaded_access(&args.store, embedded, endpoint).await?;
+    // Only the instance travels: the credential names the keyring slot, no
+    // value exists on this path.
+    access
+        .request(
+            operation,
+            json!({ "instance_id": args.instance_id.to_string() }),
+        )
+        .await?;
+    print_credential_state(output, credential, false)
 }
 
 async fn loaded_access(
@@ -758,22 +802,34 @@ fn print_auth_status(auth: &AuthStatusView, output: OutputFormat) -> Result<(), 
             if let Some(scope) = &auth.required_scope {
                 println!("required_scope: {scope}");
             }
+            if auth.client_secret_stored == Some(true) {
+                println!("client_secret: stored in the system keyring");
+            }
+            if auth.private_key_stored == Some(true) {
+                println!("private_key: stored in the system keyring");
+            }
             Ok(())
         }
         OutputFormat::Json => print_json_event(&AuthOutputEvent::Status { auth }),
     }
 }
 
-fn print_credential_stored(output: OutputFormat, credential: &str) -> Result<(), BoxErr> {
+fn print_credential_state(
+    output: OutputFormat,
+    credential: &str,
+    stored: bool,
+) -> Result<(), BoxErr> {
     match output {
         OutputFormat::Human => {
-            println!("OAuth {credential} stored securely.");
+            println!(
+                "OAuth {credential} {}.",
+                if stored { "stored securely" } else { "removed" }
+            );
             Ok(())
         }
-        OutputFormat::Json => print_json_event(&AuthOutputEvent::CredentialStored {
-            credential,
-            stored: true,
-        }),
+        OutputFormat::Json => {
+            print_json_event(&AuthOutputEvent::CredentialStored { credential, stored })
+        }
     }
 }
 
@@ -1097,12 +1153,18 @@ mod tests {
             scopes: vec!["read".to_string()],
             required_scope: None,
             last_identity_rejected: false,
+            client_secret_stored: Some(true),
+            private_key_stored: None,
             trace: Vec::new(),
         };
         let value = serde_json::to_value(AuthOutputEvent::Status { auth: &auth }).unwrap();
 
         assert_eq!(value["event"], "status");
         assert_eq!(value["auth"]["status"], "authenticated");
+        // Presence flags are the only keyring facts on the wire: stored is
+        // reported, unknown is omitted, the values never appear.
+        assert_eq!(value["auth"]["client_secret_stored"], true);
+        assert!(value["auth"].get("private_key_stored").is_none());
         for forbidden in [
             "access_token",
             "refresh_token",

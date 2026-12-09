@@ -22,18 +22,23 @@ impl ControlPlane {
         let config = self
             .instance_auth_transport_config(store, instance_id)
             .await?;
-        store
-            .kernel
-            .control
-            .auth
+        let coordinator = &store.kernel.control.auth;
+        coordinator
             .initialize_status(instance_id, &config.auth, config.auth_method)
             .await;
-        Ok(store
-            .kernel
-            .control
-            .auth
-            .status_view(instance_id, &config.auth)
-            .await)
+        let mut view = coordinator.status_view(instance_id, &config.auth).await;
+        // A stdio instance has no URL, hence no slot anything could be
+        // stored in: an empty base URL keeps the read slot-exact for it too.
+        let stored = coordinator
+            .stored_keyring_credentials(
+                instance_id,
+                config.url.as_deref().unwrap_or_default(),
+                &config.auth,
+            )
+            .await;
+        view.client_secret_stored = stored.client_secret;
+        view.private_key_stored = stored.private_key;
+        Ok(view)
     }
 
     pub async fn begin_authorization(
@@ -222,6 +227,24 @@ impl ControlPlane {
                 &config.auth,
                 PrivateKey::new(private_key),
             )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn clear_oauth_private_key(
+        &self,
+        store: &MCPStore,
+        instance_id: InstanceId,
+    ) -> Result<()> {
+        let config = self
+            .instance_auth_transport_config(store, instance_id)
+            .await?;
+        let base_url = required_auth_base_url(instance_id, &config)?;
+        store
+            .kernel
+            .control
+            .auth
+            .clear_private_key(instance_id, base_url, &config.auth)
             .await
             .map_err(Into::into)
     }

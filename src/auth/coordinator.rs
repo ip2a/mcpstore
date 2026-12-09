@@ -18,8 +18,8 @@ use crate::state::{AuthState, FailureInfo, FailurePhase, ServiceStateEvent, Serv
 use super::{
     AuthConfig, AuthCredentialKey, AuthError, AuthFlow, AuthMethod, AuthStatus, AuthStatusView,
     AuthorizationStart, ClientCredentialsAuthMethod, ClientSecret, JwtSigningAlgorithm,
-    KeyringClientSecretStore, KeyringCredentialStore, KeyringPrivateKeyStore, KeyringStateStore,
-    PrivateKey, SystemKeyring,
+    KeyringClientSecretStore, KeyringCredentialStore, KeyringCredentials, KeyringPrivateKeyStore,
+    KeyringStateStore, PrivateKey, SystemKeyring,
 };
 
 const AUTHORIZATION_STATE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -147,6 +147,10 @@ impl AuthCoordinator {
             scopes: auth.scopes().to_vec(),
             required_scope: self.required_scope(instance_id).await,
             last_identity_rejected: self.identity_rejections.lock().await.contains(&instance_id),
+            // Keyring presence needs the grant's base URL; the control plane
+            // fills these in on top of this view.
+            client_secret_stored: None,
+            private_key_stored: None,
             trace: self
                 .traces
                 .lock()
@@ -370,6 +374,48 @@ impl AuthCoordinator {
         self.client_secret_store(&key).clear().await
     }
 
+    /// Whether the system keyring holds a client secret and a private key
+    /// for this exact grant. Presence only — the values themselves are never
+    /// exposed. Grants without an explicit identity slot (no grant, dynamic
+    /// registration) cannot carry stored key material, so both are absent.
+    /// A keyring that cannot be read leaves the answer unknown instead of
+    /// failing: a presence probe must not break a status read, and the
+    /// operation that really needs the key still reports the storage failure.
+    pub async fn stored_keyring_credentials(
+        &self,
+        instance_id: InstanceId,
+        base_url: &str,
+        auth: &AuthConfig,
+    ) -> KeyringCredentials {
+        let Ok(key) = credential_key(instance_id, base_url, auth, None) else {
+            return KeyringCredentials::ABSENT;
+        };
+        let client_secret = self
+            .client_secret_store(&key)
+            .load()
+            .await
+            .map(|value| value.is_some());
+        let private_key = self
+            .private_key_store(&key)
+            .load()
+            .await
+            .map(|value| value.is_some());
+        for error in [&client_secret, &private_key]
+            .into_iter()
+            .filter_map(|result| result.as_ref().err())
+        {
+            tracing::debug!(
+                instance_id = %instance_id,
+                error = %error,
+                "OAuth keyring credential presence is unknown"
+            );
+        }
+        KeyringCredentials {
+            client_secret: client_secret.ok(),
+            private_key: private_key.ok(),
+        }
+    }
+
     pub async fn save_private_key(
         &self,
         instance_id: InstanceId,
@@ -379,6 +425,17 @@ impl AuthCoordinator {
     ) -> Result<(), AuthError> {
         let key = credential_key(instance_id, base_url, auth, None)?;
         self.private_key_store(&key).save(&private_key).await
+    }
+
+    /// Removes a previously saved private key, keyed like the save.
+    pub async fn clear_private_key(
+        &self,
+        instance_id: InstanceId,
+        base_url: &str,
+        auth: &AuthConfig,
+    ) -> Result<(), AuthError> {
+        let key = credential_key(instance_id, base_url, auth, None)?;
+        self.private_key_store(&key).clear().await
     }
 
     pub async fn begin_authorization(

@@ -5559,6 +5559,46 @@ async fn insufficient_scope_does_not_enter_retry_or_circuit_breaker_state() {
 }
 
 #[tokio::test]
+async fn auth_status_view_reports_keyring_credentials_of_the_saved_grant() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-keyring-presence".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    store
+        .add_service("confidential", oauth_http_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("confidential");
+    let presence = || async {
+        let view = store.auth_status_view(instance_id).await.unwrap();
+        (view.client_secret_stored, view.private_key_stored)
+    };
+
+    assert_eq!(presence().await, (Some(false), Some(false)));
+
+    store
+        .save_oauth_client_secret(instance_id, "s3cret".to_string())
+        .await
+        .unwrap();
+    store
+        .save_oauth_private_key(instance_id, b"KEY".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(presence().await, (Some(true), Some(true)));
+
+    store.clear_oauth_client_secret(instance_id).await.unwrap();
+    store.clear_oauth_private_key(instance_id).await.unwrap();
+    assert_eq!(presence().await, (Some(false), Some(false)));
+
+    std::fs::remove_file(path).ok();
+}
+
+#[tokio::test]
 async fn successful_health_check_records_canonical_health() {
     let path = temp_config_path();
     let store = MCPStore::setup_with_options(StoreOptions {

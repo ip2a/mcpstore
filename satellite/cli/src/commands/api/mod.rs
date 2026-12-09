@@ -649,6 +649,10 @@ fn core_routes(state: Arc<ApiState>) -> Router {
             post(auth::service_auth_save_private_key),
         )
         .route(
+            "/services/:service_name/auth/private-key",
+            delete(auth::service_auth_clear_private_key),
+        )
+        .route(
             "/services/:service_name/auth/scope-upgrade",
             post(auth::service_auth_scope_upgrade),
         )

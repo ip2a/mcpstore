@@ -309,6 +309,23 @@ pub(super) async fn service_auth_save_private_key(
     ))
 }
 
+/// `DELETE /services/{name}/auth/private-key` — removes the saved private
+/// key from the system keyring.
+pub(super) async fn service_auth_clear_private_key(
+    State(state): State<Arc<ApiState>>,
+    Path(service_name): Path<String>,
+    Query(query): Query<ScopeQuery>,
+) -> ApiResult {
+    let scope = query.into_scope_ref()?;
+    let instance_id = resolve_instance(&state, &service_name, &scope).await?;
+    state
+        .store
+        .clear_oauth_private_key(instance_id)
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(success("Private key removed", json!({ "stored": false })))
+}
+
 pub(super) async fn service_auth_scope_upgrade(
     State(state): State<Arc<ApiState>>,
     Path(service_name): Path<String>,

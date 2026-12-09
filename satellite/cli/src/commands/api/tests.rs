@@ -526,6 +526,10 @@ async fn oauth_routes_expose_lifecycle_without_echoing_callback_or_credentials()
         status_payload["data"]["auth"]["scopes"],
         json!(["tools.read"])
     );
+    // Keyring presence is a boolean or absent (keyring unreadable) — never
+    // the value.
+    let secret_presence = &status_payload["data"]["auth"]["client_secret_stored"];
+    assert!(secret_presence.is_null() || secret_presence.is_boolean());
 
     let callback = client
         .get(format!("{base_url}/services/demo/auth/callback"))
@@ -567,6 +571,23 @@ async fn oauth_routes_expose_lifecycle_without_echoing_callback_or_credentials()
     let key_body = empty_key.text().await.unwrap();
     assert!(key_body.contains("config_invalid"));
     assert!(!key_body.contains("private_key_pem"));
+
+    // Both keyring values can be removed, not only saved: an undeclared
+    // service reaches the DELETE handlers (404); a missing route would be 405.
+    for credential in ["client-secret", "private-key"] {
+        let removed = client
+            .delete(format!(
+                "{base_url}/services/undeclared/auth/{credential}?scope=store"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            removed.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "{credential}"
+        );
+    }
 
     handle.abort();
 }

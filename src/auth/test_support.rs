@@ -86,3 +86,49 @@ pub(crate) fn test_keyring() -> SystemKeyring {
     });
     SystemKeyring::for_tests(builder).unwrap()
 }
+
+/// A keyring whose every operation fails: the "storage unavailable" path.
+pub(crate) fn closed_keyring() -> SystemKeyring {
+    SystemKeyring::for_tests(Box::new(ClosedCredentialBuilder)).unwrap()
+}
+
+struct ClosedCredentialBuilder;
+
+impl CredentialBuilderApi for ClosedCredentialBuilder {
+    fn build(
+        &self,
+        _target: Option<&str>,
+        _service: &str,
+        _user: &str,
+    ) -> KeyringResult<Box<Credential>> {
+        Ok(Box::new(ClosedCredential))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn persistence(&self) -> CredentialPersistence {
+        CredentialPersistence::UntilDelete
+    }
+}
+
+struct ClosedCredential;
+
+impl CredentialApi for ClosedCredential {
+    fn set_secret(&self, _secret: &[u8]) -> KeyringResult<()> {
+        Err(KeyringError::NoStorageAccess("keyring is closed".into()))
+    }
+
+    fn get_secret(&self) -> KeyringResult<Vec<u8>> {
+        Err(KeyringError::NoStorageAccess("keyring is closed".into()))
+    }
+
+    fn delete_credential(&self) -> KeyringResult<()> {
+        Err(KeyringError::NoStorageAccess("keyring is closed".into()))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}

@@ -31,7 +31,7 @@ pub use key::AuthCredentialKey;
 pub(crate) use keyring::SystemKeyring;
 pub use models::{
     AuthError, AuthFlow, AuthRequired, AuthStatus, AuthStatusView, AuthTraceStep,
-    AuthorizationStart,
+    AuthorizationStart, KeyringCredentials,
 };
 pub use state::KeyringStateStore;
 

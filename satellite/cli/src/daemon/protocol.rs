@@ -116,6 +116,8 @@ pub enum KernelOperation {
     AuthScopeUpgrade,
     AuthSaveClientSecret,
     AuthSavePrivateKey,
+    AuthClearClientSecret,
+    AuthClearPrivateKey,
     SubscribeEvents,
     StopHost,
     StatusHost,

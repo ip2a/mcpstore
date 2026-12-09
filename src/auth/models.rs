@@ -30,11 +30,38 @@ pub struct AuthStatusView {
     /// transient refresh failure — those only return to `Unauthenticated`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub last_identity_rejected: bool,
+    /// The system keyring holds a client secret for this exact grant (client
+    /// identity, scopes, resource): `true` stored, `false` known absent,
+    /// absent when the keyring could not be read. The value itself is never
+    /// returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_stored: Option<bool>,
+    /// Same for the private key: the `private_key_jwt` client key or the
+    /// jwt-bearer signing key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_stored: Option<bool>,
     /// Ordered steps of the most recent auth operations for this instance,
     /// newest last. Diagnostic trace only — no provider-controlled error
     /// text, tokens, or secrets ever enter it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trace: Vec<AuthTraceStep>,
+}
+
+/// Presence of the write-only keyring material of one grant. `None` means
+/// the system keyring could not be read, so presence is unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyringCredentials {
+    pub client_secret: Option<bool>,
+    pub private_key: Option<bool>,
+}
+
+impl KeyringCredentials {
+    /// A grant without an explicit identity slot can hold no key material,
+    /// so both are known to be absent.
+    pub const ABSENT: Self = Self {
+        client_secret: Some(false),
+        private_key: Some(false),
+    };
 }
 
 /// One recorded step of an OAuth operation.
