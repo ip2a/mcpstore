@@ -99,10 +99,7 @@ pub(super) async fn connect(
         {
             Ok(manager) => authorization_manager = Some(manager),
             Err(AuthError::Required(required)) => {
-                return Err(
-                    Error::new(FailureCode::ConnectionAuthRequired, required.to_string())
-                        .with_context(ErrorContext::Auth { required }),
-                );
+                return Err(crate::transport::auth_required_error(name, required));
             }
             // The error keeps its own class: a missing keyring value, an
             // unusable config, and a token endpoint rejection each point at a
@@ -175,15 +172,10 @@ pub(super) async fn connect(
     match rmcp::service::serve_client_with_lifecycle(handler, transport, lifecycle_mode).await {
         Ok(client) => Ok(client),
         Err(error) => match auth_coordinator.status(instance_id).await {
-            crate::auth::AuthStatus::Unauthenticated => Err(Error::new(
-                FailureCode::ConnectionAuthRequired,
-                auth_coordinator
-                    .auth_required(instance_id, &server_config.auth)
-                    .to_string(),
-            )
-            .with_context(ErrorContext::Auth {
-                required: auth_coordinator.auth_required(instance_id, &server_config.auth),
-            })),
+            crate::auth::AuthStatus::Unauthenticated => Err(crate::transport::auth_required_error(
+                name,
+                auth_coordinator.auth_required(instance_id, &server_config.auth),
+            )),
             crate::auth::AuthStatus::ScopeUpgradeRequired => {
                 let required_scope = auth_coordinator.required_scope(instance_id).await;
                 tracing::warn!(
@@ -192,16 +184,11 @@ pub(super) async fn connect(
                     url,
                     "http connect failed: connection_scope"
                 );
-                Err(Error::new(
-                    FailureCode::ConnectionScope,
-                    format!(
-                        "insufficient OAuth scope for service {name}, required: {required_scope:?}"
-                    ),
-                )
-                .with_context(ErrorContext::Scope {
+                Err(crate::transport::insufficient_scope_error(
+                    name,
                     instance_id,
                     required_scope,
-                }))
+                ))
             }
             _ => {
                 tracing::warn!(

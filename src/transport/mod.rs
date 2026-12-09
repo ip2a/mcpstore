@@ -28,10 +28,6 @@ mod telemetry_transport;
 mod tools;
 
 pub(crate) use elicitation::McpElicitationController;
-#[cfg(test)]
-pub(crate) use oauth::McpStoreOAuthClient;
-#[cfg(test)]
-pub(crate) use observed_http::ObservedHttpClient;
 pub use elicitation::{
     validate_form_response, validate_handoff_url, McpElicitationRequest, McpElicitationRequestKind,
     McpElicitationResponseError, McpElicitationSession, McpElicitationSessionOptions,
@@ -39,6 +35,10 @@ pub use elicitation::{
 pub use execution::{
     McpExecutionOptions, McpExecutionProgress, McpExecutionUpdate, McpToolExecutionHandle,
 };
+#[cfg(test)]
+pub(crate) use oauth::McpStoreOAuthClient;
+#[cfg(test)]
+pub(crate) use observed_http::ObservedHttpClient;
 pub use protocol::{
     McpCompletion, McpCompletionReference, McpCompletionRequest, McpServerCapabilities,
     McpServerImplementation, McpServerMetadata,
@@ -68,7 +68,9 @@ pub(crate) fn client_lifecycle_mode(
         serde_json::from_str::<ProtocolVersion>(&format!("\"{}\"", pin.as_str()))
             .expect("config-validated protocol version must deserialize")
     };
-    let pinned = protocol_version.map(parse).unwrap_or(ProtocolVersion::V_2026_07_28);
+    let pinned = protocol_version
+        .map(parse)
+        .unwrap_or(ProtocolVersion::V_2026_07_28);
     let preferred_versions = vec![pinned];
     match mode {
         HandshakeMode::Auto => {
@@ -103,8 +105,7 @@ pub(crate) fn pinned_protocol_version(
     server_config: &crate::config::ServerConfig,
 ) -> Option<rmcp::model::ProtocolVersion> {
     let pin = server_config.protocol_version()?;
-    serde_json::from_str::<rmcp::model::ProtocolVersion>(&format!("\"{}\"", pin.as_str()))
-        .ok()
+    serde_json::from_str::<rmcp::model::ProtocolVersion>(&format!("\"{}\"", pin.as_str())).ok()
 }
 
 /// Classifies a rmcp handshake failure into the unified error value.
@@ -201,6 +202,36 @@ pub(crate) fn handshake_error(
             received_id,
         })
         .with_source(error)
+}
+
+/// The login failure of a connect or a call, named after the service.
+pub(crate) fn auth_required_error(
+    service_name: &str,
+    required: crate::auth::AuthRequired,
+) -> crate::error::Error {
+    crate::error::Error::new(
+        crate::error::FailureCode::ConnectionAuthRequired,
+        format!("service {service_name}: {required}"),
+    )
+    .with_context(crate::error::ErrorContext::Auth { required })
+}
+
+/// Same for a call the server refused for a missing scope.
+pub(crate) fn insufficient_scope_error(
+    service_name: &str,
+    instance_id: crate::identity::InstanceId,
+    required_scope: Option<String>,
+) -> crate::error::Error {
+    crate::error::Error::new(
+        crate::error::FailureCode::ConnectionScope,
+        format!(
+            "insufficient OAuth scope for service {service_name}, required: {required_scope:?}"
+        ),
+    )
+    .with_context(crate::error::ErrorContext::Scope {
+        instance_id,
+        required_scope,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,9 +407,8 @@ mod lifecycle_tests {
     #[test]
     fn pinned_version_drives_auto_and_discover_modes() {
         let pinned = pin("2025-11-25");
-        let parse = |v: &str| {
-            serde_json::from_value::<rmcp::model::ProtocolVersion>(json!(v)).unwrap()
-        };
+        let parse =
+            |v: &str| serde_json::from_value::<rmcp::model::ProtocolVersion>(json!(v)).unwrap();
         match client_lifecycle_mode(HandshakeMode::Auto, Some(&pinned)).unwrap() {
             ClientLifecycleMode::Auto {
                 preferred_versions,
@@ -423,5 +453,33 @@ mod lifecycle_tests {
         let unpinned: ServerConfig =
             serde_json::from_value(json!({"url": "http://localhost:8080/mcp"})).unwrap();
         assert!(pinned_protocol_version(&unpinned).is_none());
+    }
+
+    #[test]
+    fn auth_failures_name_the_service() {
+        use crate::auth::{AuthFlow, AuthRequired};
+        use crate::error::{ErrorContext, FailureCode};
+        use crate::identity::{ScopeRef, ServiceInstanceKey};
+
+        let instance_id = ServiceInstanceKey::new("github", ScopeRef::Store).instance_id();
+        let required = AuthRequired {
+            instance_id,
+            flow: AuthFlow::ClientCredentials,
+            scopes: vec!["mcp:tools".to_string()],
+        };
+        let error = auth_required_error("github", required.clone());
+        assert_eq!(error.code(), FailureCode::ConnectionAuthRequired);
+        assert_eq!(
+            error.message(),
+            "service github: requires authentication (flow: client_credentials; scopes: mcp:tools)"
+        );
+        assert_eq!(error.context(), &ErrorContext::Auth { required });
+
+        let error = insufficient_scope_error("github", instance_id, Some("mcp:admin".to_string()));
+        assert_eq!(error.code(), FailureCode::ConnectionScope);
+        assert_eq!(
+            error.message(),
+            "insufficient OAuth scope for service github, required: Some(\"mcp:admin\")"
+        );
     }
 }

@@ -118,13 +118,16 @@ pub struct AuthRequired {
     pub scopes: Vec<String>,
 }
 
+/// The grant a login has to complete. Failure messages name the service
+/// around this ("service github: requires authentication (flow: …)") — an
+/// instance id would mean nothing to a reader.
 impl std::fmt::Display for AuthRequired {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "authentication required for service instance {}",
-            self.instance_id
-        )
+        write!(formatter, "requires authentication (flow: {}", self.flow)?;
+        if !self.scopes.is_empty() {
+            write!(formatter, "; scopes: {}", self.scopes.join(" "))?;
+        }
+        formatter.write_str(")")
     }
 }
 
@@ -137,6 +140,16 @@ pub enum AuthFlow {
     /// token endpoint. Non-interactive like client credentials; refresh
     /// re-mints the assertion.
     JwtBearer,
+}
+
+impl std::fmt::Display for AuthFlow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::AuthorizationCode => "authorization_code",
+            Self::ClientCredentials => "client_credentials",
+            Self::JwtBearer => "jwt_bearer",
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

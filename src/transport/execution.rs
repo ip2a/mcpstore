@@ -214,6 +214,7 @@ impl McpConnection {
         };
 
         let instance_id = self.instance_id();
+        let service_name = self.name().to_string();
         let request_id = request.id.clone();
         let progress_token = request.progress_token.clone();
         let request_id_value = request_id.clone().into_json_value();
@@ -226,6 +227,7 @@ impl McpConnection {
         tokio::spawn(async move {
             let result = drive_tool_request(
                 instance_id,
+                &service_name,
                 request,
                 retry_params,
                 options.clone(),
@@ -262,6 +264,7 @@ fn arguments_object(arguments: serde_json::Value) -> serde_json::Map<String, ser
 #[allow(clippy::too_many_arguments)]
 async fn drive_tool_request(
     instance_id: InstanceId,
+    service_name: &str,
     mut request: RequestHandle<RoleClient>,
     mut params: CallToolRequestParams,
     options: McpExecutionOptions,
@@ -295,9 +298,14 @@ async fn drive_tool_request(
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                return Err(
-                    classify_auth_failure(instance_id, &auth_coordinator, &auth, error).await,
-                );
+                return Err(classify_auth_failure(
+                    service_name,
+                    instance_id,
+                    &auth_coordinator,
+                    &auth,
+                    error,
+                )
+                .await);
             }
         };
 
@@ -343,9 +351,14 @@ async fn drive_tool_request(
             Ok(request) => request,
             Err(error) => {
                 let fallback = map_service_error(instance_id, operation, error);
-                return Err(
-                    classify_auth_failure(instance_id, &auth_coordinator, &auth, fallback).await,
-                );
+                return Err(classify_auth_failure(
+                    service_name,
+                    instance_id,
+                    &auth_coordinator,
+                    &auth,
+                    fallback,
+                )
+                .await);
             }
         };
     }
@@ -624,6 +637,7 @@ pub(crate) fn map_service_error(
 }
 
 async fn classify_auth_failure(
+    service_name: &str,
     instance_id: InstanceId,
     auth_coordinator: &AuthCoordinator,
     auth: &AuthConfig,
@@ -640,23 +654,13 @@ async fn classify_auth_failure(
     // were recorded by a real challenge (connect discovery or a prior call)
     // and deserve their structured codes even when no auth is configured yet.
     match auth_coordinator.status_lenient(instance_id).await {
-        Some(AuthStatus::Unauthenticated) => {
-            let required = auth_coordinator.auth_required(instance_id, auth);
-            Error::new(FailureCode::ConnectionAuthRequired, required.to_string())
-                .with_context(crate::error::ErrorContext::Auth { required })
-        }
+        Some(AuthStatus::Unauthenticated) => crate::transport::auth_required_error(
+            service_name,
+            auth_coordinator.auth_required(instance_id, auth),
+        ),
         Some(AuthStatus::ScopeUpgradeRequired) => {
             let required_scope = auth_coordinator.required_scope(instance_id).await;
-            Error::new(
-                FailureCode::ConnectionScope,
-                format!(
-                    "insufficient OAuth scope for service instance {instance_id}, required: {required_scope:?}"
-                ),
-            )
-            .with_context(crate::error::ErrorContext::Scope {
-                instance_id,
-                required_scope,
-            })
+            crate::transport::insufficient_scope_error(service_name, instance_id, required_scope)
         }
         _ => fallback,
     }

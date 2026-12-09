@@ -254,6 +254,11 @@ impl McpConnection {
         self.instance_id
     }
 
+    /// The service name every message of this connection is labelled with.
+    pub(in crate::transport) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(in crate::transport) fn open_elicitation_session(
         &self,
         options: crate::transport::McpElicitationSessionOptions,
@@ -337,26 +342,18 @@ impl McpConnection {
             return fallback;
         }
         match self.auth_coordinator.status(self.instance_id).await {
-            AuthStatus::Unauthenticated => {
-                let required = self
-                    .auth_coordinator
-                    .auth_required(self.instance_id, &self.config.auth);
-                Error::new(FailureCode::ConnectionAuthRequired, required.to_string())
-                    .with_context(ErrorContext::Auth { required })
-            }
+            AuthStatus::Unauthenticated => crate::transport::auth_required_error(
+                &self.name,
+                self.auth_coordinator
+                    .auth_required(self.instance_id, &self.config.auth),
+            ),
             AuthStatus::ScopeUpgradeRequired => {
                 let required_scope = self.auth_coordinator.required_scope(self.instance_id).await;
-                Error::new(
-                    FailureCode::ConnectionScope,
-                    format!(
-                        "insufficient OAuth scope for service instance {}, required: {required_scope:?}",
-                        self.instance_id
-                    ),
-                )
-                .with_context(ErrorContext::Scope {
-                    instance_id: self.instance_id,
+                crate::transport::insufficient_scope_error(
+                    &self.name,
+                    self.instance_id,
                     required_scope,
-                })
+                )
             }
             _ => fallback,
         }
