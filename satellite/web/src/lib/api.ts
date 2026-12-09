@@ -102,6 +102,11 @@ export type AuthStatusView = {
   /** A stored identity was rejected even after a refresh attempt: a login
    * had completed earlier, so a plain repeat is not the obvious fix. */
   last_identity_rejected?: boolean
+  /** A completed tool result carried a sign-in challenge
+   * (`_meta["mcp/www_authenticate"]`) while the service has no grant a
+   * sign-in could start from: the session is open, but protected tools need
+   * a login. Without a grant the status reads `not_required`. */
+  tool_result_challenge?: boolean
   /** The system keyring holds a client secret for this exact grant (client
    * identity, scopes, resource): `true` stored, `false` known absent, absent
    * when the keyring could not be read. The value itself is never returned. */

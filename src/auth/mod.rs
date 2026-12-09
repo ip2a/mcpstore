@@ -21,6 +21,7 @@ pub use config::{
     OAuthAuthorizationCodeConfig, OAuthClientCredentialsConfig, OAuthJwtBearerConfig,
     DEFAULT_OAUTH_REDIRECT_URI,
 };
+pub(crate) use coordinator::is_bearer_challenge;
 #[cfg(test)]
 pub(crate) use coordinator::test_state_manager;
 pub use coordinator::AuthCoordinator;

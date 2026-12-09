@@ -60,6 +60,12 @@ pub struct AuthCoordinator {
     /// repeat is not the obvious fix and guidance should say so. Cleared
     /// when a new login starts or completes. In-memory only.
     identity_rejections: Arc<Mutex<HashSet<InstanceId>>>,
+    /// Instances whose last tool result carried a sign-in challenge while no
+    /// grant is configured: the session is open, protected tools need a
+    /// login, and the status cannot say so (it reads `NotRequired`). Cleared
+    /// once a grant exists, a login runs, or the instance goes away.
+    /// In-memory only.
+    tool_result_challenges: Arc<Mutex<HashSet<InstanceId>>>,
     /// Bearer challenge from the last real handshake, keyed by instance and
     /// the exact resource URL it was issued for. Feeds rmcp's reactive
     /// metadata discovery (the challenge's resource_metadata pointer beats
@@ -94,6 +100,7 @@ impl AuthCoordinator {
             state_manager,
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             identity_rejections: Arc::new(Mutex::new(HashSet::new())),
+            tool_result_challenges: Arc::new(Mutex::new(HashSet::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             challenges: Arc::new(Mutex::new(HashMap::new())),
             traces: Arc::new(Mutex::new(HashMap::new())),
@@ -149,6 +156,11 @@ impl AuthCoordinator {
             scopes: auth.scopes().to_vec(),
             required_scope: self.required_scope(instance_id).await,
             last_identity_rejected: self.identity_rejections.lock().await.contains(&instance_id),
+            tool_result_challenge: self
+                .tool_result_challenges
+                .lock()
+                .await
+                .contains(&instance_id),
             // Keyring presence needs the grant's base URL; the control plane
             // fills these in on top of this view.
             client_secret_stored: None,
@@ -201,8 +213,19 @@ impl AuthCoordinator {
         self.identity_rejections.lock().await.insert(instance_id);
     }
 
+    /// A completed tool result of this instance was refused with a Bearer
+    /// challenge while no grant is configured. With a grant the auth status
+    /// carries the same fact and this is not used.
+    pub(crate) async fn note_tool_result_challenge(&self, instance_id: InstanceId) {
+        self.tool_result_challenges.lock().await.insert(instance_id);
+    }
+
     async fn clear_identity_rejection(&self, instance_id: InstanceId) {
         self.identity_rejections.lock().await.remove(&instance_id);
+        self.tool_result_challenges
+            .lock()
+            .await
+            .remove(&instance_id);
     }
 
     pub async fn set_status(&self, instance_id: InstanceId, status: AuthStatus) {
@@ -278,6 +301,12 @@ impl AuthCoordinator {
         auth: &AuthConfig,
         method: AuthMethod,
     ) {
+        if !auth.is_none() {
+            self.tool_result_challenges
+                .lock()
+                .await
+                .remove(&instance_id);
+        }
         let current = self.status(instance_id).await;
         // No grant = nothing to authenticate yet: the connection goes out
         // anonymous first, and a real challenge flips the status through
@@ -299,6 +328,10 @@ impl AuthCoordinator {
         self.refresh_locks.lock().await.remove(&instance_id);
         self.sessions.lock().await.remove(&instance_id);
         self.identity_rejections.lock().await.remove(&instance_id);
+        self.tool_result_challenges
+            .lock()
+            .await
+            .remove(&instance_id);
         self.challenges
             .lock()
             .await
@@ -309,6 +342,7 @@ impl AuthCoordinator {
         self.refresh_locks.lock().await.clear();
         self.sessions.lock().await.clear();
         self.identity_rejections.lock().await.clear();
+        self.tool_result_challenges.lock().await.clear();
         self.challenges.lock().await.clear();
         self.traces.lock().await.clear();
     }
@@ -323,6 +357,10 @@ impl AuthCoordinator {
             .await
             .retain(|instance_id, _| instance_ids.contains(instance_id));
         self.identity_rejections
+            .lock()
+            .await
+            .retain(|instance_id| instance_ids.contains(instance_id));
+        self.tool_result_challenges
             .lock()
             .await
             .retain(|instance_id| instance_ids.contains(instance_id));
@@ -1246,11 +1284,7 @@ impl AuthCoordinator {
         resource: &str,
         www_authenticate: &str,
     ) {
-        let is_bearer = www_authenticate
-            .split_ascii_whitespace()
-            .next()
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Bearer"));
-        if !is_bearer || www_authenticate.len() > MAX_CHALLENGE_LEN {
+        if !is_bearer_challenge(www_authenticate) {
             return;
         }
         self.challenges.lock().await.insert(
@@ -1729,6 +1763,16 @@ pub(crate) fn test_state_manager() -> Arc<ServiceStateManager> {
         EventBus::with_history(10),
         crate::state::CONTROL_NODE_ID.to_string(),
     ))
+}
+
+/// Whether a `WWW-Authenticate` value is a Bearer challenge of a size worth
+/// remembering — the only kind that is an OAuth hint.
+pub(crate) fn is_bearer_challenge(www_authenticate: &str) -> bool {
+    www_authenticate
+        .split_ascii_whitespace()
+        .next()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Bearer"))
+        && www_authenticate.len() <= MAX_CHALLENGE_LEN
 }
 
 fn auth_flow(auth: &AuthConfig) -> Option<AuthFlow> {

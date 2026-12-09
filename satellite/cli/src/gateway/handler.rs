@@ -916,6 +916,7 @@ impl ServerHandler for GatewayServer {
                         CallToolResult::success(content)
                     };
                     call_result.structured_content = result.structured_content;
+                    call_result.meta = result.meta.map(rmcp::model::MetaObject);
 
                     Ok(CallToolResponse::Complete(call_result))
                 })

@@ -270,10 +270,13 @@ function ServiceAuthStatusView({
     )
   }
 
-  // "not_required" lies for an endpoint that just answered 401 + Bearer
-  // challenge: the service is protected until the user logs in.
+  // "not_required" lies for an endpoint that answered a Bearer challenge —
+  // on the connection (401) or on a tool result: the service is protected
+  // until the user logs in.
   const challenged =
-    auth.status === "not_required" && service?.state?.failure?.code === "connection_auth_required"
+    auth.status === "not_required" &&
+    (service?.state?.failure?.code === "connection_auth_required" ||
+      auth.tool_result_challenge === true)
 
   return (
     <span className={cn("inline-flex flex-wrap items-center gap-2", text)}>
@@ -390,9 +393,9 @@ function ServiceAuthActionsView({
     return null
   }
 
-  // The endpoint rejected the connection with a Bearer challenge but no auth
-  // is configured yet: surface the protected state with method-aware
-  // guidance (first-login entry lives there).
+  // The endpoint answered a Bearer challenge but no auth is configured
+  // yet: surface the protected state with method-aware guidance
+  // (first-login entry lives there).
   if (auth.status === "not_required") {
     return <ProtectedServiceGuidance service={service} controller={controller} />
   }
@@ -595,8 +598,12 @@ function ProtectedServiceGuidance({
   const { t, auth, busy, run, handoff } = controller
   const queryClient = useQueryClient()
 
+  // A 401 on the connection, or a protected tool answering its result with
+  // `_meta["mcp/www_authenticate"]` (the session stays open).
   const failure = service.state?.failure
-  if (failure?.code !== "connection_auth_required") return null
+  if (failure?.code !== "connection_auth_required" && !auth?.tool_result_challenge) {
+    return null
+  }
 
   const method = effectiveAuthMethod(service.effective_config)
 

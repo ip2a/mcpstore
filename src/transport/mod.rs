@@ -346,6 +346,10 @@ pub struct ToolCallResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<Value>,
     pub is_error: bool,
+    /// Protocol-level result metadata (`_meta`), passed through untouched —
+    /// a lazy sign-in refusal rides in `mcp/www_authenticate`.
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

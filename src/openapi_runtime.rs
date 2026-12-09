@@ -116,6 +116,7 @@ pub async fn call_openapi_tool(
         content,
         structured_content: None,
         is_error,
+        meta: None,
     })
 }
 

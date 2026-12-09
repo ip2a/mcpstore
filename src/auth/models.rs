@@ -30,6 +30,13 @@ pub struct AuthStatusView {
     /// transient refresh failure — those only return to `Unauthenticated`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub last_identity_rejected: bool,
+    /// A completed tool result carried a sign-in challenge
+    /// (`_meta["mcp/www_authenticate"]`) while the service has no grant a
+    /// sign-in could start from: the session is open, but protected tools
+    /// need a login. Without a grant the status reads `NotRequired`, so the
+    /// challenge guidance hangs on this flag instead. In-memory only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tool_result_challenge: bool,
     /// The system keyring holds a client secret for this exact grant (client
     /// identity, scopes, resource): `true` stored, `false` known absent,
     /// absent when the keyring could not be read. The value itself is never

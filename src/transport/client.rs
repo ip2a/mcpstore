@@ -286,6 +286,11 @@ impl McpConnection {
         self.handler.subscribe_progress()
     }
 
+    /// The resource URL a `WWW-Authenticate` challenge is keyed by.
+    pub(in crate::transport) fn resource_url(&self) -> Option<&str> {
+        self.config.url.as_deref()
+    }
+
     pub(in crate::transport) fn execution_auth(
         &self,
     ) -> (AuthCoordinator, crate::auth::AuthConfig) {
