@@ -6,10 +6,13 @@ pub(crate) mod discovery;
 mod jwt_bearer;
 mod key;
 mod keyring;
-mod path_scoped;
 mod models;
+mod path_scoped;
 mod state;
 
+pub use callback_listener::{
+    CallbackPage, LocalCallbackListener, OAuthCallback, OAuthCallbackOutcome, PendingOAuthCallback,
+};
 pub use config::{
     default_oauth_redirect_uri, AuthConfig, AuthMethod, AuthorizationCodeClientAuthMethod,
     ClientCredentialsAuthMethod, ClientRegistrationMode, JwtSigningAlgorithm,
@@ -18,9 +21,6 @@ pub use config::{
 };
 #[cfg(test)]
 pub(crate) use coordinator::test_state_manager;
-pub use callback_listener::{
-    CallbackPage, LocalCallbackListener, OAuthCallback, OAuthCallbackOutcome, PendingOAuthCallback,
-};
 pub use coordinator::AuthCoordinator;
 pub use credentials::{
     ClientSecret, KeyringClientSecretStore, KeyringCredentialStore, KeyringPrivateKeyStore,

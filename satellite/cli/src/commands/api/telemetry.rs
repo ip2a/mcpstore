@@ -347,8 +347,12 @@ pub(super) async fn frame_recent(
     ))
 }
 
-pub(super) async fn call_frames(State(state): State<Arc<ApiState>>, Path(id): Path<String>) -> ApiResult {
-    let frames = require_telemetry(&state)?.call_frames(&id)
+pub(super) async fn call_frames(
+    State(state): State<Arc<ApiState>>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let frames = require_telemetry(&state)?
+        .call_frames(&id)
         .map_err(|error| ApiError::invalid_request(format!("telemetry read failed: {error}")))?;
     Ok(success("Call frames retrieved", serde_json::json!(frames)))
 }
