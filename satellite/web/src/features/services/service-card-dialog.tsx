@@ -294,10 +294,10 @@ function ServiceCardDialogBody({
       <DialogContent
         className={cn(
           "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
+          "[--card-height:min(64dvh,496px)] h-[var(--card-height)] w-[min(90vw,calc(var(--card-height)*1.618))]",
         )}
       >
-        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
+        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle className="truncate font-mono">{projectedName}</DialogTitle>
           <DialogDescription className="sr-only">
             {t("serviceListMoreActionsDescription", { name: service.service_name })}
@@ -317,8 +317,8 @@ function ServiceCardDialogBody({
           className="flex min-h-0 flex-1 flex-col"
           onSubmit={(event) => void onFormSubmit(event)}
         >
-          <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[640px]:grid-cols-[auto_minmax(0,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:pb-4">
-            <QuietScroll className="flex min-h-0 pt-4 @min-[640px]:h-full @min-[640px]:w-auto @min-[640px]:max-w-full @min-[640px]:aspect-[1/1.618]">
+          <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[560px]:grid-cols-[28%_minmax(0,1fr)] @min-[560px]:grid-rows-1 @min-[560px]:gap-5 @min-[560px]:px-5 @min-[560px]:pb-4">
+            <QuietScroll className="flex min-h-0 min-w-0 pt-4">
               {isSessionsTab ? (
                 <div className="flex h-full min-h-0 w-full flex-col gap-1">
                   {sessionFrames.loading ? (
@@ -387,11 +387,11 @@ function ServiceCardDialogBody({
               )}
             </QuietScroll>
 
-            <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[640px]:h-full @min-[640px]:max-h-none">
+            <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[560px]:h-full @min-[560px]:max-h-none">
               <Tabs
                 value={activeTab}
                 onValueChange={(value) => setActiveTab(value as DetailAsideTab)}
-                className="flex min-h-0 flex-1 flex-col gap-3 @min-[640px]:gap-4"
+                className="flex min-h-0 flex-1 flex-col gap-3 @min-[560px]:gap-4"
               >
                 <TabsList
                   variant="line"

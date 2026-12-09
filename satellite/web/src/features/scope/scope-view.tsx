@@ -1,6 +1,12 @@
 import { useState, useMemo } from "react"
 import { useQueryClient } from "@tanstack/react-query"
-import { ChevronRightIcon, PlusIcon } from "lucide-react"
+import {
+  AlertCircleIcon,
+  ChevronRightIcon,
+  CircleCheckBigIcon,
+  Loader2Icon,
+  PlusIcon,
+} from "lucide-react"
 import { toast } from "sonner"
 
 import { AgentIdPicker } from "@/components/shared/agent-id-picker"
@@ -482,20 +488,21 @@ function ScopeServiceRow({
   const { t } = useI18n()
   const title = service.display_name?.trim() || service.service_name
   const endpoint = getServiceEndpointLabel(service)
-  const blurb =
-    service.description?.trim() || String(service.effective_config?.description || "").trim() || ""
-  const configLine = blurb || endpoint || service.service_name
+  const configLine = endpoint || service.service_name
   const status = deriveServiceDisplayStatus(service.state)
   const toolCount = service.tool_count ?? service.tools?.length ?? 0
   const transport = getServiceTransport(service)
   const transportLabel =
     transport === "stdio" ? "stdio" : transport.includes("http") ? "http" : null
-  // Name → status meta → config/URL.
-  const statusParts = [
-    t(SERVICE_STATUS_LABEL_KEYS[status]),
-    transportLabel,
-    toolCount > 0 ? t("serviceRowToolCount", { count: toolCount }) : null,
-  ].filter(Boolean)
+  const statusIcon =
+    status === "connected" ? (
+      <CircleCheckBigIcon className="size-3.5 shrink-0 text-emerald-500" />
+    ) : status === "connecting" ? (
+      <Loader2Icon className="size-3.5 shrink-0 animate-spin text-amber-500" />
+    ) : status === "error" ? (
+      <AlertCircleIcon className="size-3.5 shrink-0 text-destructive" />
+    ) : null
+  const configPrefix = transportLabel ? `${transportLabel} · ` : ""
 
   return (
     <button
@@ -504,11 +511,17 @@ function ScopeServiceRow({
       onClick={onSelect}
     >
       <div className="min-w-0 flex-1 space-y-0.5">
-        <div className="truncate text-sm leading-snug font-medium">{title}</div>
-        <p className={cn("truncate text-xs leading-normal lowercase", SCOPE_STATUS_COLOR[status])}>
-          {statusParts.join(" · ")}
-        </p>
+        <div className="flex min-w-0 items-center gap-1">
+          <span className="truncate text-sm leading-snug font-medium">{title}</span>
+          {statusIcon}
+          {toolCount > 0 ? (
+            <span className="shrink-0 text-xs leading-normal lowercase text-muted-foreground">
+              · {t("serviceRowToolCount", { count: toolCount })}
+            </span>
+          ) : null}
+        </div>
         <p className="truncate text-xs leading-normal text-muted-foreground" title={configLine}>
+          {configPrefix}
           {configLine}
         </p>
       </div>

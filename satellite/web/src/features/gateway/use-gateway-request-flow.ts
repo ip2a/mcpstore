@@ -8,7 +8,7 @@ export function isGatewayRequestActive(record: GatewayRequestRecord): boolean {
 
 /**
  * Long-polling loop: waits for new records or the 25s timeout, then continues;
- * resets and re-fetches on backend restart (seq goes backwards).
+ * resets and re-fetches on backend restart (seq goes backwards while running).
  */
 export function useGatewayRequestFlow(): GatewayRequestRecord[] {
   const [records, setRecords] = useState<GatewayRequestRecord[]>([])
@@ -21,8 +21,14 @@ export function useGatewayRequestFlow(): GatewayRequestRecord[] {
           const page = await getGatewayRequests(after, 25_000)
           if (cancelled) return
           if (page.latest_seq < after) {
+            // Backend restarted (seq went backwards) — reset cursor.
+            // Only clear displayed records when the gateway is actually running;
+            // when it's stopped the backend returns latest_seq=0 which would
+            // wipe the history the user was looking at.
             after = 0
-            setRecords([])
+            if (page.running) {
+              setRecords([])
+            }
           }
           if (page.requests.length > 0) {
             after = page.latest_seq

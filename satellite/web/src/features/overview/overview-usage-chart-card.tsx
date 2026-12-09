@@ -105,7 +105,7 @@ function densify(
 }
 
 export function OverviewUsageChartCard({ className }: { className?: string }) {
-  const [range, setRange] = useState<TimeRange>("24h")
+  const [range, setRange] = useState<TimeRange>("7d")
   const [split, setSplit] = useState<SplitDim>("primitive")
   const [kind, setKind] = useState<ChartKind>("bar")
 

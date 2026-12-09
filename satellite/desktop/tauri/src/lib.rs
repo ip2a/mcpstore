@@ -86,11 +86,17 @@ async fn ensure_backend_ready(app: &AppHandle) -> Result<String> {
     }
 
     // Same precedence as the panel itself: config.toml [web], default port.
+    // run_debug.sh overrides the port via MCPSTORE_PANEL_PORT when it starts
+    // the panel itself (desktop dev mode), so honor it here too.
     let web = mcpstore_cli::ConfigManager::new()
         .load_app_config_or_default()
         .map_err(|error| anyhow!("failed to load config.toml: {error}"))?
         .web;
-    let url = format!("http://127.0.0.1:{}", web.port);
+    let port = std::env::var("MCPSTORE_PANEL_PORT")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+        .unwrap_or(web.port);
+    let url = format!("http://127.0.0.1:{port}");
     // Health checks are loopback-only; never send them through a user proxy.
     let client = Client::builder()
         .no_proxy()
@@ -359,6 +365,18 @@ fn reset_default_window_size(app: AppHandle) -> std::result::Result<(), String> 
     Ok(())
 }
 
+/// The window normally loads the panel. During frontend dev (run_debug.sh menu
+/// 2), MCPSTORE_TAURI_DEV_URL points the window at the Vite dev server so UI
+/// edits hot-reload inside the app; the panel still runs behind it because Vite
+/// proxies /api to the panel.
+fn window_url(app: &AppHandle) -> Result<String> {
+    let panel = panel_url(app)?;
+    match std::env::var("MCPSTORE_TAURI_DEV_URL") {
+        Ok(dev) if !dev.trim().is_empty() => Ok(dev),
+        _ => Ok(panel),
+    }
+}
+
 fn build_main_window(app: &AppHandle) -> Result<WebviewWindow> {
     let initial_state = WindowState {
         width: DEFAULT_INNER_WIDTH as u32,
@@ -368,7 +386,7 @@ fn build_main_window(app: &AppHandle) -> Result<WebviewWindow> {
         app,
         "main",
         WebviewUrl::External(
-            panel_url(app)?
+            window_url(app)?
                 .parse()
                 .expect("desktop URL is valid"),
         ),
