@@ -4,12 +4,27 @@ use crate::store::prelude::*;
 impl MCPStore {
     pub async fn service_state(&self, instance_id: InstanceId) -> Result<serde_json::Value> {
         let state = self.service_state_entry(instance_id).await?;
-        serde_json::to_value(state).map_err(|error| {
+        let mut value = serde_json::to_value(state).map_err(|error| {
             Error::new(
                 FailureCode::Internal,
                 format!("Service state serialization failed: {error}"),
             )
-        })
+        })?;
+        // Live stdio process usage (CPU/RSS/uptime of the process tree).
+        // Absent for HTTP services and exited processes — never persisted.
+        if let Some(process) = self.kernel.execution.pool.process_resources(instance_id).await {
+            if let serde_json::Value::Object(object) = &mut value {
+                object.insert(
+                    "process".to_string(),
+                    serde_json::to_value(process).map_err(|error| {
+                        Error::new(FailureCode::Internal, format!(
+                            "Process resource serialization failed: {error}"
+                        ))
+                    })?,
+                );
+            }
+        }
+        Ok(value)
     }
 
     pub async fn service_state_entry(&self, instance_id: InstanceId) -> Result<ServiceState> {

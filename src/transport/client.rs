@@ -96,6 +96,12 @@ impl McpConnection {
                 .unwrap_or(true)
     }
 
+    /// PID of the stdio service process, `None` for HTTP transports or when
+    /// not connected.
+    pub(in crate::transport) fn stdio_pid(&self) -> Option<u32> {
+        self.stdio_process.as_ref().and_then(StdioProcess::pid)
+    }
+
     #[cfg(test)]
     pub(super) fn from_test_client(
         instance_id: InstanceId,

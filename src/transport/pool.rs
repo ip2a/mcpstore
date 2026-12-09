@@ -60,6 +60,9 @@ pub struct ConnectionPool {
     /// Frame-telemetry sink. None until the host attaches one; read lazily at
     /// connect time so late attachment still covers the next connection.
     frame_telemetry: Arc<std::sync::OnceLock<Option<Arc<dyn crate::telemetry::FrameTelemetry>>>>,
+    /// Query-time CPU/RSS sampler for stdio service process trees. Shared by
+    /// clones so CPU deltas stay continuous across callers.
+    process_monitor: Arc<crate::health::process_monitor::ProcessResourceMonitor>,
 }
 
 impl Clone for ConnectionPool {
@@ -77,6 +80,7 @@ impl Clone for ConnectionPool {
             stdio_stderr: self.stdio_stderr.clone(),
             upstream_frames: self.upstream_frames.clone(),
             frame_telemetry: Arc::clone(&self.frame_telemetry),
+            process_monitor: Arc::clone(&self.process_monitor),
         }
     }
 }
@@ -103,6 +107,7 @@ impl ConnectionPool {
             stdio_stderr,
             upstream_frames,
             frame_telemetry: Arc::new(std::sync::OnceLock::new()),
+            process_monitor: Arc::new(crate::health::process_monitor::ProcessResourceMonitor::default()),
         }
     }
 
@@ -571,6 +576,46 @@ impl ConnectionPool {
             Some(conn) => conn.lock().await.is_connected(),
             None => false,
         }
+    }
+
+    /// Live process-resource snapshot for one instance's stdio process tree.
+    /// `None` for HTTP instances, unknown instances, or a process that has
+    /// already exited (the PID comes from the live connection, so there is no
+    /// stale entry to clean up).
+    pub(crate) async fn process_resources(
+        &self,
+        instance_id: InstanceId,
+    ) -> Option<crate::health::process_monitor::ProcessResourceSample> {
+        let pid = self.stdio_pid(instance_id).await?;
+        self.process_monitor.sample_trees(&[pid]).remove(&pid)
+    }
+
+    /// One sweep for many instances (service list rows). Instances without a
+    /// live stdio process are absent from the result.
+    pub(crate) async fn process_resources_many(
+        &self,
+        instance_ids: &[InstanceId],
+    ) -> HashMap<InstanceId, crate::health::process_monitor::ProcessResourceSample> {
+        let mut owner_of_pid: HashMap<u32, InstanceId> = HashMap::new();
+        for instance_id in instance_ids {
+            if let Some(pid) = self.stdio_pid(*instance_id).await {
+                owner_of_pid.insert(pid, *instance_id);
+            }
+        }
+        let roots: Vec<u32> = owner_of_pid.keys().copied().collect();
+        self.process_monitor
+            .sample_trees(&roots)
+            .into_iter()
+            .filter_map(|(pid, sample)| {
+                owner_of_pid.remove(&pid).map(|instance_id| (instance_id, sample))
+            })
+            .collect()
+    }
+
+    async fn stdio_pid(&self, instance_id: InstanceId) -> Option<u32> {
+        let conn = self.connection_opt(instance_id).await?;
+        let pid = conn.lock().await.stdio_pid();
+        pid
     }
 
     pub(crate) async fn observe_tool_task(

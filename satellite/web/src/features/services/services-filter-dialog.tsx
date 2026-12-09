@@ -4,64 +4,27 @@ import { ChevronDownIcon, ChevronUpIcon, FishingRodIcon } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog"
-import { Field, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field"
+import { Popover } from "radix-ui"
 import { Label } from "@/components/ui/label"
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import type { ServiceDisplayStatus } from "@/features/services/service-display-status"
 import type {
-  ServicePrimitiveKind,
-  ServiceScopeFilter,
-  ServiceSortBy,
-  ServiceSortDirection,
-  ServiceSortSpec,
-  ServiceStatusFilter,
+  ServicePrimitiveKind, ServiceScopeFilter, ServiceSortBy, ServiceSortDirection,
+  ServiceSortSpec, ServiceStatusFilter,
 } from "@/features/services/use-services-list"
 import {
-  countActiveServiceFilters,
-  DEFAULT_STATUS_SORT_PRIORITY,
-  SERVICE_STATUS_OPTIONS,
+  countActiveServiceFilters, DEFAULT_STATUS_SORT_PRIORITY, SERVICE_STATUS_OPTIONS,
   toggleServiceStatusFilter,
 } from "@/features/services/use-services-list"
 import { useI18n } from "@/lib/i18n-context"
-import { cn } from "@/lib/utils"
 
 const STATUS_LABEL_KEYS: Record<ServiceDisplayStatus, string> = {
-  connected: "filterConnected",
-  connecting: "filterConnecting",
-  disconnected: "filterDisconnected",
-  error: "filterError",
+  connected: "filterConnected", connecting: "filterConnecting",
+  disconnected: "filterDisconnected", error: "filterError",
 }
-
-function movePriority(
-  priority: ServiceDisplayStatus[],
-  index: number,
-  direction: -1 | 1,
-): ServiceDisplayStatus[] {
-  const nextIndex = index + direction
-  if (nextIndex < 0 || nextIndex >= priority.length) return priority
-  const next = [...priority]
-  ;[next[index], next[nextIndex]] = [next[nextIndex], next[index]]
-  return next
-}
+const rowClass = "grid min-w-0 gap-2"
+const labelClass = "text-xs font-medium text-muted-foreground"
 
 export function ServicesFilterDialog(props: {
   activeFilterCount: number
@@ -80,34 +43,19 @@ export function ServicesFilterDialog(props: {
   const [draftScope, setDraftScope] = useState<ServiceScopeFilter>(props.scopeFilter ?? "all")
   const [draftAgent, setDraftAgent] = useState(props.agentFilter ?? "")
   const [draftStatus, setDraftStatus] = useState<ServiceStatusFilter>(props.statusFilter)
-  const [sortTab, setSortTab] = useState<ServiceSortBy>("name")
-  const [nameDirection, setNameDirection] = useState<ServiceSortDirection>("asc")
-  const [primitiveKind, setPrimitiveKind] = useState<ServicePrimitiveKind>("tools")
-  const [primitiveDirection, setPrimitiveDirection] = useState<ServiceSortDirection>("desc")
-  const [statusPriority, setStatusPriority] = useState<ServiceDisplayStatus[]>(
-    DEFAULT_STATUS_SORT_PRIORITY,
-  )
   const [pendingSort, setPendingSort] = useState<ServiceSortSpec | null>(null)
-
+  const sortBy = pendingSort?.by ?? "name"
   const draftFilterCount = countActiveServiceFilters({
-    scopeFilter: props.hideScopeFilters ? "all" : draftScope,
-    statusFilter: draftStatus,
+    scopeFilter: props.hideScopeFilters ? "all" : draftScope, statusFilter: draftStatus,
   })
 
-  function beginDraft() {
-    setDraftScope(props.scopeFilter ?? "all")
-    setDraftAgent(props.agentFilter ?? "")
-    setDraftStatus(props.statusFilter)
-    setSortTab("name")
-    setNameDirection("asc")
-    setPrimitiveKind("tools")
-    setPrimitiveDirection("desc")
-    setStatusPriority(DEFAULT_STATUS_SORT_PRIORITY)
-    setPendingSort(null)
-  }
-
   function onOpenChange(next: boolean) {
-    if (next) beginDraft()
+    if (next) {
+      setDraftScope(props.scopeFilter ?? "all")
+      setDraftAgent(props.agentFilter ?? "")
+      setDraftStatus(props.statusFilter)
+      setPendingSort(null)
+    }
     setOpen(next)
   }
 
@@ -128,294 +76,129 @@ export function ServicesFilterDialog(props: {
     setPendingSort(null)
   }
 
-  function selectNameDirection(direction: ServiceSortDirection) {
-    setNameDirection(direction)
-    setPendingSort({ by: "name", direction })
+  function selectSort(by: ServiceSortBy) {
+    if (by === "status") setPendingSort({ by, priority: DEFAULT_STATUS_SORT_PRIORITY })
+    else if (by === "primitives") setPendingSort({ by, kind: "tools", direction: "desc" })
+    else setPendingSort({ by, direction: "asc" })
   }
 
-  function selectPrimitive(kind: ServicePrimitiveKind, direction: ServiceSortDirection) {
-    setPrimitiveKind(kind)
-    setPrimitiveDirection(direction)
-    setPendingSort({ by: "primitives", kind, direction })
-  }
-
-  function changeStatusPriority(index: number, direction: -1 | 1) {
-    setStatusPriority((current) => {
-      const next = movePriority(current, index, direction)
-      setPendingSort({ by: "status", priority: next })
-      return next
-    })
+  function moveStatus(index: number, delta: number) {
+    if (pendingSort?.by !== "status") return
+    const priority = [...pendingSort.priority]
+    const next = index + delta
+    if (next < 0 || next >= priority.length) return
+    ;[priority[index], priority[next]] = [priority[next], priority[index]]
+    setPendingSort({ by: "status", priority })
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogTrigger asChild>
+    <Popover.Root open={open} onOpenChange={onOpenChange}>
+      <Popover.Trigger asChild>
         <Button variant="outline" size="sm">
-          <FishingRodIcon data-icon="inline-start" />
-          {t("filter")}
-          {props.activeFilterCount > 0 ? (
-            <Badge variant="secondary" className="h-5 min-w-5 px-1.5">
-              {props.activeFilterCount}
-            </Badge>
-          ) : null}
+          <FishingRodIcon data-icon="inline-start" />{t("filter")}
+          {props.activeFilterCount > 0 && <Badge variant="secondary" className="h-5 min-w-5 px-1.5">{props.activeFilterCount}</Badge>}
         </Button>
-      </DialogTrigger>
-      <DialogContent
-        className={cn(
-          "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
-        )}
-      >
-        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
-          <DialogTitle>{t("filter")}</DialogTitle>
-          <DialogDescription>{t("filterDescription")}</DialogDescription>
-        </DialogHeader>
-
-        <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 py-4 @min-[640px]:grid-cols-[auto_minmax(0,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:py-4">
-          <div className="min-h-0 overflow-x-hidden overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden @min-[640px]:h-full @min-[640px]:w-auto @min-[640px]:max-w-full @min-[640px]:aspect-[1/1.618]">
-            <FieldGroup className="gap-6">
-              {props.hideScopeFilters ? null : (
-                <div className="grid gap-4">
-                  <Field>
-                    <FieldLabel>{t("scope")}</FieldLabel>
-                    <Select
-                      value={draftScope}
-                      onValueChange={(value) => {
-                        const next = value as ServiceScopeFilter
-                        setDraftScope(next)
-                        if (next !== "agent") setDraftAgent("")
-                      }}
-                    >
-                      <SelectTrigger className="w-full">
-                        <SelectValue placeholder={t("scope")} />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectGroup>
-                          <SelectItem value="all">{t("filterAll")}</SelectItem>
-                          <SelectItem value="store">{t("store")}</SelectItem>
-                          <SelectItem value="agent">{t("agent")}</SelectItem>
-                        </SelectGroup>
-                      </SelectContent>
+      </Popover.Trigger>
+      <Popover.Portal>
+      <Popover.Content align="end" sideOffset={8} collisionPadding={12} aria-label={t("filter")} className="@container z-50 flex max-h-(--radix-popover-content-available-height) w-88 max-w-[calc(100vw-1.5rem)] flex-col overflow-hidden rounded-lg border bg-popover text-popover-foreground shadow-md outline-none motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0">
+        <div className="min-h-0 overflow-y-auto px-4">
+          <div className="grid gap-4 py-4">
+            {!props.hideScopeFilters && (
+              <div className={rowClass}>
+                <Label htmlFor="filter-scope" className={labelClass}>{t("scope")}</Label>
+                <div className="flex flex-wrap gap-2">
+                  <Select value={draftScope} onValueChange={(value) => {
+                    setDraftScope(value as ServiceScopeFilter)
+                    if (value !== "agent") setDraftAgent("")
+                  }}>
+                    <SelectTrigger id="filter-scope"><SelectValue /></SelectTrigger>
+                    <SelectContent><SelectGroup>
+                      <SelectItem value="all">{t("filterAll")}</SelectItem>
+                      <SelectItem value="store">{t("store")}</SelectItem>
+                      <SelectItem value="agent">{t("agent")}</SelectItem>
+                    </SelectGroup></SelectContent>
+                  </Select>
+                  {draftScope === "agent" && (
+                    <Select value={draftAgent || "all"} onValueChange={(v) => setDraftAgent(v === "all" ? "" : v)}>
+                      <SelectTrigger aria-label={t("agent")}><SelectValue /></SelectTrigger>
+                      <SelectContent><SelectGroup>
+                        <SelectItem value="all">{t("filterAll")}</SelectItem>
+                        {props.agentIds?.map((id) => <SelectItem key={id} value={id}>{id}</SelectItem>)}
+                      </SelectGroup></SelectContent>
                     </Select>
-                  </Field>
-                  <Field>
-                    <FieldLabel>{t("agent")}</FieldLabel>
-                    <Select
-                      value={draftAgent || "all"}
-                      onValueChange={(value) => setDraftAgent(value === "all" ? "" : value)}
-                      disabled={draftScope !== "agent"}
-                    >
-                      <SelectTrigger className="w-full">
-                        <SelectValue placeholder={t("agent")} />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectGroup>
-                          <SelectItem value="all">{t("filterAll")}</SelectItem>
-                          {(props.agentIds || []).map((agentId) => (
-                            <SelectItem key={agentId} value={agentId}>
-                              {agentId}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                  </Field>
+                  )}
                 </div>
-              )}
-
-              <FieldSet>
-                <FieldLegend variant="label">{t("status")}</FieldLegend>
-                <div data-slot="checkbox-group" className="flex flex-col gap-3">
-                  {SERVICE_STATUS_OPTIONS.map((status) => {
-                    const id = `service-status-${status}`
-                    const checked = draftStatus.includes(status)
-                    return (
-                      <Field key={status} orientation="horizontal" className="items-center gap-2">
-                        <Checkbox
-                          id={id}
-                          checked={checked}
-                          onCheckedChange={() =>
-                            setDraftStatus((current) => toggleServiceStatusFilter(current, status))
-                          }
-                        />
-                        <Label htmlFor={id} className="font-normal">
-                          {t(STATUS_LABEL_KEYS[status])}
-                        </Label>
-                      </Field>
-                    )
-                  })}
-                </div>
-              </FieldSet>
-            </FieldGroup>
-          </div>
-
-          <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] overflow-hidden @min-[640px]:h-full @min-[640px]:max-h-none">
-            {props.onSort ? (
-              <div className="flex min-h-0 flex-1 flex-col gap-3">
-                <Tabs
-                  value={sortTab}
-                  onValueChange={(value) => {
-                    const tab = value as ServiceSortBy
-                    setSortTab(tab)
-                    if (tab === "status") {
-                      setPendingSort({ by: "status", priority: statusPriority })
-                    }
-                  }}
-                  className="flex min-h-0 flex-1 flex-col gap-3"
-                >
-                  <div className="flex min-w-0 shrink-0 items-center gap-3">
-                    <FieldLabel className="shrink-0">{t("sortLabel")}</FieldLabel>
-                    <TabsList
-                      variant="line"
-                      className="h-9 min-w-0 flex-1 justify-start overflow-x-auto [scrollbar-width:none]"
-                    >
-                      <TabsTrigger value="name" className="flex-none">
-                        {t("sortName")}
-                      </TabsTrigger>
-                      <TabsTrigger value="status" className="flex-none">
-                        {t("sortStatus")}
-                      </TabsTrigger>
-                      <TabsTrigger value="primitives" className="flex-none">
-                        {t("sortPrimitives")}
-                      </TabsTrigger>
-                    </TabsList>
-                  </div>
-
-                  <TabsContent value="name" className="mt-0 flex min-h-0 flex-1 flex-col gap-3">
-                    <RadioGroup
-                      value={pendingSort?.by === "name" ? nameDirection : undefined}
-                      onValueChange={(value) => selectNameDirection(value as ServiceSortDirection)}
-                      className="flex flex-col gap-3"
-                    >
-                      <Field orientation="horizontal" className="items-center gap-2">
-                        <RadioGroupItem value="asc" id="sort-name-asc" />
-                        <Label htmlFor="sort-name-asc" className="font-normal">
-                          {t("sortNameAsc")}
-                        </Label>
-                      </Field>
-                      <Field orientation="horizontal" className="items-center gap-2">
-                        <RadioGroupItem value="desc" id="sort-name-desc" />
-                        <Label htmlFor="sort-name-desc" className="font-normal">
-                          {t("sortNameDesc")}
-                        </Label>
-                      </Field>
-                    </RadioGroup>
-                  </TabsContent>
-
-                  <TabsContent value="status" className="mt-0 flex min-h-0 flex-1 flex-col gap-3">
-                    <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto [scrollbar-width:none]">
-                      {statusPriority.map((status, index) => (
-                        <div
-                          key={status}
-                          className="flex items-center gap-2 rounded-md border border-border/50 px-2 py-1.5"
-                        >
-                          <span className="w-4 shrink-0 text-xs text-muted-foreground">
-                            {index + 1}
-                          </span>
-                          <span className="min-w-0 flex-1 text-sm">
-                            {t(STATUS_LABEL_KEYS[status])}
-                          </span>
-                          <div className="flex shrink-0 gap-2">
-                            <Button
-                              type="button"
-                              size="icon-sm"
-                              variant="ghost"
-                              disabled={index === 0}
-                              aria-label={t("sortMoveUp")}
-                              onClick={() => changeStatusPriority(index, -1)}
-                            >
-                              <ChevronUpIcon />
-                            </Button>
-                            <Button
-                              type="button"
-                              size="icon-sm"
-                              variant="ghost"
-                              disabled={index === statusPriority.length - 1}
-                              aria-label={t("sortMoveDown")}
-                              onClick={() => changeStatusPriority(index, 1)}
-                            >
-                              <ChevronDownIcon />
-                            </Button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </TabsContent>
-
-                  <TabsContent
-                    value="primitives"
-                    className="mt-0 flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto [scrollbar-width:none]"
-                  >
-                    <RadioGroup
-                      value={
-                        pendingSort?.by === "primitives"
-                          ? `${primitiveKind}:${primitiveDirection}`
-                          : undefined
-                      }
-                      onValueChange={(value) => {
-                        const [kind, direction] = value.split(":") as [
-                          ServicePrimitiveKind,
-                          ServiceSortDirection,
-                        ]
-                        selectPrimitive(kind, direction)
-                      }}
-                      className="flex flex-col gap-4"
-                    >
-                      {(
-                        [
-                          ["tools", "navTools"],
-                          ["prompts", "prompts"],
-                          ["resources", "resources"],
-                        ] as const
-                      ).map(([kind, labelKey]) => (
-                        <FieldSet key={kind}>
-                          <FieldLegend variant="label">{t(labelKey)}</FieldLegend>
-                          <div className="flex flex-col gap-3">
-                            <Field orientation="horizontal" className="items-center gap-2">
-                              <RadioGroupItem value={`${kind}:asc`} id={`sort-${kind}-asc`} />
-                              <Label htmlFor={`sort-${kind}-asc`} className="font-normal">
-                                {t("sortPrimitiveAsc")}
-                              </Label>
-                            </Field>
-                            <Field orientation="horizontal" className="items-center gap-2">
-                              <RadioGroupItem value={`${kind}:desc`} id={`sort-${kind}-desc`} />
-                              <Label htmlFor={`sort-${kind}-desc`} className="font-normal">
-                                {t("sortPrimitiveDesc")}
-                              </Label>
-                            </Field>
-                          </div>
-                        </FieldSet>
-                      ))}
-                    </RadioGroup>
-                  </TabsContent>
-                </Tabs>
               </div>
-            ) : (
-              <div className="text-sm text-muted-foreground">{t("filterDescription")}</div>
             )}
-          </aside>
-        </div>
-
-        <div className="shrink-0 border-t px-5 py-3.5">
-          <DialogFooter className={draftFilterCount > 0 ? "sm:justify-between" : "sm:justify-end"}>
-            {draftFilterCount > 0 ? (
-              <Button type="button" variant="ghost" onClick={resetDraft}>
-                {t("reset")}
-              </Button>
-            ) : null}
-            <div className="flex flex-col-reverse gap-2 sm:flex-row">
-              <DialogClose asChild>
-                <Button type="button" variant="outline">
-                  {t("cancel")}
-                </Button>
-              </DialogClose>
-              <Button type="button" onClick={confirm}>
-                {t("confirm")}
-              </Button>
+            <div className={rowClass} role="group" aria-labelledby="filter-status-label">
+              <span id="filter-status-label" className={labelClass}>{t("status")}</span>
+              <div className="grid gap-x-4 gap-y-1 @min-[320px]:grid-cols-2">
+                {SERVICE_STATUS_OPTIONS.map((status) => (
+                  <Label key={status} className="flex min-h-9 cursor-pointer items-center gap-2 font-normal">
+                    <Checkbox checked={draftStatus.includes(status)} onCheckedChange={() => setDraftStatus((current) => toggleServiceStatusFilter(current, status))} />
+                    {t(STATUS_LABEL_KEYS[status])}
+                  </Label>
+                ))}
+              </div>
             </div>
-          </DialogFooter>
+          </div>
+          {props.onSort && (
+            <section className={`${rowClass} border-t py-5`}>
+              <Label htmlFor="filter-sort" className={labelClass}>{t("sortLabel")}</Label>
+              <div className="grid min-w-0 gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Select value={sortBy} onValueChange={(v) => selectSort(v as ServiceSortBy)}>
+                    <SelectTrigger id="filter-sort"><SelectValue /></SelectTrigger>
+                    <SelectContent><SelectGroup>
+                      <SelectItem value="name">{t("sortName")}</SelectItem>
+                      <SelectItem value="status">{t("sortStatus")}</SelectItem>
+                      <SelectItem value="primitives">{t("sortPrimitives")}</SelectItem>
+                    </SelectGroup></SelectContent>
+                  </Select>
+                  {pendingSort?.by === "primitives" && (
+                    <Select value={pendingSort.kind} onValueChange={(v) => setPendingSort({ ...pendingSort, kind: v as ServicePrimitiveKind })}>
+                      <SelectTrigger aria-label={t("sortPrimitives")}><SelectValue /></SelectTrigger>
+                      <SelectContent><SelectGroup>
+                        <SelectItem value="tools">{t("navTools")}</SelectItem>
+                        <SelectItem value="prompts">{t("prompts")}</SelectItem>
+                        <SelectItem value="resources">{t("resources")}</SelectItem>
+                      </SelectGroup></SelectContent>
+                    </Select>
+                  )}
+                  {pendingSort?.by !== "status" && (
+                    <ToggleGroup type="single" variant="outline" aria-label={t("sortLabel")} value={pendingSort?.direction ?? ""} onValueChange={(v) => {
+                      if (!v) return
+                      const direction = v as ServiceSortDirection
+                      setPendingSort(pendingSort?.by === "primitives" ? { ...pendingSort, direction } : { by: "name", direction })
+                    }}>
+                      <ToggleGroupItem value="asc">{t(sortBy === "name" ? "sortNameAsc" : "sortPrimitiveAsc")}</ToggleGroupItem>
+                      <ToggleGroupItem value="desc">{t(sortBy === "name" ? "sortNameDesc" : "sortPrimitiveDesc")}</ToggleGroupItem>
+                    </ToggleGroup>
+                  )}
+                </div>
+                {pendingSort?.by === "status" && (
+                  <ol className="divide-y divide-border/50">
+                    {pendingSort.priority.map((status, index) => (
+                      <li key={status} className="flex min-h-10 items-center gap-2 text-sm">
+                        <span className="w-4 text-xs text-muted-foreground tabular-nums">{index + 1}</span>
+                        <span className="flex-1">{t(STATUS_LABEL_KEYS[status])}</span>
+                        <Button size="icon-sm" variant="ghost" disabled={index === 0} aria-label={t("sortMoveUp")} onClick={() => moveStatus(index, -1)}><ChevronUpIcon /></Button>
+                        <Button size="icon-sm" variant="ghost" disabled={index === pendingSort.priority.length - 1} aria-label={t("sortMoveDown")} onClick={() => moveStatus(index, 1)}><ChevronDownIcon /></Button>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+            </section>
+          )}
         </div>
-      </DialogContent>
-    </Dialog>
+        <div className="flex shrink-0 items-center justify-end gap-2 border-t px-4 py-3">
+          {draftFilterCount > 0 && <Button type="button" size="sm" variant="ghost" className="mr-auto" onClick={resetDraft}>{t("reset")}</Button>}
+          <Popover.Close asChild><Button type="button" size="sm" variant="ghost">{t("cancel")}</Button></Popover.Close>
+          <Button type="button" size="sm" onClick={confirm}>{t("confirm")}</Button>
+        </div>
+      </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
   )
 }

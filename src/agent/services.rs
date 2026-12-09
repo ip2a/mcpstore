@@ -45,10 +45,20 @@ impl MCPStore {
             .map(|rule| (rule.instance_id, rule))
             .collect();
         let mut services = Vec::with_capacity(instances.len());
+        // One process sweep for the whole list (query-time CPU/RSS sampling
+        // is memoized, so this stays cheap).
+        let instance_ids: Vec<InstanceId> = instances.iter().map(|i| i.instance_id).collect();
+        let process_by_instance = self
+            .kernel
+            .execution
+            .pool
+            .process_resources_many(&instance_ids)
+            .await;
         for instance in instances {
             let route_rule = routes.get(&instance.instance_id);
+            let process = process_by_instance.get(&instance.instance_id);
             services.push(
-                self.enrich_service(instance, route_rule, projection)
+                self.enrich_service(instance, route_rule, projection, process)
                     .await?,
             );
         }
@@ -60,6 +70,7 @@ impl MCPStore {
         instance: ServiceInstance,
         route_rule: Option<&ServiceRouteRule>,
         projection: ServiceListProjection,
+        process: Option<&crate::health::process_monitor::ProcessResourceSample>,
     ) -> Result<serde_json::Value> {
         let instance_id = instance.instance_id;
         let service_name = instance.service_name.clone();
@@ -94,6 +105,13 @@ impl MCPStore {
                 serde_json::to_value(mcp)
                     .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?,
             );
+            if let Some(process) = process {
+                object.insert(
+                    "process".to_string(),
+                    serde_json::to_value(process)
+                        .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?,
+                );
+            }
             apply_list_projection(
                 object,
                 &service_name,
@@ -139,8 +157,14 @@ impl MCPStore {
             .await
             .ok_or_else(|| Error::new(FailureCode::ServiceNotFound, instance_id.to_string()))?;
         let route_rule = self.get_service_route(instance_id).await?;
-        self.enrich_service(instance, route_rule.as_ref(), ServiceListProjection::FULL)
-            .await
+        let process = self.kernel.execution.pool.process_resources(instance_id).await;
+        self.enrich_service(
+            instance,
+            route_rule.as_ref(),
+            ServiceListProjection::FULL,
+            process.as_ref(),
+        )
+        .await
     }
 
     /// List services by read view: All aggregates all (`list_services`); Store/Agent pass through to `list_services_scoped`.

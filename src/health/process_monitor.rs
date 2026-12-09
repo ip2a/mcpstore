@@ -1,0 +1,221 @@
+//! Per-process resource sampling for stdio MCP servers.
+//!
+//! The daemon spawns stdio services as child processes, so it can read their
+//! CPU/RSS directly from the OS. Sampling is query-time: there is no
+//! background sampler, nothing is persisted, and the PID is read from the
+//! live connection on every query — a restarted server simply reports its new
+//! PID and a dead one reports nothing, so there is no stale-PID registry to
+//! clean up.
+//!
+//! CPU% semantics follow a task manager: each refresh computes usage against
+//! the previous refresh of the same PID, so values are meaningful when the UI
+//! polls a few seconds apart; the first observation of a tree reports `None`.
+//!
+//! # ponytail: full-table process refresh, one sweep per ~2s
+//! Tree discovery goes through parent links of all processes (children lists
+//! are unreliable on macOS with partial refreshes). One full sweep is
+//! single-digit ms on typical desktops and serves every service queried in
+//! the same window; if a busy multi-thousand-process host ever feels it,
+//! switch to `ProcessesToUpdate::Some(&[root, ..descendants])`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use sysinfo::{Pid, ProcessesToUpdate, System};
+
+/// How long one process sweep stays valid for follow-up queries. A panel
+/// listing N services is one sweep, not N.
+const SWEEP_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Resource snapshot of one service's process tree (parent + descendants).
+///
+/// Wrapper launchers (`npx`/`uvx`/`bunx`) own the real server as a
+/// grandchild; without tree aggregation the RSS of such services is
+/// under-reported by an order of magnitude, so every number here covers the
+/// whole tree rooted at the spawned process.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessResourceSample {
+    pub pid: u32,
+    /// Tree CPU% over the window since the previous sample of this tree.
+    /// `None` on the first observation (no delta window yet).
+    pub cpu_percent: Option<f64>,
+    /// Tree RSS in bytes.
+    pub rss_bytes: u64,
+    /// Uptime of the tree root in seconds.
+    pub uptime_secs: u64,
+    /// Direct children included in the aggregation.
+    pub child_pids: Vec<u32>,
+}
+
+#[derive(Debug, Default)]
+struct Sweep {
+    at: Option<Instant>,
+    by_pid: HashMap<u32, ProcessResourceSample>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ProcessResourceMonitor {
+    /// Kept across queries so CPU% has a delta window to compare against.
+    system: Mutex<System>,
+    sweep: Mutex<Sweep>,
+    /// PIDs observed at least once; the first observation of a tree reports
+    /// `cpu_percent: None` instead of a fake 0%.
+    seen: Mutex<HashSet<Pid>>,
+}
+
+impl ProcessResourceMonitor {
+    /// Snapshot the process trees rooted at `root_pids`. Roots whose process
+    /// no longer exists are absent from the result; callers treat that as
+    /// "no process info" (disconnected or exited).
+    pub(crate) fn sample_trees(&self, root_pids: &[u32]) -> HashMap<u32, ProcessResourceSample> {
+        let wanted: HashSet<u32> = root_pids.iter().copied().collect();
+        if wanted.is_empty() {
+            return HashMap::new();
+        }
+
+        {
+            let sweep = self.sweep.lock().unwrap();
+            let fresh = sweep
+                .at
+                .is_some_and(|at| at.elapsed() < SWEEP_CACHE_TTL)
+                && wanted.iter().all(|pid| sweep.by_pid.contains_key(pid));
+            if fresh {
+                return wanted
+                    .iter()
+                    .filter_map(|pid| sweep.by_pid.get(pid).cloned())
+                    .map(|sample| (sample.pid, sample))
+                    .collect();
+            }
+        }
+
+        let fresh = self.sweep_all(&wanted);
+        *self.sweep.lock().unwrap() = Sweep {
+            at: Some(Instant::now()),
+            by_pid: fresh.clone(),
+        };
+        fresh
+    }
+
+    /// One sweep: refresh all processes, build the parent→children map, then
+    /// aggregate each requested tree.
+    fn sweep_all(&self, wanted: &HashSet<u32>) -> HashMap<u32, ProcessResourceSample> {
+        let mut system = self.system.lock().unwrap();
+        let mut children_of: HashMap<Pid, Vec<Pid>> = HashMap::new();
+        system.refresh_processes(ProcessesToUpdate::All, true);
+        for (pid, process) in system.processes() {
+            if let Some(parent) = process.parent() {
+                children_of.entry(parent).or_default().push(*pid);
+            }
+        }
+
+        let mut seen = self.seen.lock().unwrap();
+        let mut result = HashMap::new();
+        for root_u32 in wanted {
+            let root = Pid::from_u32(*root_u32);
+            let Some(root_process) = system.process(root) else {
+                continue;
+            };
+            let mut tree = ProcessResourceSample {
+                pid: *root_u32,
+                cpu_percent: Some(0.0),
+                rss_bytes: 0,
+                uptime_secs: root_process.run_time(),
+                child_pids: Vec::new(),
+            };
+            let mut newly_seen = false;
+            let mut stack = vec![root];
+            let mut walked = HashSet::new();
+            while let Some(pid) = stack.pop() {
+                if !walked.insert(pid) {
+                    continue;
+                }
+                let Some(process) = system.process(pid) else {
+                    continue;
+                };
+                newly_seen |= seen.insert(pid);
+                tree.cpu_percent = tree
+                    .cpu_percent
+                    .map(|sum| sum + f64::from(process.cpu_usage()));
+                tree.rss_bytes += process.memory();
+                let mut children = children_of.get(&pid).cloned().unwrap_or_default();
+                children.sort_unstable();
+                children.dedup();
+                if pid == root {
+                    tree.child_pids = children.iter().map(|pid| pid.as_u32()).collect();
+                }
+                stack.extend(children);
+            }
+            if newly_seen {
+                tree.cpu_percent = None;
+            }
+            result.insert(*root_u32, tree);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Sample a real child process (`sleep`) we spawned ourselves: the tree
+    /// must exist, own its RSS, and the second sample must carry a CPU value.
+    #[tokio::test]
+    async fn samples_a_live_child_process_tree() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id().expect("pid before wait");
+
+        let monitor = ProcessResourceMonitor::default();
+        let first = monitor.sample_trees(&[pid]).remove(&pid).expect("tree");
+        assert_eq!(first.pid, pid);
+        assert_eq!(first.cpu_percent, None, "first observation has no window");
+        assert!(first.rss_bytes > 0, "RSS must be non-zero");
+        assert!(first.uptime_secs < 30);
+
+        // Second sample: the delta window exists, CPU becomes a real value.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let second = monitor.sample_trees(&[pid]).remove(&pid).expect("tree");
+        assert!(
+            second.cpu_percent.is_some_and(|cpu| cpu >= 0.0),
+            "second sample must report CPU: {:?}",
+            second.cpu_percent
+        );
+
+        // A made-up PID maps to nothing.
+        assert!(
+            !monitor.sample_trees(&[u32::MAX - 1]).contains_key(&(u32::MAX - 1)),
+            "dead PID must be absent"
+        );
+
+        let _ = child.kill().await;
+    }
+
+    /// A wrapper that keeps a live grandchild: tree aggregation must include
+    /// it (`sh -c` with a backgrounded child + wait defeats the exec shortcut
+    /// single-command shells use).
+    #[tokio::test]
+    async fn aggregates_wrapper_descendants() {
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 30 & wait")
+            .spawn()
+            .expect("spawn wrapper");
+        let pid = child.id().expect("pid before wait");
+
+        let monitor = ProcessResourceMonitor::default();
+        let tree = monitor.sample_trees(&[pid]).remove(&pid).expect("tree");
+        assert!(
+            !tree.child_pids.is_empty(),
+            "wrapper must report its children, got {:?}",
+            tree.child_pids
+        );
+        assert!(tree.rss_bytes > 0);
+
+        let _ = child.kill().await;
+    }
+}

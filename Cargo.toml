@@ -35,6 +35,8 @@ rmcp = { workspace = true }
 
 # KV backends
 openkeyv = "0.6"
+# Process-resource sampling (CPU/RSS) for stdio service trees.
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 http = "1"
 iri-string = "0.7.12"
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "multipart", "rustls", "socks"] }
