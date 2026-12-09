@@ -875,6 +875,51 @@ mod tests {
         assert!(multi_data["hint"].as_str().unwrap().contains("down"));
     }
 
+    /// A lazy sign-in refusal is a completed error result whose challenge
+    /// rides in `_meta`: the gateway answer keeps both, or the agent client
+    /// cannot see what the server asked for.
+    #[test]
+    fn gateway_keeps_a_tool_result_error_flag_and_meta() {
+        let refused: mcpstore::ToolCallResult = serde_json::from_value(serde_json::json!({
+            "content": [{"type": "text", "text": "Authentication required to call this tool."}],
+            "is_error": true,
+            "_meta": {
+                "mcp/www_authenticate": [
+                    "Bearer resource_metadata=\"https://example.com/.well-known/oauth-protected-resource\""
+                ]
+            }
+        }))
+        .unwrap();
+        let CallToolResponse::Complete(refused) =
+            super::super::handler::project_call_result(refused)
+        else {
+            panic!("expected complete response");
+        };
+        assert_eq!(refused.is_error, Some(true));
+        let challenges = refused
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.get("mcp/www_authenticate"))
+            .and_then(Value::as_array)
+            .map(Vec::len);
+        assert_eq!(challenges, Some(1));
+
+        // Nothing to carry: no `_meta` member in the answer at all.
+        let plain: mcpstore::ToolCallResult = serde_json::from_value(serde_json::json!({
+            "content": [{"type": "text", "text": "hello"}],
+            "is_error": false
+        }))
+        .unwrap();
+        let CallToolResponse::Complete(plain) = super::super::handler::project_call_result(plain)
+        else {
+            panic!("expected complete response");
+        };
+        assert_eq!(plain.is_error, Some(false));
+        assert!(plain.meta.is_none());
+        let wire = serde_json::to_value(&plain).unwrap();
+        assert!(wire.get("_meta").is_none());
+    }
+
     /// The mount-lifetime invalidator: on a per-instance mount a local
     /// McpToolsChanged rebuilds the catalog only for the owning instance;
     /// a generic mount rebuilds on any such event.

@@ -873,52 +873,7 @@ impl ServerHandler for GatewayServer {
                         Err(error) => return Ok(llm_error_result(&error)),
                     };
 
-                    let mut content = Vec::with_capacity(result.content.len());
-                    for item in result.content {
-                        match item {
-                            ContentItem::Text { text, .. } => {
-                                content.push(ContentBlock::text(text));
-                            }
-                            ContentItem::Image {
-                                data, mime_type, ..
-                            } => {
-                                content.push(ContentBlock::image(data, mime_type));
-                            }
-                            ContentItem::Audio {
-                                data, mime_type, ..
-                            } => {
-                                content.push(ContentBlock::audio(data, mime_type));
-                            }
-                            ContentItem::Resource { resource, .. } => {
-                                content.push(
-                                    match serde_json::from_value::<ResourceContents>(resource) {
-                                        Ok(resource) => ContentBlock::resource(resource),
-                                        Err(error) => ContentBlock::text(format!(
-                                            "Failed to decode resource content: {error}"
-                                        )),
-                                    },
-                                );
-                            }
-                            ContentItem::ResourceLink { resource, .. } => {
-                                content.push(match serde_json::from_value::<Resource>(resource) {
-                                    Ok(resource) => ContentBlock::resource_link(resource),
-                                    Err(error) => ContentBlock::text(format!(
-                                        "Failed to decode resource link: {error}"
-                                    )),
-                                });
-                            }
-                        }
-                    }
-
-                    let mut call_result = if result.is_error {
-                        CallToolResult::error(content)
-                    } else {
-                        CallToolResult::success(content)
-                    };
-                    call_result.structured_content = result.structured_content;
-                    call_result.meta = result.meta.map(rmcp::model::MetaObject);
-
-                    Ok(CallToolResponse::Complete(call_result))
+                    Ok(project_call_result(result))
                 })
                 .await
                 .unwrap_or_else(|_| {
@@ -1006,6 +961,55 @@ fn record_management_call(
         }
     }
     telemetry.record(record);
+}
+
+/// A completed tool call as the gateway answers it: the result as it came
+/// — content kinds, `isError`, structured content and `_meta` untouched, so a
+/// lazy sign-in refusal (`mcp/www_authenticate`) still reads as one.
+pub(super) fn project_call_result(result: mcpstore::ToolCallResult) -> CallToolResponse {
+    let mut content = Vec::with_capacity(result.content.len());
+    for item in result.content {
+        match item {
+            ContentItem::Text { text, .. } => {
+                content.push(ContentBlock::text(text));
+            }
+            ContentItem::Image {
+                data, mime_type, ..
+            } => {
+                content.push(ContentBlock::image(data, mime_type));
+            }
+            ContentItem::Audio {
+                data, mime_type, ..
+            } => {
+                content.push(ContentBlock::audio(data, mime_type));
+            }
+            ContentItem::Resource { resource, .. } => {
+                content.push(match serde_json::from_value::<ResourceContents>(resource) {
+                    Ok(resource) => ContentBlock::resource(resource),
+                    Err(error) => {
+                        ContentBlock::text(format!("Failed to decode resource content: {error}"))
+                    }
+                });
+            }
+            ContentItem::ResourceLink { resource, .. } => {
+                content.push(match serde_json::from_value::<Resource>(resource) {
+                    Ok(resource) => ContentBlock::resource_link(resource),
+                    Err(error) => {
+                        ContentBlock::text(format!("Failed to decode resource link: {error}"))
+                    }
+                });
+            }
+        }
+    }
+
+    let mut call_result = if result.is_error {
+        CallToolResult::error(content)
+    } else {
+        CallToolResult::success(content)
+    };
+    call_result.structured_content = result.structured_content;
+    call_result.meta = result.meta.map(rmcp::model::MetaObject);
+    CallToolResponse::Complete(call_result)
 }
 
 /// LLM-facing tool failure: `isError: true` plus one text block carrying the
