@@ -297,10 +297,7 @@ export function ScopeView(props: {
                         />
                       ))
                     )}
-                    <SettingsCardAddRow
-                      label={t("add")}
-                      onClick={() => setAddServiceOpen(true)}
-                    />
+                    <SettingsCardAddRow label={t("add")} onClick={() => setAddServiceOpen(true)} />
                   </SettingsSection>
                 </section>
               )}

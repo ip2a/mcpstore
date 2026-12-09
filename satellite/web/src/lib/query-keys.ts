@@ -39,8 +39,7 @@ export const queryKeys = {
   // the existing invalidateQueries({ queryKey: ["scopes"] }) covers them.
   scopeTools: (view: ScopeView, filter: string) =>
     ["scopes", ...hostSeg(), "tools", ...viewSeg(view), filter] as const,
-  scopePrompts: (view: ScopeView) =>
-    ["scopes", ...hostSeg(), "prompts", ...viewSeg(view)] as const,
+  scopePrompts: (view: ScopeView) => ["scopes", ...hostSeg(), "prompts", ...viewSeg(view)] as const,
   scopeResources: (view: ScopeView) =>
     ["scopes", ...hostSeg(), "resources", ...viewSeg(view)] as const,
   get agents() {

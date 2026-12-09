@@ -139,9 +139,7 @@ function catalogScopeQuery(
   extra?: Record<string, string | number | boolean | null | undefined>,
 ): string {
   const base =
-    view.type === "agent"
-      ? { scope: "agent", agent_id: view.agent_id }
-      : { scope: view.type }
+    view.type === "agent" ? { scope: "agent", agent_id: view.agent_id } : { scope: view.type }
   return buildQuery({ ...base, ...extra })
 }
 

@@ -112,7 +112,9 @@ function AgentDetailIcon({ plugin }: { plugin: PluginItem }) {
 
 function formatDetectStatus(
   detect: PluginItem["detect"],
-  t: (key: "clientPluginDetected" | "clientPluginNotDetected" | "clientPluginDetectUnknown") => string,
+  t: (
+    key: "clientPluginDetected" | "clientPluginNotDetected" | "clientPluginDetectUnknown",
+  ) => string,
 ) {
   if (detect) return t("clientPluginDetected")
   if (detect === null) return t("clientPluginNotDetected")
@@ -221,12 +223,7 @@ export function AgentPluginDetailDialog({
                     {!sameId ? <Row label="Name" value={plugin.name} /> : null}
                     <Row label="Label" value={plugin.title || null} />
                     <Row label="Author" value={plugin.author || null} mono={false} />
-                    <Row
-                      label="Description"
-                      value={plugin.description || null}
-                      mono={false}
-                      last
-                    />
+                    <Row label="Description" value={plugin.description || null} mono={false} last />
                   </Section>
 
                   <Section title="Version">
@@ -298,11 +295,7 @@ export function AgentPluginDetailDialog({
                       label="Path"
                       value={
                         pathShown ? (
-                          <span
-                            className={cn(
-                              detected && "text-amber-600 dark:text-amber-400",
-                            )}
-                          >
+                          <span className={cn(detected && "text-amber-600 dark:text-amber-400")}>
                             {pathShown}
                           </span>
                         ) : null

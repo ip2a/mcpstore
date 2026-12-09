@@ -84,7 +84,8 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
     const installedById = new Map(
       (pluginsQuery.data?.plugins ?? []).map((plugin) => [plugin.id, plugin]),
     )
-    const catalogFetchedAt = marketQuery.data?.catalog_fetched_at ?? pluginsQuery.data?.catalog_fetched_at
+    const catalogFetchedAt =
+      marketQuery.data?.catalog_fetched_at ?? pluginsQuery.data?.catalog_fetched_at
     const lastDetect = pluginsQuery.data?.last_detect ?? null
     return (marketQuery.data?.plugins ?? []).map((entry) => {
       const installed = installedById.get(entry.id)

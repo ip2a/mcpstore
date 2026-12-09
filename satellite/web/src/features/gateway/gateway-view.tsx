@@ -774,14 +774,29 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
 }
 
 const NARRATIVE_PRIMITIVES = {
-  tool: { labelKey: "gatewayCallKindTool", icon: WrenchIcon, methodKey: "gatewayFlowNarrativeToolCall" as const },
-  prompt: { labelKey: "gatewayCallKindPrompt", icon: ScrollTextIcon, methodKey: "gatewayFlowNarrativePromptGet" as const },
-  resource: { labelKey: "gatewayCallKindResource", icon: StickyNotesIcon, methodKey: "gatewayFlowNarrativeResourceRead" as const },
+  tool: {
+    labelKey: "gatewayCallKindTool",
+    icon: WrenchIcon,
+    methodKey: "gatewayFlowNarrativeToolCall" as const,
+  },
+  prompt: {
+    labelKey: "gatewayCallKindPrompt",
+    icon: ScrollTextIcon,
+    methodKey: "gatewayFlowNarrativePromptGet" as const,
+  },
+  resource: {
+    labelKey: "gatewayCallKindResource",
+    icon: StickyNotesIcon,
+    methodKey: "gatewayFlowNarrativeResourceRead" as const,
+  },
 } as const
 
 type NarrativeStep = { key: Extract<I18nKey, `gatewayFlowNarrative${string}`>; kind: NarrativeKind }
 
-function buildNarrativeSteps(record: GatewayRequestRecord, requestKey: NarrativeStep["key"]): NarrativeStep[] {
+function buildNarrativeSteps(
+  record: GatewayRequestRecord,
+  requestKey: NarrativeStep["key"],
+): NarrativeStep[] {
   const steps: NarrativeStep[] = [{ key: requestKey, kind: "muted" }]
   if (record.phase === "routing") {
     steps.push({ key: "gatewayFlowNarrativeRouting", kind: "emphasis" })

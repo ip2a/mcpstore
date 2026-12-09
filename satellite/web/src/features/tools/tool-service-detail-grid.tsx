@@ -25,7 +25,9 @@ function DetailField({
         typeof body === "string" && !mono ? (
           body
         ) : (
-          <span className={cn("break-words", mono && !empty && "font-mono text-[13px]")}>{body}</span>
+          <span className={cn("break-words", mono && !empty && "font-mono text-[13px]")}>
+            {body}
+          </span>
         )
       }
     />
@@ -66,7 +68,11 @@ export function ToolServiceDetailGrid({
         {tool.description ? (
           <DetailField label={t("description")} value={tool.description} mono={false} />
         ) : null}
-        <DetailField label={t("params")} value={`${paramCount} · ${t("schemaFields")}`} mono={false} />
+        <DetailField
+          label={t("params")}
+          value={`${paramCount} · ${t("schemaFields")}`}
+          mono={false}
+        />
         <DetailField
           label={t("required")}
           value={`${schema.required?.length || 0} · ${t("mandatory")}`}
@@ -113,7 +119,10 @@ export function ToolServiceDetailGrid({
       {statusReport ? (
         <SettingsSection title={t("runtimeStatus")}>
           <DetailField label={t("health")} value={statusReport.health} mono={false} />
-          <DetailField label={t("lastCheck")} value={formatDateTime(statusReport.last_observed_at)} />
+          <DetailField
+            label={t("lastCheck")}
+            value={formatDateTime(statusReport.last_observed_at)}
+          />
           <DetailField label={t("status")} value={statusReport.recovery.status} mono={false} />
           <DetailField
             label={t("errorRate")}

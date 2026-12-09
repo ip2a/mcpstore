@@ -1,11 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react"
 
-import {
-  EyeIcon,
-  LayoutTemplateIcon,
-  PanelRightCloseIcon,
-  PanelRightIcon,
-} from "lucide-react"
+import { EyeIcon, LayoutTemplateIcon, PanelRightCloseIcon, PanelRightIcon } from "lucide-react"
 import { JsonBlock } from "@/components/shared/json-block"
 import { MetricGrid, MetricTile } from "@/components/shared/metric-grid"
 import { PageEmpty, PageError } from "@/components/shared/page-states"

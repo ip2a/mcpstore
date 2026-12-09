@@ -125,9 +125,7 @@ export function ServiceMarketDetailDialog({
 
   const previewText = useMemo(() => marketPreviewJson(item), [item])
   const icon = item.icon?.trim() && !iconBroken ? item.icon.trim() : null
-  const statusLabel = installed
-    ? t("clientPluginInstalled")
-    : item.publisher?.trim() || item.id
+  const statusLabel = installed ? t("clientPluginInstalled") : item.publisher?.trim() || item.id
   const sameId = item.id === item.name
   const configText = useMemo(() => JSON.stringify(item.config, null, 2), [item.config])
 

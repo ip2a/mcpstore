@@ -7,10 +7,7 @@ export function scopeIdFromSummary(summary: ScopeSummary): ScopeTabId {
   return summary.scope.type === "agent" ? summary.scope.agent_id : summary.scope.type
 }
 
-export function scopeTitleFromSummary(
-  summary: ScopeSummary,
-  t: (key: string) => string,
-): string {
+export function scopeTitleFromSummary(summary: ScopeSummary, t: (key: string) => string): string {
   if (summary.scope.type === "all") return t("filterAll")
   if (summary.scope.type === "store") return t("store")
   if (summary.scope.type === "agent") return summary.scope.agent_id

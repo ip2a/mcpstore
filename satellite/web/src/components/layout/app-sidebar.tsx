@@ -13,7 +13,11 @@ import { MarkIcon } from "@/components/shared/mark-icon"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 
-import { SIDEBAR_LABEL_MIN_PX, SIDEBAR_MIN_PX, useElasticSidebarWidth } from "./use-elastic-sidebar-width"
+import {
+  SIDEBAR_LABEL_MIN_PX,
+  SIDEBAR_MIN_PX,
+  useElasticSidebarWidth,
+} from "./use-elastic-sidebar-width"
 
 type SidebarMode = "full" | "rail"
 type SidebarIcon = ComponentType<SVGProps<SVGSVGElement>>
@@ -251,7 +255,10 @@ export function AppSidebar({
         )}
       >
         <MarkIcon
-          className={cn("shrink-0 text-foreground", rail ? "size-5" : showLabel ? "size-6" : "size-7")}
+          className={cn(
+            "shrink-0 text-foreground",
+            rail ? "size-5" : showLabel ? "size-6" : "size-7",
+          )}
         />
         {showLabel ? (
           <span className="min-w-0 flex-1 text-center text-xl font-semibold tracking-tight text-muted-foreground">

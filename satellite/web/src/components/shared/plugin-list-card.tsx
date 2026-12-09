@@ -96,9 +96,7 @@ export function PluginListCard({
   const bodyText =
     plugin.kind === "agent"
       ? pathText ||
-        (plugin.detect === null
-          ? t("clientPluginNotDetected")
-          : t("clientPluginDetectUnknown"))
+        (plugin.detect === null ? t("clientPluginNotDetected") : t("clientPluginDetectUnknown"))
       : description || t("noDescription")
 
   return (
@@ -151,9 +149,7 @@ export function PluginListCard({
           className={cn(
             "line-clamp-2 break-all",
             plugin.kind === "agent" && pathText && "font-mono",
-            plugin.kind === "agent" &&
-              detected &&
-              "text-amber-600 dark:text-amber-400",
+            plugin.kind === "agent" && detected && "text-amber-600 dark:text-amber-400",
           )}
         >
           {bodyText}

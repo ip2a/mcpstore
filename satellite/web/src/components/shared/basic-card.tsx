@@ -36,6 +36,16 @@ export function BasicCard({
     }
   }
 
+  // Attached only when interaction is possible; role="button" only when actually clickable.
+  const hitAreaProps = clickable
+    ? {
+        role: "button" as const,
+        tabIndex: 0,
+        onClick: () => onClick?.(),
+        onKeyDown: handleHeaderKeyDown,
+      }
+    : {}
+
   return (
     <div
       className={cn(
@@ -49,15 +59,12 @@ export function BasicCard({
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex min-w-0 items-center gap-2">
           <div
+            {...hitAreaProps}
             className={cn(
               "group/card-hit flex min-w-0 flex-1 items-center gap-2",
               clickable &&
                 "cursor-pointer rounded-md outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30",
             )}
-            role={clickable ? "button" : undefined}
-            tabIndex={clickable ? 0 : undefined}
-            onClick={clickable ? () => onClick?.() : undefined}
-            onKeyDown={clickable ? handleHeaderKeyDown : undefined}
           >
             {icon != null && (
               <span
