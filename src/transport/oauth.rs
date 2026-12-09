@@ -21,7 +21,7 @@ use crate::transport::observed_http::{ObservedHttpClient, DEFAULT_MAX_SSE_EVENT_
 /// MCPStore lifecycle policy around a rejected token: refresh once, replace the
 /// rmcp authorization manager, and replay the rejected request at most once.
 #[derive(Clone)]
-pub(super) struct McpStoreOAuthClient {
+pub(crate) struct McpStoreOAuthClient {
     auth_client: AuthClient<ObservedHttpClient>,
     auth_coordinator: AuthCoordinator,
     instance_id: InstanceId,
@@ -31,7 +31,7 @@ pub(super) struct McpStoreOAuthClient {
 }
 
 impl McpStoreOAuthClient {
-    pub(super) fn new(
+    pub(crate) fn new(
         http_client: ObservedHttpClient,
         authorization_manager: AuthorizationManager,
         auth_coordinator: AuthCoordinator,
@@ -91,9 +91,14 @@ impl McpStoreOAuthClient {
             .await;
     }
 
+    /// The server refused a token that was just refreshed: retrying cannot
+    /// fix a completed login this server will not accept.
     async fn invalidate_rejected_token(&self) {
         self.auth_coordinator
             .invalidate_authorization(self.instance_id, &self.base_url, &self.auth)
+            .await;
+        self.auth_coordinator
+            .note_identity_rejected(self.instance_id)
             .await;
     }
 

@@ -3,13 +3,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::StatusCode;
+use rmcp::model::ClientJsonRpcMessage;
 use rmcp::transport::auth::{
-    CredentialStore, StateStore, StoredAuthorizationState, StoredCredentials,
+    AuthError as RmcpAuthError, CredentialStore, StateStore, StoredAuthorizationState,
+    StoredCredentials,
+};
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
 };
 
 use super::*;
 use crate::identity::{ScopeRef, ServiceInstanceKey};
 use crate::state::{AuthState, DesiredState, ServiceState};
+use crate::transport::{McpStoreOAuthClient, ObservedHttpClient};
 
 use super::coordinator::test_state_manager;
 
@@ -743,9 +749,13 @@ struct DynamicRegOAuthClient {
     issuer: Mutex<String>,
     /// Token lifetime advertised by the token endpoint; `None` means 3600s.
     expires_in: Mutex<Option<u64>>,
+    /// `Some((status, error))` makes the token endpoint answer every
+    /// refresh-token grant with that OAuth error instead of a token.
+    refresh_grant_failure: Mutex<Option<(u16, &'static str)>>,
 }
 
 const DEFAULT_MOCK_ISSUER: &str = "https://issuer.example";
+const MOCK_BASE_URL: &str = "https://mcp.example/mcp";
 
 impl DynamicRegOAuthClient {
     fn register_call_count(&self) -> usize {
@@ -767,6 +777,10 @@ impl DynamicRegOAuthClient {
 
     fn set_expires_in(&self, seconds: u64) {
         *self.expires_in.lock().unwrap() = Some(seconds);
+    }
+
+    fn fail_refresh_grants(&self, status: u16, error: &'static str) {
+        *self.refresh_grant_failure.lock().unwrap() = Some((status, error));
     }
 
     fn authorization_server_metadata(&self) -> serde_json::Value {
@@ -860,21 +874,33 @@ impl rmcp::transport::auth::OAuthHttpClient for DynamicRegOAuthClient {
                 .query_pairs()
                 .into_owned()
                 .collect::<HashMap<_, _>>();
-            self.token_forms.lock().unwrap().push(form);
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "access_token": "dyn-access-token",
-                        "token_type": "Bearer",
-                        "expires_in": self.expires_in.lock().unwrap().unwrap_or(3600),
-                        "refresh_token": "dyn-refresh-token",
-                        "scope": "tools.read"
-                    }))
+            self.token_forms.lock().unwrap().push(form.clone());
+            let refresh_failure = (form.get("grant_type").map(String::as_str)
+                == Some("refresh_token"))
+            .then(|| *self.refresh_grant_failure.lock().unwrap())
+            .flatten();
+            let response = match refresh_failure {
+                Some((status, error)) => http::Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(serde_json::to_vec(&serde_json::json!({ "error": error })).unwrap())
                     .unwrap(),
-                )
-                .unwrap()
+                None => http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({
+                            "access_token": "dyn-access-token",
+                            "token_type": "Bearer",
+                            "expires_in": self.expires_in.lock().unwrap().unwrap_or(3600),
+                            "refresh_token": "dyn-refresh-token",
+                            "scope": "tools.read"
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            };
+            response
         } else {
             http::Response::builder()
                 .status(StatusCode::NOT_FOUND)
@@ -1043,6 +1069,245 @@ async fn token_refresh_keeps_sending_the_granted_scopes() {
         last_refresh_form().get("scope").map(String::as_str),
         Some("tools.read")
     );
+}
+
+/// Completes the dynamic-registration login of `instance` against the mock
+/// authorization server.
+async fn dynamic_login(coordinator: &AuthCoordinator, instance_id: crate::identity::InstanceId) {
+    let start = coordinator
+        .begin_authorization(instance_id, MOCK_BASE_URL, &dynamic_auth_config())
+        .await
+        .unwrap();
+    let state = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>()
+        .remove("state")
+        .expect("csrf state in URL");
+    coordinator
+        .complete_authorization_callback(instance_id, "the-code", &state, None)
+        .await
+        .unwrap();
+}
+
+async fn identity_rejected(
+    coordinator: &AuthCoordinator,
+    instance_id: crate::identity::InstanceId,
+    auth: &AuthConfig,
+) -> bool {
+    coordinator
+        .status_view(instance_id, auth)
+        .await
+        .last_identity_rejected
+}
+
+/// A logged-in client, as `connect` builds it for a stored grant.
+async fn logged_in_client(
+    coordinator: &AuthCoordinator,
+    instance_id: crate::identity::InstanceId,
+) -> McpStoreOAuthClient {
+    dynamic_login(coordinator, instance_id).await;
+    let auth = dynamic_auth_config();
+    let manager = coordinator
+        .prepare_http_authorization(instance_id, MOCK_BASE_URL, &auth)
+        .await
+        .unwrap();
+    McpStoreOAuthClient::new(
+        ObservedHttpClient::new(reqwest::Client::new(), instance_id),
+        manager,
+        coordinator.clone(),
+        instance_id,
+        MOCK_BASE_URL,
+        auth,
+    )
+}
+
+async fn post_ping(
+    client: &McpStoreOAuthClient,
+    endpoint: Arc<str>,
+) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
+    let ping: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "ping", "params": null
+    }))
+    .unwrap();
+    client
+        .post_message(endpoint, ping, None, None, HashMap::new())
+        .await
+}
+
+/// `last_identity_rejected` tells the user a completed login was refused for
+/// good. Every failed refresh drops the stored grant, but only the
+/// authorization server's definitive `invalid_grant` is a refusal: a login
+/// that never happened or a provider outage must leave the flag alone.
+#[tokio::test]
+async fn identity_rejection_is_recorded_only_for_a_rejected_refresh_token() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        registration_endpoint: Some("https://issuer.example/register".to_string()),
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "identity-rejected").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let auth = dynamic_auth_config();
+    let refresh_failed = |result: Result<(), AuthError>| match result {
+        Err(AuthError::RefreshFailed) => {}
+        other => panic!("expected RefreshFailed, got {other:?}"),
+    };
+
+    // No login ever completed: nothing was rejected.
+    refresh_failed(coordinator.refresh(instance_id, MOCK_BASE_URL, &auth).await);
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+
+    // The provider is unavailable: the grant is dropped, not rejected.
+    oauth_client.fail_refresh_grants(503, "temporarily_unavailable");
+    dynamic_login(&coordinator, instance_id).await;
+    refresh_failed(coordinator.refresh(instance_id, MOCK_BASE_URL, &auth).await);
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Unauthenticated
+    );
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+
+    // `invalid_grant` (a revoked or expired refresh token) is definitive.
+    oauth_client.fail_refresh_grants(400, "invalid_grant");
+    dynamic_login(&coordinator, instance_id).await;
+    refresh_failed(coordinator.refresh(instance_id, MOCK_BASE_URL, &auth).await);
+    assert!(identity_rejected(&coordinator, instance_id, &auth).await);
+    let view = coordinator.status_view(instance_id, &auth).await;
+    assert_eq!(view.status, AuthStatus::Unauthenticated);
+    assert!(
+        view.trace.iter().any(|step| {
+            (
+                step.operation.as_str(),
+                step.step.as_str(),
+                step.outcome.as_str(),
+                step.detail.as_deref(),
+            ) == ("refresh", "token", "error", Some("invalid_grant"))
+        }),
+        "the trace must name the definitive rejection: {:?}",
+        view.trace
+    );
+    assert!(
+        matches!(
+            coordinator
+                .prepare_http_authorization(instance_id, MOCK_BASE_URL, &auth)
+                .await,
+            Err(AuthError::Required(_))
+        ),
+        "the rejected grant must not survive"
+    );
+
+    // Starting a login clears the flag; dropping statuses drops it with them.
+    async fn login_then_rejected_refresh(
+        coordinator: &AuthCoordinator,
+        instance_id: crate::identity::InstanceId,
+        auth: &AuthConfig,
+    ) {
+        dynamic_login(coordinator, instance_id).await;
+        assert!(!identity_rejected(coordinator, instance_id, auth).await);
+        assert!(coordinator
+            .refresh(instance_id, MOCK_BASE_URL, auth)
+            .await
+            .is_err());
+        assert!(identity_rejected(coordinator, instance_id, auth).await);
+    }
+    login_then_rejected_refresh(&coordinator, instance_id, &auth).await;
+    coordinator.remove_status(instance_id).await;
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+    login_then_rejected_refresh(&coordinator, instance_id, &auth).await;
+    coordinator
+        .retain_statuses(&std::collections::HashSet::new())
+        .await;
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+    login_then_rejected_refresh(&coordinator, instance_id, &auth).await;
+    coordinator.clear_statuses().await;
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+}
+
+/// The resource-server side of the same promise, through the real request
+/// path. The server below refuses every request, as one does when it will not
+/// accept this client's identity at all.
+#[tokio::test]
+async fn server_refusing_a_fresh_token_marks_the_identity_rejected() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = Arc::from(format!("http://{}/mcp", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0_u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut socket,
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\", resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        }
+    });
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        registration_endpoint: Some("https://issuer.example/register".to_string()),
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "identity-rejected-on-request").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let auth = dynamic_auth_config();
+
+    // A valid token, refreshed on demand, is still refused.
+    let client = logged_in_client(&coordinator, instance_id).await;
+    let error = post_ping(&client, Arc::clone(&endpoint)).await.unwrap_err();
+    assert!(
+        matches!(error, StreamableHttpError::AuthRequired(_)),
+        "expected the server's challenge, got {error:?}"
+    );
+    assert!(identity_rejected(&coordinator, instance_id, &auth).await);
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Unauthenticated
+    );
+
+    // The provider is unavailable when an expired token needs a refresh: a
+    // failed refresh, not a refusal.
+    oauth_client.set_expires_in(0);
+    let client = logged_in_client(&coordinator, instance_id).await;
+    oauth_client.fail_refresh_grants(503, "temporarily_unavailable");
+    let error = post_ping(&client, Arc::clone(&endpoint)).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StreamableHttpError::Auth(RmcpAuthError::TokenRefreshFailed(_))
+        ),
+        "expected the transient refresh failure, got {error:?}"
+    );
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Unauthenticated
+    );
+
+    // Refused, and the authorization server rejects the refresh token.
+    oauth_client.set_expires_in(3600);
+    oauth_client.fail_refresh_grants(400, "invalid_grant");
+    let client = logged_in_client(&coordinator, instance_id).await;
+    let error = post_ping(&client, Arc::clone(&endpoint)).await.unwrap_err();
+    assert!(
+        matches!(error, StreamableHttpError::AuthRequired(_)),
+        "expected the server's challenge, got {error:?}"
+    );
+    assert!(identity_rejected(&coordinator, instance_id, &auth).await);
+
+    server.abort();
 }
 
 /// Discovery fixture that publishes OAuth metadata ONLY behind the
@@ -1911,6 +2176,13 @@ async fn connecting_with_dynamic_config_never_registers_without_user_login() {
         .unwrap_err();
     assert!(matches!(error, AuthError::RefreshFailed));
     assert_eq!(oauth_client.register_call_count(), 0);
+    assert!(
+        !coordinator
+            .status_view(instance_id, &auth)
+            .await
+            .last_identity_rejected,
+        "no login completed, so no identity was rejected"
+    );
 }
 
 const TEST_RSA_PRIVATE_KEY: &str = r#"-----BEGIN PRIVATE KEY-----

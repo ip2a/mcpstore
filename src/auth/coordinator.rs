@@ -186,9 +186,11 @@ impl AuthCoordinator {
         });
     }
 
-    /// Records that a stored identity was rejected even after a refresh
-    /// attempt (see the field docs). The next login start/completion clears
-    /// it.
+    /// Records that a completed login was rejected for good: the resource
+    /// server refused a freshly refreshed token, or the authorization server
+    /// refused to refresh the stored grant (`invalid_grant`). A missing login
+    /// or a transient failure is never a rejection. The next login
+    /// start/completion clears it.
     pub(crate) async fn note_identity_rejected(&self, instance_id: InstanceId) {
         self.identity_rejections.lock().await.insert(instance_id);
     }
@@ -290,6 +292,7 @@ impl AuthCoordinator {
         self.traces.lock().await.remove(&instance_id);
         self.refresh_locks.lock().await.remove(&instance_id);
         self.sessions.lock().await.remove(&instance_id);
+        self.identity_rejections.lock().await.remove(&instance_id);
         self.challenges
             .lock()
             .await
@@ -299,6 +302,7 @@ impl AuthCoordinator {
     pub async fn clear_statuses(&self) {
         self.refresh_locks.lock().await.clear();
         self.sessions.lock().await.clear();
+        self.identity_rejections.lock().await.clear();
         self.challenges.lock().await.clear();
         self.traces.lock().await.clear();
     }
@@ -312,6 +316,10 @@ impl AuthCoordinator {
             .lock()
             .await
             .retain(|instance_id, _| instance_ids.contains(instance_id));
+        self.identity_rejections
+            .lock()
+            .await
+            .retain(|instance_id| instance_ids.contains(instance_id));
         self.challenges
             .lock()
             .await
@@ -646,6 +654,9 @@ impl AuthCoordinator {
         let flow_lock = self.flow_lock(instance_id).await;
         let _flow_guard = flow_lock.lock().await;
         self.set_status(instance_id, AuthStatus::Refreshing).await;
+        // Only the authorization server's definitive answer (`invalid_grant`)
+        // counts; a missing login or a transient failure does not.
+        let mut refresh_token_rejected = false;
         let result: Result<AuthorizationManager, AuthError> = async {
             match auth {
                 AuthConfig::OAuthAuthorizationCode(config) => {
@@ -698,9 +709,17 @@ impl AuthCoordinator {
                                 self.trace(instance_id, "refresh", "token", "ok", None)
                                     .await;
                             }
-                            Err(_) => {
-                                self.trace(instance_id, "refresh", "token", "error", None)
-                                    .await;
+                            Err(error) => {
+                                refresh_token_rejected =
+                                    matches!(error, RmcpAuthError::TokenRefreshRejected(_));
+                                self.trace(
+                                    instance_id,
+                                    "refresh",
+                                    "token",
+                                    "error",
+                                    refresh_token_rejected.then(|| "invalid_grant".to_string()),
+                                )
+                                .await;
                                 return Err(AuthError::RefreshFailed);
                             }
                         }
@@ -729,11 +748,18 @@ impl AuthCoordinator {
             Err(error) => {
                 self.invalidate_authorization(instance_id, base_url, auth)
                     .await;
+                if refresh_token_rejected {
+                    self.note_identity_rejected(instance_id).await;
+                }
                 Err(error)
             }
         }
     }
 
+    /// Drops the stored grant and returns the instance to `Unauthenticated`.
+    /// Every refresh failure lands here, transient ones included, so the
+    /// caller decides whether a rejection happened and calls
+    /// [`Self::note_identity_rejected`] itself.
     pub(crate) async fn invalidate_authorization(
         &self,
         instance_id: InstanceId,
@@ -742,7 +768,6 @@ impl AuthCoordinator {
     ) {
         self.clear_tokens(instance_id, base_url, auth).await.ok();
         self.sessions.lock().await.remove(&instance_id);
-        self.note_identity_rejected(instance_id).await;
         self.set_status(instance_id, AuthStatus::Unauthenticated)
             .await;
     }

@@ -28,6 +28,10 @@ mod telemetry_transport;
 mod tools;
 
 pub(crate) use elicitation::McpElicitationController;
+#[cfg(test)]
+pub(crate) use oauth::McpStoreOAuthClient;
+#[cfg(test)]
+pub(crate) use observed_http::ObservedHttpClient;
 pub use elicitation::{
     validate_form_response, validate_handoff_url, McpElicitationRequest, McpElicitationRequestKind,
     McpElicitationResponseError, McpElicitationSession, McpElicitationSessionOptions,

@@ -24,8 +24,10 @@ pub struct AuthStatusView {
     pub scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required_scope: Option<String>,
-    /// A stored identity was rejected even after a refresh attempt: a login
-    /// had completed earlier, so a plain repeat is not the obvious fix.
+    /// A completed login was rejected for good: the resource server refused a
+    /// freshly refreshed token, or the authorization server refused to refresh
+    /// the stored grant (`invalid_grant`). Never set by a missing login or a
+    /// transient refresh failure — those only return to `Unauthenticated`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub last_identity_rejected: bool,
     /// Ordered steps of the most recent auth operations for this instance,
