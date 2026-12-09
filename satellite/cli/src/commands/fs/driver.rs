@@ -8,7 +8,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -107,10 +107,7 @@ async fn invoke_in(
     entry_separated: bool,
 ) -> Result<Outcome, String> {
     let Some(published) = Published::at(&entry, registry)? else {
-        return Ok(Outcome::Misused(format!(
-            "{}: {NOT_PUBLISHED}\n",
-            entry.display()
-        )));
+        return Ok(Outcome::Misused(not_published(&entry, registry)));
     };
     let Some(item) = published.item(FsKind::Tool) else {
         return Ok(Outcome::Misused(published.not_runnable(&entry)));
@@ -156,10 +153,7 @@ async fn render_in(
     args_file: Option<&str>,
 ) -> Result<Outcome, String> {
     let Some(published) = Published::at(&entry, registry)? else {
-        return Ok(Outcome::Misused(format!(
-            "{}: {NOT_PUBLISHED}\n",
-            entry.display()
-        )));
+        return Ok(Outcome::Misused(not_published(&entry, registry)));
     };
     let Some(item) = published.item(FsKind::Prompt) else {
         return Ok(Outcome::Misused(published.not_renderable(&entry)));
@@ -199,6 +193,57 @@ fn failed(entry: &Path, error: MountError, run: &str) -> String {
         message.push_str(&format!("; the {run} {MAY_HAVE_RUN}"));
     }
     message
+}
+
+/// Why an entry is neither run nor rendered: it is in no directory on disk
+/// that this machine published. When a registration names the directory it is
+/// in and that directory is not on disk — a refresh stopped between its two
+/// renames leaves it so until the next — the command that goes on is named.
+fn not_published(entry: &Path, registry: &Registry) -> String {
+    let cause = match absent_root(entry, registry) {
+        Some(root) => format!(
+            "is inside {}, which this machine published and which is not on disk now. Run \
+             `mcpstore fs refresh --root {}`: it finishes a refresh that stopped between its two \
+             renames",
+            root.display(),
+            root.display()
+        ),
+        None => NOT_PUBLISHED.to_string(),
+    };
+    format!("{}: {cause}\n", entry.display())
+}
+
+/// The registered directory `entry` is in, when nothing is on disk there. The
+/// nearest directory on disk is resolved, so the paths compare with a
+/// registered root, whose parent was resolved when it was registered; the
+/// words below it are compared as written.
+fn absent_root(entry: &Path, registry: &Registry) -> Option<PathBuf> {
+    let entry = std::path::absolute(entry).ok()?;
+    if entry
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return None;
+    }
+    let mut below = Vec::new();
+    let mut on_disk = entry.as_path();
+    while fs::symlink_metadata(on_disk).is_err() {
+        below.push(on_disk.file_name()?);
+        on_disk = on_disk.parent()?;
+    }
+    let entry = fs::canonicalize(on_disk)
+        .ok()?
+        .join(below.iter().rev().collect::<PathBuf>());
+    registry
+        .read()
+        .ok()?
+        .into_iter()
+        .find(|registration| {
+            entry.starts_with(&registration.root)
+                && fs::symlink_metadata(&registration.root)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
+        .map(|registration| registration.root)
 }
 
 /// A published directory that a registration on this machine holds, and the

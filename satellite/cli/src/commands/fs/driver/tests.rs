@@ -743,6 +743,65 @@ async fn what_is_not_a_tool_of_a_registered_directory_does_not_run() {
 }
 
 #[tokio::test]
+async fn an_entry_of_a_registered_directory_that_is_not_on_disk_names_the_refresh() {
+    let fixture = published().await;
+    // A refresh stopped between its two renames: the registration names the
+    // directory, and nothing is on disk there.
+    fs::rename(&fixture.root, fixture.scratch.join("set-aside")).unwrap();
+    let said = |entry: &Path| {
+        format!(
+            "{}: is inside {}, which this machine published and which is not on disk now. Run \
+             `mcpstore fs refresh --root {}`: it finishes a refresh that stopped between its two \
+             renames\n",
+            entry.display(),
+            fixture.root.display(),
+            fixture.root.display()
+        )
+    };
+    let entry = fixture.entry("tools/greet");
+    assert_eq!(
+        fixture.run("tools/greet", &["--name=Ann"]).await.unwrap(),
+        Outcome::Misused(said(&entry))
+    );
+    // The same directory, spelled as its unresolved parent spells it.
+    let unresolved = fixture.scratch.join("scope-fs/tools/greet");
+    assert_eq!(
+        invoke_in(
+            &fixture.registry,
+            unresolved.clone(),
+            Piped::Process,
+            words(&["--name=Ann"]),
+            false
+        )
+        .await
+        .unwrap(),
+        Outcome::Misused(said(&unresolved))
+    );
+    let prompt = fixture.entry("prompts/explain.json");
+    assert_eq!(
+        render_in(&fixture.registry, prompt.clone(), false, None)
+            .await
+            .unwrap(),
+        Outcome::Misused(said(&prompt))
+    );
+    // Anywhere else, the directory it is in was never published here.
+    let elsewhere = fixture.scratch.join("elsewhere/tools/greet");
+    assert_eq!(
+        invoke_in(
+            &fixture.registry,
+            elsewhere.clone(),
+            Piped::Process,
+            words(&["--name=Ann"]),
+            false
+        )
+        .await
+        .unwrap(),
+        Outcome::Misused(format!("{}: {NOT_PUBLISHED}\n", elsewhere.display()))
+    );
+    assert!(fixture.requests().is_empty());
+}
+
+#[tokio::test]
 async fn a_prompt_is_rendered_by_its_mount() {
     let fixture = published().await;
     let entry = fixture.entry("prompts/explain.json");
