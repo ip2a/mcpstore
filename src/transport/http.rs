@@ -193,15 +193,15 @@ pub(super) async fn connect(
                     "http connect failed: connection_scope"
                 );
                 Err(Error::new(
-                FailureCode::ConnectionScope,
-                format!(
-                    "insufficient OAuth scope for service instance {instance_id}, required: {required_scope:?}"
-                ),
-            )
-            .with_context(ErrorContext::Scope {
-                instance_id,
-                required_scope,
-            }))
+                    FailureCode::ConnectionScope,
+                    format!(
+                        "insufficient OAuth scope for service {name}, required: {required_scope:?}"
+                    ),
+                )
+                .with_context(ErrorContext::Scope {
+                    instance_id,
+                    required_scope,
+                }))
             }
             _ => {
                 tracing::warn!(

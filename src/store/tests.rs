@@ -5419,6 +5419,46 @@ async fn oauth_service_state_and_api_response_do_not_expose_secrets() {
     std::fs::remove_file(path).ok();
 }
 
+/// A connect failure reaches the reader through its message, so it has to
+/// name the service: the instance id means nothing in a service card. The
+/// grant makes the connect prepare OAuth first, and the credential that is
+/// not stored fails that preparation at once.
+#[tokio::test]
+async fn connect_failure_message_names_the_service_not_the_instance() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-connect-failure-name".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let mut config = oauth_http_config();
+    config.url = Some("http://127.0.0.1:1/protected".to_string());
+    config.auth = serde_json::from_value(serde_json::json!({
+        "type": "oauth_client_credentials",
+        "client_id": "client-1"
+    }))
+    .unwrap();
+    store.add_service("named", config).await.unwrap();
+    let instance_id = store_instance_id("named");
+
+    let err = store
+        .connect_service(instance_id)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        err.contains("OAuth preparation failed for service named:"),
+        "{err}"
+    );
+    assert!(!err.contains(&instance_id.to_string()), "{err}");
+
+    std::fs::remove_file(path).ok();
+}
+
 #[tokio::test]
 async fn authorization_callback_uri_only_exposes_authorization_code_redirect_uri() {
     let path = temp_config_path();

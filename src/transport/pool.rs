@@ -149,10 +149,12 @@ impl ConnectionPool {
         self.frame_telemetry.get().and_then(|slot| slot.clone())
     }
 
-    pub async fn add(&self, instance_id: InstanceId, config: ServerConfig) {
+    /// `service_name` labels the connection in logs, errors, events, and
+    /// frame telemetry, where an instance id means nothing to a reader.
+    pub async fn add(&self, instance_id: InstanceId, service_name: &str, config: ServerConfig) {
         let conn = McpConnection::new(
             instance_id,
-            instance_id.to_string(),
+            service_name.to_string(),
             config,
             self.auth_coordinator.clone(),
             self.registry.clone(),

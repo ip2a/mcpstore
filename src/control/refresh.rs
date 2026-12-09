@@ -311,7 +311,7 @@ impl MCPStore {
                 self.kernel
                     .execution
                     .pool
-                    .add(instance_id, transport_config)
+                    .add(instance_id, &instance.service_name, transport_config)
                     .await;
             }
             instance_list.push(instance);
