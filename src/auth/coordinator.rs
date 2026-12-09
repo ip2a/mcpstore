@@ -560,14 +560,16 @@ impl AuthCoordinator {
             .await
         {
             Ok(_) => {
-                self.trace(instance_id, "callback", "token", "ok", None).await;
+                self.trace(instance_id, "callback", "token", "ok", None)
+                    .await;
                 self.clear_identity_rejection(instance_id).await;
                 self.set_status(instance_id, AuthStatus::Authenticated)
                     .await;
                 Ok(())
             }
             Err(_) => {
-                self.trace(instance_id, "callback", "token", "rejected", None).await;
+                self.trace(instance_id, "callback", "token", "rejected", None)
+                    .await;
                 self.set_status(instance_id, AuthStatus::Unauthenticated)
                     .await;
                 Err(AuthError::CallbackRejected)
@@ -668,7 +670,12 @@ impl AuthCoordinator {
                         ) =>
                         {
                             let resolution = self
-                                .resolve_metadata(instance_id, base_url, &manager, relaxed.as_deref())
+                                .resolve_metadata(
+                                    instance_id,
+                                    base_url,
+                                    &manager,
+                                    relaxed.as_deref(),
+                                )
                                 .await
                                 .map_err(|_| AuthError::RefreshFailed)?;
                             validate_authorization_code_client_auth_method(
@@ -688,10 +695,12 @@ impl AuthCoordinator {
                     } else {
                         match manager.refresh_token().await {
                             Ok(_) => {
-                                self.trace(instance_id, "refresh", "token", "ok", None).await;
+                                self.trace(instance_id, "refresh", "token", "ok", None)
+                                    .await;
                             }
                             Err(_) => {
-                                self.trace(instance_id, "refresh", "token", "error", None).await;
+                                self.trace(instance_id, "refresh", "token", "error", None)
+                                    .await;
                                 return Err(AuthError::RefreshFailed);
                             }
                         }
@@ -703,7 +712,8 @@ impl AuthCoordinator {
                         .await
                 }
                 AuthConfig::OAuthJwtBearer(_) => {
-                    self.authenticate_jwt_bearer(instance_id, base_url, auth).await
+                    self.authenticate_jwt_bearer(instance_id, base_url, auth)
+                        .await
                 }
                 AuthConfig::None => Err(AuthError::UnsupportedFlow),
             }
@@ -750,8 +760,14 @@ impl AuthCoordinator {
         validate_rmcp_resource(base_url, auth)?;
         let flow_lock = self.flow_lock(instance_id).await;
         let _flow_guard = flow_lock.lock().await;
-        self.trace(instance_id, "scope_upgrade", "start", "ok", Some(required_scope.to_string()))
-            .await;
+        self.trace(
+            instance_id,
+            "scope_upgrade",
+            "start",
+            "ok",
+            Some(required_scope.to_string()),
+        )
+        .await;
         let (key, pre_resolution) = self
             .resolved_credential_key(instance_id, base_url, auth)
             .await
@@ -895,7 +911,8 @@ impl AuthCoordinator {
         let initialized = match manager.initialize_from_store().await {
             Ok(initialized) => initialized,
             Err(_) => {
-                self.trace(instance_id, "prepare", "store", "error", None).await;
+                self.trace(instance_id, "prepare", "store", "error", None)
+                    .await;
                 return Err(AuthError::ProviderFailure);
             }
         };
@@ -924,14 +941,21 @@ impl AuthCoordinator {
             }
             match manager.get_access_token().await {
                 Ok(_) => {
-                    self.trace(instance_id, "prepare", "token", "ok", None).await;
+                    self.trace(instance_id, "prepare", "token", "ok", None)
+                        .await;
                     self.set_status(instance_id, AuthStatus::Authenticated)
                         .await;
                     return Ok(manager);
                 }
                 Err(RmcpAuthError::AuthorizationRequired) => {
-                    self.trace(instance_id, "prepare", "token", "authorization_required", None)
-                        .await;
+                    self.trace(
+                        instance_id,
+                        "prepare",
+                        "token",
+                        "authorization_required",
+                        None,
+                    )
+                    .await;
                     self.credential_store(&key)
                         .clear()
                         .await
@@ -951,7 +975,8 @@ impl AuthCoordinator {
                         .await?
                 }
                 AuthConfig::OAuthJwtBearer(_) => {
-                    self.authenticate_jwt_bearer(instance_id, base_url, auth).await?
+                    self.authenticate_jwt_bearer(instance_id, base_url, auth)
+                        .await?
                 }
                 _ => unreachable!("matched above"),
             };
@@ -1086,12 +1111,8 @@ impl AuthCoordinator {
                     .ok_or(AuthError::MissingClientCredential)?,
             ),
         };
-        let assertion = super::jwt_bearer::mint_id_jag(
-            config,
-            private_key.expose(),
-            &audience,
-            &resource,
-        )?;
+        let assertion =
+            super::jwt_bearer::mint_id_jag(config, private_key.expose(), &audience, &resource)?;
         self.trace(instance_id, "jwt_bearer", "assertion", "ok", None)
             .await;
         let token_endpoint = config.token_endpoint.clone();
@@ -1272,8 +1293,8 @@ impl AuthCoordinator {
         AuthError,
     > {
         if allow_path_scoped_issuer(auth) {
-            let (client, state) = super::path_scoped::build(base_url)
-                .map_err(AuthError::InvalidConfig)?;
+            let (client, state) =
+                super::path_scoped::build(base_url).map_err(AuthError::InvalidConfig)?;
             let manager = AuthorizationManager::new_with_oauth_http_client(base_url, client)
                 .await
                 .map_err(|_| AuthError::ProviderFailure)?;

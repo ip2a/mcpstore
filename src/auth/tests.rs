@@ -2308,7 +2308,11 @@ async fn jwt_bearer_mints_and_exchanges_the_assertion_end_to_end() {
                 break;
             }
         }
-        let headers_end = buf.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 4;
+        let headers_end = buf
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap()
+            + 4;
         let body = String::from_utf8_lossy(&buf[headers_end..]).to_string();
         let url = reqwest::Url::parse(&format!("http://fixture.invalid/?{body}")).unwrap();
         *sink.lock().unwrap() = Some(url.query_pairs().into_owned().collect::<HashMap<_, _>>());
