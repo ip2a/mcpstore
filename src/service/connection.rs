@@ -435,7 +435,8 @@ impl MCPStore {
             Err(_) => Err(Error::new(
                 FailureCode::ConnectionTimedOut,
                 format!(
-                    "service instance connection timed out: {instance_id}, timeout={}s",
+                    "connection to service {} timed out after {}s",
+                    instance.service_name,
                     connect_timeout.as_secs()
                 ),
             )),

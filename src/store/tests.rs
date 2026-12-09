@@ -5182,7 +5182,7 @@ async fn connect_service_times_out_hanging_stdio_startup() {
         .unwrap();
 
     assert!(
-        err.contains("service instance connection timed out"),
+        err.contains("connection to service hanging timed out after 1s"),
         "{err}"
     );
     assert_eq!(state.phase, crate::state::RuntimePhase::Stopped);
