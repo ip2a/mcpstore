@@ -1398,5 +1398,9 @@ mod tests;
 mod tools;
 mod transport;
 
-pub(crate) use fs_catalog::FS_CATALOG_ROUTE;
+pub(crate) use catalog::project_template_instance;
+pub(crate) use fs_catalog::{
+    catalog_digest, encode_fs_binding, FsBinding, FsCatalog, FsItem, FsKind, FS_BINDING_HEADER,
+    FS_CATALOG_ROUTE,
+};
 pub(crate) use transport::{normalize_http_path, streamable_http_router};

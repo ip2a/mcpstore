@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import inspect
 import json
+import re
 import sys
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -26,6 +28,8 @@ class _ResourceDef:
     name: str
     description: str
     func: Callable[..., Any]
+    # Advertised MIME type; a text resource when unset.
+    mime_type: str | None = None
 
 
 @dataclass
@@ -57,13 +61,16 @@ class FastMCP:
 
         return decorator
 
-    def resource(self, uri: str):
+    def resource(self, uri: str, mime_type: str | None = None):
+        """Register a resource. The function returns the text a reader gets,
+        `bytes` for a blob, or the content blocks as they go on the wire."""
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
             entry = _ResourceDef(
                 uri=uri,
                 name=func.__name__,
                 description=inspect.getdoc(func) or "",
                 func=func,
+                mime_type=mime_type,
             )
             if "{" in uri and "}" in uri:
                 self._templates[uri] = entry
@@ -172,7 +179,7 @@ class FastMCP:
                         "uri": resource.uri,
                         "name": resource.name,
                         "description": resource.description,
-                        "mimeType": "text/plain",
+                        "mimeType": resource.mime_type or "text/plain",
                     }
                     for resource in self._resources.values()
                 ]
@@ -185,7 +192,7 @@ class FastMCP:
                         "uriTemplate": template.uri,
                         "name": template.name,
                         "description": template.description,
-                        "mimeType": "text/plain",
+                        "mimeType": template.mime_type or "text/plain",
                     }
                     for template in self._templates.values()
                 ]
@@ -194,18 +201,31 @@ class FastMCP:
         if method == "resources/read":
             uri = params.get("uri")
             resource = self._resources.get(uri)
+            values: dict[str, str] = {}
+            if resource is None:
+                # A concrete URI of a template: read it with its variables.
+                for template in self._templates.values():
+                    values = _match_template(template.uri, uri) or {}
+                    if values:
+                        resource = template
+                        break
             if resource is None:
                 raise ValueError(f"未知资源: {uri}")
-            result = resource.func()
-            return {
-                "contents": [
+            result = resource.func(**values)
+            mime_type = resource.mime_type or "text/plain"
+            if isinstance(result, bytes):
+                contents = [
                     {
-                        "uri": resource.uri,
-                        "mimeType": "text/plain",
-                        "text": str(result),
+                        "uri": uri,
+                        "mimeType": mime_type,
+                        "blob": base64.b64encode(result).decode("ascii"),
                     }
                 ]
-            }
+            elif isinstance(result, (list, tuple)):
+                contents = list(result)
+            else:
+                contents = [{"uri": uri, "mimeType": mime_type, "text": str(result)}]
+            return {"contents": contents}
 
         if method == "prompts/list":
             return {
@@ -240,6 +260,22 @@ class FastMCP:
             }
 
         raise ValueError(f"未支持的方法: {method}")
+
+
+_TEMPLATE_VARIABLE = re.compile(r"\{(?P<reserved>\+?)(?P<name>[A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _match_template(template: str, uri: str) -> dict[str, str] | None:
+    """Variables of `uri` under a `{name}` / `{+name}` template, or None."""
+    pattern = "^"
+    position = 0
+    for match in _TEMPLATE_VARIABLE.finditer(template):
+        pattern += re.escape(template[position : match.start()])
+        pattern += f"(?P<{match['name']}>.+)" if match["reserved"] else f"(?P<{match['name']}>[^/]+)"
+        position = match.end()
+    pattern += re.escape(template[position:]) + "$"
+    found = re.match(pattern, uri)
+    return found.groupdict() if found else None
 
 
 def _build_input_schema(func: Callable[..., Any]) -> dict[str, Any]:

@@ -3,11 +3,12 @@
 // the two path tests are upstream's rules, unchanged apart from the error type.
 // `portable` adds the Windows name rules. `layout` re-expresses the placement
 // rules of `Tree::build` and `Tree::merge` for a real directory tree, where
-// every remote entry is a file.
+// every remote entry is a file, except a resource advertised as
+// `inode/directory`, which is a directory.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound::{Excluded, Unbounded};
 use std::fmt::Write;
+use std::ops::Bound::{Excluded, Unbounded};
 
 use sha2::{Digest, Sha256};
 
@@ -145,6 +146,10 @@ pub(crate) struct Placement {
     /// they stay the same across refreshes.
     pub key: String,
     pub item: usize,
+    /// The entry is a directory, not a file: upstream's `Kind::Directory`,
+    /// a resource advertised as `inode/directory`. It is never moved under
+    /// `~value` and nothing is read for it.
+    pub directory: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -153,6 +158,10 @@ pub(crate) struct Layout {
     pub service_dirs: Vec<String>,
     /// On-disk path below the published root → index into the placements.
     pub files: BTreeMap<Vec<String>, usize>,
+    /// Directory resources, below the published root → the placement that is
+    /// the resource. Every other directory is the ancestor of a file or a
+    /// service directory.
+    pub directories: BTreeMap<Vec<String>, usize>,
 }
 
 /// One placement occupying a path while conflicts are resolved.
@@ -162,6 +171,7 @@ struct Slot {
     item: usize,
     /// Service whose label names the entry in a merged-view conflict.
     label: Option<usize>,
+    directory: bool,
     renamed: bool,
     digested: bool,
     folded: bool,
@@ -178,8 +188,9 @@ fn digest(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex()[..8].to_owned()
 }
 
-fn owners(slots: &[Slot]) -> usize {
-    let mut items: Vec<usize> = slots.iter().map(|slot| slot.item).collect();
+/// Number of distinct entries among the slots.
+fn owners(items: impl Iterator<Item = usize>) -> usize {
+    let mut items: Vec<usize> = items.collect();
     items.sort_unstable();
     items.dedup();
     items.len()
@@ -238,6 +249,7 @@ fn service_directories(services: &[String], labels: &[String]) -> Result<Vec<Str
 /// A file that prefixes a longer path of the same service keeps both by moving
 /// under `~value` (upstream `Tree::build`, which runs on each service before
 /// the merge). A path that only another service extends is a merge conflict.
+/// A directory keeps its place: the entries below it are its children.
 fn relocate_prefix_files(files: &mut Files) -> bool {
     let mut moved = false;
     for path in files.keys().cloned().collect::<Vec<_>>() {
@@ -250,8 +262,10 @@ fn relocate_prefix_files(files: &mut Files) -> bool {
         let Some(slots) = files.get_mut(&path) else {
             continue;
         };
-        let (relocated, kept): (Vec<Slot>, Vec<Slot>) =
-            slots.iter().cloned().partition(|slot| extended.contains(&slot.label));
+        let (relocated, kept): (Vec<Slot>, Vec<Slot>) = slots
+            .iter()
+            .cloned()
+            .partition(|slot| !slot.directory && extended.contains(&slot.label));
         *slots = kept;
         let empty = slots.is_empty();
         if relocated.is_empty() {
@@ -291,13 +305,16 @@ fn label_conflicts(files: &mut Files, labels: &[String]) -> bool {
                 continue;
             }
             // Top-down: a directory that takes labels owns everything below it.
-            if conflicts.iter().any(|directory| prefix.starts_with(directory)) {
+            if conflicts
+                .iter()
+                .any(|directory| prefix.starts_with(directory))
+            {
                 continue;
             }
             let mut manifest = prefix.clone();
             manifest.push("SKILL.md".into());
-            let skill =
-                prefix.first().is_some_and(|part| part == "skills") && files.contains_key(&manifest);
+            let skill = prefix.first().is_some_and(|part| part == "skills")
+                && files.contains_key(&manifest);
             if files.contains_key(prefix) || skill {
                 conflicts.push(prefix.clone());
             }
@@ -315,7 +332,10 @@ fn label_conflicts(files: &mut Files, labels: &[String]) -> bool {
                 match slot.label.filter(|_| !slot.renamed) {
                     Some(label) => {
                         target.push(bounded(format!("{}%3A{name}", labels[label])));
-                        files.entry(target).or_default().push(Slot { renamed: true, ..slot });
+                        files.entry(target).or_default().push(Slot {
+                            renamed: true,
+                            ..slot
+                        });
                     }
                     None => files.entry(directory.clone()).or_default().push(slot),
                 }
@@ -340,11 +360,20 @@ fn label_conflicts(files: &mut Files, labels: &[String]) -> bool {
     moved
 }
 
-/// Entries that still share a path take a digest of their public key.
+/// Files that still share a path take a digest of their public key.
+/// Directories at one path name the same directory and stay (upstream: only
+/// files are hard-linked inodes; directories are per name).
 fn digest_conflicts(files: &mut Files, placements: &[Placement]) -> Result<bool> {
     let paths: Vec<Vec<String>> = files
         .iter()
-        .filter(|(_, slots)| owners(slots) > 1)
+        .filter(|(_, slots)| {
+            owners(
+                slots
+                    .iter()
+                    .filter(|slot| !slot.directory)
+                    .map(|slot| slot.item),
+            ) > 1
+        })
         .map(|(path, _)| path.clone())
         .collect();
     let moved = !paths.is_empty();
@@ -352,6 +381,10 @@ fn digest_conflicts(files: &mut Files, placements: &[Placement]) -> Result<bool>
         let slots = files.remove(&path).expect("occupied path");
         let mut targets = BTreeSet::new();
         for slot in slots {
+            if slot.directory {
+                files.entry(path.clone()).or_default().push(slot);
+                continue;
+            }
             let mut target = path.clone();
             if !slot.digested {
                 let leaf = target.pop().expect("non-empty path");
@@ -380,7 +413,10 @@ enum Member {
 }
 
 /// Names that differ only by case would merge on case-insensitive filesystems.
-/// Files take a digest of their key, directories one of their path.
+/// On-disk names are ASCII, because `component` percent-encodes every other
+/// byte: the ASCII fold is the whole case fold, and canonically equivalent
+/// names never share a name. Files take a digest of their key, directories
+/// one of their path. Directory resources are directories here too.
 fn fold_names(
     files: &mut Files,
     placements: &[Placement],
@@ -397,12 +433,18 @@ fn fold_names(
             .or_default()
             .push(member);
     };
-    for path in files.keys() {
-        group(path, Member::File(path.clone()));
+    for (path, slots) in files.iter() {
+        let directory = slots.iter().all(|slot| slot.directory);
         for depth in 1..path.len() {
             if directories.insert(path[..depth].to_vec()) {
                 group(&path[..depth], Member::Directory(path[..depth].to_vec()));
             }
+        }
+        if directory {
+            directories.insert(path.clone());
+            group(path, Member::Directory(path.clone()));
+        } else {
+            group(path, Member::File(path.clone()));
         }
     }
     let mut leaves: BTreeMap<Vec<String>, BTreeMap<usize, String>> = BTreeMap::new();
@@ -468,15 +510,29 @@ fn finish(files: Files, service_dirs: Vec<String>, node_limit: usize) -> Result<
         .map(|directory| (directory.to_ascii_lowercase(), false))
         .collect();
     let mut nodes = 1 + service_dirs.len();
-    let mut directories = BTreeSet::new();
+    // A service directory is counted once, also when a path names it as an ancestor.
+    let mut directories: BTreeSet<Vec<String>> =
+        service_dirs.iter().map(|name| vec![name.clone()]).collect();
+    let mut resources: BTreeMap<Vec<String>, usize> = BTreeMap::new();
     let mut out = BTreeMap::new();
     for (path, slots) in files {
-        let [slot] = slots.as_slice() else {
-            bail!("path conflict is not resolved: {}", show(&path));
-        };
+        // A directory resource and a file never share a path: one of them
+        // took a label or a digest above, or this is not resolved.
+        ensure!(
+            slots
+                .iter()
+                .all(|slot| slot.directory == slots[0].directory),
+            "path conflict is not resolved: {}",
+            show(&path)
+        );
+        let directory = slots[0].directory;
         ensure!(
             path.iter().all(|part| {
-                !part.is_empty() && part != "." && part != ".." && !part.contains(['/', '\0'])
+                !part.is_empty()
+                    && part != "."
+                    && part != ".."
+                    && part.is_ascii()
+                    && !part.contains(['/', '\0'])
             }),
             "unsafe catalog path: {}",
             show(&path)
@@ -486,7 +542,15 @@ fn finish(files: Files, service_dirs: Vec<String>, node_limit: usize) -> Result<
                 nodes += 1;
             }
         }
-        nodes += 1;
+        if directory {
+            if directories.insert(path.clone()) {
+                nodes += 1;
+            }
+            // Several services may name one directory; it is one entry.
+            resources.entry(path.clone()).or_insert(slots[0].placement);
+        } else {
+            nodes += 1;
+        }
         // Directories and files share one namespace on case-insensitive filesystems.
         for depth in 1..=path.len() {
             let name = path[..depth]
@@ -494,7 +558,7 @@ fn finish(files: Files, service_dirs: Vec<String>, node_limit: usize) -> Result<
                 .map(|part| part.to_ascii_lowercase())
                 .collect::<Vec<_>>()
                 .join("/");
-            let is_file = depth == path.len();
+            let is_file = depth == path.len() && !directory;
             if let Some(previous) = kinds.insert(name, is_file) {
                 ensure!(
                     previous == is_file,
@@ -503,12 +567,19 @@ fn finish(files: Files, service_dirs: Vec<String>, node_limit: usize) -> Result<
                 );
             }
         }
+        if directory {
+            continue;
+        }
+        let [slot] = slots.as_slice() else {
+            bail!("path conflict is not resolved: {}", show(&path));
+        };
         out.insert(path, slot.placement);
     }
     ensure!(nodes <= node_limit, "catalog exceeds projected node limit");
     Ok(Layout {
         service_dirs,
         files: out,
+        directories: resources,
     })
 }
 
@@ -516,7 +587,8 @@ fn finish(files: Files, service_dirs: Vec<String>, node_limit: usize) -> Result<
 /// that prefixes a longer path of its own service moves under `~value`; a
 /// merged name that several services provide takes their service labels; a
 /// skill directory shared by services is split per service; whatever still
-/// collides, or differs only by case, takes a digest.
+/// collides, or differs only by case, takes a digest. A directory resource is
+/// a directory whose entries below it are its children.
 pub(crate) fn layout(services: &[String], placements: &[Placement]) -> Result<Layout> {
     layout_with_limit(services, placements, MAX_PROJECTED_NODES)
 }
@@ -548,6 +620,7 @@ fn layout_with_limit(
                 placement: index,
                 item: placement.item,
                 label,
+                directory: placement.directory,
                 renamed: false,
                 digested: false,
                 folded: false,
@@ -629,6 +702,15 @@ mod tests {
             path,
             key: format!("key{item}"),
             item,
+            directory: false,
+        }
+    }
+
+    /// A resource advertised as `inode/directory`.
+    fn directory(item: usize, service: usize, view: View, path: Vec<String>) -> Placement {
+        Placement {
+            directory: true,
+            ..at(item, Some(service), view, path)
         }
     }
 
@@ -696,7 +778,12 @@ mod tests {
         let services = ["alpha", "beta"].map(String::from);
         let placements = [
             at(0, Some(0), View::Merged, path(&["resources", "docs", "a"])),
-            at(1, Some(1), View::Merged, path(&["resources", "docs", "a", "b"])),
+            at(
+                1,
+                Some(1),
+                View::Merged,
+                path(&["resources", "docs", "a", "b"]),
+            ),
         ];
         let layout = layout(&services, &placements).unwrap();
         assert_eq!(
@@ -712,13 +799,27 @@ mod tests {
         let services = ["alpha", "beta"].map(String::from);
         let placements = [
             at(0, Some(0), View::Merged, path(&["resources", "docs", "a"])),
-            at(1, Some(0), View::Merged, path(&["resources", "docs", "a", "c"])),
-            at(2, Some(1), View::Merged, path(&["resources", "docs", "a", "b"])),
+            at(
+                1,
+                Some(0),
+                View::Merged,
+                path(&["resources", "docs", "a", "c"]),
+            ),
+            at(
+                2,
+                Some(1),
+                View::Merged,
+                path(&["resources", "docs", "a", "b"]),
+            ),
         ];
         let layout = layout(&services, &placements).unwrap();
         assert_eq!(
             paths(&layout, "resources/docs"),
-            ["resources/docs/a/b", "resources/docs/a/c", "resources/docs/a/~value"]
+            [
+                "resources/docs/a/b",
+                "resources/docs/a/c",
+                "resources/docs/a/~value"
+            ]
         );
     }
 
@@ -870,6 +971,110 @@ mod tests {
     }
 
     #[test]
+    fn directory_resources_keep_their_place_and_own_what_is_below() {
+        // Upstream `native_skill_file_keeps_one_inode_across_prefix_relocation`,
+        // without the Skills extension: `repo://manual` is advertised as a
+        // directory; `SKILL.md` has a child below it.
+        let services = ["alpha"].map(String::from);
+        let mut placements = Vec::new();
+        for view in [View::Service, View::Merged] {
+            placements.push(directory(
+                0,
+                0,
+                view,
+                path(&["resources", "repo", "manual"]),
+            ));
+            placements.push(at(
+                1,
+                Some(0),
+                view,
+                path(&["resources", "repo", "manual", "SKILL.md"]),
+            ));
+            placements.push(at(
+                2,
+                Some(0),
+                view,
+                path(&["resources", "repo", "manual", "SKILL.md", "revision"]),
+            ));
+        }
+        let layout = layout(&services, &placements).unwrap();
+        for prefix in ["resources/repo/manual", "alpha/resources/repo/manual"] {
+            assert_eq!(
+                paths(&layout, prefix),
+                [
+                    format!("{prefix}/SKILL.md/revision"),
+                    format!("{prefix}/SKILL.md/~value")
+                ],
+                "{prefix}"
+            );
+        }
+        assert_eq!(
+            layout.directories.keys().cloned().collect::<BTreeSet<_>>(),
+            [
+                path(&["alpha", "resources", "repo", "manual"]),
+                path(&["resources", "repo", "manual"])
+            ]
+            .into_iter()
+            .collect()
+        );
+        // Root and the service directory, then resources/repo/manual (the
+        // directory resource), SKILL.md and its two entries, in both views.
+        assert!(layout_with_limit(&services, &placements, 14).is_ok());
+        assert!(layout_with_limit(&services, &placements, 13).is_err());
+    }
+
+    #[test]
+    fn directory_resources_take_labels_in_a_merge_conflict() {
+        // Upstream: a name from several services conflicts when one of them is
+        // a file or a directory that is itself a resource.
+        let services = ["alpha", "beta"].map(String::from);
+        let placements = [
+            directory(0, 0, View::Merged, path(&["resources", "docs", "a"])),
+            at(
+                1,
+                Some(0),
+                View::Merged,
+                path(&["resources", "docs", "a", "c"]),
+            ),
+            at(2, Some(1), View::Merged, path(&["resources", "docs", "a"])),
+            directory(3, 1, View::Merged, path(&["resources", "shared"])),
+            directory(4, 0, View::Merged, path(&["resources", "shared"])),
+            at(
+                5,
+                Some(0),
+                View::Merged,
+                path(&["resources", "shared", "x"]),
+            ),
+        ];
+        let layout = layout(&services, &placements).unwrap();
+        assert_eq!(
+            paths(&layout, "resources/docs"),
+            ["resources/docs/alpha%3Aa/c", "resources/docs/beta%3Aa"]
+        );
+        // Two directory resources of one name are each a resource: both
+        // take labels. Neither is a file; `x` follows its service.
+        assert_eq!(
+            paths(&layout, "resources"),
+            [
+                "resources/alpha%3Ashared/x",
+                "resources/docs/alpha%3Aa/c",
+                "resources/docs/beta%3Aa"
+            ]
+        );
+        let directories: BTreeSet<Vec<String>> = layout.directories.keys().cloned().collect();
+        assert_eq!(
+            directories,
+            [
+                path(&["resources", "alpha%3Ashared"]),
+                path(&["resources", "beta%3Ashared"]),
+                path(&["resources", "docs", "alpha%3Aa"]),
+            ]
+            .into_iter()
+            .collect()
+        );
+    }
+
+    #[test]
     fn windows_names_are_portable_on_every_platform() {
         for (remote, on_disk) in [
             ("con", "%63on"),
@@ -892,6 +1097,40 @@ mod tests {
         let layout = layout(&services, &placements).unwrap();
         assert_eq!(layout.service_dirs, ["%63on", "~server-Tools"]);
         assert_eq!(paths(&layout, "%63on"), ["%63on/tools/%6Eul%2E"]);
+    }
+
+    #[test]
+    fn percent_encoding_keeps_normalization_variants_apart_on_every_filesystem() {
+        // On-disk names are ASCII, so APFS and NTFS find nothing to merge in
+        // two names that differ only by Unicode normalization.
+        let composed = "caf\u{e9}";
+        let decomposed = "cafe\u{301}";
+        assert_eq!(component(composed), "caf%C3%A9");
+        assert_eq!(component(decomposed), "cafe%CC%81");
+        let placements = [
+            at(
+                0,
+                None,
+                View::Merged,
+                path(&["tools", &component(composed)]),
+            ),
+            at(
+                1,
+                None,
+                View::Merged,
+                path(&["tools", &component(decomposed)]),
+            ),
+        ];
+        let published = layout(&[], &placements).unwrap();
+        assert_eq!(
+            paths(&published, "tools"),
+            ["tools/caf%C3%A9", "tools/cafe%CC%81"]
+        );
+        // A caller that put the raw name on a path is refused, not published.
+        let error = layout(&[], &[at(0, None, View::Merged, path(&["tools", "café"]))])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unsafe catalog path"), "{error}");
     }
 
     #[test]

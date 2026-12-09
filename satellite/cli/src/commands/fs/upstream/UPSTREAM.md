@@ -27,7 +27,7 @@ rmcp; upstream pins `=3.6.0`, this crate `=3.12.1`.
 
 | Upstream path | SHA-256 | Used |
 |---|---|---|
-| `vfs/src/tree.rs` | `f160bb3bb1aa4f70f3478369d619f1478919e68ef5b111b7f056df5a4503269b` | 18 `NAMESPACES`; 98-171 `bounded`, `component`, `encode_bytes`, `uri_path`; 172 `MAX_PROJECTED_NODES`; 298-317 `insert_resource`; 353-404 `Tree::build`; 407-503 `Tree::merge`; tests 614-641, 643-661, 663-679 |
+| `vfs/src/tree.rs` | `f160bb3bb1aa4f70f3478369d619f1478919e68ef5b111b7f056df5a4503269b` | 18 `NAMESPACES`; 55 `inode/directory` is a directory; 98-171 `bounded`, `component`, `encode_bytes`, `uri_path`; 172 `MAX_PROJECTED_NODES`; 298-317 `insert_resource`; 353-404 `Tree::build`; 407-503 `Tree::merge`; tests 614-641, 643-661, 663-679 |
 | `vfs/src/search.rs` | `1dcdd3a03551d20d2d1f835f8242aef3120eee550e943fa0890e7ac9e27bd5a1` | whole file (177 lines) |
 | `vfs/src/catalog_budget.rs` | `952dc2362d19593153914735c151b25ab0cbc80a47220c783c29d38977c05872` | 8 `MAX_CATALOG_BYTES`; 12-37 `CatalogBudget`; test 89-97 |
 | `vfs/src/catalog_budget/writer.rs` | `391bc09162a80b28be1a08663b6de87b66f573623a7594c64f18d7709c863864` | whole file (42 lines) |
@@ -60,7 +60,7 @@ changes. The record below is the complete list.
 | `result.rs` | New file for `mcp.rs::call`, `mcp.rs::resource_data` and `ioctl::write_result`. Reads wire JSON (`serde_json::Value`) instead of typed rmcp models, so an absent field stays different from an explicit `null`. |
 | `catalog_budget.rs` | `Arc<Mutex<usize>>` becomes `Cell<usize>`: one publication runs on one task. `charge_page` and `heap_bytes` are not vendored; they meter the VFS runtime's decoded discovery pages. Error type. |
 | `search.rs` | Index built from published entries instead of inode xattrs. `--prompts` is an mcpstore extension; the default scope stays upstream's three namespaces. Row order: upstream namespaces, then the caller's tree order. The query is lowercased in `matching`, shared with the tests. "published" instead of "mounted" wording. Error type. |
-| `tree.rs` | `bounded`, `component`, `encode_bytes`, `uri_path`, `MAX_PROJECTED_NODES` and the three path tests are upstream's. `Tree::build`/`Tree::merge` are re-expressed by `layout()` over a flat path table, with the same rules in the same order. See below. |
+| `tree.rs` | `bounded`, `component`, `encode_bytes`, `uri_path`, `MAX_PROJECTED_NODES` and the path tests are upstream's. `Tree::build`/`Tree::merge` are re-expressed by `layout()` over a flat path table, with the same rules in the same order. See below. |
 | `mod.rs` | New: crate error type, `ensure!`/`bail!` without anyhow, `MAX_TOOL_INPUT`. |
 
 ### `tree.rs`: from an inode tree to a real directory
@@ -89,9 +89,19 @@ without inodes, so `layout()` keeps the rules and changes the bookkeeping:
   case-insensitively (`Tools` becomes `~server-Tools`), service directories
   that differ only by case take a digest, and the final check rejects a
   directory and a file whose paths differ only by case. Upstream targets
-  case-sensitive Linux filesystems and compares exactly.
+  case-sensitive Linux filesystems and compares exactly. The comparison
+  lowercases ASCII only, which is complete: `component` percent-encodes every
+  other byte, so an on-disk name is always ASCII (`finish` refuses any other)
+  and two names that differ only by Unicode normalization stay two files.
 - `prompts` and `.mcpstore` join the reserved root names next to upstream's
   namespaces and `search`.
+- A resource advertised as `mimeType: inode/directory` is upstream's
+  `Kind::Directory`: it keeps its place when its own longer paths follow (a
+  file moves under `~value`), the entries below it are its children, and in a
+  merge conflict it takes its service label exactly as a file does. Upstream
+  keeps such a directory's metadata in xattrs; here it is an empty directory.
+  `Layout::directories` maps it to its placement, so the search index lists it
+  like any other resource, as upstream's `add_search` walks every node.
 - Two entries of one service at one path, and names that differ only by case,
   take a digest of their public key. Upstream never produces these on its
   filesystem model.

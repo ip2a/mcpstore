@@ -1968,8 +1968,10 @@ dependencies = [
  "clap",
  "colored",
  "crossterm 0.28.1",
+ "fs2",
  "futures-util",
  "inquire",
+ "libc",
  "maud",
  "mcpstore",
  "nucleo-matcher",
@@ -1990,6 +1992,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

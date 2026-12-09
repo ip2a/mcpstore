@@ -1,6 +1,6 @@
 use super::catalog::{
     apply_service_routes, resolve_projected_catalog_uri, resolve_projected_prompt,
-    service_route_map, DiscoveryKind,
+    resolve_template_instance, service_route_map, DiscoveryKind,
 };
 use super::search::{
     entries_from_prompts, entries_from_resources, entries_from_templates, parse_search_arguments,
@@ -484,8 +484,28 @@ impl ServerHandler for GatewayServer {
                 resources,
                 &service_route_map(&store).await.map_err(map_store_error)?,
             )?;
-            let (instance_id, original_uri, service_name) =
-                resolve_projected_catalog_uri(&resources, "uri", false, &request.uri)?;
+            let listed = resolve_projected_catalog_uri(&resources, "uri", false, &request.uri);
+            let (instance_id, original_uri, service_name, uri_template) = match listed {
+                Ok((instance_id, original_uri, service_name)) => {
+                    (instance_id, original_uri, service_name, None)
+                }
+                // Not listed: a concrete URI of a template the mount lists.
+                Err(error) if error.code == rmcp::model::ErrorCode::INVALID_PARAMS => {
+                    let templates = DiscoveryKind::Templates.read(self).await?;
+                    let Some(instance) =
+                        resolve_template_instance(&templates.payloads, &request.uri)?
+                    else {
+                        return Err(error);
+                    };
+                    (
+                        instance.instance_id,
+                        instance.uri,
+                        instance.service_name,
+                        Some(instance.uri_template),
+                    )
+                }
+                Err(error) => return Err(error),
+            };
             call.record.instance_id = Some(instance_id);
             call.record.service_name = service_name.clone();
             call.record.upstream_name = Some(original_uri.clone());
@@ -493,13 +513,22 @@ impl ServerHandler for GatewayServer {
             call.record.routing_ms = Some(call.started.elapsed().as_millis() as u64);
             call.publish();
             call.set_phase(super::GatewayCallPhase::CallingUpstream);
-            let result = store
-                .read_resource_scoped_with_trace(
-                    instance_id,
-                    &original_uri,
-                    Arc::clone(&call.trace),
-                )
-                .await;
+            let trace = Arc::clone(&call.trace);
+            let result = match uri_template {
+                Some(template) => {
+                    store
+                        .read_resource_of_template_scoped_with_trace(
+                            instance_id,
+                            &template,
+                            &original_uri,
+                            trace,
+                        )
+                        .await
+                }
+                None => store
+                    .read_resource_scoped_with_trace(instance_id, &original_uri, trace)
+                    .await,
+            };
             let error = result.as_ref().err().map(ToString::to_string);
             call.finish(result.is_ok(), error);
             deserialize_item::<ReadResourceResult>(

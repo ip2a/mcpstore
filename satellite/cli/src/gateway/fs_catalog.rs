@@ -8,7 +8,7 @@
 //! `prompts/list` return on this mount. An incomplete page is an error, never
 //! a partial catalog.
 
-use std::collections::BTreeSet;
+use std::collections::{hash_map, BTreeSet, HashMap};
 use std::fmt;
 
 use axum::extract::{Request, State};
@@ -16,6 +16,7 @@ use axum::http::{header::HeaderName, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +30,7 @@ pub(crate) const FS_CATALOG_ROUTE: &str = "fs-catalog";
 
 /// Header naming the surface a request was prepared for. Absent on ordinary
 /// MCP traffic; present on every request made from a published directory.
-const FS_BINDING_HEADER: HeaderName = HeaderName::from_static("mcpstore-fs-binding");
+pub(crate) const FS_BINDING_HEADER: HeaderName = HeaderName::from_static("mcpstore-fs-binding");
 
 /// URI scheme of the Skills extension: a listed resource under it is a skill
 /// file, not an ordinary resource.
@@ -55,7 +56,7 @@ impl fmt::Display for FsBinding {
 }
 
 /// What a published entry is. The declaration order is the catalog order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FsKind {
     Tool,
@@ -66,13 +67,13 @@ pub(crate) enum FsKind {
 }
 
 /// One public entry of the mount.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FsItem {
     pub(crate) kind: FsKind,
     /// Public key exactly as served: a tool or prompt name, a gateway URI.
     pub(crate) key: String,
-    /// Public service names serving this entry, sorted; empty for a
-    /// mount-wide helper.
+    /// Public service names serving this entry, sorted and deduplicated;
+    /// empty for a mount-wide helper.
     pub(crate) display_services: Vec<String>,
     /// What names the file: the key for a tool, the original URI or template
     /// for a resource, the original name for a prompt. Read before projection,
@@ -84,7 +85,7 @@ pub(crate) struct FsItem {
 }
 
 /// Everything a directory is published from.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FsCatalog {
     pub(crate) binding: FsBinding,
     /// BLAKE3 of the canonical JSON of `binding`, `services` and `items`.
@@ -238,9 +239,13 @@ pub(super) fn fs_catalog_path(mount: &str) -> String {
     format!("{mount}/{FS_CATALOG_ROUTE}")
 }
 
-/// Unpadded base64url of the `FsBinding` JSON.
+/// Unpadded base64url of the `FsBinding` JSON: the value a published
+/// directory asserts on every request it makes.
+pub(crate) fn encode_fs_binding(binding: &FsBinding) -> Result<String, serde_json::Error> {
+    Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(binding)?))
+}
+
 fn decode_fs_binding(value: &str) -> Result<FsBinding, String> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let bytes = URL_SAFE_NO_PAD
         .decode(value)
         .map_err(|cause| format!("it is not unpadded base64url ({cause})"))?;
@@ -309,6 +314,34 @@ fn binding_refusal(
         })),
     )
         .into_response()
+}
+
+/// One public key is one entry. Instances that list the same key are read
+/// through the first of them, exactly as the read handlers resolve the key,
+/// so that first listing keeps its descriptor and the others only add their
+/// public service. The result is the catalog order: by kind, then key.
+fn one_entry_per_key(items: Vec<FsItem>) -> Vec<FsItem> {
+    let mut seen: HashMap<(FsKind, String), usize> = HashMap::with_capacity(items.len());
+    let mut unique: Vec<FsItem> = Vec::with_capacity(items.len());
+    for item in items {
+        match seen.entry((item.kind, item.key.clone())) {
+            hash_map::Entry::Occupied(first) => {
+                unique[*first.get()]
+                    .display_services
+                    .extend(item.display_services);
+            }
+            hash_map::Entry::Vacant(first) => {
+                first.insert(unique.len());
+                unique.push(item);
+            }
+        }
+    }
+    for item in &mut unique {
+        item.display_services.sort();
+        item.display_services.dedup();
+    }
+    unique.sort_unstable_by(|left, right| (&left.kind, &left.key).cmp(&(&right.kind, &right.key)));
+    unique
 }
 
 impl DiscoveryKind {
@@ -464,9 +497,7 @@ impl GatewayServer {
             );
         }
 
-        items.sort_unstable_by(|left, right| {
-            (&left.kind, &left.key).cmp(&(&right.kind, &right.key))
-        });
+        let items = one_entry_per_key(items);
         let services: Vec<String> = services.into_iter().collect();
         let digest = catalog_digest(&binding, &services, &items)
             .map_err(|error| FsCatalogError::read("catalog", error))?;
@@ -484,13 +515,11 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{header, HeaderValue, Method};
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use mcpstore::{JsonStoreConfig, ServiceInstanceKey, StoreOptions};
     use tower::ServiceExt as _;
 
-    /// What a published directory sends back: the binding as unpadded base64url.
     fn encode(binding: &FsBinding) -> String {
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(binding).expect("binding serializes"))
+        encode_fs_binding(binding).expect("binding serializes")
     }
 
     fn store_binding() -> FsBinding {
@@ -726,6 +755,42 @@ mod tests {
         assert_eq!(
             decode_fs_binding(&URL_SAFE_NO_PAD.encode(r#"{"scope":{"type":"store"}}"#)).unwrap(),
             store_binding()
+        );
+    }
+
+    #[test]
+    fn one_public_key_is_one_entry() {
+        // Two instances list the same public URI, in page order.
+        let readme = |service: &str, description: &str| FsItem {
+            kind: FsKind::Resource,
+            key: "mcpstore://gateway/alpha__1/docs/readme".to_string(),
+            display_services: vec![service.to_string()],
+            layout_key: "docs://readme".to_string(),
+            descriptor: serde_json::json!({ "uri": "docs://readme", "description": description }),
+        };
+        let manual = FsItem {
+            key: "mcpstore://gateway/alpha__2/kit/manual".to_string(),
+            layout_key: "kit://manual".to_string(),
+            ..readme("alpha", "only listing")
+        };
+
+        let unique = one_entry_per_key(vec![
+            readme("zeta", "first listing"),
+            manual.clone(),
+            readme("alpha", "second listing"),
+        ]);
+
+        // The first listing keeps its descriptor; the others add their service.
+        assert_eq!(unique.len(), 2);
+        assert_eq!(
+            unique,
+            vec![
+                FsItem {
+                    display_services: vec!["alpha".to_string(), "zeta".to_string()],
+                    ..readme("zeta", "first listing")
+                },
+                manual,
+            ]
         );
     }
 

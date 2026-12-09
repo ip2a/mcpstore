@@ -2352,6 +2352,107 @@ async fn gateway_fs_catalog_matches_the_mount_and_pins_its_binding_inner() -> Te
 }
 
 #[tokio::test]
+async fn gateway_reads_concrete_uris_of_listed_templates() -> TestResult {
+    run_test_with_timeout(
+        "gateway_reads_concrete_uris_of_listed_templates",
+        gateway_reads_concrete_uris_of_listed_templates_inner(),
+    )
+    .await
+}
+
+/// A directory materializes concrete URIs of a listed resource template. The
+/// mount reads them through the instance that lists the template, with the URI
+/// that instance declared; a URI no listing and no template claims is refused,
+/// and a disabled template leaves the catalog and stops serving.
+async fn gateway_reads_concrete_uris_of_listed_templates_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_args(
+            &config_path,
+            "demo",
+            &[("MCPSTORE_FIXTURE_TEMPLATE", "1".to_string())],
+        )),
+        "add demo",
+    );
+    let store_args = vec![
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ];
+    let daemon = TestDaemon::start(&store_args).await?;
+    daemon.connect_service("demo", "scope=store").await?;
+    let gateway_child = spawn_gateway(&daemon, &[]).await?;
+    let mount_url = format!("http://127.0.0.1:{}/mcp", gateway_child.port);
+    let binding = fs_binding_header(&ScopeRef::Store, None);
+    let (status, catalog) = fs_catalog(&mount_url, Some(&binding)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let templates = items_of(&catalog, "resource_template");
+    let resources = items_of(&catalog, "resource");
+    let template = templates
+        .first_key_value()
+        .expect("demo lists a template")
+        .0;
+    let readme = resources
+        .first_key_value()
+        .expect("demo lists a resource")
+        .0;
+    let read = |uri: &str| {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": { "uri": uri }
+        })
+    };
+
+    let guide = template.replace("%7Bname%7D", "guide");
+    let (status, served) = post_mount(&mount_url, Some(&binding), Some(read(&guide))).await?;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    assert_eq!(
+        served["result"]["contents"][0]["uri"],
+        "fixture://docs/guide"
+    );
+    assert_eq!(
+        served["result"]["contents"][0]["text"],
+        "Fixture document: guide"
+    );
+
+    // Neither listed nor an instance of the template.
+    let elsewhere = readme.replace("docs%2Freadme", "elsewhere%2Freadme");
+    let (_, refused) = post_mount(&mount_url, Some(&binding), Some(read(&elsewhere))).await?;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert!(refused["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Unknown gateway resource URI"));
+
+    // A disabled template is no longer part of the surface.
+    let mut route = reqwest::Url::parse(&format!(
+        "{}/services/demo/resource_template_routes",
+        daemon.core_url
+    ))?;
+    route.query_pairs_mut().extend_pairs([
+        ("scope", "store"),
+        ("uri_template", "fixture://docs/{name}"),
+    ]);
+    let response = reqwest::Client::new()
+        .put(route)
+        .json(&serde_json::json!({ "enabled": false }))
+        .send()
+        .await?;
+    assert!(response.status().is_success(), "{}", response.text().await?);
+    let (status, catalog) = fs_catalog(&mount_url, Some(&binding)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        items_of(&catalog, "resource_template").is_empty(),
+        "{catalog}"
+    );
+    let (_, refused) = post_mount(&mount_url, Some(&binding), Some(read(&guide))).await?;
+    assert!(refused.get("result").is_none(), "{refused}");
+
+    let _ = gateway_child.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts() -> TestResult {
     run_test_with_timeout(
         "gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts",
@@ -2528,5 +2629,437 @@ async fn gateway_fs_binding_does_not_survive_a_recycled_mount_url_inner() -> Tes
     assert_eq!(status, StatusCode::OK, "{served}");
     assert_eq!(greeted(&served), "research: Hello, New!");
     let _ = research_child.shutdown().await;
+    Ok(())
+}
+
+// ---- `mcpstore fs`: a mount published as a directory ----
+
+/// Run `mcpstore fs` as the user of `home`, whose private data directory
+/// holds the binding registry.
+fn run_fs(home: &Path, args: &[String], env: &[(&str, String)]) -> Output {
+    let mut command = Command::new(cli_bin());
+    command
+        .arg("fs")
+        .args(args)
+        .current_dir(repo_root())
+        .env("HOME", home);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("failed to run mcpstore fs")
+}
+
+/// Arguments publishing `mount` to `out`, with one instance of the fixture's
+/// resource template.
+fn fs_publish_args(
+    mount: &str,
+    scope: &str,
+    agent: Option<&str>,
+    out: &Path,
+    token_env: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "publish".to_string(),
+        "--scope".to_string(),
+        scope.to_string(),
+        "--mount".to_string(),
+        mount.to_string(),
+        "--out".to_string(),
+        out.display().to_string(),
+        "--resource".to_string(),
+        "fixture://docs/guide".to_string(),
+    ];
+    if let Some(agent) = agent {
+        args.extend(["--agent".to_string(), agent.to_string()]);
+    }
+    if let Some(token_env) = token_env {
+        args.extend(["--token-env".to_string(), token_env.to_string()]);
+    }
+    args
+}
+
+/// Every regular file below `dir`, `/`-separated paths relative to it.
+fn files_under(dir: &Path) -> Vec<String> {
+    fn walk(prefix: &str, dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("a published directory") {
+            let entry = entry.expect("a published entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = format!("{prefix}{name}");
+            if entry.file_type().expect("an entry type").is_dir() {
+                walk(&format!("{path}/"), &entry.path(), out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk("", dir, &mut out);
+    out.sort();
+    out
+}
+
+/// The text of one file of a published directory.
+fn published_text(root: &Path, relative: &str) -> String {
+    std::fs::read_to_string(root.join(relative))
+        .unwrap_or_else(|cause| panic!("{}: {cause}", root.join(relative).display()))
+}
+
+#[tokio::test]
+async fn fs_directory_follows_its_mount() -> TestResult {
+    run_test_with_timeout(
+        "fs_directory_follows_its_mount",
+        fs_directory_follows_its_mount_inner(),
+    )
+    .await
+}
+
+/// A published directory is what its mount serves, registered without a
+/// credential; `fs refresh` replaces only the exact generation it published,
+/// and only from the mount it was bound to. `search` reads the directory.
+async fn fs_directory_follows_its_mount_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    let template = ("MCPSTORE_FIXTURE_TEMPLATE", "1".to_string());
+    for (args, step) in [
+        (
+            fixture_add_args(
+                &config_path,
+                "demo",
+                &[
+                    template.clone(),
+                    ("MCPSTORE_FIXTURE_LABEL", "store".to_string()),
+                ],
+            ),
+            "add store demo",
+        ),
+        (
+            fixture_add_agent_args(
+                &config_path,
+                "demo",
+                "research",
+                &[
+                    template.clone(),
+                    ("MCPSTORE_FIXTURE_LABEL", "research".to_string()),
+                ],
+            ),
+            "add research demo",
+        ),
+    ] {
+        assert_success(&run_cli(&args), step);
+    }
+    let daemon = TestDaemon::start(&[
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ])
+    .await?;
+    daemon.connect_service("demo", "scope=store").await?;
+    daemon
+        .connect_service("demo", "scope=agent&agent_id=research")
+        .await?;
+    let port = reserve_local_port();
+    let mount = format!("http://127.0.0.1:{port}/mcp");
+    let gateway_child = spawn_gateway_on(&daemon, port, &[]).await?;
+    // The daemon's user publishes: the registry is in their data directory.
+    let home = temp_dir.join("home");
+    let registry_file = home.join(".mcpstore/fs/bindings.json");
+    let root = temp_dir.join("scope-fs");
+    let text_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let refused = |output: &Output, step: &str, expected: &str| {
+        assert!(
+            !output.status.success() && text_of(&output.stderr).contains(expected),
+            "{step}: status={}\nstdout=\n{}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        );
+    };
+    let manifest = |root: &Path| -> serde_json::Value {
+        serde_json::from_str(&published_text(root, ".mcpstore/fs.json"))
+            .expect("a directory manifest")
+    };
+
+    let published = run_fs(
+        &home,
+        &fs_publish_args(&mount, "store", None, &root, None),
+        &[],
+    );
+    assert_success(&published, "publish the store scope");
+    assert!(
+        text_of(&published.stdout).contains(&format!(
+            "Published {} (generation 1): 1 tools, 2 resources, 0 skill files, 1 prompts, 1 \
+             resource templates in 9 files, ",
+            root.canonicalize()?.display()
+        )),
+        "{}",
+        text_of(&published.stdout)
+    );
+    let tree = [
+        ".mcpstore/fs.json",
+        "demo/prompts/explain.json",
+        "demo/resources/fixture/docs/guide",
+        "demo/resources/fixture/docs/readme",
+        "demo/tools/greet",
+        "prompts/explain.json",
+        "resources/fixture/docs/guide",
+        "resources/fixture/docs/readme",
+        "search",
+        "tools/greet",
+    ];
+    assert_eq!(files_under(&root), tree);
+    for path in [
+        "resources/fixture/docs/readme",
+        "demo/resources/fixture/docs/readme",
+    ] {
+        assert_eq!(
+            published_text(&root, path),
+            "store: This is the MCPStore fixture resource.",
+            "{path}"
+        );
+    }
+    for path in [
+        "resources/fixture/docs/guide",
+        "demo/resources/fixture/docs/guide",
+    ] {
+        assert_eq!(
+            published_text(&root, path),
+            "store: Fixture document: guide",
+            "{path}"
+        );
+    }
+    let script = published_text(&root, "tools/greet");
+    assert_eq!(published_text(&root, "demo/tools/greet"), script);
+    assert!(
+        script.contains("Greet caller.") && script.ends_with("exec \"$driver\" \"${args[@]}\"\n"),
+        "{script}"
+    );
+    let prompt: serde_json::Value =
+        serde_json::from_str(&published_text(&root, "prompts/explain.json"))?;
+    assert_eq!(prompt["name"], "explain");
+    assert_eq!(prompt["arguments"][0]["name"], "topic");
+    let store = serde_json::json!({ "scope": ScopeRef::Store, "client_id": null });
+    assert_eq!(manifest(&root)["format"], 1);
+    assert_eq!(manifest(&root)["generation"], 1);
+    assert_eq!(manifest(&root)["binding"], store);
+    assert_eq!(manifest(&root)["services"], serde_json::json!(["demo"]));
+    assert_eq!(manifest(&root)["paths"]["tools/greet"]["executable"], true);
+    assert_eq!(
+        manifest(&root)["paths"]["resources/fixture/docs/readme"]["executable"],
+        false
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |relative: &str| {
+            std::fs::metadata(root.join(relative))
+                .expect("a published entry")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        for (relative, expected) in [
+            ("", 0o700),
+            (".mcpstore", 0o700),
+            ("tools", 0o700),
+            ("tools/greet", 0o700),
+            ("search", 0o700),
+            ("resources/fixture/docs/readme", 0o600),
+            ("prompts/explain.json", 0o600),
+            (".mcpstore/fs.json", 0o600),
+        ] {
+            assert_eq!(mode(relative), expected, "{relative}");
+        }
+    }
+    let registry = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&registry_file).expect("a binding registry"))
+            .expect("registry JSON")
+    };
+    let registered = |root: &Path| -> serde_json::Value {
+        let root = serde_json::json!(root.canonicalize().expect("a published root"));
+        registry()["bindings"]
+            .as_array()
+            .expect("bindings")
+            .iter()
+            .find(|binding| binding["root"] == root)
+            .cloned()
+            .expect("a registered root")
+    };
+    let registration = registered(&root);
+    assert_eq!(registration["origin"], format!("http://127.0.0.1:{port}"));
+    assert_eq!(registration["mount"], "/mcp");
+    assert_eq!(registration["binding"], store);
+    assert_eq!(registration["generation"], 1);
+    assert_eq!(registration["pending"], serde_json::Value::Null);
+    assert_eq!(registration["token_env"], serde_json::Value::Null);
+    assert_eq!(
+        registration["resources"],
+        serde_json::json!(["fixture://docs/guide"])
+    );
+
+    refused(
+        &run_fs(
+            &home,
+            &fs_publish_args(&mount, "store", None, &root, None),
+            &[],
+        ),
+        "publish over an existing directory",
+        "exists. Publish takes over a directory that does not exist yet",
+    );
+    refused(
+        &run_fs(
+            &home,
+            &fs_publish_args(
+                &mount,
+                "agent",
+                Some("research"),
+                &temp_dir.join("elsewhere"),
+                None,
+            ),
+            &[],
+        ),
+        "publish the store mount as agent:research",
+        "serves the store scope, not the agent:research scope named by --scope and --agent",
+    );
+    assert!(!temp_dir.join("elsewhere").exists());
+    assert_eq!(registry()["bindings"].as_array().unwrap().len(), 1);
+
+    let refresh = |root: &Path, env: &[(&str, String)]| {
+        run_fs(
+            &home,
+            &[
+                "refresh".to_string(),
+                "--root".to_string(),
+                root.display().to_string(),
+            ],
+            env,
+        )
+    };
+    // A file the user put in is neither replaced nor removed, and it keeps
+    // the generation from being replaced.
+    std::fs::write(root.join("notes.txt"), "keep me")?;
+    refused(
+        &refresh(&root, &[]),
+        "refresh over a user's file",
+        "holds generation 1, but notes.txt is not in the manifest. Refresh replaces only the \
+         exact generation it published",
+    );
+    assert_eq!(published_text(&root, "notes.txt"), "keep me");
+    assert_eq!(manifest(&root)["generation"], 1);
+    std::fs::remove_file(root.join("notes.txt"))?;
+    let refreshed = refresh(&root, &[]);
+    assert_success(&refreshed, "refresh");
+    assert!(
+        text_of(&refreshed.stdout).contains(&format!(
+            "Refreshed {} (generation 2): 1 tools, 2 resources, ",
+            root.canonicalize()?.display()
+        )),
+        "{}",
+        text_of(&refreshed.stdout)
+    );
+    assert_eq!(files_under(&root), tree);
+    assert_eq!(manifest(&root)["generation"], 2);
+    assert_eq!(registered(&root)["generation"], 2);
+    assert!(
+        !std::fs::read_dir(&temp_dir)?.any(|entry| {
+            entry
+                .expect("a temp entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".scope-fs.")
+        }),
+        "a staging or backup directory was left beside the root"
+    );
+
+    // The same URL served for another scope is another surface: the store's
+    // directory is not refreshed from it.
+    let _ = gateway_child.shutdown().await;
+    let research_child = spawn_gateway_on(
+        &daemon,
+        port,
+        &[
+            "--scope".to_string(),
+            "agent".to_string(),
+            "--agent".to_string(),
+            "research".to_string(),
+        ],
+    )
+    .await?;
+    refused(
+        &refresh(&root, &[]),
+        "refresh the store directory from a mount re-served as agent:research",
+        "fs_binding_mismatch",
+    );
+    assert_eq!(manifest(&root)["generation"], 2);
+    assert_eq!(registered(&root)["generation"], 2);
+
+    // The agent's own directory of the same URL is bound to the agent; its
+    // credential reaches the mount and no file or record of the machine.
+    let token = "MCPSTORE_TEST_FS_TOKEN";
+    let secret = "fs-fixture-secret-7f3a".to_string();
+    let research = temp_dir.join("research-fs");
+    let published = run_fs(
+        &home,
+        &fs_publish_args(&mount, "agent", Some("research"), &research, Some(token)),
+        &[(token, secret.clone())],
+    );
+    assert_success(&published, "publish the agent scope");
+    assert_eq!(
+        manifest(&research)["binding"],
+        serde_json::json!({
+            "scope": ScopeRef::Agent {
+                agent_id: "research".to_string()
+            },
+            "client_id": null
+        })
+    );
+    assert_eq!(
+        published_text(&research, "resources/fixture/docs/readme"),
+        "research: This is the MCPStore fixture resource."
+    );
+    assert_eq!(
+        published_text(&root, "resources/fixture/docs/readme"),
+        "store: This is the MCPStore fixture resource."
+    );
+    assert_eq!(registry()["bindings"].as_array().unwrap().len(), 2);
+    for dir in [&root, &research] {
+        for path in files_under(dir) {
+            let bytes = std::fs::read(dir.join(&path))?;
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes()),
+                "{} holds the credential",
+                dir.join(path).display()
+            );
+        }
+    }
+    assert!(!std::fs::read_to_string(&registry_file)?.contains(&secret));
+
+    // With the gateway gone nothing is replaced, and the directory still
+    // answers from its own files.
+    let _ = research_child.shutdown().await;
+    refused(
+        &refresh(&research, &[(token, secret)]),
+        "refresh with the gateway stopped",
+        "the mount could not be reached",
+    );
+    assert_eq!(manifest(&research)["generation"], 1);
+    fn searched(root: &Path, query: &str) -> Output {
+        Command::new("bash")
+            .arg(root.join("search"))
+            .args(query.split_whitespace())
+            .output()
+            .expect("failed to run a published search entry")
+    }
+    for (root, query, paths) in [
+        (&root, "greet", "tools/greet\n"),
+        (&root, "readme", "resources/fixture/docs/readme\n"),
+        (&root, "guide", "resources/fixture/docs/guide\n"),
+        (&root, "--prompts fixture", "prompts/explain.json\n"),
+        (&root, "nothing-matchable", ""),
+    ] {
+        let searched = searched(root, query);
+        assert_success(&searched, "search");
+        assert_eq!(text_of(&searched.stdout), paths, "{query}");
+    }
     Ok(())
 }
