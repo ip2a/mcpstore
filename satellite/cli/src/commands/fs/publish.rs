@@ -305,22 +305,22 @@ async fn read_resources(
         .filter(|(_, item)| {
             matches!(item.kind, FsKind::Resource | FsKind::SkillFile) && !is_directory(item)
         })
-        .map(|(index, item)| (index, item.key.as_str()));
+        .map(|(index, item)| (index, item.key.as_str(), item.layout_key.as_str()));
     let mut reads = stream::iter(listed)
-        .map(|(index, key)| async move {
+        .map(|(index, key, public)| async move {
             (
                 index,
-                key,
+                public,
                 mount.read_resource(key, limits.max_resource_bytes).await,
             )
         })
         .buffered(CONCURRENCY);
     let mut contents = HashMap::new();
     let mut total = 0usize;
-    while let Some((index, key, read)) = reads.next().await {
-        let (bytes, mime) = read.map_err(|error| format!("reading {key}: {error}"))?;
+    while let Some((index, public, read)) = reads.next().await {
+        let (bytes, mime) = read.map_err(|error| format!("reading {public}: {error}"))?;
         total += bytes.len() * plan.paths[index].len();
-        within(total, &format!("resource {key}"), limits.max_total_bytes)?;
+        within(total, &format!("resource {public}"), limits.max_total_bytes)?;
         contents.insert(index, (Rc::from(bytes), mime));
     }
     Ok(contents)
@@ -478,12 +478,12 @@ fn generation(
     })
 }
 
-/// Whether a generation may still grow to `total` bytes.
+/// Whether a generation may still grow to `total` bytes, once `name` is added.
 fn within(total: usize, name: &str, limit: usize) -> Result<(), BoxErr> {
     if total > limit {
         return Err(format!(
-            "{name} takes the generation over the {limit} byte limit of this directory; publish \
-             again with --max-total-bytes"
+            "the generation is over the {limit} byte limit of this directory once {name} is \
+             added; publish again with --max-total-bytes"
         )
         .into());
     }

@@ -20,21 +20,28 @@ use super::publish::{self, Item, Manifest};
 use super::upstream::result::{json_line, tool_output, ToolOutput};
 use super::upstream::tool::{self, Hints};
 use super::upstream::MAX_TOOL_INPUT;
-use crate::gateway::FsKind;
+use crate::gateway::{call_left_pending, FsKind};
 
 const ADVICE: &str = "Run this tool with --help for usage.";
 const RENDER_ADVICE: &str = "Run `mcpstore fs render --help` for usage.";
 const NOT_PUBLISHED: &str = "is not inside a directory this machine published with `mcpstore fs \
                              publish`. A directory copied from another machine carries no \
                              binding: publish it again";
+/// Said of a call that did not come back within the time allowed for it.
+const MAY_HAVE_RUN: &str = "may already have run: check its effect before calling it again";
 
 /// How an entry ends, once its arguments and its mount answered.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
     /// stdout, and exit 0.
     Done(Vec<u8>),
-    /// stdout is the result of a tool that reported an error; exit 1.
-    ToolFailed(Vec<u8>),
+    /// stdout is the result of a tool that reported an error; exit 1. `pending`
+    /// is said on stderr when the gateway stopped waiting while the tool was
+    /// still running.
+    ToolFailed {
+        bytes: Vec<u8>,
+        pending: Option<String>,
+    },
     /// stderr, and exit 2: the entry was used wrongly.
     Misused(String),
 }
@@ -44,7 +51,10 @@ pub(super) enum Outcome {
 pub(super) fn finish(outcome: Result<Outcome, String>) -> Result<(), crate::BoxErr> {
     match outcome {
         Ok(Outcome::Done(bytes)) => print(&bytes)?,
-        Ok(Outcome::ToolFailed(bytes)) => {
+        Ok(Outcome::ToolFailed { bytes, pending }) => {
+            if let Some(pending) = pending {
+                eprintln!("{pending}");
+            }
             print(&bytes)?;
             std::process::exit(1);
         }
@@ -121,7 +131,11 @@ async fn invoke_in(
         .map_err(|error| failed(&entry, error, "tool"))?;
     let bytes = render_tool_result(&result, pretty)?;
     Ok(match tool_output(&result) {
-        ToolOutput::Error(_) => Outcome::ToolFailed(bytes),
+        ToolOutput::Error(_) => Outcome::ToolFailed {
+            bytes,
+            pending: call_left_pending(&result)
+                .then(|| format!("{}: the tool {MAY_HAVE_RUN}", entry.display())),
+        },
         _ => Outcome::Done(bytes),
     })
 }
@@ -182,9 +196,7 @@ pub(super) fn render_tool_result(raw: &Value, pretty: bool) -> Result<Vec<u8>, S
 fn failed(entry: &Path, error: MountError, run: &str) -> String {
     let mut message = format!("{}: {error}", entry.display());
     if matches!(error, MountError::TimedOut) {
-        message.push_str(&format!(
-            "; the {run} may already have run: check its effect before calling it again"
-        ));
+        message.push_str(&format!("; the {run} {MAY_HAVE_RUN}"));
     }
     message
 }

@@ -1403,4 +1403,5 @@ pub(crate) use fs_catalog::{
     catalog_digest, encode_fs_binding, FsBinding, FsCatalog, FsItem, FsKind, FS_BINDING_HEADER,
     FS_CATALOG_ROUTE,
 };
+pub(crate) use handler::call_left_pending;
 pub(crate) use transport::{normalize_http_path, streamable_http_router};

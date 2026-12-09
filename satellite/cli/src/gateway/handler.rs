@@ -984,3 +984,21 @@ pub(super) fn llm_error_result(error: &mcpstore::Error) -> CallToolResponse {
         Value::Object(payload).to_string(),
     )]))
 }
+
+/// Whether a tool's error result is the gateway's own envelope for a call it
+/// stopped waiting for (`CallTimedOut`): the tool may still be running, and
+/// nothing in the answer says whether it was carried out.
+pub(crate) fn call_left_pending(result: &Value) -> bool {
+    let Some([block]) = result["content"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    if result["isError"] != Value::Bool(true) || block["type"] != "text" {
+        return false;
+    }
+    match serde_json::from_str::<Value>(block["text"].as_str().unwrap_or_default()) {
+        Ok(envelope) if envelope["message"].is_string() && envelope["retryable"].is_boolean() => {
+            envelope["code"] == mcpstore::error::FailureCode::CallTimedOut.as_str()
+        }
+        _ => false,
+    }
+}

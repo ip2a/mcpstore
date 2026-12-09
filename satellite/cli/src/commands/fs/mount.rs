@@ -208,7 +208,7 @@ impl Mount {
         let (bytes, mime) = resource_data(&result).map_err(bad_answer)?;
         if bytes.len() > max_bytes {
             return Err(MountError::Transport(format!(
-                "resource {uri} is {} bytes, over the {max_bytes} byte limit of this directory; \
+                "the resource is {} bytes, over the {max_bytes} byte limit of this directory; \
                  publish again with --max-resource-bytes",
                 bytes.len()
             )));
@@ -649,8 +649,8 @@ mod tests {
         let error = mount.read_resource("docs://readme", 5).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "resource docs://readme is 6 bytes, over the 5 byte limit of this directory; publish \
-             again with --max-resource-bytes"
+            "the resource is 6 bytes, over the 5 byte limit of this directory; publish again \
+             with --max-resource-bytes"
         );
 
         let mut other = Mount::new(&format!("{url}/refused/mcp"), None).unwrap();

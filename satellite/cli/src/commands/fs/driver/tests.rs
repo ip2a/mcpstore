@@ -152,6 +152,17 @@ async fn mount(State(serve): State<Serve>, headers: HeaderMap, body: Bytes) -> R
             let arguments = &request["params"]["arguments"];
             if arguments.get("fail").is_some() {
                 json!({ "content": [{ "type": "text", "text": "boom" }], "isError": true })
+            } else if arguments.get("pending").is_some() {
+                // The gateway's own envelope for a call it stopped waiting for.
+                json!({ "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string(&json!({
+                        "code": "call_timed_out",
+                        "message": "gateway tool-call budget expired while the upstream call was pending",
+                        "retryable": false,
+                        "hint": "the upstream call did not finish; retrying may help",
+                    })).unwrap(),
+                }], "isError": true })
             } else if let Some(structured) = arguments.get("structured") {
                 json!({ "content": [], "structuredContent": structured })
             } else if let Some(Value::String(text)) = arguments.get("text") {
@@ -541,9 +552,40 @@ async fn a_call_that_did_not_come_back_is_not_made_twice() {
         json_call(&fixture, &[], json!({"fail": true}))
             .await
             .unwrap(),
-        Outcome::ToolFailed(json_line(&refused, false).unwrap())
+        Outcome::ToolFailed {
+            bytes: json_line(&refused, false).unwrap(),
+            pending: None,
+        }
     );
     assert_eq!(fixture.requests().len(), 1);
+
+    // The gateway stopped waiting while the tool was running: the result on
+    // stdout as it came, and stderr says the tool may have run.
+    let left = json_call(&fixture, &[], json!({"pending": true}))
+        .await
+        .unwrap();
+    let Outcome::ToolFailed { bytes, pending } = &left else {
+        panic!("a call the gateway gave up on is a failed tool: {left:?}");
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(bytes).unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+        "{\"code\":\"call_timed_out\",\"message\":\"gateway tool-call budget expired while the \
+         upstream call was pending\",\"retryable\":false,\"hint\":\"the upstream call did not \
+         finish; retrying may help\"}"
+    );
+    assert_eq!(
+        pending.as_deref(),
+        Some(
+            format!(
+                "{}: the tool may already have run: check its effect before calling it again",
+                fixture.entry("tools/greet").display()
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(fixture.requests().len(), 2);
 
     // The mount gone: exit 1, one attempt.
     let registration = fixture.registration();
@@ -568,7 +610,7 @@ async fn a_call_that_did_not_come_back_is_not_made_twice() {
         )),
         "{error}"
     );
-    assert_eq!(fixture.requests().len(), 1);
+    assert_eq!(fixture.requests().len(), 2);
 
     // The mount re-pointed at another surface after the directory was
     // published: refused before the tool is reached.
@@ -590,7 +632,7 @@ async fn a_call_that_did_not_come_back_is_not_made_twice() {
             entry.display()
         )
     );
-    assert_eq!(fixture.requests().len(), 2);
+    assert_eq!(fixture.requests().len(), 3);
 
     // A timeout leaves open whether the call was carried out.
     assert_eq!(
