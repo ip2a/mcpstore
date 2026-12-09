@@ -254,8 +254,43 @@ export function App() {
                   <PluginsView initialTab={view.tab} />
                 ) : view.name === "gateway" ? (
                   <GatewayView
-                    onOpenAgents={() => setView({ name: "clients" })}
                     onOpenScope={(scopeId) => setView({ name: "scope", scopeId })}
+                    onOpenService={(serviceName) => {
+                      // The record only carries the service name; prefer the listed
+                      // instance when it exists so the scope matches the wired one.
+                      const listed = services.find(
+                        (service) => service.service_name === serviceName,
+                      )
+                      setView({
+                        name: "instance",
+                        addr: {
+                          service_name: serviceName,
+                          scope: listed?.scope ?? { type: "store" },
+                        },
+                      })
+                    }}
+                    onOpenPrimitive={(record) => {
+                      if (!record.instance_id) return
+                      if (record.kind === "tool") {
+                        setView({
+                          name: "tool",
+                          instanceId: record.instance_id,
+                          toolName: record.name,
+                        })
+                      } else if (record.kind === "prompt") {
+                        setView({
+                          name: "prompt",
+                          instanceId: record.instance_id,
+                          promptName: record.name,
+                        })
+                      } else {
+                        setView({
+                          name: "resource",
+                          instanceId: record.instance_id,
+                          resourceUri: record.name,
+                        })
+                      }
+                    }}
                   />
                 ) : view.name === "traces" ? (
                   <TracesView

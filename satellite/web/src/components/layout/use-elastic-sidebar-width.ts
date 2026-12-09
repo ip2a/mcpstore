@@ -12,6 +12,8 @@ export const SIDEBAR_DEFAULT_PX = 192
 /** Icon rail — narrowest draggable width. */
 export const SIDEBAR_MIN_PX = 56
 export const SIDEBAR_MAX_PX = 240
+/** Below this, the bottom bar hides the "mcpstore" label and centers the logo alone. */
+export const SIDEBAR_LABEL_MIN_PX = 152
 
 type DragState = {
   id: number

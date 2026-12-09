@@ -1,8 +1,8 @@
 import type { ComponentType, SVGProps } from "react"
 import {
   ActivityIcon,
-  HouseIcon,
-  RobotArmIcon,
+  TentIcon,
+  IdCardIcon,
   SquareLibraryIcon,
   ScrollTextIcon,
   SettingsIcon,
@@ -60,10 +60,10 @@ type NavEntry = { view: NavViewName; labelKey: I18nKey; icon: NavIcon; group: Na
 
 /** Single source of truth for the sidebar: display order, grouping, labels, icons. */
 const NAV_ENTRIES: NavEntry[] = [
-  { view: "home", labelKey: "navHome", icon: HouseIcon, group: "work" },
+  { view: "home", labelKey: "navHome", icon: TentIcon, group: "work" },
   { view: "services", labelKey: "navServices", icon: McpServiceIcon, group: "work" },
   { view: "scope", labelKey: "navAgents", icon: SquareLibraryIcon, group: "work" },
-  { view: "clients", labelKey: "navClients", icon: RobotArmIcon, group: "work" },
+  { view: "clients", labelKey: "navClients", icon: IdCardIcon, group: "work" },
   { view: "gateway", labelKey: "gateway", icon: ShipIcon, group: "work" },
   { view: "plugins", labelKey: "navPlugins", icon: TreePalmIcon, group: "extensions" },
   { view: "tools", labelKey: "navTools", icon: WrenchIcon, group: "primitives" },

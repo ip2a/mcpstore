@@ -13,7 +13,7 @@ import { MarkIcon } from "@/components/shared/mark-icon"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 
-import { SIDEBAR_MIN_PX, useElasticSidebarWidth } from "./use-elastic-sidebar-width"
+import { SIDEBAR_LABEL_MIN_PX, SIDEBAR_MIN_PX, useElasticSidebarWidth } from "./use-elastic-sidebar-width"
 
 type SidebarMode = "full" | "rail"
 type SidebarIcon = ComponentType<SVGProps<SVGSVGElement>>
@@ -168,6 +168,7 @@ export function AppSidebar({
   const width = displayWidth
   const mode = modeForWidth(width)
   const rail = mode === "rail"
+  const showLabel = !rail && width >= SIDEBAR_LABEL_MIN_PX
 
   useEffect(() => {
     if (!rail) {
@@ -204,19 +205,6 @@ export function AppSidebar({
       )}
       style={{ width }}
     >
-      <div
-        className={cn(
-          "flex shrink-0 items-center border-b border-border/40",
-          rail ? "h-12 justify-center" : "h-14 gap-[0.35em] px-3",
-        )}
-      >
-        <MarkIcon className={cn("shrink-0 text-foreground", rail ? "size-5" : "size-6")} />
-        {!rail ? (
-          <span className="min-w-0 truncate text-xl font-semibold tracking-tight text-muted-foreground">
-            mcpstore
-          </span>
-        ) : null}
-      </div>
       <nav
         className={cn(
           "flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden",
@@ -256,6 +244,21 @@ export function AppSidebar({
           </div>
         ))}
       </nav>
+      <div
+        className={cn(
+          "flex shrink-0 items-center overflow-hidden border-t border-border/40",
+          showLabel ? "h-14 gap-[0.35em] px-3" : "h-14 justify-center",
+        )}
+      >
+        <MarkIcon
+          className={cn("shrink-0 text-foreground", rail ? "size-5" : showLabel ? "size-6" : "size-7")}
+        />
+        {showLabel ? (
+          <span className="min-w-0 flex-1 text-center text-xl font-semibold tracking-tight text-muted-foreground">
+            mcpstore
+          </span>
+        ) : null}
+      </div>
       {rail ? <FluidTooltip tip={fluidTip} visible={tipVisible} /> : null}
       <ElasticResizeHandle handleProps={handleProps} />
     </aside>
