@@ -443,6 +443,22 @@ export type ConfigFilePayload = {
   content?: string
 }
 
+export type DaemonStatusPayload = {
+  running: boolean
+  pid: number
+  version: string
+  uptime_s: number
+  node_id: string
+  node_mode: string
+  namespace: string
+  device_name: string
+  server_url: string
+  cli_status: "installed" | "missing"
+  auto_start_on_open: boolean
+  auto_stop_on_exit: boolean
+  [key: string]: unknown
+}
+
 export type MetaPayload = {
   version?: string
   node?: { id: string; mode: string }
@@ -578,6 +594,7 @@ export {
   showConfig,
   showAgentConfig,
   getMeta,
+  getDaemonStatus,
   getHostStatus,
   type HostStatus,
   updateSettings,

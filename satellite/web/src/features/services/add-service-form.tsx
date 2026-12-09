@@ -10,7 +10,7 @@ import {
   serviceInstanceToFields,
 } from "@/features/services/service-config-draft"
 import { DialogFormFooter } from "@/components/shared/dialog-form"
-import { ScrollPane } from "@/components/shared/scroll-pane"
+import { FieldCollapsible } from "@/components/shared/field-collapsible"
 import { Button } from "@/components/ui/button"
 import {
   DropdownMenu,
@@ -119,70 +119,70 @@ export function AddServiceForm({
 
   return (
     <form className={cn("@container flex min-h-0 flex-1 flex-col", className)} onSubmit={onSubmit}>
-      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[640px]:grid-cols-[minmax(0,25rem)_minmax(280px,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:pb-4">
-        <ScrollPane className="min-h-0 pt-4 @min-[640px]:min-h-0">
-          <FieldGroup className="gap-5 pr-1">
-            <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
-              <Field>
-                <FieldLabel htmlFor="name">{t("name")}</FieldLabel>
-                <Input
-                  id="name"
-                  name="name"
-                  value={serviceName}
-                  placeholder="github"
-                  required
-                  autoFocus
-                  onChange={(event) => setServiceName(event.target.value)}
-                />
-              </Field>
+      <div className="min-h-0 overflow-y-auto px-4 py-4 sm:px-6">
+        <FieldGroup className="gap-4">
+          <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+            <Field>
+              <FieldLabel htmlFor="name">{t("name")}</FieldLabel>
+              <Input
+                id="name"
+                name="name"
+                value={serviceName}
+                placeholder="github"
+                required
+                autoFocus
+                onChange={(event) => setServiceName(event.target.value)}
+              />
+            </Field>
 
-              <Field className="sm:min-w-[10rem]">
-                <FieldLabel>{t("transport")}</FieldLabel>
-                <Tabs
-                  value={connectionMode}
-                  onValueChange={(value) => onConnectionModeChange(value as "stdio" | "http")}
-                >
-                  <TabsList className="grid h-9 w-full grid-cols-2">
-                    <TabsTrigger value="stdio">stdio</TabsTrigger>
-                    <TabsTrigger value="http">http</TabsTrigger>
-                  </TabsList>
-                </Tabs>
-              </Field>
-            </div>
+            <Field className="sm:min-w-[10rem]">
+              <FieldLabel>{t("transport")}</FieldLabel>
+              <Tabs
+                value={connectionMode}
+                onValueChange={(value) => onConnectionModeChange(value as "stdio" | "http")}
+              >
+                <TabsList className="grid h-9 w-full grid-cols-2">
+                  <TabsTrigger value="stdio">stdio</TabsTrigger>
+                  <TabsTrigger value="http">http</TabsTrigger>
+                </TabsList>
+              </Tabs>
+            </Field>
+          </div>
 
-            <ServiceConfigFormFields fields={configFields} onFieldsChange={setConfigFields} />
-          </FieldGroup>
-        </ScrollPane>
-
-        <AddServicePlaygroundAside
-          agentId={agentId}
-          className="min-h-0 max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[640px]:h-full @min-[640px]:max-h-none"
-          fields={configFields}
-          name={serviceName}
-          previewFormat={previewFormat}
-          restartPolicy={restartPolicy}
-          scope={scope}
-          scopeOptions={scopeOptions}
-          showLifecycleTab
-          showScopeTab
-          startupPolicy={startupPolicy}
-          onAgentIdChange={setAgentId}
-          onFieldsChange={setConfigFields}
-          onNameChange={setServiceName}
-          onPreviewFormatChange={setPreviewFormat}
-          onRestartPolicyChange={setRestartPolicy}
-          onScopeChange={setScope}
-          onStartupPolicyChange={setStartupPolicy}
-        />
+          <ServiceConfigFormFields fields={configFields} onFieldsChange={setConfigFields} />
+          <FieldCollapsible title={t("previewAndProfile")}>
+            <AddServicePlaygroundAside
+              agentId={agentId}
+              className="h-72"
+              fields={configFields}
+              name={serviceName}
+              previewFormat={previewFormat}
+              restartPolicy={restartPolicy}
+              scope={scope}
+              scopeOptions={scopeOptions}
+              showLifecycleTab
+              showScopeTab
+              startupPolicy={startupPolicy}
+              onAgentIdChange={setAgentId}
+              onFieldsChange={setConfigFields}
+              onNameChange={setServiceName}
+              onPreviewFormatChange={setPreviewFormat}
+              onRestartPolicyChange={setRestartPolicy}
+              onScopeChange={setScope}
+              onStartupPolicyChange={setStartupPolicy}
+            />
+          </FieldCollapsible>
+        </FieldGroup>
       </div>
 
       {showActions ? (
-        <div className="shrink-0 border-t px-5 py-3.5">
+        <div className="shrink-0 border-t px-4 py-3 sm:px-6">
           {onCancel ? (
             <DialogFormFooter
+              className="flex-row flex-wrap justify-end"
               start={fillFromExistingButton}
               onCancel={onCancel}
-              submitLabel={submittingIntent === "add" ? t("adding") : t("navAddService")}
+              submitLabel={submittingIntent === "add" ? t("adding") : t("addServiceOnly")}
               submitting={submittingIntent === "add"}
               submitDisabled={submitting}
               submitButtonProps={{
@@ -208,7 +208,7 @@ export function AddServiceForm({
                   disabled={submitting}
                 >
                   {submittingIntent === "add" ? <Spinner data-icon="inline-start" /> : null}
-                  {submittingIntent === "add" ? t("adding") : t("navAddService")}
+                  {submittingIntent === "add" ? t("adding") : t("addServiceOnly")}
                 </Button>
                 <Button type="submit" name="intent" value="add-connect" disabled={submitting}>
                   {submittingIntent === "add-connect" ? <Spinner data-icon="inline-start" /> : null}

@@ -315,7 +315,14 @@ function OAuthAdvancedFields({
         <Select
           value={fields.oauthStrategy}
           onValueChange={(value) =>
-            onFieldsChange({ oauthStrategy: value as OAuthRegistrationStrategy })
+            onFieldsChange({
+              oauthStrategy: value as OAuthRegistrationStrategy,
+              oauthClientId: value === "prereg" ? fields.oauthClientId : "",
+              oauthClientMetadataUrl: value === "cimd" ? fields.oauthClientMetadataUrl : "",
+              ...(value !== "prereg"
+                ? { oauthClientAuthMethod: "none", oauthClientSecret: "" }
+                : {}),
+            })
           }
         >
           <SelectTrigger id="config-oauth-strategy" className="w-full">
@@ -333,7 +340,7 @@ function OAuthAdvancedFields({
         </span>
       </Field>
 
-      {fields.oauthStrategy === "prereg" || fields.oauthStrategy === "auto" ? (
+      {fields.oauthStrategy === "prereg" ? (
         <Field>
           <FieldLabel htmlFor="config-oauth-client-id">{t("oauthClientId")}</FieldLabel>
           <Input
@@ -385,7 +392,7 @@ function OAuthAdvancedFields({
         />
       ) : null}
 
-      {fields.oauthStrategy === "cimd" || fields.oauthStrategy === "auto" ? (
+      {fields.oauthStrategy === "cimd" ? (
         <Field>
           <FieldLabel htmlFor="config-oauth-client-metadata-url">
             {t("oauthClientMetadataUrl")}
@@ -730,8 +737,8 @@ function AuthPlanPreview({
     t(entry.key, entry.nameKey ? { name: t(entry.nameKey) } : entry.values)
   const blocker = entries.find((entry) => entry.kind === "blocker")
   const warning = entries.find((entry) => entry.kind === "warning")
-  const steps = entries.filter((entry) => entry.kind === "step")
-  if (entries.length === 0) return null
+  const steps = fields.authMethod === "auto" ? [] : entries.filter((entry) => entry.kind === "step")
+  if (!blocker && !warning && steps.length === 0) return null
 
   return (
     <div className="flex flex-col gap-1.5 rounded-md border bg-muted/30 p-3 text-xs">

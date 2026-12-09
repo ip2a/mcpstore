@@ -58,6 +58,7 @@ export const queryKeys = {
     return ["kv", ...hostSeg(), "inspect"] as const
   },
   meta: ["meta"] as const,
+  daemonStatus: ["daemon", "status"] as const,
   settings: ["settings"] as const,
   routes: (kind: string) => ["routes", ...hostSeg(), kind] as const,
   serviceRoute: (serviceName: string, scope?: ScopeRef) =>

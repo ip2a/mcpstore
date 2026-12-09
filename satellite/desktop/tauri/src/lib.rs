@@ -4,7 +4,10 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
+use std::sync::Mutex;
 use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
     AppHandle, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
@@ -55,23 +58,56 @@ fn panel_url(app: &AppHandle) -> Result<String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        if !mcpstore_cli::daemon::ensure::is_daemon_ready().await {
-            start_daemon(app)?;
-            mcpstore_cli::daemon::ensure::wait_daemon_ready(Duration::from_secs(30)).await?;
-        }
+    runtime.block_on(ensure_backend_ready(app))
+}
 
-        // Same precedence as the panel itself: config.toml [web], default port.
-        let web = mcpstore_cli::ConfigManager::new()
-            .load_app_config_or_default()
-            .map_err(|error| anyhow!("failed to load config.toml: {error}"))?
-            .web;
-        let url = format!("http://127.0.0.1:{}", web.port);
-        // Health checks are loopback-only; never send them through a user proxy.
-        let client = Client::builder()
-            .no_proxy()
-            .build()
-            .map_err(|error| anyhow!("failed to build panel probe client: {error}"))?;
+/// Daemon + panel readiness without needing a window (tray "Start services").
+fn ensure_services_started(app: &AppHandle) {
+    // Menu events run on the main thread; never block it on 30s waits.
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let result = match runtime {
+            Ok(runtime) => runtime.block_on(ensure_backend_ready(&app)),
+            Err(error) => Err(anyhow!("failed to build async runtime: {error}")),
+        };
+        if let Err(error) = result {
+            eprintln!("tray: failed to start services: {error}");
+        }
+    });
+}
+
+async fn ensure_backend_ready(app: &AppHandle) -> Result<String> {
+    if !mcpstore_cli::daemon::ensure::is_daemon_ready().await {
+        start_daemon(app)?;
+        mcpstore_cli::daemon::ensure::wait_daemon_ready(Duration::from_secs(30)).await?;
+    }
+
+    // Same precedence as the panel itself: config.toml [web], default port.
+    let web = mcpstore_cli::ConfigManager::new()
+        .load_app_config_or_default()
+        .map_err(|error| anyhow!("failed to load config.toml: {error}"))?
+        .web;
+    let url = format!("http://127.0.0.1:{}", web.port);
+    // Health checks are loopback-only; never send them through a user proxy.
+    let client = Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|error| anyhow!("failed to build panel probe client: {error}"))?;
+    if client
+        .get(format!("{url}/api/health"))
+        .send()
+        .await
+        .is_ok()
+    {
+        return Ok(url);
+    }
+    start_panel(app)?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
         if client
             .get(format!("{url}/api/health"))
             .send()
@@ -80,24 +116,11 @@ fn panel_url(app: &AppHandle) -> Result<String> {
         {
             return Ok(url);
         }
-        start_panel(app)?;
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            if client
-                .get(format!("{url}/api/health"))
-                .send()
-                .await
-                .is_ok()
-            {
-                return Ok(url);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(anyhow!("web panel did not become ready"));
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(anyhow!("web panel did not become ready"));
         }
-    })
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 fn sidecar_binary() -> Result<std::path::PathBuf> {
@@ -154,8 +177,25 @@ fn start_daemon(app: &AppHandle) -> Result<Child> {
     spawn_sidecar(app, "start", "desktop-daemon.out", None)
 }
 
-fn start_panel(app: &AppHandle) -> Result<Child> {
-    spawn_sidecar(app, "web", "desktop-panel.out", None)
+/// Panel process we spawned ourselves. Stopping services must never pkill by
+/// name — that kills a user's standalone panel too — so only this retained
+/// handle is ever killed.
+#[derive(Default)]
+struct OwnedPanelChild(Mutex<Option<Child>>);
+
+fn start_panel(app: &AppHandle) -> Result<()> {
+    let child = spawn_sidecar(app, "web", "desktop-panel.out", None)?;
+    if let Some(mut previous) = app
+        .state::<OwnedPanelChild>()
+        .0
+        .lock()
+        .expect("panel child lock")
+        .replace(child)
+    {
+        // A panel we spawned earlier must not survive as a second instance.
+        let _ = previous.kill();
+    }
+    Ok(())
 }
 
 fn compute_min_inner_size(window: &WebviewWindow) -> MinInnerSize {
@@ -319,6 +359,119 @@ fn reset_default_window_size(app: AppHandle) -> std::result::Result<(), String> 
     Ok(())
 }
 
+fn build_main_window(app: &AppHandle) -> Result<WebviewWindow> {
+    let initial_state = WindowState {
+        width: DEFAULT_INNER_WIDTH as u32,
+        height: DEFAULT_INNER_HEIGHT as u32,
+    };
+    let builder = WebviewWindowBuilder::new(
+        app,
+        "main",
+        WebviewUrl::External(
+            panel_url(app)?
+                .parse()
+                .expect("desktop URL is valid"),
+        ),
+    )
+    .title("mcpstore");
+    #[cfg(target_os = "macos")]
+    let builder = builder.hidden_title(true);
+    let window = builder
+        .inner_size(initial_state.width as f64, initial_state.height as f64)
+        .min_inner_size(ABSOLUTE_MIN_INNER_WIDTH, DESIGN_MIN_INNER_HEIGHT)
+        .zoom_hotkeys_enabled(false)
+        .center()
+        .build()?;
+
+    apply_min_inner_size(&window);
+
+    let event_window = window.clone();
+    window.on_window_event(move |event| match event {
+        WindowEvent::Moved(_) => {
+            apply_min_inner_size(&event_window);
+        }
+        WindowEvent::ScaleFactorChanged { .. } => {
+            apply_min_inner_size(&event_window);
+        }
+        // Closing the window keeps the app alive in the tray; reopen from there.
+        WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            let _ = event_window.hide();
+        }
+        _ => {}
+    });
+
+    Ok(window)
+}
+
+fn show_main_window(app: &AppHandle) {
+    match app.get_webview_window("main") {
+        Some(window) => {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        None => {
+            let _ = build_main_window(app);
+        }
+    }
+}
+
+fn stop_services(app: &AppHandle) {
+    std::thread::spawn({
+        let app = app.clone();
+        move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| anyhow!("failed to build async runtime: {error}"));
+            let daemon_result = runtime.and_then(|runtime| {
+                runtime
+                    .block_on(mcpstore_cli::daemon::client::stop_daemon())
+                    .map(|_| ())
+                    .map_err(|error| anyhow!("daemon stop request failed: {error}"))
+            });
+            if let Err(error) = daemon_result {
+                eprintln!("tray: daemon stop failed (already stopped?): {error}");
+            }
+            if let Some(mut child) = app
+                .state::<OwnedPanelChild>()
+                .0
+                .lock()
+                .expect("panel child lock")
+                .take()
+            {
+                let _ = child.kill();
+            }
+        }
+    });
+}
+
+fn build_tray(app: &AppHandle) -> Result<()> {
+    let open = MenuItem::with_id(app, "tray-open", "Open mcpstore", true, None::<&str>)?;
+    let start = MenuItem::with_id(app, "tray-start", "Start services", true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "tray-stop", "Stop services", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray-quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &start, &stop, &quit])?;
+
+    let mut tray = TrayIconBuilder::with_id("main")
+        .tooltip("mcpstore")
+        .menu(&menu)
+        // Baseline mark (satellite/web/src/assets/mark.svg) rendered on a
+        // transparent canvas — not the boxed app icon. Template mode lets the
+        // menu bar recolor it for light/dark appearance.
+        .icon(tauri::include_image!("icons/tray.png"))
+        .icon_as_template(true)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray-open" => show_main_window(app),
+            "tray-start" => ensure_services_started(app),
+            "tray-stop" => stop_services(app),
+            "tray-quit" => app.exit(0),
+            _ => {}
+        });
+    tray.build(app)?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -337,38 +490,9 @@ pub fn run() {
                 let _ = std::env::set_current_dir(home);
             }
 
-            let url = panel_url(&app.handle())?;
-            let initial_state = WindowState {
-                width: DEFAULT_INNER_WIDTH as u32,
-                height: DEFAULT_INNER_HEIGHT as u32,
-            };
-            let builder = WebviewWindowBuilder::new(
-                app,
-                "main",
-                WebviewUrl::External(url.parse().expect("desktop URL is valid")),
-            )
-            .title("mcpstore");
-            #[cfg(target_os = "macos")]
-            let builder = builder.hidden_title(true);
-            let window = builder
-                .inner_size(initial_state.width as f64, initial_state.height as f64)
-                .min_inner_size(ABSOLUTE_MIN_INNER_WIDTH, DESIGN_MIN_INNER_HEIGHT)
-                .zoom_hotkeys_enabled(false)
-                .center()
-                .build()?;
-
-            apply_min_inner_size(&window);
-
-            let event_window = window.clone();
-            window.on_window_event(move |event| match event {
-                WindowEvent::Moved(_) => {
-                    apply_min_inner_size(&event_window);
-                }
-                WindowEvent::ScaleFactorChanged { .. } => {
-                    apply_min_inner_size(&event_window);
-                }
-                _ => {}
-            });
+            app.manage(OwnedPanelChild::default());
+            build_tray(app.handle())?;
+            build_main_window(app.handle())?;
 
             Ok(())
         })

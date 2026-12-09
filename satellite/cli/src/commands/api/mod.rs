@@ -281,6 +281,7 @@ pub fn core_router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/health", get(app::health))
         .route("/v1/daemon/meta", get(app::daemon_meta))
+        .route("/v1/daemon/status", get(app::daemon_status))
         .with_state(state.clone())
         .merge(client::gateway_internal_router(Arc::clone(&state)))
         .merge(resource_routes(Arc::clone(&state)))

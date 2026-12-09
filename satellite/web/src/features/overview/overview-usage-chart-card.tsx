@@ -195,7 +195,8 @@ export function OverviewUsageChartCard({ className }: { className?: string }) {
     return { series, rows: densify(points, keys, range) }
   }, [stats, serviceStats, methodStats, split, range])
 
-  const totalCalls = series.reduce((sum, s) => sum + s.total, 0)
+  const ranking = [...series].sort((a, b) => b.total - a.total)
+  const leadingTotal = ranking[0]?.total ?? 0
 
   // Safe data keys let the official ChartStyle component generate CSS color
   // variables even when service or method names contain spaces and slashes.
@@ -363,26 +364,31 @@ export function OverviewUsageChartCard({ className }: { className?: string }) {
           )}
         </ChartContainer>
 
-        <aside className="flex min-w-0 flex-col gap-4 overflow-y-auto border-t pt-4 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden @2xl:border-t-0 @2xl:border-l @2xl:pt-0 @2xl:pl-4">
-          {totalCalls === 0 ? (
-            <p className="text-sm leading-relaxed text-muted-foreground">
-              No activity in this period
-            </p>
+        <aside className="min-h-0 min-w-0 overflow-y-auto border-t pt-4 @2xl:border-t-0 @2xl:border-l @2xl:pt-0 @2xl:pl-4">
+          <div className="flex items-baseline justify-between gap-2 border-b pb-2">
+            <h3 className="text-sm font-semibold">Top {split === "service" ? "services" : split === "method" ? "methods" : "primitives"}</h3>
+            <span className="text-xs text-muted-foreground">{split === "primitive" ? "Calls" : "Frames"}</span>
+          </div>
+          {leadingTotal === 0 ? (
+            <p className="py-4 text-sm text-muted-foreground">No activity in this period</p>
           ) : (
-            series.map((s) => (
-              <div key={s.key} className="min-w-0 space-y-1">
-                <div className="flex items-center gap-2">
-                  <span className="size-2 shrink-0 rounded-full" style={{ background: s.color }} />
-                  <span className="truncate font-mono text-sm font-medium">{s.key}</span>
-                </div>
-                <div className="text-lg font-semibold tabular-nums tracking-tight">
-                  {formatCompact(s.total)}
-                </div>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  {s.total} {split === "primitive" ? (s.total === 1 ? "call" : "calls") : "frames"}
-                </p>
-              </div>
-            ))
+            <ol className="flex flex-col gap-1 pt-2">
+              {ranking.map((s, index) => (
+                <li key={s.key} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 rounded-lg px-3 py-4 first:bg-muted/50">
+                  <span
+                    aria-hidden="true"
+                    className={cn("row-span-2 grid size-7 place-items-center rounded-md font-mono text-xs tabular-nums", index === 0 ? "bg-foreground text-background" : "bg-muted text-muted-foreground")}
+                  >
+                    {String(index + 1).padStart(2, "0")}
+                  </span>
+                  <span title={s.key} className="truncate text-sm font-medium">{s.key}</span>
+                  <span className="text-base font-semibold tracking-tight tabular-nums">{s.total.toLocaleString()}</span>
+                  <div aria-hidden="true" className="col-span-2 col-start-2 h-1 overflow-hidden rounded-full bg-muted">
+                    <div className="h-full rounded-full" style={{ width: `${(s.total / leadingTotal) * 100}%`, backgroundColor: s.color }} />
+                  </div>
+                </li>
+              ))}
+            </ol>
           )}
         </aside>
       </CardContent>

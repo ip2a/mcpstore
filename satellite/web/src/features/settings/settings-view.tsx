@@ -1,3 +1,4 @@
+import type { ReactNode } from "react"
 import { useEffect, useMemo, useRef, useState } from "react"
 
 import { useQueryClient } from "@tanstack/react-query"
@@ -57,7 +58,11 @@ import {
   useAppVersionLabel,
   type UpdaterPhase,
 } from "@/features/settings/updater"
-import { useSettingsMetaQuery, useUpdateSettingsMutation } from "@/features/settings/queries"
+import {
+  useDaemonStatusQuery,
+  useSettingsMetaQuery,
+  useUpdateSettingsMutation,
+} from "@/features/settings/queries"
 import { useKvHealthQuery } from "@/features/kv/queries"
 import { getHostStatus, type HostStatus as ApiHostStatus, type UiLanguage } from "@/lib/api"
 import { syncApiBaseFromHosts } from "@/lib/api/backend"
@@ -75,6 +80,27 @@ import {
 
 const compactInputGroupClass = "w-20 shrink-0"
 
+function formatUptime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "—"
+  const total = Math.floor(seconds)
+  const days = Math.floor(total / 86400)
+  const hours = Math.floor((total % 86400) / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  if (days > 0) return `${days}d ${hours}h ${minutes}m`
+  if (hours > 0) return `${hours}h ${minutes}m`
+  if (minutes > 0) return `${minutes}m`
+  return `${total}s`
+}
+
+function DaemonInfoRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="grid grid-cols-[min(38%,10rem)_minmax(0,1fr)] items-baseline gap-4">
+      <dt className="text-sm text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 text-base leading-6 [overflow-wrap:anywhere]">{children}</dd>
+    </div>
+  )
+}
+
 export function SettingsView() {
   const { setLanguageOverride, t } = useI18n()
   const queryClient = useQueryClient()
@@ -82,6 +108,7 @@ export function SettingsView() {
   const [draft, setDraft] = useState<SettingsDraft | null>(null)
   const [configOpen, setConfigOpen] = useState(false)
   const metaQuery = useSettingsMetaQuery(true)
+  const daemonStatusQuery = useDaemonStatusQuery(activeTab === "daemon")
   const settingsMutation = useUpdateSettingsMutation()
   const {
     phase,
@@ -367,6 +394,96 @@ export function SettingsView() {
                       onCheckedChange={() => {}}
                     />
                   </SettingsSection>
+                </section>
+              </ScrollPane>
+            </TabsContent>
+
+            <TabsContent
+              value="daemon"
+              className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <ScrollPane className="flex-1" innerClassName="px-4 py-4">
+                <section className="flex flex-col gap-6">
+                  <SettingsSection title={t("daemon")}>
+                    <ToggleField
+                      title={t("daemonAutoRunOnStartup")}
+                      description={t("daemonAutoRunOnStartupDescription")}
+                      checked={daemonStatusQuery.data?.auto_start_on_open ?? true}
+                      disabled
+                      onCheckedChange={() => {}}
+                    />
+                    <ToggleField
+                      title={t("daemonAutoStopOnExit")}
+                      description={t("daemonAutoStopOnExitDescription")}
+                      checked={daemonStatusQuery.data?.auto_stop_on_exit ?? false}
+                      disabled
+                      onCheckedChange={() => {}}
+                    />
+                    <SettingsRow
+                      title={t("daemonCliStatus")}
+                      description={t("daemonCliStatusDescription")}
+                    >
+                      <span className="text-sm">
+                        {daemonStatusQuery.data?.cli_status === "installed"
+                          ? t("daemonCliStatusInstalled")
+                          : t("daemonCliStatusMissing")}
+                      </span>
+                    </SettingsRow>
+                  </SettingsSection>
+
+                  <div className="flex flex-col gap-3">
+                    <h3 className="px-0.5 text-base font-semibold">{t("daemonDiagnostics")}</h3>
+                    <dl className="grid gap-y-2.5 rounded-xl border border-border/60 bg-card px-5 py-4">
+                      <DaemonInfoRow label={t("tableStatus")}>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className={
+                              daemonStatusQuery.data?.running
+                                ? "size-2 rounded-full bg-emerald-500"
+                                : "size-2 rounded-full bg-muted-foreground"
+                            }
+                            aria-hidden
+                          />
+                          {daemonStatusQuery.data?.running
+                            ? t("daemonRunning")
+                            : t("daemonStopped")}
+                        </span>
+                      </DaemonInfoRow>
+                      <DaemonInfoRow label={t("daemonVersion")}>
+                        <span className="font-mono">{daemonStatusQuery.data?.version || "—"}</span>
+                      </DaemonInfoRow>
+                      <DaemonInfoRow label={t("daemonUptime")}>
+                        <span className="font-mono">
+                          {daemonStatusQuery.data?.running
+                            ? formatUptime(daemonStatusQuery.data.uptime_s)
+                            : "—"}
+                        </span>
+                      </DaemonInfoRow>
+                      <DaemonInfoRow label={t("daemonPid")}>
+                        <span className="font-mono">
+                          {daemonStatusQuery.data?.pid?.toString() || "—"}
+                        </span>
+                      </DaemonInfoRow>
+                      <DaemonInfoRow label={t("daemonId")}>
+                        <span className="font-mono text-xs break-all">
+                          {daemonStatusQuery.data?.node_id || "—"}
+                        </span>
+                      </DaemonInfoRow>
+                      <DaemonInfoRow label={t("daemonProfile")}>
+                        <span className="font-mono">
+                          {daemonStatusQuery.data?.node_mode || "—"}
+                        </span>
+                      </DaemonInfoRow>
+                      <DaemonInfoRow label={t("daemonServerUrl")}>
+                        <span className="font-mono break-all">
+                          {daemonStatusQuery.data?.server_url || "—"}
+                        </span>
+                      </DaemonInfoRow>
+                      <DaemonInfoRow label={t("daemonDeviceName")}>
+                        <span>{daemonStatusQuery.data?.device_name || "—"}</span>
+                      </DaemonInfoRow>
+                    </dl>
+                  </div>
                 </section>
               </ScrollPane>
             </TabsContent>
