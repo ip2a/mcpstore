@@ -930,6 +930,37 @@ async fn publish_and_refresh_go_through_the_mount_and_keep_what_they_published()
     let error = refresh(&stranger, &registry).await.unwrap_err().to_string();
     assert!(error.contains("is not a published directory"), "{error}");
 
+    // A run interrupted between its two renames leaves the root absent and
+    // the journal open: the next refresh puts the generation it set aside
+    // back and goes on from there.
+    let current = registry.read().unwrap()[0].clone();
+    let locations = Locations::of(&current).unwrap();
+    let next = current.generation + 1;
+    platform::rename_no_replace(&root, &locations.backup).unwrap();
+    registry
+        .write(&[journal(&current, current.generation, Some(next))])
+        .unwrap();
+    assert!(absent(&root).unwrap());
+    refresh(&root, &registry).await.unwrap();
+    {
+        let bindings = registry.read().unwrap();
+        let [settled] = bindings.as_slice() else {
+            panic!("one registration: {bindings:?}")
+        };
+        assert!(settled.generation >= next);
+        assert!(settled.pending.is_none());
+        assert_eq!(read_manifest(&root).unwrap().generation, settled.generation);
+    }
+    assert!(absent(&locations.backup).unwrap());
+    assert_eq!(leftovers(), Vec::<String>::new());
+
+    // A name that is absent and that nothing registered is not refreshed.
+    let error = refresh(&dir.join("nowhere"), &registry)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("is not a published directory"), "{error}");
+
     // A credential is read from the environment when a request is made, and
     // is in neither the registry nor the directory.
     let token_root = dir.join("token-fs");
@@ -966,5 +997,28 @@ async fn publish_and_refresh_go_through_the_mount_and_keep_what_they_published()
             );
         }
     }
+
+    // A first publication whose last rename did not happen is finished by a
+    // refresh, as its message says: the complete staging directory is moved
+    // into place.
+    let staged_root = located(&dir.join("staged-fs")).unwrap();
+    let staged = Binding {
+        origin: url.clone(),
+        ..registration(&staged_root)
+    };
+    let staged_locations = Locations::of(&staged).unwrap();
+    write(
+        &staged_locations.staging,
+        &fixed_generation(&staged_root, &staged, 1, README),
+    )
+    .unwrap();
+    registry
+        .write(&[journal(&staged, 0, Some(1))])
+        .unwrap();
+    assert!(absent(&staged_root).unwrap());
+    refresh(&staged_root, &registry).await.unwrap();
+    assert_eq!(read_manifest(&staged_root).unwrap().generation, 2);
+    assert!(absent(&staged_locations.staging).unwrap());
+    assert_eq!(leftovers(), Vec::<String>::new());
     fs::remove_dir_all(&dir).unwrap();
 }

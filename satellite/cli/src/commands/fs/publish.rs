@@ -1167,10 +1167,16 @@ pub(crate) async fn publish(args: PublishArgs, registry: &Registry) -> Result<()
 /// Replace a published directory with what its mount serves now.
 pub(crate) async fn refresh(root: &Path, registry: &Registry) -> Result<(), BoxErr> {
     let root = located(root)?;
-    if platform::is_link(
-        &fs::symlink_metadata(&root).map_err(|cause| format!("{}: {cause}", root.display()))?,
-    ) {
-        return Err(format!("{} is a link, not a published directory", root.display()).into());
+    // A run interrupted between its two renames leaves the root absent. The
+    // registration's journal then says what is beside it; only a link is
+    // refused here.
+    match fs::symlink_metadata(&root) {
+        Ok(metadata) if platform::is_link(&metadata) => {
+            return Err(format!("{} is a link, not a published directory", root.display()).into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", root.display()).into()),
     }
     let _guard = registry.lock(&lock_name(&root)).await?;
     let registration = registry
