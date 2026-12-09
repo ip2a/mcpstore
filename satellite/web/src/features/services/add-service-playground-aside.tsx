@@ -147,7 +147,9 @@ export function ServiceConfigHandshakePane({
         orientation="horizontal"
         className="justify-between [&>[data-slot=field-label]]:flex-none"
       >
-        <FieldLabel htmlFor="aside-config-protocol-version">{t("handshakeProtocolVersion")}</FieldLabel>
+        <FieldLabel htmlFor="aside-config-protocol-version">
+          {t("handshakeProtocolVersion")}
+        </FieldLabel>
         <Select
           value={fields.protocolVersion}
           onValueChange={(value) => onFieldsChange({ ...fields, protocolVersion: value })}
