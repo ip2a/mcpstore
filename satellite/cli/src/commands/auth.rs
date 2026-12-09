@@ -106,6 +106,9 @@ pub enum AuthErrorCategory {
     Unsupported,
     /// Missing machine credential required for the configured flow.
     MissingCredential,
+    /// The token endpoint refused the request: wrong client credentials or
+    /// grant. The message carries the HTTP status and OAuth error code.
+    CredentialsRejected,
     /// Failure that does not map to a known OAuth lifecycle category.
     Unknown,
 }
@@ -208,6 +211,12 @@ fn classify_auth_error(error: &(dyn std::error::Error + 'static)) -> Option<Json
             "oauth_provider_failure",
             AuthErrorCategory::ProviderUnavailable,
             true,
+            message,
+        ),
+        AuthError::TokenRequestRejected { .. } => JsonAuthError::classified(
+            "oauth_token_request_rejected",
+            AuthErrorCategory::CredentialsRejected,
+            false,
             message,
         ),
     })

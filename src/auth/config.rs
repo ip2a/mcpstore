@@ -1,6 +1,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
+use super::models::AuthError;
+
 /// Default OAuth redirect URI for browser login flows (CLI and API listener).
 pub const DEFAULT_OAUTH_REDIRECT_URI: &str = "http://127.0.0.1:8787/oauth/callback";
 
@@ -234,8 +236,8 @@ fn validate_client_metadata_url(value: &str) -> Result<(), String> {
 /// must be HTTPS — plain HTTP only for loopback, matching the registration
 /// endpoint rule.
 fn validate_token_endpoint(value: &str) -> Result<(), String> {
-    let url = Url::parse(value)
-        .map_err(|_| "auth.token_endpoint must be a valid URL".to_string())?;
+    let url =
+        Url::parse(value).map_err(|_| "auth.token_endpoint must be a valid URL".to_string())?;
     let loopback = matches!(
         url.host_str(),
         Some("localhost") | Some("127.0.0.1") | Some("::1")
@@ -456,4 +458,37 @@ pub enum JwtSigningAlgorithm {
     Rs512,
     Es256,
     Es384,
+}
+
+impl JwtSigningAlgorithm {
+    pub(crate) fn jsonwebtoken(&self) -> jsonwebtoken::Algorithm {
+        match self {
+            Self::Rs256 => jsonwebtoken::Algorithm::RS256,
+            Self::Rs384 => jsonwebtoken::Algorithm::RS384,
+            Self::Rs512 => jsonwebtoken::Algorithm::RS512,
+            Self::Es256 => jsonwebtoken::Algorithm::ES256,
+            Self::Es384 => jsonwebtoken::Algorithm::ES384,
+        }
+    }
+
+    /// The JOSE name an authorization server advertises in
+    /// `token_endpoint_auth_signing_alg_values_supported`.
+    pub(crate) fn jose_name(&self) -> &'static str {
+        match self {
+            Self::Rs256 => "RS256",
+            Self::Rs384 => "RS384",
+            Self::Rs512 => "RS512",
+            Self::Es256 => "ES256",
+            Self::Es384 => "ES384",
+        }
+    }
+}
+
+/// The signing key of a PEM file (RSA or EC), as `jsonwebtoken` encodes with it.
+pub(crate) fn encoding_key(pem: &[u8]) -> Result<jsonwebtoken::EncodingKey, AuthError> {
+    jsonwebtoken::EncodingKey::from_rsa_pem(pem)
+        .or_else(|_| jsonwebtoken::EncodingKey::from_ec_pem(pem))
+        .map_err(|_| {
+            AuthError::InvalidConfig("auth private key must be a PEM RSA or EC signing key".into())
+        })
 }

@@ -104,12 +104,15 @@ pub(super) async fn connect(
                         .with_context(ErrorContext::Auth { required }),
                 );
             }
+            // The error keeps its own class: a missing keyring value, an
+            // unusable config, and a token endpoint rejection each point at a
+            // different fix than a provider outage.
             Err(other) => {
                 return Err(connect_failed(
                     instance_id,
                     name,
                     url,
-                    FailureCode::OauthProviderFailed,
+                    FailureCode::from(&other),
                     format!("OAuth preparation failed for service {name}: {other}"),
                 ));
             }
@@ -166,13 +169,7 @@ pub(super) async fn connect(
         server_config.protocol_version(),
     )
     .map_err(|message| {
-        connect_failed(
-            instance_id,
-            name,
-            url,
-            FailureCode::ConfigInvalid,
-            message,
-        )
+        connect_failed(instance_id, name, url, FailureCode::ConfigInvalid, message)
     })?;
 
     match rmcp::service::serve_client_with_lifecycle(handler, transport, lifecycle_mode).await {
@@ -265,13 +262,7 @@ async fn connect_anonymous(
         server_config.protocol_version(),
     )
     .map_err(|message| {
-        connect_failed(
-            instance_id,
-            name,
-            url,
-            FailureCode::ConfigInvalid,
-            message,
-        )
+        connect_failed(instance_id, name, url, FailureCode::ConfigInvalid, message)
     })?;
     match rmcp::service::serve_client_with_lifecycle(handler, transport, lifecycle_mode).await {
         Ok(client) => Ok(client),

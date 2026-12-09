@@ -19,7 +19,9 @@ use crate::transport::{McpStoreOAuthClient, ObservedHttpClient};
 
 use super::coordinator::test_state_manager;
 
-use super::test_support::{closed_keyring, test_keyring};
+use super::test_support::{
+    closed_keyring, spawn_token_server, test_keyring, TokenServer, TEST_RSA_PRIVATE_KEY,
+};
 
 fn instance_id(name: &str) -> crate::identity::InstanceId {
     ServiceInstanceKey::new(name, ScopeRef::Store).instance_id()
@@ -2297,142 +2299,260 @@ async fn connecting_with_dynamic_config_never_registers_without_user_login() {
     );
 }
 
-const TEST_RSA_PRIVATE_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCJRLsJP9477ViY
-DNLZsxZImyGh8axjlvwhhNPuEfnQotshElqMYg3yVJUK01vwP3HAb43rfPNBi63M
-7zj8yvjF9OVaowmrVWvh1jY2PATToN2o8fjvE8DnXAiUrwTwLnj+7TA39BQB2z1r
-2BXNl2jL9Xdy25seOOu6xKtkRyRJ6GNtUuFC1JRTlnb9maHJd5XOY2k2DqgtD0zg
-9Yy9Sf8cFJIK2n54K4Iry3oqm23NVB7E/PIZmpg2O12XxIlYcz6lWAm/FPKDqD2R
-96W0NH34lVtq9HGJyl0huWeWKFryxuDGGl2Xg0Bn3tyOtS3b5/hEn60UVaTsJbnQ
-uU0Es1fnAgMBAAECggEAFHhXQLKxZD6+8p8dmxENq9J/36O9FqA6RZCxKV8CjIjv
-ZE1ViyVyOVGWD6Zjnv5ZwHNCTDxMFa8L7N7odiuZ5qy1voryqFtq5PjqCQjGmtKc
-oOhDZvpgpCqBgxQIiKgS1h1ZOUw2PEKitGA7JszDTYBztCv97rIEAUxOgiaTyaDc
-sWLGxsbt+x3P4+egHn86Y296FR/E+rrRdZU01W5V939/eTBsMqiahICPtIMmuo0F
-NV8o+Mv6WHapgzj2nwOi+K8rgYPqZdHlIh96yiP1voLj+otnj5pyOegCYp3Bu80+
-FDd/JGogYVo2ZXLGnxV1kKSLtaHZgz03aQsJyvam+QKBgQDBfnOCdRAV07YZyGMs
-VkUa4Z2JkiHEy4B0x0qhdAZv4yrDLfkUxhF/locSfkq4MsbdDwzkytBkgKnkBXPz
-c1ZTw3bLJHJY6pU7JAY5BcUY/wl25kithty9TQtzKgASGJ281zHndQqQEzTC0Cx8
-MgFcCVMocH719SeNJbgI5nLQqQKBgQC1nIynU0c49Qfpqf/Aazq7/cWp38hsV3li
-25VH0EFnze/vEodmSdCQ1QWRhmy/kLfUGYJyUoYaJk7KHgWjrZVS4dvTe4S+yre3
-HctvwYzjQfTrHvHQmhX7HfFbm1VuB2cs94heEsGyg511sLmhsXpBEsB1F+zdulI4
-DAMVB5zuDwKBgEkli3cq19zYfwO6LDuLlW43Ej36f0eNAs+is0Tbvr83amgEjh/b
-TKwl9IP6ODbwAxt4YBBx11vXA+KOaSoEVQMvZk4fRhb0/1svICcYVk0/xI0tOxZW
-YEYzxPtRSluM8Lx9wYDVTxvuFsj6t4ZvxPHNGKG1/Vjvx3blZm/+5jKZAoGAFGX2
-AmE/Ma2L6vnWKQWiPjU9u1vQRiL5Flp1hPBmOEOQPHkHTjziOTJEAtlnY4jcrO0E
-ktSkDVHaLad7mKvJhtqpdzJ7cXaRdfbZv76slWX2HWaHYJe9+kudrV1gFhCszQcs
-gOx4ZxWTXQGxh/DIO4DgrwY1652e2H645ebKAI8CgYEAuS1uLivMnMq/qZ7tZZcH
-1wNScMgC//FnLdDCym798kmcdV206cwFpNDjGVIoAzu6NLCP1ZXoIAV3tpy5xutX
-4aJhudwgENuY3/dA/Ctg/z+gdrTORZArJk/wPbaDZl50z2IAAZOKIsE4j2dMjhuv
-KQ5gIE4DfZfX//DZbSy2UiQ=
------END PRIVATE KEY-----"#;
-
-#[derive(Default)]
-struct PrivateKeyJwtOAuthClient {
-    token_form: Mutex<Option<HashMap<String, String>>>,
+/// Discovery-only OAuthHttpClient for the non-interactive grants: serves the
+/// resource challenge and the authorization-server document of a loopback
+/// origin. The token request itself goes over real HTTP to that origin's
+/// `/token`, never through this client.
+struct MachineFlowMetadataClient {
+    origin: String,
+    auth_methods: &'static [&'static str],
 }
 
-impl rmcp::transport::auth::OAuthHttpClient for PrivateKeyJwtOAuthClient {
+impl rmcp::transport::auth::OAuthHttpClient for MachineFlowMetadataClient {
     fn execute(
         &self,
         request: rmcp::transport::auth::OAuthHttpRequest,
     ) -> rmcp::transport::auth::OAuthHttpClientFuture<'_> {
-        let uri = request.request.uri().to_string();
-        let response = if uri == "https://mcp.example/mcp" {
+        let json_response = |status: StatusCode, body: serde_json::Value| {
             http::Response::builder()
+                .status(status)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&body).unwrap())
+                .unwrap()
+        };
+        let uri = request.request.uri().to_string();
+        let mut metadata = serde_json::json!({
+            "issuer": self.origin,
+            "authorization_endpoint": format!("{}/authorize", self.origin),
+            "token_endpoint": format!("{}/token", self.origin),
+            "response_types_supported": ["code"]
+        });
+        if !self.auth_methods.is_empty() {
+            metadata["token_endpoint_auth_methods_supported"] =
+                serde_json::json!(self.auth_methods);
+        }
+        let response = match uri.as_str() {
+            _ if uri == format!("{}/mcp", self.origin) => http::Response::builder()
                 .status(StatusCode::UNAUTHORIZED)
                 .header(
                     http::header::WWW_AUTHENTICATE,
-                    r#"Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource""#,
+                    format!(
+                        r#"Bearer resource_metadata="{}/.well-known/oauth-protected-resource""#,
+                        self.origin
+                    ),
                 )
                 .body(Vec::new())
-                .unwrap()
-        } else if uri == "https://mcp.example/.well-known/oauth-protected-resource" {
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "resource": "https://mcp.example/mcp",
-                        "authorization_servers": ["https://issuer.example"]
-                    }))
-                    .unwrap(),
+                .unwrap(),
+            _ if uri == format!("{}/.well-known/oauth-protected-resource", self.origin) => {
+                json_response(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "resource": format!("{}/mcp", self.origin),
+                        "authorization_servers": [self.origin]
+                    }),
                 )
-                .unwrap()
-        } else if uri == "https://issuer.example/.well-known/oauth-authorization-server" {
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "issuer": "https://issuer.example",
-                        "authorization_endpoint": "https://issuer.example/authorize",
-                        "token_endpoint": "https://issuer.example/token",
-                        "response_types_supported": ["code"],
-                        "token_endpoint_auth_methods_supported": ["private_key_jwt"],
-                        "token_endpoint_auth_signing_alg_values_supported": ["RS256"]
-                    }))
-                    .unwrap(),
-                )
-                .unwrap()
-        } else if uri == "https://issuer.example/token" {
-            let request_url = reqwest::Url::parse(&format!(
-                "https://fixture.invalid/?{}",
-                String::from_utf8_lossy(request.request.body())
-            ))
-            .unwrap();
-            let form = request_url
-                .query_pairs()
-                .into_owned()
-                .collect::<HashMap<_, _>>();
-            *self.token_form.lock().unwrap() = Some(form);
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "access_token": "private-jwt-access-token",
-                        "token_type": "Bearer",
-                        "expires_in": 3600,
-                        "scope": "tools.call"
-                    }))
-                    .unwrap(),
-                )
-                .unwrap()
-        } else {
-            http::Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Vec::new())
-                .unwrap()
+            }
+            _ if uri == format!("{}/.well-known/oauth-authorization-server", self.origin) => {
+                json_response(StatusCode::OK, metadata)
+            }
+            _ => json_response(StatusCode::NOT_FOUND, serde_json::json!({})),
         };
         Box::pin(async move { Ok(response) })
     }
 }
 
-#[tokio::test]
-async fn private_key_jwt_uses_rmcp_official_client_credentials_flow() {
-    use base64::Engine;
+/// A coordinator whose service discovers the token server's authorization
+/// server. `auth_methods` is what that server advertises.
+fn machine_flow_coordinator(
+    server: &TokenServer,
+    state_manager: Arc<crate::state::ServiceStateManager>,
+    auth_methods: &'static [&'static str],
+) -> AuthCoordinator {
+    AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        Arc::new(MachineFlowMetadataClient {
+            origin: server.origin.clone(),
+            auth_methods,
+        }),
+        state_manager,
+    )
+    .unwrap()
+}
 
-    let oauth_client = Arc::new(PrivateKeyJwtOAuthClient::default());
-    let instance_id = instance_id("private-key-jwt");
+fn machine_token(access_token: &str) -> serde_json::Value {
+    serde_json::json!({
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": 3600
+    })
+}
+
+/// Client credentials with a stored secret, end to end over real HTTP: a
+/// missing secret fails before any request goes out, then the secret is
+/// posted to the discovered token endpoint and the returned token is served.
+#[tokio::test]
+async fn client_credentials_post_the_stored_secret_and_serve_the_token() {
+    let server = spawn_token_server(200, machine_token("client-credentials-token")).await;
     let state_manager = test_state_manager();
-    state_manager
-        .create(ServiceState::new(
+    let instance_id = seeded_instance(&state_manager, "client-credentials-secret").await;
+    let coordinator = machine_flow_coordinator(&server, state_manager, &["client_secret_post"]);
+    let mcp_url = format!("{}/mcp", server.origin);
+    let auth: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_client_credentials",
+        "client_id": "machine-client",
+        "scopes": ["tools.call"]
+    }))
+    .unwrap();
+
+    let error = coordinator
+        .prepare_http_authorization(instance_id, &mcp_url, &auth)
+        .await
+        .err()
+        .expect("no secret is stored yet");
+    assert!(
+        matches!(error, AuthError::MissingClientCredential),
+        "{error}"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "no request before the credential is read"
+    );
+
+    coordinator
+        .save_client_secret(
             instance_id,
-            "test".to_string(),
-            ScopeRef::Store,
-            DesiredState::Stopped,
-            AuthState::NotRequired,
-            0,
-        ))
+            &mcp_url,
+            &auth,
+            ClientSecret::new("post-s3cret"),
+        )
         .await
         .unwrap();
-    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
-        test_keyring(),
-        oauth_client.clone(),
-        state_manager.clone(),
+    let manager = coordinator
+        .prepare_http_authorization(instance_id, &mcp_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.get_access_token().await.unwrap(),
+        "client-credentials-token"
+    );
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authenticated
+    );
+
+    let request = server.last();
+    assert_eq!(request.authorization, None);
+    assert_eq!(
+        request.form,
+        HashMap::from([
+            ("grant_type".to_string(), "client_credentials".to_string()),
+            ("scope".to_string(), "tools.call".to_string()),
+            ("resource".to_string(), mcp_url.clone()),
+            ("client_id".to_string(), "machine-client".to_string()),
+            ("client_secret".to_string(), "post-s3cret".to_string()),
+        ])
+    );
+    let view = coordinator.status_view(instance_id, &auth).await;
+    let step = view
+        .trace
+        .iter()
+        .find(|step| step.operation == "client_credentials")
+        .expect("the exchange is traced");
+    assert_eq!(
+        (
+            step.step.as_str(),
+            step.outcome.as_str(),
+            step.detail.as_deref()
+        ),
+        ("token", "ok", Some("127.0.0.1"))
+    );
+}
+
+/// A token-endpoint rejection is reported as what it is — the HTTP status and
+/// the RFC 6749 error code — and none of the provider's text is kept.
+#[tokio::test]
+async fn token_endpoint_rejection_keeps_status_and_error_code() {
+    let server = spawn_token_server(
+        401,
+        serde_json::json!({
+            "error": "invalid_client",
+            "error_description": "wrong-s3cret is not the secret of machine-client"
+        }),
     )
+    .await;
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "client-credentials-rejected").await;
+    let coordinator = machine_flow_coordinator(&server, state_manager, &["client_secret_post"]);
+    let mcp_url = format!("{}/mcp", server.origin);
+    let auth: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_client_credentials",
+        "client_id": "machine-client"
+    }))
     .unwrap();
-    let mcp_url = "https://mcp.example/mcp";
+    coordinator
+        .save_client_secret(
+            instance_id,
+            &mcp_url,
+            &auth,
+            ClientSecret::new("wrong-s3cret"),
+        )
+        .await
+        .unwrap();
+
+    let error = coordinator
+        .prepare_http_authorization(instance_id, &mcp_url, &auth)
+        .await
+        .err()
+        .expect("the token endpoint rejects the secret");
+    assert!(
+        matches!(
+            error,
+            AuthError::TokenRequestRejected {
+                status: 401,
+                ref code
+            } if code.as_deref() == Some("invalid_client")
+        ),
+        "{error}"
+    );
+    let store_error = crate::error::Error::from(error);
+    assert_eq!(store_error.code(), crate::error::FailureCode::AuthFailed);
+    assert_eq!(
+        store_error.message(),
+        "token request failed: HTTP 401 invalid_client"
+    );
+
+    let view = coordinator.status_view(instance_id, &auth).await;
+    let step = view
+        .trace
+        .iter()
+        .find(|step| step.operation == "client_credentials")
+        .expect("the rejected exchange is traced");
+    assert_eq!(
+        (
+            step.step.as_str(),
+            step.outcome.as_str(),
+            step.detail.as_deref()
+        ),
+        ("token", "error", Some("127.0.0.1 401 invalid_client"))
+    );
+    let view = serde_json::to_string(&view).unwrap();
+    assert!(
+        !view.contains("wrong-s3cret") && !view.contains("is not the secret"),
+        "{view}"
+    );
+}
+
+/// `private_key_jwt`: the stored key signs a client assertion that carries the
+/// client identity, so the request body has no `client_id`.
+#[tokio::test]
+async fn private_key_jwt_signs_the_client_assertion() {
+    use base64::Engine;
+
+    let server = spawn_token_server(200, machine_token("private-jwt-access-token")).await;
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "private-key-jwt").await;
+    let coordinator = machine_flow_coordinator(&server, state_manager, &["private_key_jwt"]);
+    let mcp_url = format!("{}/mcp", server.origin);
     let auth: AuthConfig = serde_json::from_value(serde_json::json!({
         "type": "oauth_client_credentials",
         "client_id": "machine-client",
@@ -2441,18 +2561,17 @@ async fn private_key_jwt_uses_rmcp_official_client_credentials_flow() {
         "jwt_signing_algorithm": "rs256"
     }))
     .unwrap();
-
     coordinator
         .save_private_key(
             instance_id,
-            mcp_url,
+            &mcp_url,
             &auth,
             PrivateKey::new(TEST_RSA_PRIVATE_KEY.as_bytes().to_vec()),
         )
         .await
         .unwrap();
     let manager = coordinator
-        .prepare_http_authorization(instance_id, mcp_url, &auth)
+        .prepare_http_authorization(instance_id, &mcp_url, &auth)
         .await
         .unwrap();
     assert_eq!(
@@ -2460,36 +2579,31 @@ async fn private_key_jwt_uses_rmcp_official_client_credentials_flow() {
         "private-jwt-access-token"
     );
 
-    let form = oauth_client.token_form.lock().unwrap().clone().unwrap();
+    let request = server.last();
+    assert_eq!(request.authorization, None);
     assert_eq!(
-        form.get("grant_type").map(String::as_str),
-        Some("client_credentials")
+        request.form["client_assertion_type"],
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
     );
-    assert_eq!(
-        form.get("client_assertion_type").map(String::as_str),
-        Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
-    );
-    assert_eq!(form.get("resource").map(String::as_str), Some(mcp_url));
-    assert!(!form.contains_key("client_id"));
-
-    let assertion = form.get("client_assertion").unwrap();
-    let segments = assertion.split('.').collect::<Vec<_>>();
+    assert_eq!(request.form["resource"], mcp_url);
+    assert!(!request.form.contains_key("client_id"));
+    let segments = request.form["client_assertion"]
+        .split('.')
+        .collect::<Vec<_>>();
     assert_eq!(segments.len(), 3);
-    let header: serde_json::Value = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(segments[0])
-            .unwrap(),
-    )
-    .unwrap();
-    let claims: serde_json::Value = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(segments[1])
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(header["alg"], "RS256");
+    let decode = |segment: &str| -> serde_json::Value {
+        serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(segment)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(decode(segments[0])["alg"], "RS256");
+    let claims = decode(segments[1]);
+    assert_eq!(claims["iss"], "machine-client");
     assert_eq!(claims["sub"], "machine-client");
-    assert_eq!(claims["aud"], "https://issuer.example");
+    assert_eq!(claims["aud"], server.origin);
 }
 
 async fn flow_test_coordinator(
@@ -2670,136 +2784,14 @@ async fn abandoned_scope_upgrade_restores_upgrade_required_with_scope() {
     );
 }
 
-/// Metadata-only OAuthHttpClient: serves the discovery chain for the
-/// jwt-bearer fixture. The token exchange itself rides raw reqwest against a
-/// real loopback server, not this client.
-struct JwtBearerMetadataClient;
-
-impl rmcp::transport::auth::OAuthHttpClient for JwtBearerMetadataClient {
-    fn execute(
-        &self,
-        request: rmcp::transport::auth::OAuthHttpRequest,
-    ) -> rmcp::transport::auth::OAuthHttpClientFuture<'_> {
-        let uri = request.request.uri().to_string();
-        let response = if uri == "https://mcp.example/mcp" {
-            http::Response::builder()
-                .status(StatusCode::UNAUTHORIZED)
-                .header(
-                    http::header::WWW_AUTHENTICATE,
-                    r#"Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource""#,
-                )
-                .body(Vec::new())
-                .unwrap()
-        } else if uri == "https://mcp.example/.well-known/oauth-protected-resource" {
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "resource": "https://mcp.example/mcp",
-                        "authorization_servers": ["https://issuer.example"]
-                    }))
-                    .unwrap(),
-                )
-                .unwrap()
-        } else if uri == "https://issuer.example/.well-known/oauth-authorization-server" {
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "issuer": "https://issuer.example",
-                        "authorization_endpoint": "https://issuer.example/authorize",
-                        "token_endpoint": "https://issuer.example/token",
-                        "response_types_supported": ["code"]
-                    }))
-                    .unwrap(),
-                )
-                .unwrap()
-        } else {
-            http::Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Vec::new())
-                .unwrap()
-        };
-        Box::pin(async move { Ok(response) })
-    }
-}
-
 /// The jwt-bearer grant end to end: a locally minted ID-JAG is exchanged at
 /// the configured token endpoint over real HTTP, the returned token lands in
-/// the standard credential store, and the trace records assertion + exchange.
+/// the standard credential store, and the trace records assertion + token.
 #[tokio::test]
 async fn jwt_bearer_mints_and_exchanges_the_assertion_end_to_end() {
     use base64::Engine;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let token_endpoint = format!("http://{}/token", listener.local_addr().unwrap());
-    let captured = Arc::new(Mutex::new(None::<HashMap<String, String>>));
-    let sink = captured.clone();
-    let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        use tokio::io::AsyncReadExt;
-        let mut buf = Vec::new();
-        let mut chunk = [0_u8; 4096];
-        loop {
-            let read = socket.read(&mut chunk).await.unwrap();
-            if read == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..read]);
-            let Some(headers_end) = buf
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-                .map(|position| position + 4)
-            else {
-                continue;
-            };
-            let length = buf[..headers_end]
-                .split(|byte| *byte == b'\n')
-                .find_map(|line| {
-                    if line
-                        .trim_ascii()
-                        .to_ascii_lowercase()
-                        .starts_with(b"content-length")
-                    {
-                        let value = line.split(|byte| *byte == b':').nth(1)?;
-                        return Some(
-                            String::from_utf8_lossy(value)
-                                .trim()
-                                .parse::<usize>()
-                                .unwrap(),
-                        );
-                    }
-                    None
-                })
-                .unwrap_or(0);
-            if buf.len() >= headers_end + length {
-                break;
-            }
-        }
-        let headers_end = buf
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .unwrap()
-            + 4;
-        let body = String::from_utf8_lossy(&buf[headers_end..]).to_string();
-        let url = reqwest::Url::parse(&format!("http://fixture.invalid/?{body}")).unwrap();
-        *sink.lock().unwrap() = Some(url.query_pairs().into_owned().collect::<HashMap<_, _>>());
-        let payload = serde_json::json!({
-            "access_token": "jwt-bearer-access-token",
-            "token_type": "Bearer",
-            "expires_in": 3600
-        });
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            payload.to_string().len(),
-            payload
-        );
-        use tokio::io::AsyncWriteExt;
-        let _ = socket.write_all(response.as_bytes()).await;
-    });
-
+    let server = spawn_token_server(200, machine_token("jwt-bearer-access-token")).await;
     let instance_id = instance_id("jwt-bearer");
     let state_manager = test_state_manager();
     state_manager
@@ -2813,18 +2805,13 @@ async fn jwt_bearer_mints_and_exchanges_the_assertion_end_to_end() {
         ))
         .await
         .unwrap();
-    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
-        test_keyring(),
-        Arc::new(JwtBearerMetadataClient),
-        state_manager.clone(),
-    )
-    .unwrap();
-    let mcp_url = "https://mcp.example/mcp";
+    let coordinator = machine_flow_coordinator(&server, state_manager, &[]);
+    let mcp_url = format!("{}/mcp", server.origin);
     let auth: AuthConfig = serde_json::from_value(serde_json::json!({
         "type": "oauth_jwt_bearer",
         "client_id": "cross-app-client",
         "subject": "alice@example",
-        "token_endpoint": token_endpoint,
+        "token_endpoint": server.endpoint,
         "scopes": ["tools.call"],
         "email": "alice@example"
     }))
@@ -2833,23 +2820,24 @@ async fn jwt_bearer_mints_and_exchanges_the_assertion_end_to_end() {
     coordinator
         .save_private_key(
             instance_id,
-            mcp_url,
+            &mcp_url,
             &auth,
             PrivateKey::new(TEST_RSA_PRIVATE_KEY.as_bytes().to_vec()),
         )
         .await
         .unwrap();
     let manager = coordinator
-        .prepare_http_authorization(instance_id, mcp_url, &auth)
+        .prepare_http_authorization(instance_id, &mcp_url, &auth)
         .await
         .unwrap();
     assert_eq!(
         manager.get_access_token().await.unwrap(),
         "jwt-bearer-access-token"
     );
-    server.await.unwrap();
 
-    let form = captured.lock().unwrap().clone().unwrap();
+    let request = server.last();
+    assert_eq!(request.authorization, None);
+    let form = request.form;
     assert_eq!(
         form.get("grant_type").map(String::as_str),
         Some("urn:ietf:params:oauth:grant-type:jwt-bearer")
@@ -2859,7 +2847,10 @@ async fn jwt_bearer_mints_and_exchanges_the_assertion_end_to_end() {
         Some("cross-app-client")
     );
     assert_eq!(form.get("scope").map(String::as_str), Some("tools.call"));
-    assert_eq!(form.get("resource").map(String::as_str), Some(mcp_url));
+    assert_eq!(
+        form.get("resource").map(String::as_str),
+        Some(mcp_url.as_str())
+    );
     assert!(!form.contains_key("client_secret"));
 
     let assertion = form.get("assertion").unwrap();
@@ -2879,7 +2870,7 @@ async fn jwt_bearer_mints_and_exchanges_the_assertion_end_to_end() {
     assert_eq!(header["alg"], "RS256");
     assert_eq!(claims["iss"], "cross-app-client");
     assert_eq!(claims["sub"], "alice@example");
-    assert_eq!(claims["aud"], "https://issuer.example");
+    assert_eq!(claims["aud"], server.origin);
     assert_eq!(claims["client_id"], "cross-app-client");
     assert_eq!(claims["email"], "alice@example");
     assert_eq!(claims["resource"], mcp_url);
@@ -2894,16 +2885,15 @@ async fn jwt_bearer_mints_and_exchanges_the_assertion_end_to_end() {
         .filter(|step| step.operation == "jwt_bearer")
         .map(|step| (step.step.as_str(), step.outcome.as_str()))
         .collect();
-    assert!(steps.contains(&("assertion", "ok")));
-    assert!(steps.contains(&("exchange", "ok")));
+    assert_eq!(steps, vec![("assertion", "ok"), ("token", "ok")]);
 }
 
-/// The exchange form body mirrors the MCPJam reference `buildJwtBearerBody`:
-/// populated fields only, Basic auth url-encodes per RFC 6749 §2.3.1.
+/// The jwt-bearer request mirrors the MCPJam `buildJwtBearerRequest`:
+/// populated fields only, and under `client_secret_basic` the client identity
+/// moves to the header.
 #[test]
-fn jwt_bearer_body_and_basic_auth_follow_the_reference_shape() {
+fn jwt_bearer_request_follows_the_reference_shape() {
     use base64::Engine;
-
     let auth: AuthConfig = serde_json::from_value(serde_json::json!({
         "type": "oauth_jwt_bearer",
         "client_id": "cross-app-client",
@@ -2914,24 +2904,65 @@ fn jwt_bearer_body_and_basic_auth_follow_the_reference_shape() {
     let AuthConfig::OAuthJwtBearer(config) = &auth else {
         panic!("expected the jwt-bearer grant");
     };
-    let pairs = super::jwt_bearer::build_jwt_bearer_body(config, "the.assertion", "");
+    fn pairs(request: &super::token_request::TokenRequest) -> Vec<(&str, &str)> {
+        request
+            .form
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect::<Vec<_>>()
+    }
+    let request =
+        super::jwt_bearer::token_request(config, &config.token_endpoint, "the.assertion", "", None)
+            .unwrap();
+    assert_eq!(request.basic_auth, None);
     assert_eq!(
-        pairs,
+        pairs(&request),
         vec![
-            (
-                "grant_type".to_string(),
-                "urn:ietf:params:oauth:grant-type:jwt-bearer".to_string()
-            ),
-            ("assertion".to_string(), "the.assertion".to_string()),
-            ("client_id".to_string(), "cross-app-client".to_string()),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            ("assertion", "the.assertion"),
+            ("client_id", "cross-app-client"),
         ]
     );
 
-    assert_eq!(
-        super::jwt_bearer::basic_auth_header("user:one", "pass/word"),
-        // RFC 6749 §2.3.1: url-encode both values before joining and encoding.
-        base64::engine::general_purpose::STANDARD.encode("user%3Aone:pass%2Fword")
+    let confidential: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_jwt_bearer",
+        "client_id": "cross-app-client",
+        "subject": "alice@example",
+        "token_endpoint": "https://issuer.example/token",
+        "client_auth_method": "client_secret_basic"
+    }))
+    .unwrap();
+    let AuthConfig::OAuthJwtBearer(config) = &confidential else {
+        panic!("expected the jwt-bearer grant");
+    };
+    let error =
+        super::jwt_bearer::token_request(config, &config.token_endpoint, "the.assertion", "", None)
+            .err()
+            .expect("basic auth needs the stored secret");
+    assert!(
+        matches!(error, AuthError::MissingClientCredential),
+        "{error}"
     );
+    let request = super::jwt_bearer::token_request(
+        config,
+        &config.token_endpoint,
+        "the.assertion",
+        "",
+        Some("pass/word"),
+    )
+    .unwrap();
+    assert_eq!(
+        request.basic_auth.as_deref(),
+        Some(
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode("cross-app-client:pass%2Fword")
+            )
+            .as_str()
+        )
+    );
+    let names: Vec<_> = request.form.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["grant_type", "assertion"]);
 }
 
 /// The configured token endpoint is mandatory, HTTPS-only (loopback HTTP

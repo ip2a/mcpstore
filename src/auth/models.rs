@@ -162,6 +162,11 @@ pub enum AuthError {
     MissingClientCredential,
     #[error("authentication operation is not supported for this flow")]
     UnsupportedFlow,
+    /// The token endpoint refused a non-interactive grant with a 4xx status.
+    /// `code` is the RFC 6749 §5.2 `error` member when the response carried a
+    /// well-formed one; the provider's free text is never kept.
+    #[error("token request failed: HTTP {status} {}", code.as_deref().unwrap_or("(no OAuth error code)"))]
+    TokenRequestRejected { status: u16, code: Option<String> },
     #[error("authentication provider operation failed")]
     ProviderFailure,
 }

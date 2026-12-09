@@ -1,4 +1,5 @@
 mod callback_listener;
+mod client_credentials;
 mod config;
 mod coordinator;
 mod credentials;
@@ -9,6 +10,7 @@ mod keyring;
 mod models;
 mod path_scoped;
 mod state;
+mod token_request;
 
 pub use callback_listener::{
     CallbackPage, LocalCallbackListener, OAuthCallback, OAuthCallbackOutcome, PendingOAuthCallback,

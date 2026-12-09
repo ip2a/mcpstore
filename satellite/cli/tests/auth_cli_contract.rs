@@ -99,6 +99,7 @@ fn auth_error_envelope_is_structured_non_sensitive_and_exits_nonzero() {
         "invalid_config",
         "unsupported",
         "missing_credential",
+        "credentials_rejected",
         "unknown",
     ];
     assert!(

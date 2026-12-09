@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use rmcp::transport::auth::{
     AuthError as RmcpAuthError, AuthorizationCallback, AuthorizationManager, AuthorizationMetadata,
-    AuthorizationRequest, AuthorizationSession, ClientCredentialsConfig, CredentialStore,
-    JwtSigningAlgorithm as RmcpJwtSigningAlgorithm, OAuthClientConfig, OAuthState,
+    AuthorizationRequest, AuthorizationSession, CredentialStore, OAuthClientConfig,
+    OAuthTokenResponse, StoredCredentials,
 };
 use tokio::sync::Mutex;
 
@@ -15,11 +15,13 @@ use rmcp::transport::auth::OAuthHttpClient;
 use crate::identity::InstanceId;
 use crate::state::{AuthState, FailureInfo, FailurePhase, ServiceStateEvent, ServiceStateManager};
 
+use super::client_credentials::{client_credentials_request, ClientCredential};
+use super::token_request::{now_epoch_secs, TokenRequest};
 use super::{
     AuthConfig, AuthCredentialKey, AuthError, AuthFlow, AuthMethod, AuthStatus, AuthStatusView,
-    AuthorizationStart, ClientCredentialsAuthMethod, ClientSecret, JwtSigningAlgorithm,
-    KeyringClientSecretStore, KeyringCredentialStore, KeyringCredentials, KeyringPrivateKeyStore,
-    KeyringStateStore, PrivateKey, SystemKeyring,
+    AuthorizationStart, ClientCredentialsAuthMethod, ClientSecret, KeyringClientSecretStore,
+    KeyringCredentialStore, KeyringCredentials, KeyringPrivateKeyStore, KeyringStateStore,
+    PrivateKey, SystemKeyring,
 };
 
 const AUTHORIZATION_STATE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -1072,6 +1074,8 @@ impl AuthCoordinator {
         Err(AuthError::Required(auth_required(instance_id, auth)))
     }
 
+    /// Client-credentials grant. The keyring credential is read first, so a
+    /// missing value fails before any request goes out.
     async fn authenticate_client_credentials(
         &self,
         instance_id: InstanceId,
@@ -1082,71 +1086,44 @@ impl AuthCoordinator {
             return Err(AuthError::UnsupportedFlow);
         };
         let key = credential_key(instance_id, base_url, auth, None)?;
-        let (manager, _relaxed) = self.new_manager(base_url, &key, auth).await?;
-        let client_credentials = match config.client_auth_method {
-            ClientCredentialsAuthMethod::ClientSecretPost => {
-                let secret = self
-                    .client_secret_store(&key)
+        let credential = match config.client_auth_method {
+            ClientCredentialsAuthMethod::ClientSecretPost => ClientCredential::Secret(
+                self.client_secret_store(&key)
                     .load()
                     .await?
-                    .ok_or(AuthError::MissingClientCredential)?;
-                ClientCredentialsConfig::ClientSecret {
-                    client_id: config.client_id.clone(),
-                    client_secret: secret.expose().to_string(),
-                    scopes: config.scopes.clone(),
-                    resource: Some(
-                        config
-                            .resource
-                            .clone()
-                            .unwrap_or_else(|| base_url.to_string()),
-                    ),
-                }
-            }
-            ClientCredentialsAuthMethod::PrivateKeyJwt => {
-                let private_key = self
-                    .private_key_store(&key)
+                    .ok_or(AuthError::MissingClientCredential)?
+                    .expose()
+                    .to_string(),
+            ),
+            ClientCredentialsAuthMethod::PrivateKeyJwt => ClientCredential::PrivateKey(
+                self.private_key_store(&key)
                     .load()
                     .await?
-                    .ok_or(AuthError::MissingClientCredential)?;
-                ClientCredentialsConfig::PrivateKeyJwt {
-                    client_id: config.client_id.clone(),
-                    signing_key: private_key.expose().to_vec(),
-                    signing_algorithm: map_signing_algorithm(&config.jwt_signing_algorithm),
-                    token_endpoint_audience: config.audience.clone(),
-                    scopes: config.scopes.clone(),
-                    resource: Some(
-                        config
-                            .resource
-                            .clone()
-                            .unwrap_or_else(|| base_url.to_string()),
-                    ),
-                }
-            }
+                    .ok_or(AuthError::MissingClientCredential)?
+                    .expose()
+                    .to_vec(),
+            ),
         };
-        let required = auth_required(instance_id, auth);
-        // The private-key JWT exchange future keeps a form serializer across an
-        // await and is not Send. Isolate the official flow on a current-thread runtime.
-        tokio::task::spawn_blocking(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| AuthError::ProviderFailure)?;
-            runtime.block_on(async move {
-                let mut state = OAuthState::Unauthorized(manager);
-                state
-                    .authenticate_client_credentials(client_credentials)
-                    .await
-                    .map_err(|error| match error {
-                        RmcpAuthError::AuthorizationRequired => AuthError::Required(required),
-                        _ => AuthError::ProviderFailure,
-                    })?;
-                state
-                    .into_authorization_manager()
-                    .ok_or(AuthError::ProviderFailure)
-            })
-        })
-        .await
-        .map_err(|_| AuthError::ProviderFailure)?
+        let (mut manager, relaxed) = self.new_manager(base_url, &key, auth).await?;
+        let resolution = self
+            .resolve_metadata(instance_id, base_url, &manager, relaxed.as_deref())
+            .await
+            .map_err(|_| AuthError::ProviderFailure)?;
+        manager.set_metadata(resolution.metadata.clone());
+        let resource = config
+            .resource
+            .clone()
+            .unwrap_or_else(|| base_url.to_string());
+        let request =
+            client_credentials_request(config, credential, &resolution.metadata, &resource)?;
+        let token = self
+            .request_token(instance_id, "client_credentials", request)
+            .await?;
+        self.credential_store(&key)
+            .save(machine_grant(&config.client_id, &config.scopes, token))
+            .await
+            .map_err(|_| AuthError::ProviderFailure)?;
+        Ok(manager)
     }
 
     /// RFC 7523 jwt-bearer exchange (cross-app access): mint an ID-JAG with
@@ -1197,54 +1174,51 @@ impl AuthCoordinator {
             super::jwt_bearer::mint_id_jag(config, private_key.expose(), &audience, &resource)?;
         self.trace(instance_id, "jwt_bearer", "assertion", "ok", None)
             .await;
-        let token_endpoint = config.token_endpoint.clone();
-        let exchange = super::jwt_bearer::exchange_jwt_bearer(
+        let request = super::jwt_bearer::token_request(
             config,
-            &token_endpoint,
+            &config.token_endpoint,
             &assertion,
             &resource,
             client_secret.as_ref().map(|secret| secret.expose()),
-        )
-        .await;
-        let token = match exchange {
-            Ok(token) => {
-                self.trace(
-                    instance_id,
-                    "jwt_bearer",
-                    "exchange",
-                    "ok",
-                    Some(host_of(&token_endpoint)),
-                )
-                .await;
-                token
-            }
-            Err(error) => {
-                self.trace(
-                    instance_id,
-                    "jwt_bearer",
-                    "exchange",
-                    "error",
-                    Some(host_of(&token_endpoint)),
-                )
-                .await;
-                return Err(error);
-            }
-        };
+        )?;
+        let token = self
+            .request_token(instance_id, "jwt_bearer", request)
+            .await?;
         self.credential_store(&key)
-            .save(rmcp::transport::auth::StoredCredentials::new(
-                config.client_id.clone(),
-                Some(token),
-                config.scopes.clone(),
-                Some(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                ),
-            ))
+            .save(machine_grant(&config.client_id, &config.scopes, token))
             .await
             .map_err(|_| AuthError::ProviderFailure)?;
         Ok(manager)
+    }
+
+    /// Sends a non-interactive token request and records the outcome. A
+    /// rejection keeps the endpoint host, HTTP status, and OAuth error code —
+    /// never the provider's text.
+    async fn request_token(
+        &self,
+        instance_id: InstanceId,
+        operation: &'static str,
+        request: TokenRequest,
+    ) -> Result<OAuthTokenResponse, AuthError> {
+        let host = host_of(&request.endpoint);
+        let token = match request.send().await {
+            Ok(token) => token,
+            Err(error) => {
+                let detail = match &error {
+                    AuthError::TokenRequestRejected { status, code } => Some(match code {
+                        Some(code) => format!("{host} {status} {code}"),
+                        None => format!("{host} {status}"),
+                    }),
+                    _ => Some(host),
+                };
+                self.trace(instance_id, operation, "token", "error", detail)
+                    .await;
+                return Err(error);
+            }
+        };
+        self.trace(instance_id, operation, "token", "ok", Some(host))
+            .await;
+        Ok(token)
     }
 
     /// Per-instance gate for the auth flows that mutate the pending session
@@ -1494,6 +1468,21 @@ impl AuthCoordinator {
             .await
             .map_err(|_| AuthError::ProviderFailure)
     }
+}
+
+/// A grant obtained without a browser: no refresh token, the configured
+/// scopes, and the time the token arrived (expiry checks derive from it).
+fn machine_grant(
+    client_id: &str,
+    scopes: &[String],
+    token: OAuthTokenResponse,
+) -> StoredCredentials {
+    StoredCredentials::new(
+        client_id.to_string(),
+        Some(token),
+        scopes.to_vec(),
+        Some(now_epoch_secs()),
+    )
 }
 
 /// Host component of an endpoint URL for the auth trace. Only the host is
@@ -1756,15 +1745,5 @@ fn auth_required(instance_id: InstanceId, auth: &AuthConfig) -> super::AuthRequi
         instance_id,
         flow: auth_flow(auth).expect("OAuth auth config must have a flow"),
         scopes: auth.scopes().to_vec(),
-    }
-}
-
-fn map_signing_algorithm(algorithm: &JwtSigningAlgorithm) -> RmcpJwtSigningAlgorithm {
-    match algorithm {
-        JwtSigningAlgorithm::Rs256 => RmcpJwtSigningAlgorithm::RS256,
-        JwtSigningAlgorithm::Rs384 => RmcpJwtSigningAlgorithm::RS384,
-        JwtSigningAlgorithm::Rs512 => RmcpJwtSigningAlgorithm::RS512,
-        JwtSigningAlgorithm::Es256 => RmcpJwtSigningAlgorithm::ES256,
-        JwtSigningAlgorithm::Es384 => RmcpJwtSigningAlgorithm::ES384,
     }
 }
