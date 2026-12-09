@@ -1693,7 +1693,7 @@ async fn gateway_client_mount_scope_isolation_and_live_lifecycle_inner() -> Test
     let response = reqwest::Client::new()
         .post(format!(
             "{}/services/demo/disconnect?scope=agent&agent_id=claude",
-            daemon.core_url
+            daemon.core_url()
         ))
         .send()
         .await?;
@@ -1715,13 +1715,20 @@ async fn gateway_client_mount_scope_isolation_and_live_lifecycle_inner() -> Test
 }
 
 /// One isolated daemon per test. Gateway children are owned by this daemon;
-/// dropping the fixture kills only that daemon, never the user's real one.
+/// dropping the fixture stops its gateways and kills only that daemon, never
+/// the user's real one.
 struct TestDaemon {
     child: tokio::process::Child,
-    core_url: String,
+    /// Where the daemon's HTTP API listens.
+    core: std::net::SocketAddr,
 }
 
 impl TestDaemon {
+    /// The base URL of the daemon's HTTP API.
+    fn core_url(&self) -> String {
+        format!("http://{}", self.core)
+    }
+
     async fn start(
         store_args: &[String],
     ) -> Result<std::sync::Arc<Self>, Box<dyn std::error::Error>> {
@@ -1731,16 +1738,17 @@ impl TestDaemon {
             .map(|pair| PathBuf::from(&pair[1]))
             .ok_or("test daemon requires --config-path")?;
         let dir = config_path.parent().ok_or("config path has no parent")?;
-        let core_port = reserve_local_port();
+        let core = std::net::SocketAddr::from(([127, 0, 0, 1], reserve_local_port()));
         std::fs::write(
             dir.join("config.toml"),
-            format!("[server]\nhost = \"127.0.0.1\"\nport = {core_port}\ncore_enabled = true\nweb_enabled = false\nrpc_port = 0\n"),
+            format!("[server]\nhost = \"127.0.0.1\"\nport = {}\ncore_enabled = true\nweb_enabled = false\nrpc_port = 0\n", core.port()),
         )?;
         // Keep the Unix socket below SUN_LEN even when macOS gives the test a
         // long per-user temp directory.
         let socket = PathBuf::from(format!(
-            "/tmp/mcpstore-gw-{}-{core_port}.sock",
-            std::process::id()
+            "/tmp/mcpstore-gw-{}-{}.sock",
+            std::process::id(),
+            core.port()
         ));
         let pid = dir.join("kernel.pid");
         let home = dir.join("home");
@@ -1758,7 +1766,7 @@ impl TestDaemon {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
             .spawn()?;
-        let core_url = format!("http://127.0.0.1:{core_port}");
+        let core_url = format!("http://{core}");
         let client = reqwest::Client::new();
         // Deadline, not iteration count: a fully parallel suite boots ~10
         // daemons + fixtures at once and daemon startup (plugin bootstrap,
@@ -1774,7 +1782,7 @@ impl TestDaemon {
                 .await
                 .is_ok_and(|response| response.status().is_success())
             {
-                return Ok(std::sync::Arc::new(Self { child, core_url }));
+                return Ok(std::sync::Arc::new(Self { child, core }));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1787,7 +1795,7 @@ impl TestDaemon {
 
     async fn connect_service(&self, service_name: &str, scope_query: &str) -> TestResult {
         let client = reqwest::Client::new();
-        let base = format!("{}/services/{service_name}", self.core_url);
+        let base = format!("{}/services/{service_name}", self.core_url());
         let response = client
             .post(format!("{base}/connect?{scope_query}"))
             .send()
@@ -1817,7 +1825,7 @@ impl TestDaemon {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while tokio::time::Instant::now() < deadline {
             let catalog: serde_json::Value = client
-                .get(format!("{}/tools/list?{scope_query}", self.core_url))
+                .get(format!("{}/tools/list?{scope_query}", self.core_url()))
                 .send()
                 .await?
                 .json()
@@ -1834,6 +1842,34 @@ impl TestDaemon {
         }
         Err(format!("service {service_name} registered but its scope catalog stayed empty").into())
     }
+}
+
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        // A gateway is this daemon's child and outlives a daemon that is
+        // killed. A test that failed after it started one would leave that
+        // gateway running, so the gateways go while the daemon still answers;
+        // `kill_on_drop` then follows for the daemon itself.
+        stop_gateways(self.core);
+    }
+}
+
+/// `POST /gateway/stop` from a `Drop`, which cannot await: one blocking
+/// request with short timeouts, given up on a daemon that no longer answers.
+fn stop_gateways(core: std::net::SocketAddr) {
+    use std::io::{Read, Write};
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&core, Duration::from_secs(2)) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let request = b"POST /gateway/stop HTTP/1.0\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+    if stream.write_all(request).is_err() {
+        return;
+    }
+    // The daemon answers once its gateway is gone; HTTP/1.0 closes after it.
+    let mut sink = [0u8; 1024];
+    while stream.read(&mut sink).is_ok_and(|read| read > 0) {}
 }
 
 struct GatewayChild {
@@ -1855,7 +1891,7 @@ async fn spawn_gateway_on(
     port: u16,
     args: &[String],
 ) -> Result<GatewayChild, Box<dyn std::error::Error>> {
-    let mut url = reqwest::Url::parse(&format!("{}/gateway/start", daemon.core_url))?;
+    let mut url = reqwest::Url::parse(&format!("{}/gateway/start", daemon.core_url()))?;
     let mut query = vec![("port", port.to_string())];
     let mut index = 0;
     while index < args.len() {
@@ -1895,7 +1931,7 @@ async fn spawn_gateway_on(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline {
         let status: serde_json::Value = client
-            .get(format!("{}/gateway/status?port={port}", daemon.core_url))
+            .get(format!("{}/gateway/status?port={port}", daemon.core_url()))
             .send()
             .await?
             .json()
@@ -1917,7 +1953,7 @@ async fn spawn_gateway_on(
 impl GatewayChild {
     async fn shutdown(self) -> String {
         match reqwest::Client::new()
-            .post(format!("{}/gateway/stop", self.daemon.core_url))
+            .post(format!("{}/gateway/stop", self.daemon.core_url()))
             .send()
             .await
         {
@@ -2427,7 +2463,7 @@ async fn gateway_reads_concrete_uris_of_listed_templates_inner() -> TestResult {
     // A disabled template is no longer part of the surface.
     let mut route = reqwest::Url::parse(&format!(
         "{}/services/demo/resource_template_routes",
-        daemon.core_url
+        daemon.core_url()
     ))?;
     route.query_pairs_mut().extend_pairs([
         ("scope", "store"),
