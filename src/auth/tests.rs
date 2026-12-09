@@ -741,6 +741,8 @@ struct DynamicRegOAuthClient {
     /// Authorization server issuer override; empty means the default
     /// `https://issuer.example` so existing fixtures need no setup.
     issuer: Mutex<String>,
+    /// Token lifetime advertised by the token endpoint; `None` means 3600s.
+    expires_in: Mutex<Option<u64>>,
 }
 
 const DEFAULT_MOCK_ISSUER: &str = "https://issuer.example";
@@ -761,6 +763,10 @@ impl DynamicRegOAuthClient {
 
     fn set_issuer(&self, issuer: &str) {
         *self.issuer.lock().unwrap() = issuer.to_string();
+    }
+
+    fn set_expires_in(&self, seconds: u64) {
+        *self.expires_in.lock().unwrap() = Some(seconds);
     }
 
     fn authorization_server_metadata(&self) -> serde_json::Value {
@@ -862,7 +868,7 @@ impl rmcp::transport::auth::OAuthHttpClient for DynamicRegOAuthClient {
                     serde_json::to_vec(&serde_json::json!({
                         "access_token": "dyn-access-token",
                         "token_type": "Bearer",
-                        "expires_in": 3600,
+                        "expires_in": self.expires_in.lock().unwrap().unwrap_or(3600),
                         "refresh_token": "dyn-refresh-token",
                         "scope": "tools.read"
                     }))
@@ -957,6 +963,86 @@ async fn dynamic_registration_credentials_are_isolated_per_issuer() {
         Some("dyn-client-123")
     );
     assert_eq!(oauth_client.register_call_count(), 2);
+}
+
+/// rmcp stopped sending `scope` on refresh-token requests in 3.11 (RFC 6749 §6
+/// makes it optional). Providers that require the parameter reject such a
+/// refresh, so a manager restored from stored credentials must keep sending the
+/// granted scopes — on the explicit refresh path and on the connect path, which
+/// refreshes an expired token internally.
+#[tokio::test]
+async fn token_refresh_keeps_sending_the_granted_scopes() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        registration_endpoint: Some("https://issuer.example/register".to_string()),
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let keyring = test_keyring();
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "refresh-scope").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        keyring,
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let auth = dynamic_auth_config();
+    let base_url = "https://mcp.example/mcp";
+
+    let start = coordinator
+        .begin_authorization(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    let state = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>()
+        .remove("state")
+        .expect("csrf state in URL");
+    coordinator
+        .complete_authorization_callback(instance_id, "the-code", &state, None)
+        .await
+        .unwrap();
+
+    let last_refresh_form = || {
+        oauth_client
+            .token_forms
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|form| form.get("grant_type").map(String::as_str) == Some("refresh_token"))
+            .next_back()
+            .cloned()
+            .expect("a refresh-token request was recorded")
+    };
+
+    // Explicit refresh.
+    coordinator
+        .refresh(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        last_refresh_form().get("scope").map(String::as_str),
+        Some("tools.read")
+    );
+
+    // Connect path: the next refresh stores an already-expired token, so
+    // obtaining an access token has to refresh it again.
+    oauth_client.set_expires_in(0);
+    coordinator
+        .refresh(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    let manager = coordinator
+        .prepare_http_authorization(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    assert!(manager.get_access_token().await.is_ok());
+    assert_eq!(
+        last_refresh_form().get("scope").map(String::as_str),
+        Some("tools.read")
+    );
 }
 
 /// Discovery fixture that publishes OAuth metadata ONLY behind the

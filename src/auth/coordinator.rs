@@ -686,8 +686,8 @@ impl AuthCoordinator {
                         }
                         None => {}
                     }
-                    if !manager
-                        .initialize_from_store()
+                    if !self
+                        .initialize_manager_from_store(&mut manager, &key)
                         .await
                         .map_err(|_| AuthError::RefreshFailed)?
                     {
@@ -785,8 +785,8 @@ impl AuthCoordinator {
             &resolution.metadata,
         )?;
         manager.set_metadata(resolution.metadata);
-        if !manager
-            .initialize_from_store()
+        if !self
+            .initialize_manager_from_store(&mut manager, &key)
             .await
             .map_err(|_| AuthError::AuthorizationStartFailed)?
         {
@@ -908,7 +908,7 @@ impl AuthCoordinator {
             .map_err(|_| AuthError::ProviderFailure)?;
             manager.set_metadata(resolution.metadata.clone());
         }
-        let initialized = match manager.initialize_from_store().await {
+        let initialized = match self.initialize_manager_from_store(&mut manager, &key).await {
             Ok(initialized) => initialized,
             Err(_) => {
                 self.trace(instance_id, "prepare", "store", "error", None)
@@ -1330,6 +1330,30 @@ impl AuthCoordinator {
         manager.set_credential_store(self.credential_store(key));
         manager.set_state_store(self.state_store(key, AUTHORIZATION_STATE_TTL));
         Ok((manager, relaxed))
+    }
+
+    /// Restores stored credentials into a manager built by [`Self::new_manager`].
+    ///
+    /// On success the manager keeps sending the granted `scope` on
+    /// refresh-token requests, as rmcp did before 3.11. RFC 6749 §6 makes the
+    /// parameter optional, but providers that require it — Azure AD v2, for
+    /// one — reject a refresh without it.
+    async fn initialize_manager_from_store(
+        &self,
+        manager: &mut AuthorizationManager,
+        key: &AuthCredentialKey,
+    ) -> Result<bool, RmcpAuthError> {
+        if !manager.initialize_from_store().await? {
+            return Ok(false);
+        }
+        let granted_scopes = self
+            .credential_store(key)
+            .load()
+            .await?
+            .map(|stored| stored.granted_scopes)
+            .unwrap_or_default();
+        manager.set_refresh_scopes(granted_scopes);
+        Ok(true)
     }
 
     /// Credential slot key plus metadata resolved ahead of manager
