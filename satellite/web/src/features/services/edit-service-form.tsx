@@ -22,12 +22,19 @@ export function EditServiceForm({
   service: ServiceInstance
 }) {
   const { t } = useI18n()
-  const { configFields, onSubmit, previewFormat, setConfigFields, setPreviewFormat, submitting } =
-    useEditServiceForm({
-      onCancel,
-      onUpdated,
-      service,
-    })
+  const {
+    configFields,
+    keyring,
+    onSubmit,
+    previewFormat,
+    setConfigFields,
+    setPreviewFormat,
+    submitting,
+  } = useEditServiceForm({
+    onCancel,
+    onUpdated,
+    service,
+  })
 
   const scopeLabel =
     service.scope.type === "store" ? t("store") : `${t("agent")} ${service.scope.agent_id}`
@@ -54,7 +61,11 @@ export function EditServiceForm({
               <Input value={transportLabel} readOnly />
             </Field>
 
-            <ServiceConfigFormFields fields={configFields} onFieldsChange={setConfigFields} />
+            <ServiceConfigFormFields
+              fields={configFields}
+              keyring={keyring}
+              onFieldsChange={setConfigFields}
+            />
           </FieldGroup>
         </ScrollPane>
 

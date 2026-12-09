@@ -102,6 +102,13 @@ export type AuthStatusView = {
   /** A stored identity was rejected even after a refresh attempt: a login
    * had completed earlier, so a plain repeat is not the obvious fix. */
   last_identity_rejected?: boolean
+  /** The system keyring holds a client secret for this exact grant (client
+   * identity, scopes, resource): `true` stored, `false` known absent, absent
+   * when the keyring could not be read. The value itself is never returned. */
+  client_secret_stored?: boolean
+  /** Same for the private key: the `private_key_jwt` client key or the
+   * jwt-bearer signing key. */
+  private_key_stored?: boolean
   /** Ordered steps of the most recent auth operations, newest last. */
   trace?: AuthTraceStep[]
 }
@@ -572,6 +579,8 @@ export {
   patchServiceScopeAuth,
   saveServiceClientSecret,
   clearServiceClientSecret,
+  saveServicePrivateKey,
+  clearServicePrivateKey,
   removeServiceScope,
   updateServiceScope,
   parseKvLines,

@@ -4,12 +4,13 @@ import { toast } from "sonner"
 import {
   addServiceFromConfig,
   connectInstance,
-  saveServiceClientSecret,
   type ScopeView,
   type ServiceRestartPolicy,
   type ServiceStartupPolicy,
 } from "@/lib/api"
 import { buildServiceLifecycleConfig } from "@/features/services/service-lifecycle"
+import { persistKeyringEdits } from "@/features/services/keyring-credentials"
+import { useI18n } from "@/lib/i18n-context"
 import {
   DEFAULT_SERVICE_CONFIG_FIELDS,
   fieldsToConfig,
@@ -61,6 +62,7 @@ export function useAddServiceForm({
   const [startupPolicy, setStartupPolicy] = useState<ServiceStartupPolicy>("lazy")
   const [restartPolicy, setRestartPolicy] = useState<ServiceRestartPolicy>("no")
   const [submittingIntent, setSubmittingIntent] = useState<AddServiceIntent | null>(null)
+  const { t } = useI18n()
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -101,28 +103,17 @@ export function useAddServiceForm({
         protocolVersion: configFields.protocolVersion,
       })
 
+      // The keyring values are transient (never serialized into the config):
+      // store them once the service exists and before any connect, which
+      // needs them to authenticate. Best-effort.
+      await persistKeyringEdits({ serviceName: name, scope: scopeRef }, configFields, t)
+
       if (intent === "add-connect") {
         // One-shot connect for this add only — does not change startup_policy.
         await connectInstance({ service_name: name, scope: scopeRef })
         toast.success("Service added and connecting")
       } else {
         toast.success("Service added")
-      }
-
-      // The client secret is transient (never serializes into the config):
-      // persist it to the keyring after the service exists. Best-effort.
-      const clientSecret = configFields.oauthClientSecret?.trim()
-      if (clientSecret) {
-        try {
-          await saveServiceClientSecret({
-            serviceName: name,
-            scope: scopeRef,
-            clientSecret,
-          })
-          setConfigFields((fields) => ({ ...fields, oauthClientSecret: "" }))
-        } catch (err) {
-          toast.warning(err instanceof Error ? err.message : "Saving the client secret failed")
-        }
       }
 
       await onAdded()

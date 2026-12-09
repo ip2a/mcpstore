@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "npm run check:auth-policy",
+    "test": "npm run check:auth-policy && node scripts/check-auth-handoff-store.mjs && node scripts/check-auth-plan.mjs",
     "check:auth-policy": "node scripts/check-credential-header-policy.mjs",
     "generate:i18n": "node scripts/generate-i18n.mjs",
     "dev": "npm run generate:i18n && vite --host 127.0.0.1",

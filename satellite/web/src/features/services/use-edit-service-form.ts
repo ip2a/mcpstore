@@ -3,12 +3,17 @@ import { toast } from "sonner"
 
 import {
   fieldsToConfig,
+  movesKeyringSlot,
   serviceInstanceToFields,
+  type KeyringPresence,
   type ServiceConfigFields,
   type ServiceConfigFormat,
 } from "@/features/services/service-config-draft"
-import { getServiceScopeDescriptor, saveServiceClientSecret, updateServiceScope } from "@/lib/api"
+import { getServiceScopeDescriptor, updateServiceScope } from "@/lib/api"
 import type { ServiceInstance } from "@/lib/api"
+import { useI18n } from "@/lib/i18n-context"
+import { useServiceAuthQuery } from "@/features/services/queries"
+import { persistKeyringEdits } from "@/features/services/keyring-credentials"
 
 export function useEditServiceForm({
   onCancel,
@@ -23,6 +28,17 @@ export function useEditServiceForm({
   const [configFields, setConfigFields] = useState<ServiceConfigFields>(initialFields)
   const [previewFormat, setPreviewFormat] = useState<ServiceConfigFormat>("json")
   const [submitting, setSubmitting] = useState(false)
+  const { t } = useI18n()
+  // The form shows whether the keyring already holds a value for the grant
+  // being saved; an unreadable or not-yet-loaded status is "unknown", never
+  // "absent". An edit that moves the slot leaves the stored value behind.
+  const stored = useServiceAuthQuery(service).data
+  const slotMoved = movesKeyringSlot(initialFields, configFields)
+  const keyring: KeyringPresence = {
+    client_secret_stored: slotMoved ? false : stored?.client_secret_stored,
+    private_key_stored: slotMoved ? false : stored?.private_key_stored,
+    detached: slotMoved && Boolean(stored?.client_secret_stored || stored?.private_key_stored),
+  }
 
   useEffect(() => {
     setConfigFields(initialFields)
@@ -58,22 +74,15 @@ export function useEditServiceForm({
       })
       toast.success("Service updated")
 
-      // The client secret is transient (never serializes into the config):
-      // persist it to the keyring after the descriptor save. Best-effort —
-      // a keyring failure must not undo the saved service.
-      const clientSecret = configFields.oauthClientSecret?.trim()
-      if (clientSecret) {
-        try {
-          await saveServiceClientSecret({
-            serviceName: service.service_name,
-            scope: service.scope,
-            clientSecret,
-          })
-          setConfigFields((fields) => ({ ...fields, oauthClientSecret: "" }))
-        } catch (err) {
-          toast.warning(err instanceof Error ? err.message : "Saving the client secret failed")
-        }
-      }
+      // The keyring values are transient (never serialized into the config):
+      // apply their edits after the descriptor save, which keyed their slot.
+      // Best-effort — a keyring failure must not undo the saved service.
+      const pending = await persistKeyringEdits(
+        { serviceName: service.service_name, scope: service.scope },
+        configFields,
+        t,
+      )
+      setConfigFields((fields) => ({ ...fields, ...pending }))
 
       await onUpdated()
       onCancel()
@@ -86,6 +95,7 @@ export function useEditServiceForm({
 
   return {
     configFields,
+    keyring,
     onSubmit,
     previewFormat,
     setConfigFields,

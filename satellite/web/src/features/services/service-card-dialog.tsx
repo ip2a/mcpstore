@@ -224,12 +224,19 @@ function ServiceCardDialogBody({
     () => methodByJsonrpcId(sessionFrames.frames),
     [sessionFrames.frames],
   )
-  const { configFields, onSubmit, previewFormat, setConfigFields, setPreviewFormat, submitting } =
-    useEditServiceForm({
-      onCancel: () => setActiveTab("preview"),
-      onUpdated,
-      service,
-    })
+  const {
+    configFields,
+    keyring,
+    onSubmit,
+    previewFormat,
+    setConfigFields,
+    setPreviewFormat,
+    submitting,
+  } = useEditServiceForm({
+    onCancel: () => setActiveTab("preview"),
+    onUpdated,
+    service,
+  })
 
   useEffect(() => {
     setActiveTab(initialTab)
@@ -420,6 +427,7 @@ function ServiceCardDialogBody({
                   <QuietScroll className="h-full">
                     <ServiceConfigFormFields
                       fields={configFields}
+                      keyring={keyring}
                       onFieldsChange={setConfigFields}
                     />
                   </QuietScroll>

@@ -1,6 +1,8 @@
+import type { ChangeEvent } from "react"
 import { FieldCollapsible } from "@/components/shared/field-collapsible"
 import { KeyValuePairsEditor } from "@/components/shared/key-value-pairs-editor"
 import { StringListEditor } from "@/components/shared/string-list-editor"
+import { Button } from "@/components/ui/button"
 import { Field, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
@@ -11,16 +13,19 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Switch } from "@/components/ui/switch"
+import { Textarea } from "@/components/ui/textarea"
 import { useI18n } from "@/lib/i18n-context"
 import {
   getAuthPlan,
   getUiTransportMode,
+  MACHINE_CLIENT_AUTH_METHODS,
   OAUTH_CLIENT_AUTH_METHODS,
+  usesKeyring,
+  type AuthMethodSelection,
+  type KeyringPresence,
   type OAuthClientAuthMethod,
   type OAuthRegistrationStrategy,
-  type AuthMethodSelection,
   type ServiceConfigFields,
 } from "@/features/services/service-config-draft"
 import { AlertCircleIcon, ShieldCheckIcon, TriangleAlertIcon } from "lucide-react"
@@ -72,6 +77,20 @@ function switchAuthMethod(
       : fields.headersText
     return { authMethod: method, bearerToken: "", headersText: restored }
   }
+  // Each grant offers its own client authentication methods: never leave the
+  // form on one the new grant cannot serialize.
+  if (method === "client_credentials") {
+    return {
+      authMethod: method,
+      oauthClientAuthMethod:
+        fields.oauthClientAuthMethod === "private_key_jwt"
+          ? "private_key_jwt"
+          : "client_secret_post",
+    }
+  }
+  if (fields.oauthClientAuthMethod === "private_key_jwt") {
+    return { authMethod: method, oauthClientAuthMethod: "none" }
+  }
   return { authMethod: method }
 }
 
@@ -80,11 +99,20 @@ export function ServiceConfigFormFields({
   fields,
   onFieldsChange,
   showOauth = true,
+  keyring,
+  supportsKeyring = true,
 }: {
   className?: string
   fields: ServiceConfigFields
   onFieldsChange: (fields: ServiceConfigFields) => void
   showOauth?: boolean
+  /** What the system keyring holds for the saved grant; absent for a
+   * service that does not exist yet. */
+  keyring?: KeyringPresence
+  /** False where a typed value could never reach the keyring (the client
+   * config document editor only serializes the config): the keyring inputs
+   * are hidden. */
+  supportsKeyring?: boolean
 }) {
   const { t } = useI18n()
   const connectionMode = getUiTransportMode(fields.transport)
@@ -211,11 +239,21 @@ export function ServiceConfigFormFields({
           ) : null}
 
           {fields.authMethod === "client_credentials" ? (
-            <MachineCredentialsFields fields={fields} onFieldsChange={updateFields} />
+            <MachineCredentialsFields
+              fields={fields}
+              keyring={keyring}
+              onFieldsChange={updateFields}
+              supportsKeyring={supportsKeyring}
+            />
           ) : null}
 
           {fields.authMethod === "jwt_bearer" ? (
-            <JwtBearerFields fields={fields} onFieldsChange={updateFields} />
+            <JwtBearerFields
+              fields={fields}
+              keyring={keyring}
+              onFieldsChange={updateFields}
+              supportsKeyring={supportsKeyring}
+            />
           ) : null}
 
           {showOauth && (fields.authMethod === "oauth" || fields.authMethod === "auto") ? (
@@ -223,7 +261,12 @@ export function ServiceConfigFormFields({
               title={t("authAdvancedSettings")}
               defaultOpen={fields.authMethod === "oauth"}
             >
-              <OAuthAdvancedFields fields={fields} onFieldsChange={updateFields} />
+              <OAuthAdvancedFields
+                fields={fields}
+                keyring={keyring}
+                onFieldsChange={updateFields}
+                supportsKeyring={supportsKeyring}
+              />
             </FieldCollapsible>
           ) : null}
 
@@ -239,7 +282,7 @@ export function ServiceConfigFormFields({
             />
           </FieldCollapsible>
 
-          <AuthPlanPreview fields={fields} />
+          <AuthPlanPreview fields={fields} keyring={keyring} />
         </>
       )}
     </div>
@@ -251,11 +294,16 @@ export function ServiceConfigFormFields({
 function OAuthAdvancedFields({
   fields,
   onFieldsChange,
+  keyring,
+  supportsKeyring,
 }: {
   fields: ServiceConfigFields
   onFieldsChange: (partial: Partial<ServiceConfigFields>) => void
+  keyring?: KeyringPresence
+  supportsKeyring: boolean
 }) {
   const { t } = useI18n()
+  const used = usesKeyring(fields)
 
   return (
     <div className="flex flex-col gap-3">
@@ -323,25 +371,18 @@ function OAuthAdvancedFields({
         </Field>
       ) : null}
 
-      {fields.oauthStrategy === "prereg" ? (
-        <Field>
-          <FieldLabel htmlFor="config-oauth-client-secret">
-            {t("oauthClientSecretLabel")}
-          </FieldLabel>
-          <Input
-            id="config-oauth-client-secret"
-            type="password"
-            autoComplete="new-password"
-            value={fields.oauthClientSecret}
-            placeholder={
-              fields.oauthClientAuthMethod === "none"
-                ? t("oauthClientSecretPlaceholderPublic")
-                : t("oauthClientSecretPlaceholderReplace")
-            }
-            onChange={(event) => onFieldsChange({ oauthClientSecret: event.target.value })}
-          />
-          <span className="text-xs text-muted-foreground">{t("oauthClientSecretHint")}</span>
-        </Field>
+      {used.secret ? (
+        <KeyringValueField
+          id="config-oauth-client-secret"
+          label={t("oauthClientSecretLabel")}
+          placeholderNew={t("oauthClientSecretPlaceholderNew")}
+          value={fields.oauthClientSecret}
+          onValueChange={(oauthClientSecret) => onFieldsChange({ oauthClientSecret })}
+          clear={fields.oauthClearClientSecret}
+          onClearChange={(oauthClearClientSecret) => onFieldsChange({ oauthClearClientSecret })}
+          stored={keyring?.client_secret_stored === true}
+          hidden={!supportsKeyring}
+        />
       ) : null}
 
       {fields.oauthStrategy === "cimd" || fields.oauthStrategy === "auto" ? (
@@ -395,18 +436,103 @@ function OAuthAdvancedFields({
   )
 }
 
-/** Machine-to-machine grant: client_id editable, the rest of the configured
- * grant (auth method, JWT algorithm, resource/audience) is preserved. The
- * secret or private key lives in the system keyring and is managed from the
- * service's authorization panel. */
+/** A write-only system-keyring value: the stored one is never read back, so
+ * the field only knows whether it exists. Typing replaces it on save, Remove
+ * queues the deletion for the next save, Undo drops the pending edit. */
+function KeyringValueField({
+  id,
+  label,
+  value,
+  onValueChange,
+  clear,
+  onClearChange,
+  stored,
+  placeholderNew,
+  multiline = false,
+  hidden = false,
+}: {
+  id: string
+  label: string
+  value: string
+  onValueChange: (value: string) => void
+  clear: boolean
+  onClearChange: (clear: boolean) => void
+  /** Whether the system keyring holds a value for this grant. */
+  stored: boolean
+  placeholderNew: string
+  /** A PEM key is pasted as visible multi-line text. */
+  multiline?: boolean
+  /** Nothing can reach the keyring from this form: no input at all. */
+  hidden?: boolean
+}) {
+  const { t } = useI18n()
+  // The single hook stays above the early return.
+  if (hidden) return null
+  const pending = clear || Boolean(value)
+  const sharedProps = {
+    id,
+    value,
+    autoComplete: "off",
+    placeholder: stored ? t("oauthClientSecretPlaceholderReplace") : placeholderNew,
+    onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      onClearChange(false)
+      onValueChange(event.target.value)
+    },
+  }
+
+  return (
+    <Field>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      {multiline ? (
+        <Textarea {...sharedProps} className="min-h-24 font-mono" spellCheck={false} />
+      ) : (
+        <Input {...sharedProps} type="password" autoComplete="new-password" />
+      )}
+      <div className="flex items-start justify-between gap-2">
+        <span className="text-xs text-muted-foreground">
+          {clear
+            ? t("keyringValueWillBeRemoved")
+            : value
+              ? t("keyringValueWillBeSaved")
+              : stored
+                ? t("keyringValueStored")
+                : t("oauthClientSecretHint")}
+        </span>
+        {stored || pending ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            className="-me-2 shrink-0 text-muted-foreground"
+            onClick={() => {
+              onValueChange("")
+              onClearChange(!pending)
+            }}
+          >
+            {pending ? t("keyringUndo") : t("keyringRemove")}
+          </Button>
+        ) : null}
+      </div>
+    </Field>
+  )
+}
+
+/** Machine-to-machine grant: client_id, client authentication, and the
+ * keyring value it needs are editable; the rest of the configured grant
+ * (JWT algorithm, resource, audience) is preserved. */
 function MachineCredentialsFields({
   fields,
   onFieldsChange,
+  keyring,
+  supportsKeyring,
 }: {
   fields: ServiceConfigFields
   onFieldsChange: (partial: Partial<ServiceConfigFields>) => void
+  keyring?: KeyringPresence
+  supportsKeyring: boolean
 }) {
   const { t } = useI18n()
+  const used = usesKeyring(fields)
 
   return (
     <div className="flex flex-col gap-3">
@@ -420,24 +546,76 @@ function MachineCredentialsFields({
           onChange={(event) => onFieldsChange({ oauthClientId: event.target.value })}
         />
       </Field>
+      <Field>
+        <FieldLabel htmlFor="config-machine-client-auth">
+          {t("oauthClientAuthMethodLabel")}
+        </FieldLabel>
+        <Select
+          value={fields.oauthClientAuthMethod}
+          onValueChange={(value) =>
+            onFieldsChange({ oauthClientAuthMethod: value as OAuthClientAuthMethod })
+          }
+        >
+          <SelectTrigger id="config-machine-client-auth" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {MACHINE_CLIENT_AUTH_METHODS.map((method) => (
+              <SelectItem key={method} value={method}>
+                {t(`oauthClientAuthMethod_${method}`)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </Field>
+      {used.privateKey ? (
+        <KeyringValueField
+          id="config-machine-private-key"
+          label={t("oauthPrivateKeyLabel")}
+          placeholderNew="-----BEGIN PRIVATE KEY-----"
+          value={fields.oauthPrivateKey}
+          onValueChange={(oauthPrivateKey) => onFieldsChange({ oauthPrivateKey })}
+          clear={fields.oauthClearPrivateKey}
+          onClearChange={(oauthClearPrivateKey) => onFieldsChange({ oauthClearPrivateKey })}
+          stored={keyring?.private_key_stored === true}
+          multiline
+          hidden={!supportsKeyring}
+        />
+      ) : used.secret ? (
+        <KeyringValueField
+          id="config-machine-client-secret"
+          label={t("oauthClientSecretLabel")}
+          placeholderNew={t("oauthClientSecretPlaceholderNew")}
+          value={fields.oauthClientSecret}
+          onValueChange={(oauthClientSecret) => onFieldsChange({ oauthClientSecret })}
+          clear={fields.oauthClearClientSecret}
+          onClearChange={(oauthClearClientSecret) => onFieldsChange({ oauthClearClientSecret })}
+          stored={keyring?.client_secret_stored === true}
+          hidden={!supportsKeyring}
+        />
+      ) : null}
       <p className="text-xs text-muted-foreground">{t("machineCredentialsHint")}</p>
     </div>
   )
 }
 
 /** Cross-app access (XAA): the identity fields of the RFC 7523 jwt-bearer
- * grant. The signing key (and optional client secret) live in the system
- * keyring and are managed from the service's authorization panel; the rest
- * of the configured grant (issuer, audience, resource, email, algorithms)
- * round-trips untouched. */
+ * grant, its optional client authentication, and the signing key it needs in
+ * the system keyring; the rest of the configured grant (issuer, audience,
+ * resource, email, algorithms) round-trips untouched. */
 function JwtBearerFields({
   fields,
   onFieldsChange,
+  keyring,
+  supportsKeyring,
 }: {
   fields: ServiceConfigFields
   onFieldsChange: (partial: Partial<ServiceConfigFields>) => void
+  keyring?: KeyringPresence
+  supportsKeyring: boolean
 }) {
   const { t } = useI18n()
+  const used = usesKeyring(fields)
 
   return (
     <div className="flex flex-col gap-3">
@@ -477,6 +655,53 @@ function JwtBearerFields({
         <span className="text-xs text-muted-foreground">{t("jwtBearerTokenEndpointHint")}</span>
       </Field>
       <Field>
+        <FieldLabel htmlFor="config-jwt-bearer-client-auth">
+          {t("oauthClientAuthMethodLabel")}
+        </FieldLabel>
+        <Select
+          value={fields.oauthClientAuthMethod}
+          onValueChange={(value) =>
+            onFieldsChange({ oauthClientAuthMethod: value as OAuthClientAuthMethod })
+          }
+        >
+          <SelectTrigger id="config-jwt-bearer-client-auth" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {OAUTH_CLIENT_AUTH_METHODS.map((method) => (
+              <SelectItem key={method} value={method}>
+                {t(`oauthClientAuthMethod_${method}`)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </Field>
+      <KeyringValueField
+        id="config-jwt-bearer-private-key"
+        label={t("oauthPrivateKeyLabel")}
+        placeholderNew="-----BEGIN PRIVATE KEY-----"
+        value={fields.oauthPrivateKey}
+        onValueChange={(oauthPrivateKey) => onFieldsChange({ oauthPrivateKey })}
+        clear={fields.oauthClearPrivateKey}
+        onClearChange={(oauthClearPrivateKey) => onFieldsChange({ oauthClearPrivateKey })}
+        stored={keyring?.private_key_stored === true}
+        multiline
+        hidden={!supportsKeyring}
+      />
+      {used.secret ? (
+        <KeyringValueField
+          id="config-jwt-bearer-client-secret"
+          label={t("oauthClientSecretLabel")}
+          placeholderNew={t("oauthClientSecretPlaceholderNew")}
+          value={fields.oauthClientSecret}
+          onValueChange={(oauthClientSecret) => onFieldsChange({ oauthClientSecret })}
+          clear={fields.oauthClearClientSecret}
+          onClearChange={(oauthClearClientSecret) => onFieldsChange({ oauthClearClientSecret })}
+          stored={keyring?.client_secret_stored === true}
+          hidden={!supportsKeyring}
+        />
+      ) : null}
+      <Field>
         <FieldLabel htmlFor="config-jwt-bearer-scopes">{t("oauthScopeOverrideLabel")}</FieldLabel>
         <Input
           id="config-jwt-bearer-scopes"
@@ -492,9 +717,17 @@ function JwtBearerFields({
 
 /** Plan preview: at most the first blocker (destructive) + first warning
  * (amber), then the step list. Plans only — it never claims remote results. */
-function AuthPlanPreview({ fields }: { fields: ServiceConfigFields }) {
+function AuthPlanPreview({
+  fields,
+  keyring,
+}: {
+  fields: ServiceConfigFields
+  keyring?: KeyringPresence
+}) {
   const { t } = useI18n()
-  const { entries } = getAuthPlan(fields)
+  const { entries } = getAuthPlan(fields, keyring)
+  const text = (entry: (typeof entries)[number]) =>
+    t(entry.key, entry.nameKey ? { name: t(entry.nameKey) } : entry.values)
   const blocker = entries.find((entry) => entry.kind === "blocker")
   const warning = entries.find((entry) => entry.kind === "warning")
   const steps = entries.filter((entry) => entry.kind === "step")
@@ -505,20 +738,23 @@ function AuthPlanPreview({ fields }: { fields: ServiceConfigFields }) {
       {blocker ? (
         <p className="flex items-start gap-2 font-medium text-destructive">
           <AlertCircleIcon className="mt-0.5 size-3.5 shrink-0" />
-          {t(blocker.key, blocker.values)}
+          {text(blocker)}
         </p>
       ) : null}
       {warning ? (
         <p className="flex items-start gap-2 text-amber-600 dark:text-amber-400">
           <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
-          {t(warning.key, warning.values)}
+          {text(warning)}
         </p>
       ) : null}
       <ol className="flex flex-col gap-1">
         {steps.map((step) => (
-          <li key={step.key} className="flex items-start gap-2 text-muted-foreground">
+          <li
+            key={step.nameKey ? `${step.key}-${step.nameKey}` : step.key}
+            className="flex items-start gap-2 text-muted-foreground"
+          >
             <span aria-hidden className="mt-[0.15rem] size-1 shrink-0 rounded-full bg-current" />
-            {t(step.key, step.values)}
+            {text(step)}
           </li>
         ))}
       </ol>

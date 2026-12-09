@@ -191,6 +191,34 @@ export async function clearServiceClientSecret(input: { serviceName: string; sco
   })
 }
 
+/** Saves a PEM private key into the system keyring: the `private_key_jwt`
+ * client key or the jwt-bearer signing key. */
+export async function saveServicePrivateKey(input: {
+  serviceName: string
+  scope: ScopeRef
+  privateKeyPem: string
+}) {
+  const query =
+    input.scope.type === "store"
+      ? "scope=store"
+      : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
+  return api(`/services/${encodeURIComponent(input.serviceName)}/auth/private-key?${query}`, {
+    method: "POST",
+    body: JSON.stringify({ private_key_pem: input.privateKeyPem }),
+  })
+}
+
+/** Removes a previously saved private key from the system keyring. */
+export async function clearServicePrivateKey(input: { serviceName: string; scope: ScopeRef }) {
+  const query =
+    input.scope.type === "store"
+      ? "scope=store"
+      : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
+  return api(`/services/${encodeURIComponent(input.serviceName)}/auth/private-key?${query}`, {
+    method: "DELETE",
+  })
+}
+
 /**
  * Read-only scope descriptor lookup (`null` when undeclared). Full-descriptor
  * writers that don't own lifecycle — the edit form — echo it back on save so

@@ -50,14 +50,25 @@ import { hasExplicitCredentials } from "@/features/services/credential-headers"
 import { useQueryClient } from "@tanstack/react-query"
 import { FieldCollapsible } from "@/components/shared/field-collapsible"
 import { cn } from "@/lib/utils"
-import { isRecord } from "@/features/services/service-config-draft"
+import {
+  configToFields,
+  isRecord,
+  usesKeyring,
+  type KeyringCredential,
+} from "@/features/services/service-config-draft"
 
 type Translate = ReturnType<typeof useI18n>["t"]
 
 /** The user's authentication method intent, derived from the effective
  * config (`auth_method` field + grant type). Mirrors the backend
  * `AuthMethod` enum; absent field = Auto. */
-export type EffectiveAuthMethod = "auto" | "none" | "bearer" | "oauth" | "client_credentials"
+export type EffectiveAuthMethod =
+  | "auto"
+  | "none"
+  | "bearer"
+  | "oauth"
+  | "client_credentials"
+  | "jwt_bearer"
 
 export function effectiveAuthMethod(effectiveConfig: unknown): EffectiveAuthMethod {
   if (!isRecord(effectiveConfig)) return "auto"
@@ -66,14 +77,39 @@ export function effectiveAuthMethod(effectiveConfig: unknown): EffectiveAuthMeth
     method === "none" ||
     method === "bearer" ||
     method === "oauth" ||
-    method === "client_credentials"
+    method === "client_credentials" ||
+    method === "jwt_bearer"
   ) {
     return method
   }
   const authType = isRecord(effectiveConfig.auth) ? effectiveConfig.auth.type : undefined
   if (authType === "oauth_authorization_code") return "oauth"
   if (authType === "oauth_client_credentials") return "client_credentials"
+  if (authType === "oauth_jwt_bearer") return "jwt_bearer"
   return "auto"
+}
+
+const KEYRING_MISSING_KEYS: Record<KeyringCredential, string> = {
+  secret: "authChallengeKeyringSecretMissing",
+  privateKey: "authChallengeKeyringPrivateKeyMissing",
+}
+
+/** The i18n key naming the keyring value a machine grant authenticates with
+ * but is known not to have; `null` for interactive grants, a stored value,
+ * or an unreadable keyring. The exchange cannot succeed without it, so the
+ * guidance points at the input instead of offering a login that fails. */
+function missingKeyringCredentialKey(
+  config: Record<string, unknown>,
+  auth: AuthStatusView | undefined,
+): string | null {
+  const used = usesKeyring(configToFields(config))
+  if (used.privateKey && auth?.private_key_stored === false) {
+    return KEYRING_MISSING_KEYS.privateKey
+  }
+  if (used.secret && auth?.client_secret_stored === false) {
+    return KEYRING_MISSING_KEYS.secret
+  }
+  return null
 }
 
 function authStatusLabel(status: AuthStatus, t: Translate) {
@@ -327,7 +363,12 @@ function ServiceAuthActionsView({
   }
 
   const pending = Boolean(busy) || auth.status === "authorizing" || auth.status === "refreshing"
-  const canLogin = auth.status === "unauthenticated" || auth.status === "error"
+  // Client credentials and jwt-bearer exchange a token without a browser.
+  const machine = auth.flow === "client_credentials" || auth.flow === "jwt_bearer"
+  const missingKeyring = machine
+    ? missingKeyringCredentialKey(service.effective_config, auth)
+    : null
+  const canLogin = (auth.status === "unauthenticated" || auth.status === "error") && !missingKeyring
   const canRefresh = auth.status === "authenticated"
   const canLogout = auth.status === "authenticated" || auth.status === "scope_upgrade_required"
   const canUpgrade = auth.status === "scope_upgrade_required" && Boolean(auth.required_scope)
@@ -342,12 +383,18 @@ function ServiceAuthActionsView({
     canReauthorize ||
     canRefresh ||
     canLogout ||
-    auth.status === "authorizing"
+    auth.status === "authorizing" ||
+    Boolean(missingKeyring)
 
   if (!hasMeta) return null
 
   return (
     <div className="flex flex-col gap-3">
+      {missingKeyring ? (
+        <GuidanceLine icon={<KeyRoundIcon className="mt-0.5 size-4 shrink-0" />}>
+          {t(missingKeyring)}
+        </GuidanceLine>
+      ) : null}
       {auth.scopes?.length ? (
         <p className="break-words text-sm text-muted-foreground">
           {t("oauthScopes")}: <span className="font-mono">{auth.scopes.join(" ")}</span>
@@ -376,7 +423,7 @@ function ServiceAuthActionsView({
             ) : (
               <LogInIcon data-icon="inline-start" />
             )}
-            {t("oauthLogin")}
+            {t(machine ? "oauthLoginMachine" : "oauthLogin")}
           </Button>
         ) : null}
         {canUpgrade ? (
@@ -526,10 +573,13 @@ function ProtectedServiceGuidance({
     )
   }
 
-  if (method === "client_credentials") {
+  if (method === "client_credentials" || method === "jwt_bearer") {
     return (
       <GuidanceLine icon={<KeyRoundIcon className="mt-0.5 size-4 shrink-0" />}>
-        {t("authChallengeMachineCredentials")}
+        {t(
+          missingKeyringCredentialKey(service.effective_config, auth) ??
+            "authChallengeMachineCredentials",
+        )}
       </GuidanceLine>
     )
   }

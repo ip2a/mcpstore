@@ -612,6 +612,7 @@ export function ClientMcpEntryDialog({
                       <ServiceConfigFormFields
                         fields={configFields}
                         showOauth={Boolean(originalEntry.auth)}
+                        supportsKeyring={false}
                         onFieldsChange={setConfigFields}
                       />
                     </QuietScroll>
