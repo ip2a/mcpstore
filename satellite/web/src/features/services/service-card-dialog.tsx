@@ -24,7 +24,7 @@ import {
   ServiceConfigHandshakePane,
   ServiceConfigPreviewPane,
 } from "@/features/services/add-service-playground-aside"
-import { useServiceDetailQuery } from "@/features/services/queries"
+import { useServiceAuthQuery, useServiceDetailQuery } from "@/features/services/queries"
 import { useServiceRouteQuery } from "@/features/routes/queries"
 import {
   ServiceRoutePane,
@@ -215,6 +215,7 @@ function ServiceCardDialogBody({
   const routePaneRef = useRef<ServiceRoutePaneHandle>(null)
   const detailQuery = useServiceDetailQuery(listService, open)
   const service = detailQuery.data || listService
+  const authChallenge = useServiceAuthQuery(service).data?.tool_result_challenge === true
   const isSessionsTab = activeTab === "sessions"
   const connecting = isServiceStarting(service.state, busy, service.instance_id)
   const sessionFrames = useServiceCardSessionFrames(service.instance_id, open && isSessionsTab, {
@@ -303,7 +304,10 @@ function ServiceCardDialogBody({
           </DialogDescription>
         </DialogHeader>
 
-        {isAuthFailure(service) && (
+        {/* A sign-in need the user can act on here: a 401 on the connection
+            (recorded as a failure) or a challenge on a tool result (the
+            session stays open, so only the auth view carries it). */}
+        {(isAuthFailure(service) || authChallenge) && (
           <div className="shrink-0 border-b px-5 py-3" aria-live="polite">
             <ServiceAuthPanel service={service} />
           </div>
