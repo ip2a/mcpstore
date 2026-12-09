@@ -876,7 +876,9 @@ async fn help_is_the_entrys_own_manual_and_needs_no_mount() {
 #[tokio::test]
 async fn a_wrong_use_says_what_the_bash_entry_says() {
     let fixture = published().await;
-    let needs = "--name needs a value. Use --name=VALUE for a value starting with --.";
+    // An option whose name is not the `name` of the advice's wording, so that
+    // the advice is checked to repeat the option it was given.
+    let needs = "--times needs a value. Use --times=VALUE for a value starting with --.";
     for (form, message) in [
         (vec!["--help=1"], "--help takes no value."),
         (vec!["--pretty=1"], "--pretty expects true or false."),
@@ -884,9 +886,13 @@ async fn a_wrong_use_says_what_the_bash_entry_says() {
             vec!["--pretty", "--pretty", "--times=1"],
             "Duplicate option --pretty.",
         ),
-        (vec!["--name"], needs),
-        (vec!["--name", "--value"], needs),
-        (vec!["--name", "--"], needs),
+        (vec!["--times"], needs),
+        (vec!["--times", "--value"], needs),
+        (vec!["--times", "--"], needs),
+        (
+            vec!["--name"],
+            "--name needs a value. Use --name=VALUE for a value starting with --.",
+        ),
         (vec!["--nope=1"], "unknown option --nope"),
         (vec!["--Name=Ann"], "unknown option --Name"),
         (vec!["--", "--pretty", "1"], "unknown option --pretty"),

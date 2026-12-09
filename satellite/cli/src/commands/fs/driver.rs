@@ -556,7 +556,7 @@ fn separate(
             None => {
                 if next.filter(|_| !dashes).is_none() {
                     return Err(format!(
-                        "--{name} needs a value. Use --name=VALUE for a value starting with --."
+                        "--{name} needs a value. Use --{name}=VALUE for a value starting with --."
                     ));
                 }
                 index += 1;
