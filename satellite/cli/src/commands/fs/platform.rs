@@ -2,7 +2,7 @@
 //! permission, the no-replace rename and the path limit. The publisher above
 //! it is one code path for macOS, Linux and Windows.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 
@@ -349,4 +349,96 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
     }
     units.push(0);
     Ok(units)
+}
+
+/// The pipe a Windows entry hands its envelope over on: the one it made
+/// inheritable and named by its number (a handle on Windows, a descriptor on
+/// Unix). The entry keeps its own standard input, which this process inherits
+/// and reads only when the arguments call for it. The pipe is read through a
+/// copy, so a number that is no pipe is refused and nothing of this process is
+/// closed by it.
+pub(crate) fn inherited_pipe(number: u64) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd as _;
+
+        let descriptor = i32::try_from(number)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "not a file descriptor"))?;
+        // SAFETY: `F_DUPFD_CLOEXEC` reads `descriptor` and returns a copy that
+        // nothing else owns.
+        let copy = unsafe { libc::fcntl(descriptor, libc::F_DUPFD_CLOEXEC, 0) };
+        if copy < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `copy` is a fresh descriptor.
+        Ok(File::from(unsafe {
+            std::os::fd::OwnedFd::from_raw_fd(copy)
+        }))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::FromRawHandle as _;
+        use std::os::windows::io::RawHandle;
+        use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let mut copy = std::ptr::null_mut();
+        // SAFETY: the out-pointer refers to an initialised local; both handles
+        // are this process's own, and `number` names one it inherited.
+        let copied = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                number as RawHandle,
+                GetCurrentProcess(),
+                &mut copy,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if copied == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `copy` is a handle `DuplicateHandle` created for this
+        // process alone.
+        Ok(File::from(unsafe {
+            std::os::windows::io::OwnedHandle::from_raw_handle(copy)
+        }))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::{self, Read as _, Write as _};
+    use std::os::fd::AsRawFd as _;
+
+    use super::inherited_pipe;
+
+    #[test]
+    fn an_inherited_pipe_is_read_through_a_copy_of_its_descriptor() {
+        let (mut reader, mut writer) = io::pipe().unwrap();
+        writer.write_all(b"one envelope\n").unwrap();
+        drop(writer);
+        let mut copy = inherited_pipe(u64::try_from(reader.as_raw_fd()).unwrap()).unwrap();
+        let mut read = String::new();
+        copy.read_to_string(&mut read).unwrap();
+        assert_eq!(read, "one envelope\n");
+        drop(copy);
+        // The entry's descriptor is still open, and holds nothing more.
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn a_number_that_is_no_pipe_is_refused() {
+        assert!(inherited_pipe(i32::MAX as u64)
+            .unwrap_err()
+            .raw_os_error()
+            .is_some_and(|code| code == libc::EBADF));
+        assert_eq!(
+            inherited_pipe(u64::MAX).unwrap_err().to_string(),
+            "not a file descriptor"
+        );
+    }
 }

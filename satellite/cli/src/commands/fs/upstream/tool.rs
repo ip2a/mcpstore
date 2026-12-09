@@ -1,7 +1,12 @@
 // Vendored from openai/mcpfs (Apache-2.0), vfs/src/tool.rs. See UPSTREAM.md.
 // Local changes: crate-local error type instead of anyhow; the helper entry
-// point is `fs invoke` (tool.sh); the bash-driven tests run on Unix only.
+// point is `fs invoke` (tool.sh); the bash-driven tests run on Unix only;
+// `advertised`, `hints` and `default_stdin` let `fs invoke` and the Windows
+// entry work from the option table and the default input of `tool.sh`;
+// `input_from` reads the bytes of a pipeline from the entry's envelope; and
+// `powershell` is the Windows entry.
 mod help;
+pub(crate) mod powershell;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -82,7 +87,7 @@ fn script_with_limits(
 ) -> Vec<u8> {
     let input = &desc["inputSchema"];
     let default_empty = help::defaults_to_empty_object(input);
-    let options = help::option_types(input, option_limit);
+    let options = advertised(input, option_limit);
     let table = options
         .as_ref()
         .and_then(|options| option_table(&options.fields, &options.fallback, option_limit));
@@ -111,6 +116,46 @@ fn script_with_limits(
     out.extend_from_slice(b"  esac\n}\n");
     out.extend_from_slice(include_bytes!("tool.sh"));
     out
+}
+
+/// The named options whose help and option table are written: none when the
+/// table of them does not fit, so help cannot advertise what the entry rejects.
+fn advertised<'a>(input: &'a Value, limit: usize) -> Option<help::Options<'a>> {
+    help::option_types(input, limit)
+        .filter(|options| option_table(&options.fields, &options.fallback, limit).is_some())
+}
+
+/// The type every named option of an entry is read as, and the type of a name
+/// the table does not list: the table `tool.sh` matches names against.
+#[derive(Debug, Default)]
+pub(crate) struct Hints<'a> {
+    pub fields: BTreeMap<&'a str, String>,
+    pub fallback: String,
+}
+
+/// `hints` (mcpstore): the option table of an entry for whoever separates its
+/// arguments in Rust, as `tool.sh` does in Bash.
+pub(crate) fn hints(desc: &Value) -> Hints<'_> {
+    advertised(&desc["inputSchema"], OPTION_LIMIT).map_or(
+        Hints {
+            fields: BTreeMap::new(),
+            fallback: "json-only".into(),
+        },
+        |options| Hints {
+            fields: options.fields,
+            fallback: options.fallback,
+        },
+    )
+}
+
+/// What an entry with no arguments reads (mcpstore): the `default_stdin` line
+/// of `tool.sh`.
+pub(crate) fn default_stdin(desc: &Value) -> &'static str {
+    if help::defaults_to_empty_object(&desc["inputSchema"]) {
+        "--stdin-or-empty"
+    } else {
+        "-"
+    }
 }
 
 fn is_option_name(name: &str) -> bool {
@@ -164,6 +209,12 @@ fn named_input(fields: &[OsString]) -> Result<Vec<u8>> {
 /// Decode the arguments the tool script separated: nothing, `--fields NAME TYPE
 /// VALUE...`, one JSON object, `-` or `--stdin-or-empty`.
 pub fn input(args: &[OsString]) -> Result<Vec<u8>> {
+    input_from(args, &mut io::stdin().lock())
+}
+
+/// `input`, with the bytes an entry read from the pipeline into it supplied by
+/// the caller: they reach the driver in the entry's envelope (mcpstore).
+pub fn input_from(args: &[OsString], piped: &mut impl Read) -> Result<Vec<u8>> {
     if args.is_empty() {
         return Ok(b"{}".to_vec());
     }
@@ -176,8 +227,7 @@ pub fn input(args: &[OsString]) -> Result<Vec<u8>> {
     let stdin = default_empty || matches!(args, [arg] if arg == "-");
     let bytes = if stdin {
         let mut bytes = Vec::new();
-        io::stdin()
-            .lock()
+        (&mut *piped)
             .take(MAX_TOOL_INPUT as u64 + 1)
             .read_to_end(&mut bytes)?;
         bytes

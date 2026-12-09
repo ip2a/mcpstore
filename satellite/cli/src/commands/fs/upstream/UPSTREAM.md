@@ -56,11 +56,12 @@ changes. The record below is the complete list.
 | `tool.sh` | Line 74: the driver receives `fs invoke "$0"` instead of `invoke "$0"`. |
 | `tool/help.rs` | Header; `component` import path; `write_header` nests the `options` binding instead of a let-chain. |
 | `tool/tests.rs` | Header; the captured helper argv starts with `fs invoke` (lines 75-78). The rest is byte-for-byte and not reformatted. |
-| `tool.rs` | Crate error type instead of anyhow (`context` becomes `ok_or`/`map_err`); the `--fields` branch uses `args.first()` instead of a let-chain; the bash-driven tests run on Unix only (`cfg(all(test, unix))`). |
+| `tool.rs` | Crate error type instead of anyhow (`context` becomes `ok_or`/`map_err`); the `--fields` branch uses `args.first()` instead of a let-chain; the bash-driven tests run on Unix only (`cfg(all(test, unix))`. `advertised` drops an option table that `tool.sh` could not match, so help never advertises what the entry rejects; `hints` and `default_stdin` give `fs invoke` the option table and the default input of `tool.sh`; `input_from` reads the bytes of a pipeline from where the caller holds them. `powershell` is the Windows entry (below). |
 | `result.rs` | New file for `mcp.rs::call`, `mcp.rs::resource_data` and `ioctl::write_result`. Reads wire JSON (`serde_json::Value`) instead of typed rmcp models, so an absent field stays different from an explicit `null`. |
 | `catalog_budget.rs` | `Arc<Mutex<usize>>` becomes `Cell<usize>`: one publication runs on one task. `charge_page` and `heap_bytes` are not vendored; they meter the VFS runtime's decoded discovery pages. Error type. |
-| `search.rs` | Index built from published entries instead of inode xattrs. `--prompts` is an mcpstore extension; the default scope stays upstream's three namespaces. Row order: upstream namespaces, then the caller's tree order. The query is lowercased in `matching`, shared with the tests. "published" instead of "mounted" wording. Error type. |
-| `tree.rs` | `bounded`, `component`, `encode_bytes`, `uri_path`, `MAX_PROJECTED_NODES` and the path tests are upstream's. `Tree::build`/`Tree::merge` are re-expressed by `layout()` over a flat path table, with the same rules in the same order. See below. |
+| `search.rs` | Index built from published entries instead of inode xattrs. `--prompts` is an mcpstore extension; the default scope stays upstream's three namespaces. Row order: upstream namespaces, then the caller's tree order. The query is lowercased in `matching`, shared with the tests. "published" instead of "mounted" wording. Error type. One row is returned as bytes and the rows are ordered on their own, so `powershell` writes the same index for the Windows entry. |
+| `tool/powershell.rs` | New, mcpstore's own: the Windows entries. See below. |
+| `tree.rs` | `bounded`, `component`, `encode_bytes`, `uri_path`, `MAX_PROJECTED_NODES` and the path tests are upstream's. `Tree::build`/`Tree::merge` are re-expressed by `layout()` over a flat path table, with the same rules in the same order. `search.ps1` is a reserved root name on every platform, so one catalog lays out the same directory everywhere. See below. |
 | `mod.rs` | New: crate error type, `ensure!`/`bail!` without anyhow, `MAX_TOOL_INPUT`. |
 
 ### `tree.rs`: from an inode tree to a real directory
@@ -93,8 +94,8 @@ without inodes, so `layout()` keeps the rules and changes the bookkeeping:
   lowercases ASCII only, which is complete: `component` percent-encodes every
   other byte, so an on-disk name is always ASCII (`finish` refuses any other)
   and two names that differ only by Unicode normalization stay two files.
-- `prompts` and `.mcpstore` join the reserved root names next to upstream's
-  namespaces and `search`.
+- `prompts`, `.mcpstore` and `search.ps1` join the reserved root names next to
+  upstream's namespaces and `search`.
 - A resource advertised as `mimeType: inode/directory` is upstream's
   `Kind::Directory`: it keeps its place when its own longer paths follow (a
   file moves under `~value`), the entries below it are its children, and in a
@@ -111,6 +112,51 @@ without inodes, so `layout()` keeps the rules and changes the bookkeeping:
 Not vendored from upstream's resource handling: the size and SHA-256 check of
 Skills-extension manifests. A gateway mount lists `skill://` resources but has
 no Skills extension, so there is no manifest to verify against.
+
+## Entries on Windows
+
+Upstream ships Bash entries only. `tool/powershell.rs` is mcpstore's own
+file: a PowerShell entry for each tool and one for the search, derived from
+`tool.sh`. Both carry the help header of the Bash entry (the Windows manual
+ends with lines on what differs), and both hand the driver the same words; a
+Windows entry and a direct `fs invoke` leave the argument rules of `tool.sh` to
+the driver (`driver.rs::separate`). The executable part is fixed text: every
+byte a remote server wrote stays in the comment block above it, with U+2028
+and U+2029 written as `\u2028` and `\u2029` (PowerShell reads both as line
+ends inside a file), and the driver path is a base64 blob.
+
+The words, and what a pipeline sent into the entry, reach the driver as one
+envelope on an inheritable anonymous pipe named by `--pipe NUMBER`:
+`{"args":"<base64 of the NUL-terminated words>","stdin":null}`, or
+`"stdin":"<base64>"`. The driver inherits the entry's standard input and
+reads it only once the arguments call for it.
+
+Two rules come from what the host does with a script it starts itself
+(`pwsh -File <entry>`), measured in PowerShell 7.4.2:
+
+- Such a script is called by no statement, so `$MyInvocation.Line` is empty;
+  the host runs it as `entry | Out-Default` and pipes the process's standard
+  input into it. `$MyInvocation.PipelineLength` counts the commands after the
+  script only, and neither a redirection nor an assignment shows in it. The
+  entry takes an empty line for a started file, and nothing else.
+- A script that names `$input` in its own body makes the host read the
+  process's standard input from the start and wait for its end. That would
+  take the input from the driver and never return on one that stays open. The
+  entry names `$input` nowhere: it looks the variable up by name, in a
+  function, and only once a statement of a session piped something in.
+
+| | Bash entry | PowerShell entry |
+|---|---|---|
+| Option values | every word as written | a session parses its words before the entry sees them: `$true` arrives as `True`, `a,b` as one list (written with commas), `$null` as an empty word, a hashtable as its type name; a bare number keeps its text. `pwsh -File`, `-Command` and `mcpstore fs invoke` pass every word as text |
+| `--` | the entry's own | a session's own: `--help` behind it still prints the manual |
+| `< file` | reads the file | no `<` in PowerShell: pipe the input in |
+| Piped input | the bytes | one line per object and a line end after each, UTF-8 |
+| Output | the driver's bytes on the inherited handles | the same for a file the host starts; in a session the entry hands the bytes over as lines of text, so a redirection, an assignment or a pipeline takes them |
+| No words at a console | prompts for JSON, or sends `{}` for a tool that declares no parameters | the same: the driver sees the console behind the entry's inherited input |
+| A driver that is not there | the shell's error | `mcpstore did not start: ...` on stderr, exit 1 |
+
+Windows PowerShell 5.1 and Windows itself were not run; the entries were
+measured under PowerShell 7.4.2 on Linux (amd64).
 
 ## Updating
 

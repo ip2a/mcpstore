@@ -35,36 +35,43 @@ use crate::BoxErr;
 
 const MANIFEST: &str = "fs.json";
 const MANIFEST_FORMAT: u32 = 1;
-const SEARCH: &str = "search";
+/// A tool entry is a Bash script; on Windows it is a PowerShell script.
+const TOOL_SUFFIX: &str = if cfg!(windows) { ".ps1" } else { "" };
+const SEARCH: &str = if cfg!(windows) {
+    "search.ps1"
+} else {
+    "search"
+};
 /// Most resource reads in flight at once.
 const CONCURRENCY: usize = 4;
 
 /// `.mcpstore/fs.json`: everything a later run needs to recognize the
 /// directory as the generation it published. No credential is in it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Manifest {
+pub(super) struct Manifest {
     format: u32,
-    binding_id: String,
+    /// The registration that published the directory.
+    pub(super) binding_id: String,
     /// The surface every request from the directory asserts.
-    binding: FsBinding,
+    pub(super) binding: FsBinding,
     /// Digest of the mount catalog this generation was published from.
     catalog_digest: String,
     generation: u64,
     /// Public services of the scope, with or without entries.
     services: Vec<String>,
-    items: Vec<Item>,
+    pub(super) items: Vec<Item>,
     /// Every directory that is a service directory or a directory resource,
     /// `/`-separated; the directories above the files are implied.
     directories: Vec<String>,
     /// On-disk path below the root, `/`-separated` → what it holds.
-    paths: BTreeMap<String, PathEntry>,
+    pub(super) paths: BTreeMap<String, PathEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Item {
-    kind: FsKind,
+pub(super) struct Item {
+    pub(super) kind: FsKind,
     /// The public key a call, a read or a render names.
-    key: String,
+    pub(super) key: String,
     services: Vec<String>,
     layout_key: String,
     /// MIME type of a published resource's bytes, else the advertised one.
@@ -72,14 +79,14 @@ struct Item {
     /// The template item a `--resource` instance was materialized from.
     template: Option<usize>,
     /// The list handler's descriptor; `null` for a template instance.
-    descriptor: Value,
+    pub(super) descriptor: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct PathEntry {
+pub(super) struct PathEntry {
     /// The item the file publishes; `None` for the search script.
-    item: Option<usize>,
-    executable: bool,
+    pub(super) item: Option<usize>,
+    pub(super) executable: bool,
     size: u64,
     /// BLAKE3 of the file's bytes.
     digest: String,
@@ -261,7 +268,10 @@ fn placements(catalog: &FsCatalog) -> Vec<Placement> {
             }
         };
         match item.kind {
-            FsKind::Tool => place(NAMESPACES[0], vec![component(&item.layout_key)]),
+            FsKind::Tool => place(
+                NAMESPACES[0],
+                vec![format!("{}{TOOL_SUFFIX}", component(&item.layout_key))],
+            ),
             FsKind::Prompt => place(
                 PROMPTS,
                 vec![component(&format!("{}.json", item.layout_key))],
@@ -372,11 +382,11 @@ fn generation(
     for (index, item) in catalog.items.iter().enumerate() {
         let (content, executable_file, read_mime) = match item.kind {
             FsKind::Tool => (
-                Some(Rc::<[u8]>::from(tool::script(
-                    executable,
-                    &item.key,
-                    &item.descriptor,
-                ))),
+                Some(Rc::<[u8]>::from(if cfg!(windows) {
+                    tool::powershell::script(executable, &item.key, &item.descriptor)
+                } else {
+                    tool::script(executable, &item.key, &item.descriptor)
+                })),
                 true,
                 None,
             ),
@@ -426,7 +436,12 @@ fn generation(
             );
         }
     }
-    let script = search::script(executable, &search_rows(catalog, plan), &budget)?;
+    let rows = search_rows(catalog, plan);
+    let script = if cfg!(windows) {
+        search::powershell(executable, &rows, &budget)?
+    } else {
+        search::script(executable, &rows, &budget)?
+    };
     total += script.len();
     within(total, SEARCH, registration.limits.max_total_bytes)?;
     files.insert(
@@ -589,7 +604,7 @@ fn verify(root: &Path, manifest: &Manifest) -> Result<(), String> {
 }
 
 /// The manifest of the directory published at `root`.
-fn read_manifest(root: &Path) -> Result<Manifest, String> {
+pub(super) fn read_manifest(root: &Path) -> Result<Manifest, String> {
     let name = format!("{MANIFEST_DIR}/{MANIFEST}");
     let path = root.join(MANIFEST_DIR).join(MANIFEST);
     let refused = |reason: &str| format!("{name} is not a manifest: {reason}");

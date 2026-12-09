@@ -412,7 +412,8 @@ fn verify_refuses_every_change_a_user_could_make() {
         verify: Option<&'static str>,
         state: &'static str,
     }
-    let mut changes: Vec<Change> = [
+    let mut changes = Vec::new();
+    changes.extend([
         Change {
             name: "inserted file",
             apply: |root| fs::write(root.join("notes.txt"), "mine").unwrap(),
@@ -457,9 +458,7 @@ fn verify_refuses_every_change_a_user_could_make() {
             verify: None,
             state: ".mcpstore/fs.json is not a manifest",
         },
-    ]
-    .into_iter()
-    .collect();
+    ]);
     #[cfg(unix)]
     changes.extend([
         Change {

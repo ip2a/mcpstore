@@ -11,6 +11,7 @@ use mcpstore::ScopeRef;
 use crate::BoxErr;
 
 mod binding;
+mod driver;
 mod mount;
 mod platform;
 mod publish;
@@ -32,10 +33,37 @@ pub enum FsAction {
         #[arg(long)]
         root: PathBuf,
     },
+    /// Run the tool a published entry holds, as its own entry does
+    Invoke {
+        /// A tool entry of a published directory
+        #[arg(value_name = "ENTRY")]
+        entry: PathBuf,
+        /// Read the entry's words, and what a pipeline sent into it, as one envelope from the pipe a Windows entry made inheritable, by its number
+        #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u64), conflicts_with = "args")]
+        pipe: Option<u64>,
+        /// The entry's arguments, exactly as it receives them
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+    /// Render the prompt a published entry holds: the `prompts/get` result as JSON
+    Render {
+        /// A prompt entry of a published directory
+        #[arg(value_name = "ENTRY")]
+        entry: PathBuf,
+        /// Indent the JSON
+        #[arg(long)]
+        pretty: bool,
+        /// JSON object of the prompt's arguments, read from a file or `-` for standard input; without it the prompt is asked for without arguments
+        #[arg(long, value_name = "FILE")]
+        args_file: Option<String>,
+    },
     /// Search what a published directory lists; its `search` entry runs this
     Search {
         /// The published `search` entry, which carries the index
         script: PathBuf,
+        /// Read the entry's words as one envelope from the pipe a Windows entry made inheritable, by its number
+        #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u64), conflicts_with = "args")]
+        pipe: Option<u64>,
         /// `[--tools] [--resources] [--skills] [--prompts] [--] QUERY`
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
@@ -94,8 +122,25 @@ pub async fn run(args: FsArgs) -> Result<(), BoxErr> {
     match args.action {
         FsAction::Publish(args) => publish::publish(args, &binding::Registry::open()?).await,
         FsAction::Refresh { root } => publish::refresh(&root, &binding::Registry::open()?).await,
-        FsAction::Search { script, args } => upstream::search::run(&script, &args)
-            .map(|_| ())
-            .map_err(Into::into),
+        FsAction::Invoke {
+            entry,
+            pipe,
+            args,
+        } => driver::finish(driver::invoke(entry, pipe, args).await),
+        FsAction::Render {
+            entry,
+            pretty,
+            args_file,
+        } => driver::finish(driver::render(entry, pretty, args_file).await),
+        FsAction::Search { script, pipe, args } => {
+            // A Windows entry's envelope holds no input that a search reads.
+            let args = match pipe {
+                Some(pipe) => driver::words_on(pipe)?,
+                None => args,
+            };
+            upstream::search::run(&script, &args)
+                .map(|_| ())
+                .map_err(Into::into)
+        }
     }
 }

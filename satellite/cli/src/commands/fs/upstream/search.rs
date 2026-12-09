@@ -1,7 +1,9 @@
 // Vendored from openai/mcpfs (Apache-2.0), vfs/src/search.rs. See UPSTREAM.md.
 // Local changes: the index is built from published entries instead of inodes;
 // `--prompts` is an mcpstore extension and the default scope stays upstream's
-// three namespaces; matching is split from `run` so it can be tested.
+// three namespaces; matching is split from `run` so it can be tested; one
+// row is returned as bytes and the rows are ordered on their own, so the
+// Windows entry (`powershell`) writes the same index.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -32,27 +34,24 @@ pub(crate) struct SearchEntry<'a> {
     pub frontmatter: Option<&'a Value>,
 }
 
-fn write_row(
-    script: &mut dyn Write,
-    path: &str,
-    namespace: &str,
-    entry: &SearchEntry<'_>,
-    budget: &CatalogBudget,
-) -> Result<()> {
+/// One row of the index: a comment holding the path and its lowercase
+/// searchable text.
+fn row(path: &str, entry: &SearchEntry<'_>, budget: &CatalogBudget) -> Result<Vec<u8>> {
+    let namespace = path.split('/').next().unwrap_or(path);
     let mut name = entry.name;
     let mut description = entry.description;
     let mut displayed = path.rsplit('/').next().unwrap_or(path);
     match namespace {
-        "tools" if name.is_none() => return Ok(()),
+        "tools" if name.is_none() => return Ok(Vec::new()),
         "resources" => {
             let Some(uri) = entry.uri else {
-                return Ok(());
+                return Ok(Vec::new());
             };
             name = name.or(Some(uri));
         }
         "skills" => {
             let Some(skill_root) = entry.uri.and_then(|uri| uri.strip_suffix("/SKILL.md")) else {
-                return Ok(());
+                return Ok(Vec::new());
             };
             let skill = entry.frontmatter.unwrap_or(&Value::Null);
             name = skill["name"]
@@ -84,10 +83,27 @@ fn write_row(
         searchable.push('\0');
         searchable.push_str(&value.to_lowercase());
     }
-    script.write_all(b"#")?;
-    serde_json::to_writer(&mut *script, &(path, searchable))?;
-    script.write_all(b"\n")?;
-    Ok(())
+    let mut row = b"#".to_vec();
+    serde_json::to_writer(&mut row, &(path, searchable))?;
+    row.push(b'\n');
+    Ok(row)
+}
+
+/// The rows of the merged namespaces: upstream walks them in `NAMESPACES`
+/// order, then `prompts`; the order below each namespace stays the caller's.
+fn ordered<'a>(
+    rows: &'a [(String, SearchEntry<'_>)],
+) -> Vec<(usize, &'a str, &'a SearchEntry<'a>)> {
+    let mut rows: Vec<_> = rows
+        .iter()
+        .filter_map(|(path, entry)| {
+            let namespace = path.split('/').next()?;
+            let scope = SCOPES.iter().position(|name| *name == namespace)?;
+            Some((scope, path.as_str(), entry))
+        })
+        .collect();
+    rows.sort_by_key(|(scope, _, _)| *scope);
+    rows
 }
 
 /// Generate one executable with a catalog snapshot in shell comments after exec.
@@ -108,30 +124,34 @@ pub(crate) fn script(
     let mut header = b"#!/bin/bash\n# Search published MCP names and descriptions. Run with --help for usage.\nexec ".to_vec();
     super::tool::shell_word(&mut header, executable.as_os_str().as_encoded_bytes());
     header.extend_from_slice(b" fs search \"$0\" \"$@\"\n\n# Catalog snapshot\n");
-    // Upstream walks the merged namespaces in `NAMESPACES` order, then
-    // `prompts`; the order below each namespace stays the caller's.
-    let mut rows: Vec<(usize, &str, &SearchEntry<'_>)> = rows
-        .iter()
-        .filter_map(|(path, entry)| {
-            let namespace = path.split('/').next()?;
-            let scope = SCOPES.iter().position(|name| *name == namespace)?;
-            Some((scope, path.as_str(), entry))
-        })
-        .collect();
-    rows.sort_by_key(|(scope, _, _)| *scope);
     budget.write_bytes(|out| {
         out.write_all(&header)?;
-        for (_, path, entry) in rows {
-            write_row(
-                out,
-                path,
-                path.split('/').next().unwrap_or(path),
-                entry,
-                budget,
-            )?;
+        for (_, path, entry) in ordered(rows) {
+            out.write_all(&row(path, entry, budget)?)?;
         }
         Ok(())
     })
+}
+
+/// The Windows search entry (mcpstore extension): the same rows, in the same
+/// order, after the fixed logic that hands the entry's words to the driver.
+pub(crate) fn powershell(
+    executable: &Path,
+    rows: &[(String, SearchEntry<'_>)],
+    budget: &CatalogBudget,
+) -> Result<Vec<u8>> {
+    let header = super::tool::powershell::search_header(executable);
+    budget.charge(header.len())?;
+    let mut script = header;
+    script.extend(budget.write_bytes(|out| {
+        for (_, path, entry) in ordered(rows) {
+            let line = String::from_utf8(row(path, entry, budget)?)
+                .map_err(|cause| format!("a name or description is not text: {cause}"))?;
+            out.write_all(&super::tool::powershell::comment(&line))?;
+        }
+        Ok(())
+    })?);
+    Ok(script)
 }
 
 /// Print the rows of the enabled scopes whose lowercase index contains the query.

@@ -21,6 +21,9 @@ pub(crate) const PROMPTS: &str = "prompts";
 /// mcpstore extension: the directory of the published manifest.
 pub(crate) const MANIFEST_DIR: &str = ".mcpstore";
 const SEARCH: &str = "search";
+/// The search entry's name on Windows, reserved on every platform so that one
+/// catalog lays out the same directory everywhere.
+const SEARCH_PS1: &str = "search.ps1";
 
 fn bounded(s: String) -> String {
     if s.len() <= 255 {
@@ -203,7 +206,7 @@ fn service_directories(services: &[String], labels: &[String]) -> Result<Vec<Str
     let reserved = |name: &str| {
         let lower = name.to_ascii_lowercase();
         NAMESPACES.contains(&lower.as_str())
-            || [PROMPTS, MANIFEST_DIR, SEARCH].contains(&lower.as_str())
+            || [PROMPTS, MANIFEST_DIR, SEARCH, SEARCH_PS1].contains(&lower.as_str())
     };
     let mut directories: Vec<String> = services
         .iter()

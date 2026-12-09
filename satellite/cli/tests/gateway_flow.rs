@@ -3063,3 +3063,641 @@ async fn fs_directory_follows_its_mount_inner() -> TestResult {
     }
     Ok(())
 }
+
+/// Run `mcpstore fs` as `run_fs` does, with `stdin` piped into it.
+#[cfg(unix)]
+fn run_fs_with_stdin(home: &Path, args: &[String], env: &[(&str, String)], stdin: &[u8]) -> Output {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut command = Command::new(cli_bin());
+    command
+        .arg("fs")
+        .args(args)
+        .current_dir(repo_root())
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().expect("failed to run mcpstore fs");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(stdin)
+        .expect("write stdin");
+    child.wait_with_output().expect("mcpstore fs exit")
+}
+
+/// A published entry is a command: it runs its tool, its prompt and its search
+/// through the mount its directory is bound to, from any directory, and the
+/// service behind the gateway is asked exactly once per call. A mount re-served
+/// for another scope, or gone, refuses or fails the entry without a call;
+/// `--help`, `search` and the files themselves never need the mount.
+#[cfg(unix)]
+#[tokio::test]
+async fn fs_entries_run_through_their_mount() -> TestResult {
+    run_test_with_timeout(
+        "fs_entries_run_through_their_mount",
+        fs_entries_run_through_their_mount_inner(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn fs_entries_run_through_their_mount_inner() -> TestResult {
+    use std::cell::RefCell;
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    let call_log = temp_dir.join("calls.log");
+    let template = ("MCPSTORE_FIXTURE_TEMPLATE", "1".to_string());
+    for (args, step) in [
+        (
+            fixture_add_args(
+                &config_path,
+                "demo",
+                &[
+                    template.clone(),
+                    ("MCPSTORE_FIXTURE_CALL_LOG", call_log.display().to_string()),
+                    ("MCPSTORE_FIXTURE_FS", "1".to_string()),
+                ],
+            ),
+            "add store demo",
+        ),
+        (
+            fixture_add_agent_args(
+                &config_path,
+                "demo",
+                "research",
+                &[
+                    template.clone(),
+                    ("MCPSTORE_FIXTURE_LABEL", "research".to_string()),
+                ],
+            ),
+            "add research demo",
+        ),
+    ] {
+        assert_success(&run_cli(&args), step);
+    }
+    let daemon = TestDaemon::start(&[
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ])
+    .await?;
+    daemon.connect_service("demo", "scope=store").await?;
+    daemon
+        .connect_service("demo", "scope=agent&agent_id=research")
+        .await?;
+    let port = reserve_local_port();
+    let mount = format!("http://127.0.0.1:{port}/mcp");
+    let gateway_child = spawn_gateway_on(&daemon, port, &[]).await?;
+    let home = temp_dir.join("home");
+    let root = temp_dir.join("scope-fs");
+    let publish_output = run_fs(
+        &home,
+        &fs_publish_args(&mount, "store", None, &root, None),
+        &[],
+    );
+    assert_success(&publish_output, "publish the store scope");
+    let elsewhere = temp_dir.join("elsewhere");
+    std::fs::create_dir(&elsewhere)?;
+    let entry = root.join("tools/greet");
+    let text_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    // A shell runs an entry from another directory, as the user of `home`.
+    let run = |entry: &Path, args: &[&str], stdin: &[u8]| -> Output {
+        let mut child = Command::new(entry)
+            .args(args)
+            .current_dir(&elsewhere)
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|cause| panic!("failed to run {}: {cause}", entry.display()));
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stdin)
+            .expect("write stdin");
+        child.wait_with_output().expect("entry exit")
+    };
+    // What the fixture was asked for, in order: the proof that a call reached
+    // the service behind the gateway, and how often.
+    let calls = || -> Vec<String> {
+        std::fs::read_to_string(&call_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with("tool:") || line.starts_with("prompt:"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let asked = RefCell::new(Vec::<String>::new());
+    let greeting = |name: &str| format!("Hello, {name}!");
+    // The run printed exactly `stdout`, said nothing on stderr and asked the
+    // service once more.
+    let ran = |entry: &Path, args: &[&str], stdin: &[u8], stdout: String| {
+        let output = run(entry, args, stdin);
+        assert!(
+            output.status.success()
+                && text_of(&output.stdout) == stdout
+                && output.stderr.is_empty(),
+            "{args:?}: status={}\nstdout=\n{}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        );
+        asked.borrow_mut().push("tool:greet".to_string());
+        assert_eq!(calls(), *asked.borrow(), "{args:?}");
+    };
+    ran(&entry, &["--name=Ann"], b"", greeting("Ann"));
+    // Spaces, both quote marks and non-ASCII are one value, and never shell.
+    ran(
+        &entry,
+        &["--name", "Ann O'Brien \"雪\" $(printf WRONG)"],
+        b"",
+        greeting("Ann O'Brien \"雪\" $(printf WRONG)"),
+    );
+    ran(&entry, &[], b"{\"name\":\"Bea\"}\n", greeting("Bea"));
+    ran(&entry, &["{\"name\":\"Cy\"}"], b"", greeting("Cy"));
+    ran(&entry, &["--pretty", "--name=Ann"], b"", greeting("Ann"));
+    ran(&entry, &["--", "--name=Di"], b"", greeting("Di"));
+    // The service's own entry is the same command.
+    ran(
+        &root.join("demo/tools/greet"),
+        &["--name=Eve"],
+        b"",
+        greeting("Eve"),
+    );
+    // The output is another command's input.
+    let piped = Command::new("bash")
+        .arg("-c")
+        .arg(format!("'{}' --name=Ann | tr a-z A-Z", entry.display()))
+        .current_dir(&elsewhere)
+        .env("HOME", &home)
+        .output()?;
+    assert!(
+        piped.status.success()
+            && text_of(&piped.stdout) == greeting("Ann").to_uppercase()
+            && piped.stderr.is_empty(),
+        "pipe: status={}\nstdout={:?}\nstderr={:?}",
+        piped.status,
+        piped.stdout,
+        piped.stderr
+    );
+    asked.borrow_mut().push("tool:greet".to_string());
+    assert_eq!(calls(), *asked.borrow());
+
+    // A wrong use is said on stderr, exit 2, and nothing is asked.
+    for (args, message) in [
+        (&["--help=1"][..], "--help takes no value.\n"),
+        (&["--pretty=maybe"][..], "--pretty expects true or false.\n"),
+        (&["--", "--"][..], "Expected a name after --.\n"),
+        (
+            &["--name=Ann", "Bea"],
+            "Expected an option of the form --name VALUE or --name=VALUE.\n",
+        ),
+        (
+            &["Ann"],
+            "expected a JSON object: expected value at line 1 column 1\n",
+        ),
+    ] {
+        let output = run(&entry, args, b"");
+        assert_eq!(
+            (
+                output.status.code(),
+                text_of(&output.stdout),
+                text_of(&output.stderr)
+            ),
+            (
+                Some(2),
+                String::new(),
+                format!("{message}Run this tool with --help for usage.\n")
+            ),
+            "{args:?}"
+        );
+    }
+    assert_eq!(calls(), *asked.borrow());
+
+    // `--help` is the entry's own header, byte for byte.
+    let header = published_text(&root, "tools/greet")
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with('#'))
+        .map(|line| line.strip_prefix("# ").unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert!(header.starts_with("NAME\n  greet\n"), "{header}");
+    let helped = run(&entry, &["--help"], b"");
+    assert_eq!(
+        (
+            helped.status.code(),
+            text_of(&helped.stdout),
+            text_of(&helped.stderr)
+        ),
+        (Some(0), header.clone(), String::new())
+    );
+    assert_eq!(calls(), *asked.borrow());
+
+    // What the wire states decides stdout: structured content, or else the
+    // content array, as one JSON line; `--pretty` indents the line.
+    let line = |entry: &Path, args: &[&str], stdin: &[u8], tool: &str| -> serde_json::Value {
+        let output = run(entry, args, stdin);
+        let stdout = text_of(&output.stdout);
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{args:?}: status={}\nstdout=\n{stdout}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stderr)
+        );
+        assert!(
+            stdout.ends_with('\n') && !stdout[..stdout.len() - 1].contains('\n'),
+            "{args:?}: {stdout}"
+        );
+        asked.borrow_mut().push(format!("tool:{tool}"));
+        assert_eq!(calls(), *asked.borrow(), "{args:?}");
+        serde_json::from_str(&stdout[..stdout.len() - 1]).expect("one line of JSON")
+    };
+    let bundle = root.join("tools/bundle");
+    assert_eq!(
+        line(&bundle, &["--name=Ann"], b"", "bundle"),
+        serde_json::json!({"name": "Ann", "none": null})
+    );
+    // A tool that declares parameters takes them from standard input as one
+    // JSON object: `{}` leaves them at their defaults.
+    assert_eq!(
+        line(&bundle, &[], b"{}\n", "bundle"),
+        serde_json::json!({"name": "x", "none": null})
+    );
+    let parts = line(&root.join("tools/parts"), &["--name=Ann"], b"", "parts");
+    assert_eq!(parts.as_array().map(Vec::len), Some(2), "{parts}");
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(parts[0]["text"], "first Ann");
+    assert_eq!(parts[1]["type"], "image");
+    assert_eq!(parts[1]["data"], "AAEC");
+    assert_eq!(parts[1]["mimeType"], "image/png");
+    // A tool that declares no parameters sends `{}` when it is given nothing.
+    assert_eq!(
+        line(&root.join("tools/blank"), &[], b"", "blank"),
+        serde_json::json!([])
+    );
+    let output = run(&bundle, &["--pretty", "--name=Ann"], b"");
+    assert_eq!(
+        (
+            output.status.code(),
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        ),
+        (
+            Some(0),
+            "{\n  \"name\": \"Ann\",\n  \"none\": null\n}\n".to_string(),
+            String::new()
+        )
+    );
+    asked.borrow_mut().push("tool:bundle".to_string());
+    assert_eq!(calls(), *asked.borrow());
+
+    // A tool that reports an error in its result: the whole result on stdout,
+    // exit 1, nothing on stderr; the service was asked once and keeps
+    // answering.
+    let refused = run(&root.join("tools/refuse"), &["--reason=because"], b"");
+    assert_eq!(
+        (refused.status.code(), refused.stderr.is_empty()),
+        (Some(1), true),
+        "{}",
+        text_of(&refused.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&refused.stdout)?;
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(result["content"][0]["text"], "refused: because", "{result}");
+    asked.borrow_mut().push("tool:refuse".to_string());
+    assert_eq!(calls(), *asked.borrow());
+    ran(&entry, &["--name=Ann"], b"", greeting("Ann"));
+
+    // A prompt is rendered by the mount: without arguments, from a file, or
+    // from standard input; `--pretty` indents.
+    let prompt_entry = root.join("prompts/explain.json");
+    let strings =
+        |words: &[&str]| -> Vec<String> { words.iter().map(|word| word.to_string()).collect() };
+    let rendered = |args: &[String], stdin: &[u8]| -> serde_json::Value {
+        let output = run_fs_with_stdin(&home, args, &[], stdin);
+        assert!(
+            output.status.success(),
+            "{args:?}: status={}\nstdout=\n{}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        asked.borrow_mut().push("prompt:explain".to_string());
+        assert_eq!(calls(), *asked.borrow(), "{args:?}");
+        serde_json::from_slice(&output.stdout).expect("the prompt result as JSON")
+    };
+    let text_of_prompt = |prompt: &serde_json::Value| -> String {
+        prompt["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no message in {prompt}"))
+            .to_string()
+    };
+    let entry_arg = prompt_entry.display().to_string();
+    let no_arguments = rendered(&strings(&["render", &entry_arg]), b"");
+    assert_eq!(
+        text_of_prompt(&no_arguments),
+        "Explain overview via fixture prompt."
+    );
+    let arguments = temp_dir.join("args.json");
+    std::fs::write(&arguments, "{\"topic\":\"fs\"}")?;
+    let file_arg = arguments.display().to_string();
+    let from_file = rendered(
+        &strings(&["render", &entry_arg, "--args-file", &file_arg]),
+        b"",
+    );
+    assert_eq!(text_of_prompt(&from_file), "Explain fs via fixture prompt.");
+    let from_stdin = rendered(
+        &strings(&["render", &entry_arg, "--pretty", "--args-file", "-"]),
+        "{\"topic\":\"snow 雪和\"}\n".as_bytes(),
+    );
+    assert_eq!(
+        text_of_prompt(&from_stdin),
+        "Explain snow 雪和 via fixture prompt."
+    );
+    let pretty = run_fs_with_stdin(
+        &home,
+        &strings(&["render", &entry_arg, "--pretty", "--args-file", "-"]),
+        &[],
+        "{\"topic\":\"snow 雪和\"}\n".as_bytes(),
+    );
+    assert!(
+        pretty.stdout.starts_with(b"{\n  ") && pretty.stdout.ends_with(b"}\n"),
+        "{}",
+        text_of(&pretty.stdout)
+    );
+    asked.borrow_mut().push("prompt:explain".to_string());
+    assert_eq!(calls(), *asked.borrow());
+    // The service's own prompt file is the same prompt.
+    let service_prompt = root.join("demo/prompts/explain.json");
+    let service_arg = service_prompt.display().to_string();
+    let from_service = rendered(&strings(&["render", &service_arg]), b"");
+    assert_eq!(from_service, no_arguments);
+
+    // `fs invoke` runs an entry without its script, with the same words.
+    let entry_arg = entry.display().to_string();
+    for words in [
+        strings(&["invoke", &entry_arg, "--", "--name=Ann"]),
+        strings(&["invoke", &entry_arg, "--name=Ann"]),
+        strings(&["invoke", &entry_arg, "--pretty", "--name=Ann"]),
+    ] {
+        let output = run_fs(&home, &words, &[]);
+        assert!(
+            output.status.success()
+                && text_of(&output.stdout) == greeting("Ann")
+                && output.stderr.is_empty(),
+            "{words:?}: status={}\nstdout=\n{}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        );
+        asked.borrow_mut().push("tool:greet".to_string());
+        assert_eq!(calls(), *asked.borrow(), "{words:?}");
+    }
+    // `fs search` is the search entry without its script.
+    let search_entry = root.join("search");
+    let search_arg = search_entry.display().to_string();
+    let searched = run_fs(&home, &strings(&["search", &search_arg, "greet"]), &[]);
+    assert_eq!(
+        (searched.status.code(), text_of(&searched.stdout)),
+        (Some(0), "tools/greet\n".to_string())
+    );
+
+    // Given nothing, a direct call reads standard input as the entry does:
+    // `{}` for a tool that declares no parameters, and for one that declares
+    // some a wrong use, said once and asked nowhere.
+    let outcome = |output: &Output| {
+        (
+            output.status.code(),
+            text_of(&output.stdout),
+            text_of(&output.stderr),
+        )
+    };
+    let blank_arg = root.join("tools/blank").display().to_string();
+    let output = run_fs_with_stdin(&home, &strings(&["invoke", &blank_arg]), &[], b"");
+    assert_eq!(
+        outcome(&output),
+        (Some(0), "[]\n".to_string(), String::new())
+    );
+    asked.borrow_mut().push("tool:blank".to_string());
+    assert_eq!(calls(), *asked.borrow());
+    let output = run_fs_with_stdin(&home, &strings(&["invoke", &entry_arg]), &[], b"");
+    assert_eq!(
+        outcome(&output),
+        (
+            Some(2),
+            String::new(),
+            "expected a JSON object on stdin; use {} for a call with no arguments\nRun this tool \
+             with --help for usage.\n"
+                .to_string()
+        )
+    );
+    assert_eq!(calls(), *asked.borrow());
+
+    // A Windows entry's envelope is read from the pipe it named, by number,
+    // and the standard input behind it only once the words call for it. The
+    // envelope arrives on a descriptor of its own, as a Windows entry's pipe
+    // is a handle of its own.
+    let over_a_pipe =
+        |command: &str, entry: &Path, words: &[&str], piped: Option<&[u8]>, stdin: &str| {
+            use base64::Engine as _;
+            let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+            let envelope = format!(
+                "{{\"args\":\"{}\",\"stdin\":{}}}",
+                encode(
+                    words
+                        .iter()
+                        .map(|word| format!("{word}\0"))
+                        .collect::<String>()
+                        .as_bytes()
+                ),
+                piped.map_or("null".to_owned(), |piped| format!("\"{}\"", encode(piped)))
+            );
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(envelope.as_bytes()).unwrap();
+            drop(writer);
+            // The output goes to files: the process that keeps the standard input
+            // open outlives the call, and must not be waited for here.
+            let (out, err) = (temp_dir.join("pipe.out"), temp_dir.join("pipe.err"));
+            let mut child = Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "exec 3<&0 {}; exec '{}' fs {command} --pipe 3 \"$1\"",
+                    stdin,
+                    cli_bin().display()
+                ))
+                .arg("entry")
+                .arg(entry)
+                .current_dir(repo_root())
+                .env("HOME", &home)
+                .stdin(reader)
+                .stdout(Stdio::from(std::fs::File::create(&out).unwrap()))
+                .stderr(Stdio::from(std::fs::File::create(&err).unwrap()))
+                .spawn()
+                .unwrap();
+            // A call whose words are complete does not wait for the input behind
+            // it: still running ten seconds later is having read it.
+            let started = std::time::Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(10),
+                    "fs {command} {words:?} waited for standard input"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            (
+                child.wait().unwrap().code(),
+                std::fs::read_to_string(&out).unwrap(),
+                std::fs::read_to_string(&err).unwrap(),
+            )
+        };
+    // An open standard input nobody writes to, as a person's console is.
+    let silent = "< <(sleep 30 2>&-)";
+    let arguments = temp_dir.join("greet.json");
+    std::fs::write(&arguments, "{\"name\":\"Cy\"}\n")?;
+    let from_file = format!("< '{}'", arguments.display());
+    let answered = |name: &str| (Some(0), greeting(name), String::new());
+    for (words, piped, stdin, name) in [
+        (&["-"][..], None, from_file.as_str(), "Cy"),
+        (&["--name=Ann"][..], None, silent, "Ann"),
+        (&[][..], Some(&b"{\"name\":\"Bea\"}\n"[..]), silent, "Bea"),
+    ] {
+        let output = over_a_pipe("invoke", &entry, words, piped, stdin);
+        assert_eq!(output, answered(name), "{words:?}");
+        asked.borrow_mut().push("tool:greet".to_string());
+        assert_eq!(calls(), *asked.borrow(), "{words:?}");
+    }
+    assert_eq!(
+        over_a_pipe("invoke", &entry, &["--help"], None, silent),
+        (Some(0), header.clone(), String::new())
+    );
+    assert_eq!(
+        over_a_pipe("search", &search_entry, &["greet"], Some(b""), silent),
+        (Some(0), "tools/greet\n".to_string(), String::new())
+    );
+    assert_eq!(calls(), *asked.borrow());
+
+    // Words next to `--pipe` are refused by the command line: a Windows
+    // entry's words come over its pipe only.
+    for words in [
+        strings(&["invoke", "--pipe", "0", &entry_arg, "--name=Ann"]),
+        strings(&["search", "--pipe", "0", &search_arg, "greet"]),
+    ] {
+        let output = run_fs(&home, &words, &[]);
+        assert_eq!(output.status.code(), Some(2), "{words:?}");
+        assert!(output.stdout.is_empty(), "{words:?}");
+        assert!(text_of(&output.stderr).contains("--pipe"), "{words:?}");
+    }
+    assert_eq!(calls(), *asked.borrow());
+
+    // A call the service rejects before the tool runs is an error result too:
+    // exit 1, the result on stdout, nothing on stderr, and the service's own
+    // log unchanged. The entry does not ask again.
+    let failed = run(&entry, &[], b"{}\n");
+    assert_eq!(
+        (failed.status.code(), failed.stderr.is_empty()),
+        (Some(1), true),
+        "{}",
+        text_of(&failed.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&failed.stdout)?;
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(calls(), *asked.borrow());
+
+    // The same URL served for another scope is another surface: the store's
+    // entry is refused by the gateway, and nothing is asked.
+    let _ = gateway_child.shutdown().await;
+    let research_child = spawn_gateway_on(
+        &daemon,
+        port,
+        &[
+            "--scope".to_string(),
+            "agent".to_string(),
+            "--agent".to_string(),
+            "research".to_string(),
+        ],
+    )
+    .await?;
+    let refused = run(&entry, &["--name=Ann"], b"");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    let stderr = text_of(&refused.stderr);
+    assert!(
+        stderr.contains("fs_binding_mismatch") && stderr.contains(&entry.display().to_string()),
+        "{stderr}"
+    );
+    assert_eq!(calls(), *asked.borrow());
+
+    // With the gateway gone the entry fails, says why, and asks nothing;
+    // `--help`, `search` and the files still answer from the directory.
+    let _ = research_child.shutdown().await;
+    let gone = run(&entry, &["--name=Ann"], b"");
+    assert_eq!(gone.status.code(), Some(1));
+    assert!(gone.stdout.is_empty());
+    assert!(
+        text_of(&gone.stderr).contains("the mount could not be reached"),
+        "{}",
+        text_of(&gone.stderr)
+    );
+    assert_eq!(calls(), *asked.borrow());
+    let helped = run(&entry, &["--help"], b"");
+    assert_eq!(
+        (helped.status.code(), text_of(&helped.stdout)),
+        (Some(0), header)
+    );
+    let searched = Command::new("bash")
+        .arg(root.join("search"))
+        .args(["readme"])
+        .current_dir(&elsewhere)
+        .env("HOME", &home)
+        .output()?;
+    assert_eq!(
+        (searched.status.code(), text_of(&searched.stdout)),
+        (Some(0), "resources/fixture/docs/readme\n".to_string())
+    );
+    assert_eq!(
+        published_text(&root, "resources/fixture/docs/readme"),
+        "This is the MCPStore fixture resource."
+    );
+    assert_eq!(calls(), *asked.borrow());
+
+    // A directory this machine did not publish is refused before any request.
+    let stranger = temp_dir.join("stranger");
+    std::fs::create_dir(&stranger)?;
+    let copied = stranger.join("greet");
+    std::fs::copy(&entry, &copied)?;
+    let output = Command::new("bash")
+        .arg(&copied)
+        .args(["--name=Ann"])
+        .current_dir(&elsewhere)
+        .env("HOME", &home)
+        .output()?;
+    assert_eq!(
+        (output.status.code(), text_of(&output.stderr)),
+        (
+            Some(2),
+            format!(
+                "{}: is not inside a directory this machine published with `mcpstore fs \
+                 publish`. A directory copied from another machine carries no binding: publish \
+                 it again\n",
+                copied.display()
+            )
+        ),
+        "{}",
+        text_of(&output.stderr)
+    );
+    assert_eq!(calls(), *asked.borrow());
+    Ok(())
+}

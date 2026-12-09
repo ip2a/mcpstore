@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use reqwest::header::{HeaderValue, ACCEPT, CONTENT_TYPE};
 use reqwest::StatusCode;
-use serde_json::{json, Value};
+use serde_json::Value;
 use url::Url;
 
 use super::upstream::{resource_data, MAX_CATALOG_BYTES};
@@ -25,6 +25,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ENVELOPE_SLACK: usize = 64 * 1024;
 /// Most of a refusal that is read to be reported.
 const REFUSAL_LIMIT: usize = 64 * 1024;
+/// Most of the answer to one tool call or prompt: upstream's per-body limit.
+pub(crate) const CALL_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Why a publication could not read what it needs. Nothing is retried: the
 /// condition is named and the caller decides.
@@ -38,6 +40,8 @@ pub(crate) enum MountError {
     },
     /// A JSON-RPC error object.
     Rpc { code: i64, message: String },
+    /// No answer before the deadline. A call may have been carried out.
+    TimedOut,
     /// No answer, an answer over its limit, or one that is not what the
     /// mount promises.
     Transport(String),
@@ -58,6 +62,11 @@ impl fmt::Display for MountError {
             Self::Rpc { code, message } => {
                 write!(f, "the mount returned an error ({code}): {message}")
             }
+            Self::TimedOut => write!(
+                f,
+                "the mount did not answer within {} seconds; nothing was retried",
+                READ_TIMEOUT.as_secs()
+            ),
             Self::Transport(message) => write!(f, "{message}"),
         }
     }
@@ -191,9 +200,10 @@ impl Mount {
         uri: &str,
         max_bytes: usize,
     ) -> Result<(Vec<u8>, Option<String>), MountError> {
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": { "uri": uri } });
         let limit = max_bytes.div_ceil(3) * 4 + ENVELOPE_SLACK;
-        let mut result = self.rpc(&body, limit).await?;
+        let mut result = self
+            .rpc("resources/read", &[("uri", Some(&encoded(uri)?))], limit)
+            .await?;
         typed(&mut result);
         let (bytes, mime) = resource_data(&result).map_err(bad_answer)?;
         if bytes.len() > max_bytes {
@@ -206,10 +216,59 @@ impl Mount {
         Ok((bytes, mime))
     }
 
-    /// One MCP request: the `result` of its answer, or the error the mount
+    /// One `tools/call` of a public tool, with its arguments as the bytes the
+    /// entry decoded: the `result` of the answer, or the error the mount
     /// states.
-    async fn rpc(&self, body: &Value, limit: usize) -> Result<Value, MountError> {
-        let answer = self.post(&self.url, Some(body), limit).await?;
+    pub(crate) async fn call_tool(
+        &self,
+        name: &str,
+        arguments: &[u8],
+        limit: usize,
+    ) -> Result<Value, MountError> {
+        self.rpc(
+            "tools/call",
+            &[
+                ("name", Some(&encoded(name)?)),
+                ("arguments", Some(arguments)),
+            ],
+            limit,
+        )
+        .await
+    }
+
+    /// One `prompts/get` of a public prompt, with arguments when it was
+    /// given any: the `result` of the answer, or the error the mount states.
+    pub(crate) async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Value, MountError> {
+        self.rpc(
+            "prompts/get",
+            &[("name", Some(&encoded(name)?)), ("arguments", arguments)],
+            limit,
+        )
+        .await
+    }
+
+    /// One MCP request. `params` are the fields that are `Some`, each spliced
+    /// in as the bytes given, so arguments reach the mount as they were read.
+    /// The `result` of the answer, or the error the mount states.
+    async fn rpc(
+        &self,
+        method: &str,
+        params: &[(&str, Option<&[u8]>)],
+        limit: usize,
+    ) -> Result<Value, MountError> {
+        let params = object(params)?;
+        let body = object(&[
+            ("jsonrpc", Some(b"\"2.0\"".as_slice())),
+            ("id", Some(b"1".as_slice())),
+            ("method", Some(&encoded(method)?)),
+            ("params", Some(params.as_slice())),
+        ])?;
+        let answer = self.post(&self.url, Some(&body), limit).await?;
         match (answer.get("error"), answer.get("result")) {
             (Some(error), _) => Err(MountError::Rpc {
                 code: error["code"].as_i64().unwrap_or_default(),
@@ -222,12 +281,12 @@ impl Mount {
         }
     }
 
-    /// One POST to `url`: the answer as JSON, whether it came plain or as the
-    /// one event of a stream.
+    /// One POST of JSON bytes to `url`, or none: the answer as JSON, whether
+    /// it came plain or as the one event of a stream.
     async fn post(
         &self,
         url: &str,
-        body: Option<&Value>,
+        body: Option<&[u8]>,
         limit: usize,
     ) -> Result<Value, MountError> {
         let mut request = self
@@ -249,9 +308,12 @@ impl Mount {
             })?;
             request = request.bearer_auth(token);
         }
-        if let Some(body) = body {
-            request = request.json(body);
-        }
+        let request = match body {
+            Some(body) => request
+                .header(CONTENT_TYPE, "application/json")
+                .body(body.to_vec()),
+            None => request,
+        };
         let response = request.send().await.map_err(transport)?;
         let status = response.status();
         let content_type = response
@@ -283,12 +345,35 @@ impl Mount {
     }
 }
 
+/// A JSON object with the fields that are `Some`, each value spliced in as
+/// the bytes given.
+fn object(fields: &[(&str, Option<&[u8]>)]) -> Result<Vec<u8>, MountError> {
+    let mut out = b"{".to_vec();
+    for (name, value) in fields
+        .iter()
+        .filter_map(|&(name, value)| Some((name, value?)))
+    {
+        if out.len() > 1 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, name).map_err(bad_answer)?;
+        out.extend_from_slice(b":");
+        out.extend_from_slice(value);
+    }
+    out.push(b'}');
+    Ok(out)
+}
+
+/// A text as the JSON string that carries it.
+fn encoded(text: &str) -> Result<Vec<u8>, MountError> {
+    serde_json::to_vec(text).map_err(bad_answer)
+}
+
 fn transport(error: reqwest::Error) -> MountError {
-    if error.is_timeout() {
-        return MountError::Transport(format!(
-            "the mount did not answer within {} seconds; nothing was retried",
-            READ_TIMEOUT.as_secs()
-        ));
+    // A connection that did not come about carried no request, so nothing ran;
+    // any other timeout may have.
+    if error.is_timeout() && !error.is_connect() {
+        return MountError::TimedOut;
     }
     let mut message = format!("the mount could not be reached: {error}");
     if let Some(cause) = std::error::Error::source(&error) {
@@ -388,6 +473,7 @@ mod tests {
     use axum::routing::post;
     use axum::{Json, Router};
     use mcpstore::ScopeRef;
+    use serde_json::json;
 
     use crate::gateway::{FsItem, FsKind};
 
@@ -561,9 +647,10 @@ mod tests {
 
         // The limit is on the decoded bytes.
         let error = mount.read_resource("docs://readme", 5).await.unwrap_err();
-        assert!(
-            error.to_string().contains("over the 5 byte limit"),
-            "{error}"
+        assert_eq!(
+            error.to_string(),
+            "resource docs://readme is 6 bytes, over the 5 byte limit of this directory; publish \
+             again with --max-resource-bytes"
         );
 
         let mut other = Mount::new(&format!("{url}/refused/mcp"), None).unwrap();

@@ -37,13 +37,8 @@ pub(crate) use macros::{bail, ensure};
 pub(crate) const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
 
 mod catalog_budget;
-// The driver — `fs invoke`, `fs search` — consumes the argument decoder, the
-// matcher and the result selection. It is wired in with the driver.
-#[allow(dead_code)]
-mod result;
-#[allow(dead_code)]
+pub(crate) mod result;
 pub(crate) mod search;
-#[allow(dead_code)]
 pub(crate) mod tool;
 pub(crate) mod tree;
 

@@ -41,6 +41,50 @@ if os.getenv("MCPSTORE_FIXTURE_TEMPLATE"):
         return labeled(f"Fixture document: {name}")
 
 
+# Results of other shapes for `mcpstore fs` entries: each tool's result is the
+# wire result of one `tools/call`.
+if os.getenv("MCPSTORE_FIXTURE_FS"):
+
+    @mcp.tool()
+    def bundle(name: str = "x") -> dict:
+        """Return text, an image and structured content at once."""
+        log_call("tool:bundle")
+        return {
+            "content": [
+                {"type": "text", "text": f"first {name}"},
+                {"type": "image", "data": "AAEC", "mimeType": "image/png"},
+            ],
+            "structuredContent": {"name": name, "none": None},
+            "isError": False,
+        }
+
+    @mcp.tool()
+    def parts(name: str = "x") -> dict:
+        """Return text and an image."""
+        log_call("tool:parts")
+        return {
+            "content": [
+                {"type": "text", "text": f"first {name}"},
+                {"type": "image", "data": "AAEC", "mimeType": "image/png"},
+            ]
+        }
+
+    @mcp.tool()
+    def blank() -> dict:
+        """Return no content."""
+        log_call("tool:blank")
+        return {"content": []}
+
+    @mcp.tool()
+    def refuse(reason: str = "x") -> dict:
+        """Report a failure the way a tool does: in its result."""
+        log_call("tool:refuse")
+        return {
+            "content": [{"type": "text", "text": f"refused: {reason}"}],
+            "isError": True,
+        }
+
+
 @mcp.prompt()
 def explain(topic: str = "overview") -> str:
     """Fixture prompt."""

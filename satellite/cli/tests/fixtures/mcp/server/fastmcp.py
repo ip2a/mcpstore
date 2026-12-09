@@ -167,6 +167,10 @@ class FastMCP:
                 raise ValueError(f"未知工具: {tool_name}")
             arguments = params.get("arguments") or {}
             result = tool.func(**arguments)
+            if isinstance(result, dict) and "content" in result:
+                # The result as it goes on the wire: content blocks, `isError`
+                # and `structuredContent` as the tool states them.
+                return {"isError": False, **result}
             return {
                 "content": [{"type": "text", "text": str(result)}],
                 "isError": False,
