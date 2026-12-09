@@ -41,7 +41,10 @@ pub enum FsAction {
         /// Read the entry's words, and what a pipeline sent into it, as one envelope from the pipe a Windows entry made inheritable, by its number
         #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u64), conflicts_with = "args")]
         pipe: Option<u64>,
-        /// The entry's arguments, exactly as it receives them
+        /// The words are the Bash entry's own, which separated them by its rules already; a direct call gives the words as they were written, after `--`
+        #[arg(long = "entry", conflicts_with = "pipe")]
+        bash_entry: bool,
+        /// The entry's arguments, exactly as it receives them, after this command line's `--`; one that begins with `-` needs it, and a `--` of the entry's own follows it
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
@@ -64,7 +67,7 @@ pub enum FsAction {
         /// Read the entry's words as one envelope from the pipe a Windows entry made inheritable, by its number
         #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u64), conflicts_with = "args")]
         pipe: Option<u64>,
-        /// `[--tools] [--resources] [--skills] [--prompts] [--] QUERY`
+        /// `[--tools] [--resources] [--skills] [--prompts] [--] QUERY`, after this command line's `--`; a query that begins with `-` takes the entry's own `--` before it
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
@@ -125,8 +128,9 @@ pub async fn run(args: FsArgs) -> Result<(), BoxErr> {
         FsAction::Invoke {
             entry,
             pipe,
+            bash_entry,
             args,
-        } => driver::finish(driver::invoke(entry, pipe, args).await),
+        } => driver::finish(driver::invoke(entry, pipe, bash_entry, args).await),
         FsAction::Render {
             entry,
             pretty,

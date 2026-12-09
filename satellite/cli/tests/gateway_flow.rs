@@ -3305,6 +3305,35 @@ async fn fs_entries_run_through_their_mount_inner() -> TestResult {
     );
     assert_eq!(calls(), *asked.borrow());
 
+    // The search entry answers `--help` with its usage: an entry hands its
+    // words over as the command line's values, behind `--`, and a query that
+    // is spelled like an option stays a query. Nothing is asked for either.
+    let search_entry = root.join("search");
+    let searched = |args: &[&str]| -> (Option<i32>, String, String) {
+        let output = run(&search_entry, args, b"");
+        (
+            output.status.code(),
+            text_of(&output.stdout),
+            text_of(&output.stderr),
+        )
+    };
+    assert_eq!(
+        searched(&["--help"]),
+        (
+            Some(0),
+            "Usage: search [--tools] [--resources] [--skills] [--prompts] [--] QUERY\nSearch \
+             names and descriptions for a case-insensitive literal substring.\nPrint matching \
+             paths relative to the published root.\n"
+                .to_owned(),
+            String::new()
+        )
+    );
+    assert_eq!(
+        searched(&["--", "--help"]),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(calls(), *asked.borrow());
+
     // What the wire states decides stdout: structured content, or else the
     // content array, as one JSON line; `--pretty` indents the line.
     let line = |entry: &Path, args: &[&str], stdin: &[u8], tool: &str| -> serde_json::Value {
@@ -3446,12 +3475,23 @@ async fn fs_entries_run_through_their_mount_inner() -> TestResult {
     let from_service = rendered(&strings(&["render", &service_arg]), b"");
     assert_eq!(from_service, no_arguments);
 
-    // `fs invoke` runs an entry without its script, with the same words.
+    // `fs invoke` runs an entry without its script, with the same words, and
+    // `--entry` with what the Bash entry hands over.
     let entry_arg = entry.display().to_string();
     for words in [
         strings(&["invoke", &entry_arg, "--", "--name=Ann"]),
         strings(&["invoke", &entry_arg, "--name=Ann"]),
         strings(&["invoke", &entry_arg, "--pretty", "--name=Ann"]),
+        strings(&[
+            "invoke",
+            &entry_arg,
+            "--entry",
+            "--",
+            "--fields",
+            "name",
+            "string",
+            "Ann",
+        ]),
     ] {
         let output = run_fs(&home, &words, &[]);
         assert!(
@@ -3467,12 +3507,34 @@ async fn fs_entries_run_through_their_mount_inner() -> TestResult {
         assert_eq!(calls(), *asked.borrow(), "{words:?}");
     }
     // `fs search` is the search entry without its script.
-    let search_entry = root.join("search");
     let search_arg = search_entry.display().to_string();
     let searched = run_fs(&home, &strings(&["search", &search_arg, "greet"]), &[]);
     assert_eq!(
         (searched.status.code(), text_of(&searched.stdout)),
         (Some(0), "tools/greet\n".to_string())
+    );
+    // A query spelled like an option takes the entry's own `--`, behind the
+    // one that ends this command line's options; the usage is what the words
+    // `--help` alone ask for.
+    let literal = run_fs(
+        &home,
+        &strings(&["search", &search_arg, "--", "--", "--help"]),
+        &[],
+    );
+    assert_eq!(
+        (literal.status.code(), text_of(&literal.stdout)),
+        (Some(0), String::new())
+    );
+    let usage = run_fs(&home, &strings(&["search", &search_arg, "--", "--help"]), &[]);
+    assert_eq!(
+        (usage.status.code(), text_of(&usage.stdout)),
+        (
+            Some(0),
+            "Usage: search [--tools] [--resources] [--skills] [--prompts] [--] QUERY\nSearch \
+             names and descriptions for a case-insensitive literal substring.\nPrint matching \
+             paths relative to the published root.\n"
+                .to_owned()
+        )
     );
 
     // Given nothing, a direct call reads standard input as the entry does:

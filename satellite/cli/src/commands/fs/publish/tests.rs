@@ -340,6 +340,7 @@ fn a_fixed_catalog_becomes_the_tree_upstream_rules_derive() {
     let greet = fs::read_to_string(root.join("tools/greet")).unwrap();
     assert!(greet.starts_with("#!/bin/bash\n"));
     assert!(greet.contains("\ndriver='/opt/bin/mcpstore'\n"));
+    assert!(greet.contains("\nargs=(fs invoke \"$0\" --entry --)\n"));
     assert!(greet.ends_with("exec \"$driver\" \"${args[@]}\"\n"));
 
     // The search index covers the merged namespaces, directory resources
@@ -347,7 +348,7 @@ fn a_fixed_catalog_becomes_the_tree_upstream_rules_derive() {
     let search = fs::read_to_string(root.join("search")).unwrap();
     assert!(search.starts_with(
         "#!/bin/bash\n# Search published MCP names and descriptions. Run with --help for \
-         usage.\nexec '/opt/bin/mcpstore' fs search \"$0\" \"$@\"\n\n# Catalog snapshot\n"
+         usage.\nexec '/opt/bin/mcpstore' fs search \"$0\" -- \"$@\"\n\n# Catalog snapshot\n"
     ));
     let rows: Vec<&str> = search
         .lines()

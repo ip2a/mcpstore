@@ -123,7 +123,7 @@ pub(crate) fn script(
     );
     let mut header = b"#!/bin/bash\n# Search published MCP names and descriptions. Run with --help for usage.\nexec ".to_vec();
     super::tool::shell_word(&mut header, executable.as_os_str().as_encoded_bytes());
-    header.extend_from_slice(b" fs search \"$0\" \"$@\"\n\n# Catalog snapshot\n");
+    header.extend_from_slice(b" fs search \"$0\" -- \"$@\"\n\n# Catalog snapshot\n");
     budget.write_bytes(|out| {
         out.write_all(&header)?;
         for (_, path, entry) in ordered(rows) {
@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn index_covers_merged_namespaces_in_upstream_order() {
         let script = index();
-        assert!(script.starts_with(b"#!/bin/bash\n# Search published MCP names and descriptions. Run with --help for usage.\nexec '/a b/mcpstore' fs search \"$0\" \"$@\"\n\n# Catalog snapshot\n"));
+        assert!(script.starts_with(b"#!/bin/bash\n# Search published MCP names and descriptions. Run with --help for usage.\nexec '/a b/mcpstore' fs search \"$0\" -- \"$@\"\n\n# Catalog snapshot\n"));
         let rows: Vec<&str> = std::str::from_utf8(&script)
             .unwrap()
             .lines()

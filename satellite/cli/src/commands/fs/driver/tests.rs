@@ -977,6 +977,25 @@ fn the_rules_of_the_bash_entry_apply_here() {
         hands_over(schema(), form, *pretty, expected);
     }
 
+    // A tool's own option that is spelled like a word of the entry's protocol
+    // is the tool's: the Bash entry says with `--entry` that its words are
+    // its own, so nothing here is guessed from their shape.
+    let own = json!({ "type": "object", "properties": {
+        "fields": { "type": "string" }, "stdin-or-empty": { "type": "string" }
+    } });
+    hands_over(
+        own.clone(),
+        &["--fields", "name"],
+        false,
+        &["--fields", "fields", "string", "name"],
+    );
+    hands_over(
+        own,
+        &["--stdin-or-empty=x"],
+        false,
+        &["--fields", "stdin-or-empty", "string", "x"],
+    );
+
     // Types the option table states: a union that holds a boolean takes the
     // short form; a name the table cannot type is read by what it looks like.
     let union = json!({ "type": "object", "properties": { "on": { "type": ["boolean", "null"] }, "free": {} } });

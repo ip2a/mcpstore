@@ -1,5 +1,5 @@
 // Vendored from openai/mcpfs (Apache-2.0), vfs/src/tool/tests.rs. See UPSTREAM.md.
-// Local change: the captured helper argv starts with `fs invoke`.
+// Local change: the captured helper argv starts with `fs invoke "$0" --entry --`.
 use super::*;
 use serde_json::json;
 use std::io::Write;
@@ -72,10 +72,10 @@ fn decoded_arguments(output: Output) -> Result<Value> {
         .map(OsString::from)
         .collect();
     assert_eq!(
-        &words[..4],
-        ["/a b/c'd", "fs", "invoke", "mounted tool"].map(OsString::from)
+        &words[..6],
+        ["/a b/c'd", "fs", "invoke", "mounted tool", "--entry", "--"].map(OsString::from)
     );
-    Ok(serde_json::from_slice(&input(&words[4..])?)?)
+    Ok(serde_json::from_slice(&input(&words[6..])?)?)
 }
 
 #[test]

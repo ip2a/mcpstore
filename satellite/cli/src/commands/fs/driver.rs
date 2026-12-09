@@ -68,16 +68,19 @@ fn print(bytes: &[u8]) -> io::Result<()> {
 
 /// Run the tool an entry holds. A Windows entry wrote its words, and what a
 /// pipeline sent into it, to a pipe it made inheritable and names (`--pipe`);
-/// its standard input is this process's. A Bash entry and a direct call pass
-/// the words as arguments; the command line refuses both ways at once.
+/// its standard input is this process's. A Bash entry (`--entry`) and a direct
+/// call pass the words as arguments; the command line refuses both ways at
+/// once. A Bash entry separated its words itself; the words of the other two
+/// are separated here.
 pub(super) async fn invoke(
     entry: PathBuf,
     pipe: Option<u64>,
+    bash_entry: bool,
     args: Vec<OsString>,
 ) -> Result<Outcome, String> {
     let registry = Registry::open()?;
     let (piped, args, entry_separated) = match pipe {
-        None => (Piped::Process, args, true),
+        None => (Piped::Process, args, bash_entry),
         Some(number) => {
             let (args, piped) = read_envelope(number)?;
             (piped, args, false)
@@ -386,18 +389,6 @@ fn call(
     Ok(Call::Arguments { pretty, bytes })
 }
 
-/// Whether the entry separated its words itself, in a shape its own rules
-/// would not leave: `--fields` triples or `--stdin-or-empty`, behind an
-/// optional `--pretty`. The Bash entry always passes one of these.
-fn separated(words: &[OsString]) -> bool {
-    let rest = match words {
-        [word, rest @ ..] if word == "--pretty" => rest,
-        _ => words,
-    };
-    rest.first().is_some_and(|word| word == "--fields")
-        || matches!(rest, [word] if word == "--stdin-or-empty")
-}
-
 /// Where the standard input an entry reads comes from.
 #[derive(Debug, PartialEq, Eq)]
 enum Piped {
@@ -451,14 +442,15 @@ enum Separated {
 /// The argument rules of `tool.sh`, for the words of a Windows entry or of a
 /// direct `mcpstore fs invoke`: what the Bash entry hands the driver, in its
 /// order (`tool.rs::input` decodes it). A wrong use is reported with the Bash
-/// entry's words. Words the Bash entry separated itself are handed over as
-/// they are, `--pretty` taken off the front.
+/// entry's words. The words of the Bash entry itself (`--entry`) were
+/// separated by `tool.sh` already and are handed over as they are, `--pretty`
+/// taken off the front.
 fn separate(
     given: &[OsString],
     hints: &Hints<'_>,
     entry_separated: bool,
 ) -> Result<Separated, String> {
-    if entry_separated && separated(given) {
+    if entry_separated {
         let (pretty, words) = match given {
             [word, rest @ ..] if word == "--pretty" => (true, rest),
             _ => (false, given),

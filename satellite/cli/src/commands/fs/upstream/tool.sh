@@ -71,7 +71,7 @@ while (( $# )); do
   shift
 done
 
-args=(fs invoke "$0")
+args=(fs invoke "$0" --entry --)
 if [[ $pretty == true ]]; then args+=(--pretty); fi
 if (( ${#fields[@]} )); then
   args+=(--fields "${fields[@]}")
