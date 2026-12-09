@@ -7,6 +7,7 @@ import {
 } from "@/features/services/service-lifecycle-fields"
 import {
   HANDSHAKE_MODES,
+  PROTOCOL_VERSIONS,
   type HandshakeMode,
   type ServiceConfigFields,
   type ServiceConfigFormat,
@@ -142,6 +143,31 @@ export function ServiceConfigHandshakePane({
           `handshake${fields.handshakeMode.charAt(0).toUpperCase()}${fields.handshakeMode.slice(1)}Hint`,
         )}
       </span>
+      <Field
+        orientation="horizontal"
+        className="justify-between [&>[data-slot=field-label]]:flex-none"
+      >
+        <FieldLabel htmlFor="aside-config-protocol-version">{t("handshakeProtocolVersion")}</FieldLabel>
+        <Select
+          value={fields.protocolVersion}
+          onValueChange={(value) => onFieldsChange({ ...fields, protocolVersion: value })}
+        >
+          <SelectTrigger id="aside-config-protocol-version" className="w-52 max-w-[13rem]">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              <SelectItem value="auto">{t("handshakeProtocolVersionAuto")}</SelectItem>
+              {PROTOCOL_VERSIONS.map((version) => (
+                <SelectItem key={version} value={version}>
+                  {version}
+                </SelectItem>
+              ))}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      </Field>
+      <span className="text-xs text-muted-foreground">{t("handshakeProtocolVersionHint")}</span>
     </FieldGroup>
   )
 }

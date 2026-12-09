@@ -48,8 +48,8 @@ pub use route::{
     RouteIcons, RouteScopeConfig, ServiceRouteConfig, ToolsRouteConfig,
 };
 pub use service_schema::{
-    HandshakeMode, McpStoreExtension, ResolvedServiceLifecycle, RestartPolicy, RestartPolicyKind,
-    Runtime, RuntimeSelection, ScopeDeclarations, ScopeDescriptor, ServerConfig,
+    HandshakeMode, McpStoreExtension, ProtocolVersionPin, ResolvedServiceLifecycle, RestartPolicy,
+    RestartPolicyKind, Runtime, RuntimeSelection, ScopeDeclarations, ScopeDescriptor, ServerConfig,
     ServiceLifecycleConfig, ServiceLifecycleDefaults, StartupPolicy,
 };
 

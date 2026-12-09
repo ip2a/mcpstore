@@ -40,6 +40,7 @@ import {
   type AuthOperationResult,
   type AuthStatus,
   type AuthStatusView,
+  type AuthTraceStep,
   type ServiceInstance,
 } from "@/lib/api"
 import { getSelectedHost } from "@/lib/api/backend"
@@ -47,8 +48,9 @@ import { queryKeys } from "@/lib/query-keys"
 import { useI18n } from "@/lib/i18n-context"
 import { hasExplicitCredentials } from "@/features/services/credential-headers"
 import { useQueryClient } from "@tanstack/react-query"
-import { isRecord } from "@/features/services/service-config-draft"
+import { FieldCollapsible } from "@/components/shared/field-collapsible"
 import { cn } from "@/lib/utils"
+import { isRecord } from "@/features/services/service-config-draft"
 
 type Translate = ReturnType<typeof useI18n>["t"]
 
@@ -455,7 +457,43 @@ function ServiceAuthActionsView({
       </div>
       <ServiceAuthHandoffError controller={controller} />
       <ServiceAuthHandoffCard controller={controller} />
+      {auth.trace?.length ? <AuthTraceList trace={auth.trace} /> : null}
     </div>
+  )
+}
+
+/** Diagnostic trace of the most recent auth operations, newest last.
+ * Endpoints and fixed outcome codes only — the backend never puts provider
+ * error text, tokens, or secrets into these steps. */
+function AuthTraceList({ trace }: { trace: AuthTraceStep[] }) {
+  const { t } = useI18n()
+  const formatTime = (tsUnixMs: number) =>
+    new Date(tsUnixMs).toLocaleTimeString(undefined, {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    })
+
+  return (
+    <FieldCollapsible title={t("oauthTraceTitle")} defaultOpen={false}>
+      <ol className="flex flex-col gap-1 font-mono text-xs text-muted-foreground">
+        {trace.map((step, index) => (
+          <li key={index} className="flex gap-2">
+            <span className="shrink-0 tabular-nums">{formatTime(step.ts_unix_ms)}</span>
+            <span className="shrink-0">{step.operation}</span>
+            <span
+              className={cn(
+                "shrink-0",
+                step.outcome === "error" ? "text-destructive" : "text-emerald-600",
+              )}
+            >
+              {step.outcome}
+            </span>
+            <span className="truncate">{[step.step, step.detail].filter(Boolean).join(" ")}</span>
+          </li>
+        ))}
+      </ol>
+    </FieldCollapsible>
   )
 }
 

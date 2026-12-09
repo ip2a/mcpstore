@@ -53,6 +53,7 @@ export function useEditServiceForm({
         commandOrUrl: "",
         config,
         handshakeMode: configFields.handshakeMode,
+        protocolVersion: configFields.protocolVersion,
         ...(descriptor?.lifecycle ? { lifecycle: descriptor.lifecycle } : {}),
       })
       toast.success("Service updated")

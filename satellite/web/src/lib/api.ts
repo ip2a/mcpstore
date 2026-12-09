@@ -81,7 +81,17 @@ export type AuthStatus =
   | "scope_upgrade_required"
   | "error"
 
-export type AuthFlow = "authorization_code" | "client_credentials"
+export type AuthFlow = "authorization_code" | "client_credentials" | "jwt_bearer"
+
+/** One recorded step of an OAuth operation (diagnostic only — no provider
+ * error text, tokens, or secrets). */
+export type AuthTraceStep = {
+  ts_unix_ms: number
+  operation: string
+  step: string
+  outcome: string
+  detail?: string
+}
 
 export type AuthStatusView = {
   instance_id: string
@@ -92,6 +102,8 @@ export type AuthStatusView = {
   /** A stored identity was rejected even after a refresh attempt: a login
    * had completed earlier, so a plain repeat is not the obvious fix. */
   last_identity_rejected?: boolean
+  /** Ordered steps of the most recent auth operations, newest last. */
+  trace?: AuthTraceStep[]
 }
 
 export type AuthorizationStart = {
@@ -467,6 +479,8 @@ export type ScopeDescriptor = {
   config?: Record<string, unknown>
   lifecycle?: ServiceLifecycleConfig
   handshake_mode?: HandshakeMode
+  /** Pinned MCP protocol version for the client handshake. */
+  protocol_version?: string
 }
 
 export type HandshakeMode = "auto" | "discover" | "initialize"
@@ -495,6 +509,7 @@ export type UpdateServiceScopeInput = {
   lifecycle?: ServiceLifecycleConfig
   config?: Record<string, unknown>
   handshakeMode?: HandshakeMode
+  protocolVersion?: string
 }
 
 export {

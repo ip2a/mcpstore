@@ -161,13 +161,21 @@ pub(super) async fn connect(
         "streamable-http",
     );
 
-    match rmcp::service::serve_client_with_lifecycle(
-        handler,
-        transport,
-        crate::transport::client_lifecycle_mode(server_config.handshake_mode()),
+    let lifecycle_mode = crate::transport::client_lifecycle_mode(
+        server_config.handshake_mode(),
+        server_config.protocol_version(),
     )
-    .await
-    {
+    .map_err(|message| {
+        connect_failed(
+            instance_id,
+            name,
+            url,
+            FailureCode::ConfigInvalid,
+            message,
+        )
+    })?;
+
+    match rmcp::service::serve_client_with_lifecycle(handler, transport, lifecycle_mode).await {
         Ok(client) => Ok(client),
         Err(error) => match auth_coordinator.status(instance_id).await {
             crate::auth::AuthStatus::Unauthenticated => Err(Error::new(
@@ -252,13 +260,20 @@ async fn connect_anonymous(
         name.to_string(),
         "streamable-http",
     );
-    match rmcp::service::serve_client_with_lifecycle(
-        handler,
-        transport,
-        crate::transport::client_lifecycle_mode(server_config.handshake_mode()),
+    let lifecycle_mode = crate::transport::client_lifecycle_mode(
+        server_config.handshake_mode(),
+        server_config.protocol_version(),
     )
-    .await
-    {
+    .map_err(|message| {
+        connect_failed(
+            instance_id,
+            name,
+            url,
+            FailureCode::ConfigInvalid,
+            message,
+        )
+    })?;
+    match rmcp::service::serve_client_with_lifecycle(handler, transport, lifecycle_mode).await {
         Ok(client) => Ok(client),
         Err(error) => {
             tracing::warn!(

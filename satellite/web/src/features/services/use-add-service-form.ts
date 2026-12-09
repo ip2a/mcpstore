@@ -98,6 +98,7 @@ export function useAddServiceForm({
         config,
         lifecycle,
         handshakeMode: configFields.handshakeMode,
+        protocolVersion: configFields.protocolVersion,
       })
 
       if (intent === "add-connect") {

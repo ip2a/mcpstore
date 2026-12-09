@@ -1003,3 +1003,29 @@ fn save_still_drops_reverted_fields_from_known_sections() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn protocol_version_pin_validates_and_roundtrips() {
+    for version in ProtocolVersionPin::KNOWN {
+        let encoded = format!("\"{version}\"");
+        let pin: ProtocolVersionPin = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(pin.as_str(), *version);
+        assert_eq!(serde_json::to_string(&pin).unwrap(), encoded);
+    }
+    let error = serde_json::from_str::<ProtocolVersionPin>("\"2099-01-01\"").unwrap_err();
+    assert!(error.to_string().contains("unknown protocol_version"));
+}
+
+#[test]
+fn server_config_carries_protocol_version_through_extension() {
+    let mut config: ServerConfig = serde_json::from_value(json!({
+        "url": "http://localhost:8080/mcp",
+        "_mcpstore": {"scopes": {}, "protocol_version": "2025-11-25"}
+    }))
+    .unwrap();
+    assert_eq!(config.protocol_version().unwrap().as_str(), "2025-11-25");
+    // base_config strips _mcpstore; the definition carries the pin separately.
+    assert!(!config.base_config().contains_key("_mcpstore"));
+    config.mcpstore = None;
+    assert!(config.protocol_version().is_none());
+}
