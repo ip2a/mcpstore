@@ -5,9 +5,10 @@ The file-projection rules in this directory are vendored from
 `48b359f59fb58b7d679594d42dadaa205fd2e62c` (2026-12-01, "Initial public
 release"), licensed under Apache-2.0 (`NOTICE`: Copyright 2026, OpenAI).
 
-- `LICENSE` and `NOTICE` are byte-for-byte copies. Every distribution of this
-  software ships both files; the vendored code stays Apache-2.0 and the rest of
-  mcpstore keeps its own license.
+- `LICENSE` and `NOTICE` are byte-for-byte copies. The GitHub archives and
+  the npm package `@ip2a/mcpstore` ship both files and this record under
+  `licenses/`. The vendored code stays Apache-2.0 and the rest of mcpstore
+  keeps its own license.
 - Upstream is a `publish = false` workspace in edition 2024. The vendored files
   live in this edition 2021 crate, so let-chains are nested `if`/`&&`.
 - Upstream paths below are relative to the repository root. SHA-256 values are
@@ -56,7 +57,7 @@ changes. The record below is the complete list.
 | `tool.sh` | Line 74: the driver receives `fs invoke "$0" --entry --` instead of `invoke "$0"`. Upstream's helper dispatches on its first word and reads no options. This driver is a subcommand with options of its own, which would read the first word after the entry as one of them (`--help`): `--` makes every word a value, and `--entry` states that the script separated the words itself, so the driver does not guess that from their shape. A direct `mcpstore fs invoke ENTRY -- WORDS` is the same call without `--entry`: the words are separated here, and the entry's own `--` follows the command line's. |
 | `tool/help.rs` | Header; `component` import path; `write_header` nests the `options` binding instead of a let-chain. |
 | `tool/tests.rs` | Header; the captured helper argv starts with `fs invoke "$0" --entry --` (lines 75-78). The rest is byte-for-byte and not reformatted. |
-| `tool.rs` | Crate error type instead of anyhow (`context` becomes `ok_or`/`map_err`); the `--fields` branch uses `args.first()` instead of a let-chain; the bash-driven tests run on Unix only (`cfg(all(test, unix))`. `advertised` drops an option table that `tool.sh` could not match, so help never advertises what the entry rejects; `hints` and `default_stdin` give `fs invoke` the option table and the default input of `tool.sh`; `input_from` reads the bytes of a pipeline from where the caller holds them. `powershell` is the Windows entry (below). |
+| `tool.rs` | Crate error type instead of anyhow (`context` becomes `ok_or`/`map_err`); the `--fields` branch uses `args.first()` instead of a let-chain; the bash-driven tests run on Unix only (`cfg(all(test, unix))`. `advertised` names the filter upstream applies where it writes the header (an option table that does not fit the entry is not advertised), so that `fs invoke` and the Windows entry separate words by the same table; `default_stdin` gives them the default input of `tool.sh`; `input_from` reads the bytes of a pipeline from where the caller holds them. `powershell` is the Windows entry (below). |
 | `result.rs` | New file for `mcp.rs::call`, `mcp.rs::resource_data` and `ioctl::write_result`. Reads wire JSON (`serde_json::Value`) instead of typed rmcp models, so an absent field stays different from an explicit `null`. |
 | `catalog_budget.rs` | `Arc<Mutex<usize>>` becomes `Cell<usize>`: one publication runs on one task. `charge_page` and `heap_bytes` are not vendored; they meter the VFS runtime's decoded discovery pages. Error type. |
 | `search.rs` | Index built from published entries instead of inode xattrs. The entry hands its words over behind `--` (`fs search "$0" -- "$@"`), for the reason given for `tool.sh`; otherwise `--help` would be the command line's. `--prompts` is an mcpstore extension; the default scope stays upstream's three namespaces. Row order: upstream namespaces, then the caller's tree order. The query is lowercased in `matching`, shared with the tests. "published" instead of "mounted" wording. Error type. One row is returned as bytes and the rows are ordered on their own, so `powershell` writes the same index for the Windows entry. |
@@ -153,10 +154,50 @@ Two rules come from what the host does with a script it starts itself
 | Piped input | the bytes | one line per object and a line end after each, UTF-8 |
 | Output | the driver's bytes on the inherited handles | the same for a file the host starts; in a session the entry hands the bytes over as lines of text, so a redirection, an assignment or a pipeline takes them |
 | No words at a console | prompts for JSON, or sends `{}` for a tool that declares no parameters | the same: the driver sees the console behind the entry's inherited input |
-| A driver that is not there | the shell's error | `mcpstore did not start: ...` on stderr, exit 1 |
+| A driver that is not there | the shell's error: one line and exit 127 from Bash 5.2 (Debian 12), two lines and exit 126 from Bash 3.2 (macOS); the entry ends with `exec "$driver"` | `mcpstore did not start: ...` on stderr, exit 1 |
 
-Windows PowerShell 5.1 and Windows itself were not run; the entries were
-measured under PowerShell 7.4.2 on Linux (amd64).
+Windows PowerShell 5.1 and Windows itself were not run. The Windows entries
+were run end to end under PowerShell 7.6.10 on Linux (arm64): directories in
+the Windows layout, published by this CLI with the publisher's four layout
+choices (`cfg!(windows)` in `publish.rs`) set to Windows; the real driver of
+the same source; a real gateway mount and real services. The entries were
+started by `pwsh -File` and called inside a session: named arguments, one
+JSON object, a file piped in, output piped into the next command, search,
+help, wrong use, a tool's error, a call that outlives the gateway's budget,
+and a call with the gateway stopped.
+
+## Behaviour differences
+
+What someone who used upstream would meet as different, each with its reason.
+What is not listed here is the vendored rule, checked against upstream's own
+test vectors. "Mount" below is upstream's; "the mount" is the gateway mount a
+directory was published from.
+
+Checked against upstream's code and found the same, so not in the table: the
+argument rules of `tool.sh`, its manual, the selection of a result, and the
+exit status (0 for a result, 1 with a tool's error result on stdout, 1 with an
+error on stderr, 2 for wrong use: `tool.sh` and `ioctl/src/lib.rs` upstream,
+`driver.rs` here).
+
+| Behaviour | Upstream | Here | Why |
+|---|---|---|---|
+| Listing a namespace | read from the servers when the mount is made | the list as it was when the directory was published or last refreshed | no file system driver: the directory is plain files, the same on macOS, Linux and Windows |
+| Reading a resource or a skill file | read on open, cached for up to 30 seconds, kept fresh by resource subscriptions where a server has them | read once through the mount while the directory is published; new bytes come with `mcpstore fs refresh` | the same; the gateway mount answers `resources/read` and has no subscriptions |
+| New names and schemas | remount | `mcpstore fs refresh --root DIR` builds the new generation beside the old one and sets it in place when it is complete | there is no mount to repeat |
+| Entry metadata | extended attributes (`user.mcp.*`) | `.mcpstore/fs.json`, one manifest for the directory | Windows has no xattrs; one file states the public name, size and digest of every path |
+| A conflict name on disk | `tools/docs:search` | `tools/docs%3Asearch` | Windows rejects `:`; one catalog lays out the same paths on every platform |
+| A device name, or a name ending in a dot | `CON`, `notes.` as written | `%43ON`, `notes%2E` | Windows reads the first as a device and drops the dot of the second |
+| Names that differ only by case | two paths, as a case-sensitive file system tells them apart | a service directory named like a root (`Tools`) is `~server-Tools`; two paths that still differ only by case take a digest of their public name | APFS and NTFS do not tell them apart |
+| One file under two paths | `resources/` and `skills/` are hard links to one inode | two files with the same bytes | hard links are not the same on every platform and file system |
+| Skills | Skills extension manifests followed; advertised SHA-256 digests and sizes verified on open; dynamic skills enumerated; `skills/~scheme/<scheme>/…` for a skill of another scheme | the `skill://` resources the mount lists, read and written like any other resource | a gateway mount has no Skills extension; getting one would mean reaching past the gateway |
+| A tool name two servers list | two entries: `tools/docs:search`, `tools/local:search` | one entry, `tools/<name>`, and no `<service>/tools/<name>` of it: a public tool of the mount is one name, routed by the gateway | a second entry, or a service view, would claim a fixed backend |
+| Running a tool | `tool.sh` calls the mounted helper over ioctl; the daemon owns the MCP session | the entry calls `mcpstore fs invoke`, which calls the mount the directory was published from | each call is the gateway's to allow, in the scope it was published for |
+| Scope | none: a mount is its servers | every request states the scope it was published for (`mcpstore-fs-binding`); a mount that serves another scope refuses it | a mount URL can be pointed at another scope after a directory was published |
+| A call that does not answer | cancelled after five seconds | the gateway's 45-second budget ends the call and its error result is the tool's; the driver gives up on a mount that sends nothing for 120 seconds; nothing is retried | the call belongs to the gateway, not to the entry |
+| Prompts | no file system mapping | `prompts/<name>.json` definitions, `mcpstore fs render`, `search --prompts` | mcpstore extension; the default search scopes stay upstream's three |
+| Bearer token | `MCPFS_BEARER_TOKEN`, or a server's `--bearer-token-env VAR`, read by the mounting process | `--token-env NAME`: the name is recorded with the registration; the value is read from the environment when a request is made | the same idea; no credential is written to the directory or the registry |
+| Size limits | 16 MiB per response, 64 MiB of catalog | the same two, and on disk 32 MiB per resource and 512 MiB per generation (`--max-resource-bytes`, `--max-total-bytes`) | a directory is real disk space that outlives the call |
+| Entries | Bash | Bash on macOS and Linux, PowerShell (`.ps1`) on Windows | Windows has no Bash |
 
 ## Updating
 
