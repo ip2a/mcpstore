@@ -248,23 +248,13 @@ export function AppSidebar({
           </div>
         ))}
       </nav>
-      <div
-        className={cn(
-          "flex shrink-0 items-center overflow-hidden border-t border-border/40",
-          showLabel ? "h-14 gap-[0.35em] px-3" : "h-14 justify-center",
-        )}
-      >
+      <div className="flex h-14 shrink-0 items-center justify-center overflow-hidden border-t border-border/40">
         <MarkIcon
           className={cn(
             "shrink-0 text-foreground",
             rail ? "size-5" : showLabel ? "size-6" : "size-7",
           )}
         />
-        {showLabel ? (
-          <span className="min-w-0 flex-1 text-center text-xl font-semibold tracking-tight text-muted-foreground">
-            mcpstore
-          </span>
-        ) : null}
       </div>
       {rail ? <FluidTooltip tip={fluidTip} visible={tipVisible} /> : null}
       <ElasticResizeHandle handleProps={handleProps} />
