@@ -77,7 +77,7 @@ impl MCPStore {
             .kernel
             .execution
             .pool
-            .server_metadata(instance_id)
+            .server_metadata_without_waiting(instance_id)
             .await?;
         let mut value = serde_json::to_value(&instance)
             .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?;

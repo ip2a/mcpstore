@@ -2,6 +2,7 @@ use crate::store::prelude::*;
 use crate::transport::{McpCompletion, McpCompletionRequest, McpServerMetadata};
 
 impl MCPStore {
+    /// Read view: `None` while the instance is connecting or disconnected.
     pub async fn mcp_server_metadata(
         &self,
         instance_id: InstanceId,
@@ -10,7 +11,7 @@ impl MCPStore {
         self.kernel
             .execution
             .pool
-            .server_metadata(instance_id)
+            .server_metadata_without_waiting(instance_id)
             .await
     }
 

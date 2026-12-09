@@ -479,6 +479,28 @@ impl ConnectionPool {
             return Ok(None);
         };
         let conn = conn.lock().await;
+        Self::connected_metadata(&conn)
+    }
+
+    /// Same, but never waits for the connection. A connect holds it for the
+    /// whole handshake, and a read view (the service list) must answer while
+    /// another instance is still connecting — or one hanging connect blanks
+    /// the panel for the whole connect timeout. `None` also while the
+    /// connection is busy; the read after the handshake carries the metadata.
+    pub async fn server_metadata_without_waiting(
+        &self,
+        instance_id: InstanceId,
+    ) -> Result<Option<McpServerMetadata>> {
+        let Some(conn) = self.connection_opt(instance_id).await else {
+            return Ok(None);
+        };
+        let Ok(conn) = conn.try_lock() else {
+            return Ok(None);
+        };
+        Self::connected_metadata(&conn)
+    }
+
+    fn connected_metadata(conn: &McpConnection) -> Result<Option<McpServerMetadata>> {
         if !conn.is_connected() {
             return Ok(None);
         }

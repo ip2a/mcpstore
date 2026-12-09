@@ -5132,6 +5132,9 @@ async fn connect_service_failure_uses_default_no_restart_policy() {
     std::fs::remove_file(path).ok();
 }
 
+/// The connect timeout is enforced from outside the handshake, and the
+/// service list is a read view: it answers while the handshake is still
+/// pending instead of waiting for it.
 #[tokio::test]
 async fn connect_service_times_out_hanging_stdio_startup() {
     let fixture_dir =
@@ -5141,7 +5144,7 @@ async fn connect_service_times_out_hanging_stdio_startup() {
     let app_path = fixture_dir.join("config.toml");
     std::fs::write(
         &app_path,
-        "[health_check]\nstartup_timeout = 1\nstartup_hard_timeout = 1\n",
+        "[health_check]\nstartup_timeout = 2\nstartup_hard_timeout = 2\n",
     )
     .unwrap();
     let store = MCPStore::setup_with_options(StoreOptions {
@@ -5167,11 +5170,29 @@ async fn connect_service_times_out_hanging_stdio_startup() {
         .await
         .unwrap();
 
-    let err = store
-        .connect_service(store_instance_id("hanging"))
-        .await
-        .unwrap_err()
-        .to_string();
+    let connect = tokio::spawn({
+        let store = store.clone();
+        async move { store.connect_service(store_instance_id("hanging")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let services = tokio::time::timeout(
+        Duration::from_millis(500),
+        store.list_services_scoped(&ScopeRef::Store),
+    )
+    .await
+    .expect("the service list waited for the connecting instance")
+    .unwrap();
+    assert!(
+        !connect.is_finished(),
+        "the handshake ended before the list was read"
+    );
+    let hanging = services
+        .iter()
+        .find(|row| row["service_name"] == "hanging")
+        .unwrap();
+    assert!(hanging["mcp"].is_null(), "{hanging}");
+
+    let err = connect.await.unwrap().unwrap_err().to_string();
     let state = store
         .kernel
         .control
@@ -5182,7 +5203,7 @@ async fn connect_service_times_out_hanging_stdio_startup() {
         .unwrap();
 
     assert!(
-        err.contains("connection to service hanging timed out after 1s"),
+        err.contains("connection to service hanging timed out after 2s"),
         "{err}"
     );
     assert_eq!(state.phase, crate::state::RuntimePhase::Stopped);
