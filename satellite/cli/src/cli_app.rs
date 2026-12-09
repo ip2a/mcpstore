@@ -90,6 +90,7 @@ pub enum Commands {
     /// Standalone gateway process: wired per-client mounts + one generic /mcp mount
     Gateway(commands::gateway_cmd::GatewayArgs),
     /// Publish a scope's gateway mount as a directory of executable tools and files
+    #[command(after_help = commands::fs::EXAMPLES)]
     Fs(commands::fs::FsArgs),
     /// Standalone web panel process: frontend + panel API, no embedded store
     #[command(visible_alias = "ui")]

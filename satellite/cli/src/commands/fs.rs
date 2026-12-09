@@ -17,6 +17,36 @@ mod platform;
 mod publish;
 mod upstream;
 
+/// What `mcpstore fs --help` prints after its options. The lines run inside a
+/// published directory are the ones the acceptance runs execute word for
+/// word, in Bash and in PowerShell.
+pub(crate) const EXAMPLES: &str = r#"Examples:
+  Publish the store's mount as a directory, and later replace it with what the mount serves now:
+    mcpstore fs publish --scope store --mount http://127.0.0.1:1830/mcp --out ./store-fs
+    mcpstore fs refresh --root ./store-fs
+  One agent's mount:
+    mcpstore fs publish --scope agent --agent research --mount http://127.0.0.1:1830/mcp/research --out ./research-fs
+
+  Bash, inside the directory (a tool's result is the next command's input):
+    ./search lookup
+    ./tools/alpha_lookup --help
+    echo '{"city": "Oslo"}' | ./tools/alpha_lookup
+    ./tools/alpha_lookup --city Paris | tr a-z A-Z
+    ./tools/alpha_shapes --shape structured | python3 -c 'import json, sys; print(json.load(sys.stdin)["flag"])'
+
+  Windows PowerShell, inside the directory (the same tools, as .ps1 files):
+    ./search.ps1 lookup
+    ./tools/alpha_lookup.ps1 --help
+    '{"city": "Oslo"}' | ./tools/alpha_lookup.ps1
+    Get-Content ../args.json -Raw | ./tools/alpha_lookup.ps1
+    ./tools/alpha_lookup.ps1 --city Paris | ForEach-Object { $_.ToUpper() }
+
+  The entries' own calls, written out, in either shell (args.json and
+  prompt-args.json are JSON objects kept beside the directory):
+    mcpstore fs invoke ./tools/alpha_lookup -- --city Paris
+    mcpstore fs render ./prompts/alpha_summary.json --args-file ../prompt-args.json
+"#;
+
 #[derive(Args, Debug)]
 pub struct FsArgs {
     #[command(subcommand)]
