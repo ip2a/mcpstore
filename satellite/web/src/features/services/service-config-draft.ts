@@ -209,6 +209,115 @@ function parseScopeList(text: string): string[] {
   return text.trim().split(/\s+/).filter(Boolean)
 }
 
+const HTTP_TYPE_ALIASES = new Set([
+  "http",
+  "https",
+  "sse",
+  "streamable-http",
+  "streamable_http",
+  "streamablehttp",
+  "remote",
+  "url",
+])
+const STDIO_TYPE_ALIASES = new Set(["stdio", "local", "command"])
+
+/** Quote-aware tokenizer so one-line commands like `npx -y pkg` or
+ * `python "C:\path with space\x.py"` split without eating spaces. */
+function tokenizeCommandLine(value: string): string[] {
+  const tokens: string[] = []
+  for (const match of value.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) {
+    tokens.push(match[1] ?? match[2] ?? match[3] ?? "")
+  }
+  return tokens
+}
+
+function normalizeEntryArgs(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item ?? "")).filter((item) => item.length > 0)
+  }
+  if (typeof value === "string" && value.trim()) return tokenizeCommandLine(value)
+  return []
+}
+
+/** Best-effort normalization of a single MCP server entry from common client
+ * formats (`.mcp.json` / Claude Desktop / Cursor / Smithery / OpenCode /
+ * Copilot CLI) into the daemon's ServerConfig schema:
+ *  - `type`/`transport` aliases (stdio|local|http|sse|remote|…) map to
+ *    stdio | streamable-http; missing but `command`/`url` present → inferred;
+ *  - `environment` → `env`, `cwd`/`working_directory` → `workingDir`;
+ *  - string `args` or a one-line `command` split into command + args;
+ *  - a bare Bearer `Authorization` header with no auth config becomes
+ *    `auth_method: "bearer"` so the token lands in the dedicated field.
+ * Unknown members stay in place; they round-trip through the backend's
+ * extra map and are simply not rendered by the form. */
+export function normalizeMcpServerEntry(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error("Server config must be an object")
+  const next: Record<string, unknown> = { ...value }
+
+  const rawType = typeof next.type === "string" ? next.type.trim().toLowerCase() : ""
+  const rawTransport = typeof next.transport === "string" ? next.transport.trim().toLowerCase() : ""
+  const kind =
+    HTTP_TYPE_ALIASES.has(rawType) || HTTP_TYPE_ALIASES.has(rawTransport)
+      ? "http"
+      : STDIO_TYPE_ALIASES.has(rawType) || STDIO_TYPE_ALIASES.has(rawTransport)
+        ? "stdio"
+        : null
+
+  if (!next.env && isRecord(next.environment)) next.env = next.environment
+  if (!next.workingDir) {
+    if (typeof next.cwd === "string") next.workingDir = next.cwd
+    else if (typeof next.working_directory === "string") next.workingDir = next.working_directory
+  }
+
+  const args = normalizeEntryArgs(next.args)
+  const commandText = typeof next.command === "string" ? next.command.trim() : ""
+  const urlText = typeof next.url === "string" ? next.url.trim() : ""
+  const resolved = kind ?? (commandText ? "stdio" : urlText ? "http" : null)
+  if (!resolved) throw new Error("Server entry needs a command or a url")
+
+  if (resolved === "stdio") {
+    next.transport = "stdio"
+    if (!commandText) throw new Error("stdio entry requires command")
+    next.command = commandText
+    const line = tokenizeCommandLine(commandText)
+    if (line.length > 1 && !/^[A-Za-z]:[\\/]/.test(line[0])) {
+      // One-line command pasted from a README: head is the command, tail joins
+      // args. A head starting with a drive letter is a Windows path that lost
+      // its quotes (`C:\Program Files\nodejs\npx.cmd`), not a command line.
+      next.command = line[0]
+      next.args = [...line.slice(1), ...args]
+    } else if (args.length) {
+      next.args = args
+    }
+  } else {
+    next.transport = "streamable-http"
+    if (!urlText) throw new Error("http entry requires url")
+    next.url = urlText
+
+    const hasAuthConfig =
+      (isRecord(next.auth) && Object.keys(next.auth).length > 0) ||
+      (typeof next.auth_method === "string" &&
+        next.auth_method.trim() &&
+        next.auth_method.trim().toLowerCase() !== "auto")
+    if (!hasAuthConfig && isRecord(next.headers)) {
+      const authorizationKey = findHeader(headerRecord(next.headers), "authorization")
+      const authorization = authorizationKey
+        ? String(next.headers[authorizationKey] ?? "").trim()
+        : ""
+      if (/^bearer\s+/i.test(authorization)) next.auth_method = "bearer"
+    }
+  }
+
+  delete next.type
+  delete next.enabled
+  if (next.env !== undefined) delete next.environment
+  if (next.workingDir !== undefined) {
+    delete next.cwd
+    delete next.working_directory
+  }
+  return next
+}
+
 function normalizeAuthMethod(value: unknown, authType: unknown): AuthMethodSelection {
   if (typeof value === "string" && AUTH_METHODS.has(value)) {
     return value as AuthMethodSelection
@@ -485,12 +594,25 @@ export type ParsedServiceConfigImport = {
 }
 
 function unwrapMcpServers(parsed: Record<string, unknown>): ParsedServiceConfigImport {
-  const mcpServers = parsed.mcpServers
-  if (!mcpServers || typeof mcpServers !== "object" || Array.isArray(mcpServers)) {
-    return { config: parsed }
+  // `mcpServers` = Claude/Cursor/VS Code style; `mcp` = OpenCode style.
+  const wrapper = isRecord(parsed.mcpServers)
+    ? parsed.mcpServers
+    : isRecord(parsed.mcp)
+      ? parsed.mcp
+      : null
+
+  if (!wrapper) {
+    // No wrapper: treat the document itself as one server entry (a bare
+    // `{ "url": …, "type": "http" }` paste). If it does not look like a
+    // server entry at all, keep it verbatim for the form to sort out.
+    try {
+      return { config: normalizeMcpServerEntry(parsed) }
+    } catch {
+      return { config: parsed }
+    }
   }
 
-  const entries = Object.entries(mcpServers as Record<string, unknown>)
+  const entries = Object.entries(wrapper)
   if (entries.length === 0) {
     throw new Error("mcpServers must contain at least one server")
   }
@@ -499,10 +621,57 @@ function unwrapMcpServers(parsed: Record<string, unknown>): ParsedServiceConfigI
   }
 
   const [name, config] = entries[0]
-  if (!config || typeof config !== "object" || Array.isArray(config)) {
-    throw new Error("Server config must be an object")
+  return { name, config: normalizeMcpServerEntry(config) }
+}
+
+/** JSON with comments / trailing commas, a bare `"mcpServers": {…}` fragment,
+ * or quoted-key JSON — anything an MCP client's README might tell you to
+ * paste. Extracted from the surrounding text before JSON.parse. */
+function lenientJsonParse(text: string): Record<string, unknown> {
+  let body = text.trim()
+
+  const fragment = body.match(/"mcpServers"\s*:\s*(\{[\s\S]*\})/)
+  if (!body.startsWith("{") && fragment) {
+    body = `{${fragment[0]}}`
   }
-  return { name, config: config as Record<string, unknown> }
+
+  const stripped = body
+    .replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (match) =>
+      match.startsWith('"') ? match : " ",
+    )
+    .replace(/,(\s*[}\]])/g, "$1")
+
+  const parsed: unknown = JSON.parse(stripped)
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+    throw new Error("JSON config must be an object")
+  }
+  return parsed as Record<string, unknown>
+}
+
+function parseTextAsRecord(format: ServiceConfigFormat, text: string): Record<string, unknown> {
+  if (format === "json") {
+    const parsed: unknown = JSON.parse(text)
+    if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+      throw new Error("JSON config must be an object")
+    }
+    return parsed as Record<string, unknown>
+  }
+  const parsed = parseToml(text)
+  if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+    throw new Error("TOML config must be a table/object")
+  }
+  return parsed as Record<string, unknown>
+}
+
+/** Sniff the format of a pasted snippet: JSON wins on the first meaningful
+ * character; TOML wins on a `key = value` line. Falls back to the requested
+ * format when neither matches. */
+function detectFormat(text: string, fallback: ServiceConfigFormat): ServiceConfigFormat {
+  const trimmed = text.trim()
+  if (!trimmed) return fallback
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) return "json"
+  if (/^[A-Za-z_][\w.-]*\s*=\s*/m.test(trimmed)) return "toml"
+  return fallback
 }
 
 export function parseConfigText(
@@ -519,18 +688,17 @@ export function parseImportedServiceConfig(
   if (!text.trim()) {
     throw new Error(format === "json" ? "JSON config is required" : "TOML config is required")
   }
-  if (format === "json") {
-    const parsed = JSON.parse(text) as unknown
-    if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
-      throw new Error("JSON config must be an object")
-    }
-    return unwrapMcpServers(parsed as Record<string, unknown>)
+  let parsed: Record<string, unknown>
+  try {
+    parsed = format === "json" ? lenientJsonParse(text) : parseTextAsRecord(format, text)
+  } catch (first) {
+    // Wrong-format paste (JSON into the TOML tab or vice versa): retry in the
+    // sniffed format so switching tabs manually is never required.
+    const detected = detectFormat(text, format)
+    if (detected === format) throw first
+    parsed = parseTextAsRecord(detected, text)
   }
-  const parsed = parseToml(text)
-  if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
-    throw new Error("TOML config must be a table/object")
-  }
-  return unwrapMcpServers(parsed as Record<string, unknown>)
+  return unwrapMcpServers(parsed)
 }
 
 export function serializeConfigFields(

@@ -1,4 +1,4 @@
-import { useRef, type ChangeEvent } from "react"
+import { useRef, type ChangeEvent, type ClipboardEvent } from "react"
 
 import { highlightServiceConfig } from "@/lib/config-syntax-highlight"
 import type { ServiceConfigFormat } from "@/features/services/service-config-draft"
@@ -33,6 +33,21 @@ export function ConfigPreviewEditor({
     onChange(event.target.value)
   }
 
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const text = event.clipboardData.getData("text/plain")
+    if (text === event.clipboardData.getData("text")) return
+    // Rich-text paste (HTML from a code viewer): keep only the plain text so
+    // no styled content slips into the JSON/TOML source.
+    event.preventDefault()
+    const input = event.currentTarget
+    const { selectionStart, selectionEnd } = input
+    const next = value.slice(0, selectionStart) + text + value.slice(selectionEnd)
+    onChange(next)
+    requestAnimationFrame(() => {
+      input.setSelectionRange(selectionStart + text.length, selectionStart + text.length)
+    })
+  }
+
   return (
     <div className={cn("relative min-h-0 flex-1 overflow-hidden", className)}>
       <pre
@@ -53,6 +68,7 @@ export function ConfigPreviewEditor({
           "absolute inset-0 resize-none border-0 bg-transparent text-transparent caret-white outline-none",
         )}
         onChange={handleChange}
+        onPaste={handlePaste}
         onScroll={syncScroll}
       />
     </div>
