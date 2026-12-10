@@ -961,6 +961,125 @@ fn default_out(scope: &ScopeRef) -> PathBuf {
         .join(name)
 }
 
+/// One listing of the published directory, shaped exactly like the panel's
+/// `/filesystem/directories` answer but sourced from the publish manifest:
+/// subdirectories *and* files, and `parent` stops at the published root so a
+/// browser rooted here never climbs out of the scope.
+pub(crate) fn snapshot_listing(scope: &ScopeRef, requested: Option<&str>) -> Result<Value, String> {
+    let root = default_out(scope);
+    let entries = Registry::open()?.read()?;
+    let binding = entries
+        .iter()
+        .filter(|b| &b.binding.scope == scope && b.generation > 0)
+        .find(|b| b.root == root)
+        .ok_or_else(|| "no directory published for this scope under ~/.mcpstore/mcpfs".to_string())?;
+    let manifest = read_manifest(&binding.root)?;
+    if manifest.binding_id != binding.id || manifest.binding != binding.binding {
+        return Err("Published directory does not match its registration".into());
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    if let Some(path) = requested.map(str::trim).filter(|path| !path.is_empty()) {
+        // The panel navigates with the display paths this endpoint hands out:
+        // `~/.mcpstore/mcpfs/<name>` (the literal `~`), or the real absolute
+        // root. Both resolve to the same manifest segments; the bare root is
+        // the empty segment list, not an error.
+        let scope_name = match scope {
+            ScopeRef::Store => "store",
+            ScopeRef::Agent { agent_id } => &format!("agent-{agent_id}"),
+        };
+        let display_root = format!("~/.mcpstore/mcpfs/{scope_name}");
+        let root_str = root.to_string_lossy();
+        let stripped = path
+            .strip_prefix(&display_root)
+            .or_else(|| path.strip_prefix(root_str.as_ref()));
+        let Some(rest) = stripped else {
+            return Err(format!("{path} is outside the published directory"));
+        };
+        segments = rest
+            .trim_matches('/')
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    let prefix = segments
+        .is_empty()
+        .then(String::new)
+        .unwrap_or_else(|| format!("{}/", segments.join("/")));
+    if !prefix.is_empty()
+        && !manifest
+            .directories
+            .iter()
+            .chain(manifest.paths.keys())
+            .any(|path| path.starts_with(&prefix))
+    {
+        return Err(format!("{prefix} does not exist in the published directory"));
+    }
+
+    let mut children: Vec<(String, bool)> = Vec::new();
+    for path in manifest.directories.iter().chain(manifest.paths.keys()) {
+        let Some(rest) = path.strip_prefix(&prefix) else {
+            continue;
+        };
+        match rest.find('/') {
+            // A deeper path proves the name is a directory even when the
+            // manifest only lists files below it.
+            Some(slash) => children.push((rest[..slash].to_string(), true)),
+            None if !prefix.is_empty() => children.push((rest.to_string(), false)),
+            None => {}
+        }
+    }
+    children.sort_by(|left, right| {
+        right
+            .1
+            .cmp(&left.1)
+            .then_with(|| {
+                left.0
+                    .to_lowercase()
+                    .cmp(&right.0.to_lowercase())
+                    .then_with(|| left.0.cmp(&right.0))
+            })
+    });
+    children.dedup_by(|left, right| left.0 == right.0);
+
+    // Paths the panel sees are display paths rooted at `~`; navigation sends
+    // them back verbatim and they are re-resolved against the real root.
+    let display_root = format!(
+        "~/.mcpstore/mcpfs/{}",
+        match scope {
+            ScopeRef::Store => "store".to_string(),
+            ScopeRef::Agent { agent_id } => format!("agent-{agent_id}"),
+        }
+    );
+    let shown = if prefix.is_empty() {
+        display_root.clone()
+    } else {
+        format!("{display_root}/{prefix}").trim_end_matches('/').to_string()
+    };
+    Ok(serde_json::json!({
+        "path": shown,
+        "parent": (!segments.is_empty()).then(|| {
+            if segments.len() == 1 {
+                display_root.clone()
+            } else {
+                format!("{display_root}/{}", segments[..segments.len() - 1].join("/"))
+            }
+        }),
+        "directories": children
+            .into_iter()
+            .map(|(name, directory)| {
+                let path = if prefix.is_empty() {
+                    format!("{display_root}/{name}")
+                } else {
+                    format!("{display_root}/{prefix}{name}")
+                };
+                serde_json::json!({ "name": name, "path": path, "directory": directory })
+            })
+            .collect::<Vec<_>>(),
+    }))
+}
+
 fn taken(root: &Path) -> String {
     format!(
         "{} exists. Publish takes over a directory that does not exist yet; refresh an existing \

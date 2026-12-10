@@ -1,7 +1,6 @@
-import { useState } from "react"
 import { ChevronRightIcon, FolderSymlinkIcon } from "lucide-react"
 
-import { PathBrowser } from "@/components/shared/path-browser"
+import { McpfsPathBrowser } from "@/features/mcpfs/mcpfs-path-browser"
 import { PanelCard } from "@/components/shared/panel-card"
 import { breadcrumbUppercase, WorkspaceBreadcrumb } from "@/components/shared/workspace-page-header"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
@@ -25,10 +24,10 @@ export function mcpfsScopeDirName(scopeId: string): string {
 }
 
 /**
- * One scope's published directory, browsed from its publish root as the
- * root. The path browser mirrors a directory picker: the scope is `/`, its
- * entries are the subdirectories below it. The surface preview lands here
- * later as another tab.
+ * One scope's published directory, browsed inside the snapshot: the scope is
+ * the root, every entry below is what the last publish or refresh wrote.
+ * Files are shown as entries; none of them runs. The surface preview lands
+ * here later as another tab.
  */
 export function McpfsScopeDetailView({
   scopeId,
@@ -39,7 +38,6 @@ export function McpfsScopeDetailView({
 }) {
   const { t } = useI18n()
   const scopeTitle = scopeId === "store" ? t("store") : scopeId
-  const [path, setPath] = useState<string | null>(mcpfsScopeRoot(scopeId))
 
   return (
     <>
@@ -66,7 +64,7 @@ export function McpfsScopeDetailView({
             value="path"
             className={`mt-0 flex min-h-0 flex-1 flex-col overflow-hidden ${WORKSPACE_LIST_INSET_CLASSNAME}`}
           >
-            <PathBrowser initialPath={path} onPathChange={setPath} />
+            <McpfsPathBrowser key={scopeId} scopeId={scopeId} />
           </TabsContent>
         </Tabs>
       </PanelCard>

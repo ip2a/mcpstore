@@ -16,6 +16,32 @@ pub(super) struct DirectoryQuery {
     path: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct McpfsListQuery {
+    scope: String,
+    path: Option<String>,
+}
+
+/// Listing for the mcpfs snapshot browser: the same envelope as
+/// `/filesystem/directories`, but entries come from the publish manifest, so
+/// files are listed too, and navigation cannot leave the published root.
+pub(super) async fn mcpfs_list(Query(query): Query<McpfsListQuery>) -> ApiResult {
+    let scope = match query.scope.as_str() {
+        "store" => mcpstore::ScopeRef::Store,
+        "" => return Err(ApiError::invalid_request("Missing scope")),
+        other => mcpstore::ScopeRef::Agent {
+            agent_id: other.to_string(),
+        },
+    };
+    let listing = tokio::task::spawn_blocking(move || {
+        super::super::fs::snapshot_listing(&scope, query.path.as_deref())
+    })
+    .await
+    .map_err(|error| ApiError::internal(error.to_string()))?
+    .map_err(ApiError::invalid_request)?;
+    Ok(success("Published directory listing fetched successfully", listing))
+}
+
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
