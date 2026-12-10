@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react"
 import { PlusIcon } from "lucide-react"
 
 import { AgentIdPicker } from "@/components/shared/agent-id-picker"
+import { DIALOG_COMPACT_SIZE } from "@/components/shared/dialog-size"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -74,7 +75,7 @@ export function AddServiceScopeDialog({
 
   return (
     <Dialog open={Boolean(service)} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className={DIALOG_COMPACT_SIZE}>
         <form onSubmit={onSubmit}>
           <DialogHeader>
             <DialogTitle>{t("addServiceScope")}</DialogTitle>

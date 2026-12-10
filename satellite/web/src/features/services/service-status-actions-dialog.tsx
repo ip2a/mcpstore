@@ -1,6 +1,7 @@
 import { RefreshCwIcon, Trash2Icon } from "lucide-react"
 
 import { ServiceStatusBadge } from "@/components/shared/service-status-badge"
+import { DIALOG_COMPACT_SIZE } from "@/components/shared/dialog-size"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import {
@@ -37,7 +38,7 @@ export function ServiceStatusActionsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className={DIALOG_COMPACT_SIZE}>
         <DialogHeader>
           <DialogTitle>{t("serviceState")}</DialogTitle>
         </DialogHeader>

@@ -1,6 +1,7 @@
 import { useState } from "react"
 import { FishingRodIcon } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
+import { DIALOG_COMPACT_SIZE } from "@/components/shared/dialog-size"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -53,7 +54,7 @@ export function AgentsFilterDialog(props: {
           ) : null}
         </Button>
       </DialogTrigger>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className={DIALOG_COMPACT_SIZE}>
         <DialogHeader>
           <DialogTitle>{t("filter")}</DialogTitle>
           <DialogDescription>{t("pluginAgentsFilterDescription")}</DialogDescription>

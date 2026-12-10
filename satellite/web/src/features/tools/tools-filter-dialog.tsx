@@ -1,6 +1,7 @@
 import { useState } from "react"
 import { FishingRodIcon } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
+import { DIALOG_FILTER_GRID, DIALOG_SIZE } from "@/components/shared/dialog-size"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -137,15 +138,15 @@ export function ToolsFilterDialog(props: {
       <DialogContent
         className={cn(
           "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
+          DIALOG_SIZE,
         )}
       >
-        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
+        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle>{t("filter")}</DialogTitle>
           <DialogDescription>{t("toolFilterDescription")}</DialogDescription>
         </DialogHeader>
 
-        <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 py-4 @min-[640px]:grid-cols-[auto_minmax(0,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:py-4">
+        <div className={DIALOG_FILTER_GRID}>
           <FieldGroup className="min-h-0 overflow-y-auto [scrollbar-width:none]">
             <div className="grid grid-cols-1 gap-4 @min-[400px]:grid-cols-2">
               <Field>
@@ -240,7 +241,7 @@ export function ToolsFilterDialog(props: {
             ) : null}
           </FieldGroup>
 
-          <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] gap-4 overflow-y-auto [scrollbar-width:none] @min-[640px]:h-full @min-[640px]:max-h-none">
+          <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] gap-4 overflow-y-auto [scrollbar-width:none] @min-[560px]:max-h-none">
             {props.onServiceTabsPrefsChange ? (
               <div className="flex shrink-0 flex-col gap-3">
                 <FieldLabel className="shrink-0">{t("serviceTabsPrefsLabel")}</FieldLabel>

@@ -5,6 +5,12 @@ import { parse as parseToml, stringify as stringifyToml } from "smol-toml"
 import { toast } from "sonner"
 
 import { PageError, PageSkeleton } from "@/components/shared/page-states"
+import {
+  DIALOG_DETAIL_ASIDE,
+  DIALOG_DETAIL_GRID,
+  DIALOG_DETAIL_RAIL,
+  DIALOG_SIZE,
+} from "@/components/shared/dialog-size"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import {
   AlertDialog,
@@ -278,10 +284,10 @@ export function ClientDocumentDialog({
       <DialogContent
         className={cn(
           "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
+          DIALOG_SIZE,
         )}
       >
-        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
+        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle>{t("clientDocumentTitle", { client: client.label })}</DialogTitle>
           {(version.data || client.version || doc?.path) && (
             <span className="break-all font-mono text-xs text-muted-foreground">
@@ -290,8 +296,13 @@ export function ClientDocumentDialog({
           )}
         </DialogHeader>
 
-        <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[640px]:grid-cols-[auto_minmax(0,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:pb-4">
-          <div className="min-h-0 overflow-x-hidden overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden flex pt-4 @min-[640px]:h-full @min-[640px]:w-auto @min-[640px]:max-w-full @min-[640px]:aspect-[1/1.618]">
+        <div className={DIALOG_DETAIL_GRID}>
+          <div
+            className={cn(
+              DIALOG_DETAIL_RAIL,
+              "overflow-x-hidden overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden",
+            )}
+          >
             {query.isPending ? (
               <PageSkeleton />
             ) : (
@@ -299,7 +310,7 @@ export function ClientDocumentDialog({
             )}
           </div>
 
-          <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[640px]:h-full @min-[640px]:max-h-none">
+          <aside className={DIALOG_DETAIL_ASIDE}>
             {query.isPending ? (
               <PageSkeleton />
             ) : draft && format ? (
@@ -349,7 +360,7 @@ export function ClientDocumentDialog({
               <Tabs
                 value={tab}
                 onValueChange={(value) => setTab(value as FormatTab)}
-                className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden @min-[640px]:gap-4"
+                className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden @min-[560px]:gap-4"
               >
                 <div className="flex h-9 w-full shrink-0 items-center justify-between gap-2">
                   <TabsList

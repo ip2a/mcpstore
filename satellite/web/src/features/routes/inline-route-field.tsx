@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from "react"
 import { PencilIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
-import { DIALOG_SIZE } from "@/components/shared/dialog-size"
+import { DIALOG_COMPACT_WIDE_SIZE } from "@/components/shared/dialog-size"
 import {
   Dialog,
   DialogClose,
@@ -47,8 +47,6 @@ type Props = {
   onSave: (next: string, extras?: InlineRouteSaveExtras) => Promise<boolean | void> | boolean | void
   children?: ReactNode
 }
-
-const FILTER_DIALOG_SIZE = DIALOG_SIZE
 
 /** Hover-reveal pencil → dialog edit. Overridden values render green. */
 export function InlineRouteField({
@@ -130,12 +128,12 @@ export function InlineRouteField({
       </span>
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className={FILTER_DIALOG_SIZE}>
-          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
+        <DialogContent className={DIALOG_COMPACT_WIDE_SIZE}>
+          <DialogHeader>
             <DialogTitle>{label}</DialogTitle>
           </DialogHeader>
 
-          <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-hidden px-4 py-4 @min-[560px]:grid-cols-2 @min-[560px]:gap-5 @min-[560px]:px-5">
+          <div className="grid grid-cols-1 gap-4 @min-[380px]:grid-cols-2">
             <div
               className={cn(
                 "flex min-w-0 flex-col gap-2",
@@ -209,7 +207,7 @@ export function InlineRouteField({
             </div>
           </div>
 
-          <div className="shrink-0 border-t px-5 py-3.5">
+          <div className="shrink-0 border-t pt-3.5">
             <DialogFooter className="sm:justify-end">
               <DialogClose asChild>
                 <Button type="button" variant="outline" disabled={saving}>

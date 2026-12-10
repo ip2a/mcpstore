@@ -10,6 +10,7 @@ import {
 import { toast } from "sonner"
 
 import { AgentIdPicker } from "@/components/shared/agent-id-picker"
+import { DIALOG_COMPACT_SIZE } from "@/components/shared/dialog-size"
 import { UiverseSearchInput } from "@/components/shared/uiverse-search-input"
 import { PageEmpty, PageError, PageSkeleton } from "@/components/shared/page-states"
 import { PanelCard } from "@/components/shared/panel-card"
@@ -442,7 +443,7 @@ function AddAgentShellDialog({
         if (!next) setAgentId("")
       }}
     >
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className={DIALOG_COMPACT_SIZE}>
         <form onSubmit={(event) => void onSubmit(event)}>
           <DialogHeader>
             <DialogTitle>{t("addScope")}</DialogTitle>

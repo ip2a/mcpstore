@@ -1,4 +1,5 @@
 import { DialogFormFooter } from "@/components/shared/dialog-form"
+import { DIALOG_CONTENT_SIZE } from "@/components/shared/dialog-size"
 import { JsonBlock } from "@/components/shared/json-block"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { ToolResultView } from "@/components/shared/tool-result-view"
@@ -51,14 +52,14 @@ export function ToolResultDialog({
 
   return (
     <Dialog open={Boolean(state)} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[min(85dvh,720px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
-        <DialogHeader className="border-b px-4 py-4 sm:px-5">
+      <DialogContent className={DIALOG_CONTENT_SIZE}>
+        <DialogHeader className="shrink-0 border-b px-6 py-4">
           <DialogTitle>{state ? t("result") : null}</DialogTitle>
         </DialogHeader>
-        <ScrollPane className="min-h-0 flex-1 px-4 py-4 sm:px-5">
+        <ScrollPane className="min-h-0 flex-1 px-6 py-4">
           {state ? <ToolResultView result={state.result} /> : null}
         </ScrollPane>
-        <div className="border-t px-4 py-3 sm:px-5">
+        <div className="shrink-0 border-t px-6 py-3.5">
           <DialogFormFooter
             cancelLabel={t("close")}
             onCancel={() => onOpenChange(false)}
@@ -84,11 +85,11 @@ export function ToolDetailDialog({
 
   return (
     <Dialog open={Boolean(state)} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[min(85dvh,720px)] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
-        <DialogHeader className="border-b px-4 py-4 sm:px-5">
+      <DialogContent className={DIALOG_CONTENT_SIZE}>
+        <DialogHeader className="shrink-0 border-b px-6 py-4">
           <DialogTitle className="font-mono">{state?.tool.name}</DialogTitle>
         </DialogHeader>
-        <div className="min-h-0 overflow-auto px-4 py-4 sm:px-5">
+        <div className="min-h-0 flex-1 overflow-auto px-6 py-4">
           {state?.service ? (
             <div className="flex flex-col gap-6">
               <ToolServiceDetailGrid
@@ -115,7 +116,7 @@ export function ToolDetailDialog({
             </div>
           ) : null}
         </div>
-        <div className="border-t px-4 py-3 sm:px-5">
+        <div className="shrink-0 border-t px-6 py-3.5">
           <DialogFormFooter
             cancelLabel={t("close")}
             onCancel={() => onOpenChange(false)}

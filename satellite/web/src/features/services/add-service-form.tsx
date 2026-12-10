@@ -17,11 +17,7 @@ import { McpIcon } from "@/components/shared/mcp-icon"
 import { DialogFormFooter } from "@/components/shared/dialog-form"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { Button } from "@/components/ui/button"
-import {
-  DropdownMenu,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
@@ -128,7 +124,10 @@ export function AddServiceForm({
               />
               <span className="min-w-0 flex-1">{service.service_name}</span>
               <span className="max-w-[45%] shrink-0 truncate text-right text-xs text-muted-foreground">
-                by <span className="text-[#0077c2]">{service.scope.type === "store" ? "store" : service.scope.agent_id}</span>
+                by{" "}
+                <span className="text-[#0077c2]">
+                  {service.scope.type === "store" ? "store" : service.scope.agent_id}
+                </span>
               </span>
             </DropdownMenuItem>
           ))
@@ -138,9 +137,13 @@ export function AddServiceForm({
   )
 
   return (
-    <form ref={setMenuBoundary} className={cn("@container flex min-h-0 flex-1 flex-col", className)} onSubmit={onSubmit}>
-      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[640px]:grid-cols-[minmax(0,25rem)_minmax(280px,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:pb-4">
-        <ScrollPane className="min-h-0 pt-4 @min-[640px]:min-h-0">
+    <form
+      ref={setMenuBoundary}
+      className={cn("@container flex min-h-0 flex-1 flex-col", className)}
+      onSubmit={onSubmit}
+    >
+      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[560px]:grid-cols-[minmax(0,25rem)_minmax(280px,1fr)] @min-[560px]:grid-rows-1 @min-[560px]:gap-5 @min-[560px]:px-5 @min-[560px]:pb-4">
+        <ScrollPane className="min-h-0 pt-4 @min-[560px]:min-h-0">
           <FieldGroup className="gap-5 pr-1">
             <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
               <Field>
@@ -176,7 +179,7 @@ export function AddServiceForm({
 
         <AddServicePlaygroundAside
           agentId={agentId}
-          className="min-h-0 max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[640px]:h-full @min-[640px]:max-h-none"
+          className="min-h-0 max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[560px]:max-h-none"
           fields={configFields}
           name={serviceName}
           previewFormat={previewFormat}

@@ -79,6 +79,12 @@ import {
   type GatewayRequestRecord,
   type McpHubOptions,
 } from "@/lib/api"
+import {
+  DIALOG_DETAIL_ASIDE,
+  DIALOG_DETAIL_GRID,
+  DIALOG_DETAIL_RAIL,
+  DIALOG_SIZE,
+} from "@/components/shared/dialog-size"
 import { cn } from "@/lib/utils"
 
 const DEFAULT_LAUNCH_OPTIONS: McpHubOptions = {
@@ -203,25 +209,52 @@ export function GatewayView({
           <div className={WORKSPACE_TOOLBAR_CLASSNAME}>
             <div className="min-w-0 flex-1">
               {busy === "stop" ? (
-                <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
+                <div
+                  role="status"
+                  className="flex items-center gap-2 text-sm text-muted-foreground"
+                >
                   <Spinner />
                   {t("gatewayStopping")}
                 </div>
               ) : starting || failed || busy === "start" ? (
-                <GatewayBootProgress boot={busy === "start" && !starting ? null : boot} failed={failed && busy !== "start"} />
+                <GatewayBootProgress
+                  boot={busy === "start" && !starting ? null : boot}
+                  failed={failed && busy !== "start"}
+                />
               ) : (
-                <p className="truncate text-sm text-muted-foreground" title={t("gatewayFlowOverviewBlurb")}>
+                <p
+                  className="truncate text-sm text-muted-foreground"
+                  title={t("gatewayFlowOverviewBlurb")}
+                >
                   {t("gatewayFlowOverviewBlurb")}
                 </p>
               )}
             </div>
             <div className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2">
-              <span role="status" className="flex items-center gap-2 whitespace-nowrap text-sm text-muted-foreground">
+              <span
+                role="status"
+                className="flex items-center gap-2 whitespace-nowrap text-sm text-muted-foreground"
+              >
                 <span
                   aria-hidden="true"
-                  className={cn("size-2 rounded-full", status.data?.running ? "bg-emerald-500" : starting ? "bg-amber-500" : failed ? "bg-destructive" : "bg-muted-foreground")}
+                  className={cn(
+                    "size-2 rounded-full",
+                    status.data?.running
+                      ? "bg-emerald-500"
+                      : starting
+                        ? "bg-amber-500"
+                        : failed
+                          ? "bg-destructive"
+                          : "bg-muted-foreground",
+                  )}
                 />
-                {status.data?.running ? t("homeRunning") : starting ? t("gatewayStarting") : failed ? t("gatewayBootFailed") : t("gatewayStopped")}
+                {status.data?.running
+                  ? t("homeRunning")
+                  : starting
+                    ? t("gatewayStarting")
+                    : failed
+                      ? t("gatewayBootFailed")
+                      : t("gatewayStopped")}
               </span>
               <Button
                 aria-label={t("gatewaySettings")}
@@ -321,11 +354,7 @@ function GatewayBootProgress({ boot, failed }: { boot?: GatewayBoot | null; fail
   }
   if (!boot) {
     return (
-      <div
-        role="status"
-        aria-live="polite"
-        className="flex items-center gap-2 text-xs"
-      >
+      <div role="status" aria-live="polite" className="flex items-center gap-2 text-xs">
         <Spinner />
         {t("gatewayStarting")}
       </div>
@@ -408,18 +437,18 @@ function LaunchSettingsDialog({
       <DialogContent
         className={cn(
           "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
+          DIALOG_SIZE,
         )}
       >
-        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
+        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle className="truncate font-mono">{t("gatewaySettings")}</DialogTitle>
           <DialogDescription className="sr-only">
             {t("gatewayWorkspaceDescription", { count: 0 })}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[640px]:grid-cols-[auto_minmax(0,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:pb-4">
-          <div className="flex min-h-0 pt-4 @min-[640px]:h-full @min-[640px]:w-auto @min-[640px]:max-w-full @min-[640px]:aspect-[1/1.618]">
+        <div className={DIALOG_DETAIL_GRID}>
+          <div className={DIALOG_DETAIL_RAIL}>
             <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 text-center">
               <span aria-hidden className="flex size-16 shrink-0 items-center justify-center">
                 <MarkIcon className="size-16 text-foreground" />
@@ -431,11 +460,11 @@ function LaunchSettingsDialog({
             </div>
           </div>
 
-          <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[640px]:h-full @min-[640px]:max-h-none">
+          <aside className={DIALOG_DETAIL_ASIDE}>
             <Tabs
               value={activeTab}
               onValueChange={setActiveTab}
-              className="flex min-h-0 flex-1 flex-col gap-3 @min-[640px]:gap-4"
+              className="flex min-h-0 flex-1 flex-col gap-3 @min-[560px]:gap-4"
             >
               <TabsList
                 variant="line"

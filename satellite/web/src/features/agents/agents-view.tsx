@@ -17,6 +17,7 @@ import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import { ServiceListCard } from "@/components/shared/service-list-card"
 import { useAgentConfigQuery, useStoreConfigQuery } from "@/features/config/queries"
 import { useScopesQuery } from "@/features/agents/queries"
+import { DIALOG_CONTENT_SIZE } from "@/components/shared/dialog-size"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
@@ -277,15 +278,15 @@ function ScopeDetailPanel({
   return (
     <>
       <Dialog open={configDialogOpen} onOpenChange={setConfigDialogOpen}>
-        <DialogContent className="flex max-h-[min(85vh,720px)] flex-col gap-4 overflow-hidden sm:max-w-2xl">
-          <DialogHeader className="shrink-0">
+        <DialogContent className={DIALOG_CONTENT_SIZE}>
+          <DialogHeader className="shrink-0 border-b px-6 py-4">
             <DialogTitle>{t("configuration")}</DialogTitle>
           </DialogHeader>
-          <div className="min-h-0 shrink overflow-hidden">
+          <div className="min-h-0 flex-1 overflow-hidden px-6 py-4">
             {configLoading && !configValue ? (
               <PageSkeleton />
             ) : (
-              <JsonBlock value={configValue || {}} className="h-[min(55vh,480px)] max-h-none" />
+              <JsonBlock value={configValue || {}} className="h-full max-h-none" />
             )}
           </div>
         </DialogContent>

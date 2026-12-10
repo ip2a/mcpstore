@@ -16,6 +16,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog"
+import { DIALOG_SIZE } from "@/components/shared/dialog-size"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { type FrameRecord, getCallFrames } from "@/lib/api/telemetry"
 import { useI18n } from "@/lib/i18n-context"
@@ -75,13 +76,13 @@ export function CallPayloadDetails({
         </span>
         <span>{t("gatewayCallPayload")}</span>
       </DialogTrigger>
-      <DialogContent className="@container flex h-[54.4dvh] max-h-none w-[min(90vw,calc(54.4dvh*1.618))] max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none">
-        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
+      <DialogContent className={DIALOG_SIZE}>
+        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle>{t("gatewayCallPayload")}</DialogTitle>
           <DialogDescription className="sr-only">{t("gatewayCallPayload")}</DialogDescription>
         </DialogHeader>
-        <div className="grid min-h-0 flex-1 grid-rows-[auto_minmax(0,1fr)] gap-4 overflow-hidden px-4 pt-4 pb-4 @min-[640px]:grid-cols-[minmax(0,30%)_minmax(0,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:pb-4">
-          <aside className="flex min-w-0 items-center gap-3 @min-[640px]:mx-auto @min-[640px]:w-full @min-[640px]:flex-col @min-[640px]:justify-center @min-[640px]:gap-3 @min-[640px]:text-center">
+        <div className="grid min-h-0 flex-1 grid-rows-[auto_minmax(0,1fr)] gap-4 overflow-hidden px-4 pt-4 pb-4 @min-[560px]:grid-cols-[minmax(0,30%)_minmax(0,1fr)] @min-[560px]:grid-rows-1 @min-[560px]:gap-5 @min-[560px]:px-5 @min-[560px]:pb-4">
+          <aside className="flex min-w-0 items-center gap-3 @min-[560px]:mx-auto @min-[560px]:w-full @min-[560px]:flex-col @min-[560px]:justify-center @min-[560px]:gap-3 @min-[560px]:text-center">
             <span className="flex size-16 shrink-0 items-center justify-center text-muted-foreground">
               {targetIcon}
             </span>
@@ -101,7 +102,7 @@ export function CallPayloadDetails({
           </aside>
           <Tabs
             defaultValue="gatewayDetailArgs"
-            className="flex min-h-0 min-w-0 flex-col gap-3 @min-[640px]:gap-4"
+            className="flex min-h-0 min-w-0 flex-col gap-3 @min-[560px]:gap-4"
           >
             <TabsList variant="line" className="w-fit shrink-0">
               <TabsTrigger value="gatewayDetailArgs">{t("gatewayDetailArgs")}</TabsTrigger>
@@ -163,7 +164,7 @@ export function CallPayloadDetails({
             })}
           </Tabs>
         </div>
-        <div className="flex shrink-0 items-center justify-end border-t px-4 py-3.5 @min-[640px]:px-5">
+        <div className="flex shrink-0 items-center justify-end border-t px-4 py-3.5 @min-[560px]:px-5">
           <Button type="button" size="sm" onClick={() => setOpen(false)}>
             {t("confirm")}
           </Button>

@@ -6,6 +6,7 @@ import { useNavigate } from "react-router-dom"
 import { toast } from "sonner"
 
 import { PathBrowser } from "@/components/shared/path-browser"
+import { DIALOG_CONTENT_SIZE } from "@/components/shared/dialog-size"
 import { UiverseSearchInput } from "@/components/shared/uiverse-search-input"
 import { PageError, PageSkeleton } from "@/components/shared/page-states"
 import { PanelCard } from "@/components/shared/panel-card"
@@ -759,14 +760,14 @@ function WorkspacePathDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-3xl" aria-describedby={undefined}>
-        <DialogHeader>
+      <DialogContent className={DIALOG_CONTENT_SIZE} aria-describedby={undefined}>
+        <DialogHeader className="shrink-0 border-b px-6 py-4">
           <DialogTitle>{t("clientMcpWorkspaceDialogTitle")}</DialogTitle>
         </DialogHeader>
-        <div className="flex h-[min(60vh,28rem)] min-h-0 flex-col overflow-hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-6 py-4">
           <PathBrowser active={open} initialPath={path} onPathChange={setPath} />
         </div>
-        <DialogFooter>
+        <DialogFooter className="shrink-0 border-t px-6 py-3.5">
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             {t("cancel")}
           </Button>
@@ -808,14 +809,14 @@ function AddAgentDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-3xl" aria-describedby={undefined}>
-        <DialogHeader>
+      <DialogContent className={DIALOG_CONTENT_SIZE} aria-describedby={undefined}>
+        <DialogHeader className="shrink-0 border-b px-6 py-4">
           <DialogTitle>{t("clientsAddTitle")}</DialogTitle>
         </DialogHeader>
         <Tabs
           value={tab}
           onValueChange={(value) => setTab(value as "path" | "market")}
-          className="flex h-[min(60vh,28rem)] min-h-0 flex-col gap-2"
+          className="flex min-h-0 flex-1 flex-col gap-2 px-6 py-4"
         >
           <TabsList variant="line" className="h-9 w-full shrink-0 justify-start">
             <TabsTrigger value="path" className="flex-none">
@@ -843,7 +844,7 @@ function AddAgentDialog({
             </Button>
           </TabsContent>
         </Tabs>
-        <DialogFooter>
+        <DialogFooter className="shrink-0 border-t px-6 py-3.5">
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             {t("cancel")}
           </Button>

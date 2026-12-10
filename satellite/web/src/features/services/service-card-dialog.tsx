@@ -3,6 +3,12 @@ import { useQueryClient } from "@tanstack/react-query"
 import { ArrowDownIcon, ArrowUpIcon, EyeIcon, RotateCwIcon, Trash2Icon } from "lucide-react"
 
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
+import {
+  DIALOG_DETAIL_ASIDE,
+  DIALOG_DETAIL_GRID,
+  DIALOG_DETAIL_RAIL,
+  DIALOG_SIZE,
+} from "@/components/shared/dialog-size"
 import { McpIcon } from "@/components/shared/mcp-icon"
 import { PageSkeleton } from "@/components/shared/page-states"
 import { SERVICE_STATUS_LABEL_KEYS } from "@/components/shared/service-status-badge"
@@ -291,12 +297,7 @@ function ServiceCardDialogBody({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className={cn(
-          "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "[--card-height:min(64dvh,496px)] h-[var(--card-height)] w-[min(90vw,calc(var(--card-height)*1.618))]",
-        )}
-      >
+      <DialogContent className={DIALOG_SIZE}>
         <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle className="truncate font-mono">{projectedName}</DialogTitle>
           <DialogDescription className="sr-only">
@@ -317,8 +318,8 @@ function ServiceCardDialogBody({
           className="flex min-h-0 flex-1 flex-col"
           onSubmit={(event) => void onFormSubmit(event)}
         >
-          <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[560px]:grid-cols-[28%_minmax(0,1fr)] @min-[560px]:grid-rows-1 @min-[560px]:gap-5 @min-[560px]:px-5 @min-[560px]:pb-4">
-            <QuietScroll className="flex min-h-0 min-w-0 pt-4">
+          <div className={DIALOG_DETAIL_GRID}>
+            <QuietScroll className={DIALOG_DETAIL_RAIL}>
               {isSessionsTab ? (
                 <div className="flex h-full min-h-0 w-full flex-col gap-1">
                   {sessionFrames.loading ? (
@@ -387,7 +388,7 @@ function ServiceCardDialogBody({
               )}
             </QuietScroll>
 
-            <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[560px]:h-full @min-[560px]:max-h-none">
+            <aside className={DIALOG_DETAIL_ASIDE}>
               <Tabs
                 value={activeTab}
                 onValueChange={(value) => setActiveTab(value as DetailAsideTab)}

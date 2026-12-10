@@ -6,6 +6,11 @@ import { useTheme } from "next-themes"
 import { toast } from "sonner"
 
 import { AsciiOceanBackground } from "@/components/shared/ascii-ocean-background"
+import {
+  DIALOG_COMPACT_WIDE_SIZE,
+  DIALOG_CONTENT_SIZE,
+  DIALOG_FORM_SIZE,
+} from "@/components/shared/dialog-size"
 import { FocusThemeSwitch } from "@/components/shared/focus-switch"
 import { PanelCard } from "@/components/shared/panel-card"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
@@ -526,21 +531,23 @@ export function SettingsView() {
       </PanelCard>
 
       <Dialog open={configOpen} onOpenChange={setConfigOpen}>
-        <DialogContent className="sm:max-w-3xl">
-          <DialogHeader>
+        <DialogContent className={DIALOG_CONTENT_SIZE}>
+          <DialogHeader className="shrink-0 border-b px-6 py-4">
             <DialogTitle>{t("configFile")}</DialogTitle>
             <DialogDescription className="font-mono text-xs">
               {configFile?.path || t("configFileMissing")}
             </DialogDescription>
           </DialogHeader>
-          <InputGroup>
-            <InputGroupTextarea
-              className="min-h-80 max-h-[60vh] font-mono text-xs"
-              readOnly
-              value={configContent}
-            />
-          </InputGroup>
-          <DialogFooter>
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-6 py-4">
+            <InputGroup className="h-full min-h-0 flex-1 flex-col items-stretch">
+              <InputGroupTextarea
+                className="min-h-0 flex-1 font-mono text-xs"
+                readOnly
+                value={configContent}
+              />
+            </InputGroup>
+          </div>
+          <DialogFooter className="shrink-0 border-t px-6 py-3.5">
             <Button type="button" variant="outline" onClick={() => setConfigOpen(false)}>
               {t("close")}
             </Button>
@@ -759,7 +766,7 @@ function PluginMarketSettingsSection({
           if (!open) closeEdit()
         }}
       >
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent className={DIALOG_COMPACT_WIDE_SIZE}>
           <DialogHeader>
             <DialogTitle>
               {editing === "marketUrls"
@@ -772,7 +779,7 @@ function PluginMarketSettingsSection({
                 : t("pluginMarketProxyUrlDescription")}
             </DialogDescription>
           </DialogHeader>
-          <div className="flex flex-col gap-1.5">
+          <div className="flex min-h-0 flex-1 flex-col gap-1.5">
             <Label htmlFor="plugin-market-edit-value">
               {editing === "marketUrls" ? t("pluginMarketSource") : t("pluginMarketProxyUrl")}
             </Label>
@@ -1425,13 +1432,13 @@ function ConnectionSection({
       ) : null}
 
       <Dialog open={addingOpen} onOpenChange={handleAddDialogOpenChange}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
+        <DialogContent className={DIALOG_FORM_SIZE}>
+          <DialogHeader className="shrink-0 border-b px-6 py-4">
             <DialogTitle>{t("addHost")}</DialogTitle>
             <DialogDescription>{t("connectionDescription")}</DialogDescription>
           </DialogHeader>
 
-          <div className="flex flex-col gap-4">
+          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="pending-host-name">{t("host")}</Label>
               <InputGroup>
@@ -1527,7 +1534,7 @@ function ConnectionSection({
             </div>
           </div>
 
-          <DialogFooter>
+          <DialogFooter className="shrink-0 border-t px-6 py-3.5">
             <Button
               type="button"
               variant="outline"

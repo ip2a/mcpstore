@@ -2,6 +2,7 @@ import { useState } from "react"
 import { PencilIcon, SettingsIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { DIALOG_CONTENT_SIZE } from "@/components/shared/dialog-size"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { RouteEditor } from "@/features/routes/route-editor"
 import type { ServiceInstance, ScopeView } from "@/lib/api"
@@ -67,19 +68,26 @@ export function ToolConfigRow({
 
       {!readOnly ? (
         <Dialog open={editing} onOpenChange={setEditing}>
-          <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
-            <DialogHeader>
+          <DialogContent
+            className={cn(
+              DIALOG_CONTENT_SIZE,
+              "overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+            )}
+          >
+            <DialogHeader className="shrink-0 border-b px-6 py-4">
               <DialogTitle>
                 {t("editTool")}: {displayName}
               </DialogTitle>
             </DialogHeader>
-            <RouteEditor
-              kind="tool"
-              serviceName={service.service_name}
-              componentKey={tool.name}
-              scope={scopeRef}
-              onSuccess={() => setEditing(false)}
-            />
+            <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+              <RouteEditor
+                kind="tool"
+                serviceName={service.service_name}
+                componentKey={tool.name}
+                scope={scopeRef}
+                onSuccess={() => setEditing(false)}
+              />
+            </div>
           </DialogContent>
         </Dialog>
       ) : null}

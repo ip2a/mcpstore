@@ -1,6 +1,12 @@
 import { useMemo, useState, type ReactNode } from "react"
 
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
+import {
+  DIALOG_DETAIL_ASIDE,
+  DIALOG_DETAIL_GRID,
+  DIALOG_DETAIL_RAIL,
+  DIALOG_SIZE,
+} from "@/components/shared/dialog-size"
 import { Button } from "@/components/ui/button"
 import {
   CodeBlock,
@@ -149,10 +155,10 @@ export function ServiceMarketDetailDialog({
       <DialogContent
         className={cn(
           "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
+          DIALOG_SIZE,
         )}
       >
-        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
+        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle className="truncate font-mono">{item.title}</DialogTitle>
           <DialogDescription className="sr-only">
             {t("detail")} {item.title}
@@ -160,8 +166,8 @@ export function ServiceMarketDetailDialog({
         </DialogHeader>
 
         <div className="flex min-h-0 flex-1 flex-col">
-          <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[640px]:grid-cols-[auto_minmax(0,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:pb-4">
-            <QuietScroll className="flex min-h-0 pt-4 @min-[640px]:h-full @min-[640px]:w-auto @min-[640px]:max-w-full @min-[640px]:aspect-[1/1.618]">
+          <div className={DIALOG_DETAIL_GRID}>
+            <QuietScroll className={DIALOG_DETAIL_RAIL}>
               <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 rounded-lg text-center">
                 <span
                   aria-hidden
@@ -194,11 +200,11 @@ export function ServiceMarketDetailDialog({
               </div>
             </QuietScroll>
 
-            <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[640px]:h-full @min-[640px]:max-h-none">
+            <aside className={DIALOG_DETAIL_ASIDE}>
               <Tabs
                 value={tab}
                 onValueChange={(value) => setTab(value as AsideTab)}
-                className="flex min-h-0 flex-1 flex-col gap-3 @min-[640px]:gap-4"
+                className="flex min-h-0 flex-1 flex-col gap-3 @min-[560px]:gap-4"
               >
                 <TabsList
                   variant="line"

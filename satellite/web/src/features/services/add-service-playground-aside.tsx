@@ -62,7 +62,7 @@ export function ServiceConfigPreviewPane({
   return (
     <div
       className={cn(
-        "flex min-h-0 flex-1 flex-col gap-3 overflow-hidden @min-[640px]:gap-4",
+        "flex min-h-0 flex-1 flex-col gap-3 overflow-hidden @min-[560px]:gap-4",
         className,
       )}
     >
@@ -235,7 +235,7 @@ export function AddServicePlaygroundAside({
       <Tabs
         value={activeTab}
         onValueChange={(value) => setActiveTab(value as StoreAsideTab)}
-        className="flex min-h-0 flex-1 flex-col gap-3 @min-[640px]:gap-4"
+        className="flex min-h-0 flex-1 flex-col gap-3 @min-[560px]:gap-4"
       >
         <TabsList
           variant="line"
