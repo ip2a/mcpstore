@@ -88,6 +88,10 @@ impl Registry {
         Self::at(&mcpstore::config::resolver::default_user_data_dir())
     }
 
+    pub(crate) fn read_only(user_data: &Path) -> Self {
+        Self { dir: user_data.join("fs") }
+    }
+
     pub(crate) fn at(user_data: &Path) -> Result<Self, String> {
         let dir = user_data.join("fs");
         platform::create_dir_all(&dir).map_err(|cause| format!("{}: {cause}", dir.display()))?;

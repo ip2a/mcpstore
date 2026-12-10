@@ -34,6 +34,17 @@ use crate::gateway::{project_template_instance, FsBinding, FsCatalog, FsItem, Fs
 use mcpstore::ScopeRef;
 use crate::BoxErr;
 
+mod management;
+pub(crate) use management::{manage_scope, management_status};
+
+fn require_directory(path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path).map_err(|cause| format!("{}: {cause}", path.display()))?;
+    if !metadata.is_dir() || platform::is_link(&metadata) {
+        return Err(format!("{} is not a plain directory", path.display()));
+    }
+    Ok(())
+}
+
 const MANIFEST: &str = "fs.json";
 const MANIFEST_FORMAT: u32 = 1;
 /// A tool entry is a Bash script; on Windows it is a PowerShell script.
@@ -609,6 +620,8 @@ pub(super) fn read_manifest(root: &Path) -> Result<Manifest, String> {
     let name = format!("{MANIFEST_DIR}/{MANIFEST}");
     let path = root.join(MANIFEST_DIR).join(MANIFEST);
     let refused = |reason: &str| format!("{name} is not a manifest: {reason}");
+    require_directory(root)?;
+    require_directory(&root.join(MANIFEST_DIR))?;
     let metadata = fs::symlink_metadata(&path).map_err(|_| format!("has no {name}"))?;
     if platform::is_link(&metadata) || !metadata.is_file() {
         return Err(refused("it is not a regular file"));
@@ -1207,6 +1220,10 @@ fn summary(verb: &str, root: &Path, manifest: &Manifest) {
 
 /// Publish a mount's surface as a directory that does not exist yet.
 pub(crate) async fn publish(args: PublishArgs, registry: &Registry) -> Result<(), BoxErr> {
+    publish_inner(args, registry, false).await
+}
+
+async fn publish_inner(args: PublishArgs, registry: &Registry, managed: bool) -> Result<(), BoxErr> {
     let scope = args.scope()?;
     let (origin, path) = split_url(&args.mount)?;
     // An explicit --out keeps the strict rules (the parent must exist); a
@@ -1346,7 +1363,12 @@ pub(crate) async fn refresh(root: &Path, registry: &Registry) -> Result<(), BoxE
         })?;
     let locations = Locations::of(&registration)?;
     let registration = settle(registry, &registration, &locations).await?;
+    rebuild_locked(root, registry, registration, locations).await
+}
+
+async fn rebuild_locked(root: PathBuf, registry: &Registry, registration: Binding, locations: Locations) -> Result<(), BoxErr> {
     let previous = registration.generation;
+    previous.checked_add(1).ok_or("generation counter exhausted")?;
     let mut mount = Mount::new(&registration.url(), registration.token_env.as_deref())?;
     mount.assert(&registration.binding)?;
     let catalog = mount.catalog().await?;
@@ -1376,6 +1398,9 @@ pub(crate) async fn refresh(root: &Path, registry: &Registry) -> Result<(), BoxE
     // The root is checked again under the lock, right before it is set aside:
     // only the exact generation it published is replaced.
     let manifest = read_manifest(&root).map_err(|error| format!("{}: {error}", root.display()))?;
+    if manifest.binding_id != registration.id || manifest.binding != registration.binding || manifest.generation != previous {
+        return Err("published directory changed during rebuild; nothing was replaced".into());
+    }
     if let Err(difference) = verify(&root, &manifest) {
         return Err(format!(
             "{} holds generation {previous}, but {difference}. Refresh replaces only the exact \

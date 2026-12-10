@@ -15,7 +15,7 @@ mod driver;
 mod mount;
 mod platform;
 mod publish;
-pub(crate) use publish::snapshot_listing;
+pub(crate) use publish::{manage_scope, management_status, snapshot_listing};
 mod upstream;
 
 /// What `mcpstore fs --help` prints after its options. The lines run inside a

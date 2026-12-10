@@ -8,8 +8,11 @@ import { toast } from "sonner"
 import { AsciiOceanBackground } from "@/components/shared/ascii-ocean-background"
 import {
   DIALOG_COMPACT_WIDE_SIZE,
-  DIALOG_CONTENT_SIZE,
+  DIALOG_DETAIL_ASIDE,
+  DIALOG_DETAIL_GRID,
+  DIALOG_DETAIL_RAIL,
   DIALOG_FORM_SIZE,
+  DIALOG_SIZE,
 } from "@/components/shared/dialog-size"
 import { FocusThemeSwitch } from "@/components/shared/focus-switch"
 import { PanelCard } from "@/components/shared/panel-card"
@@ -532,27 +535,46 @@ export function SettingsView() {
       </PanelCard>
 
       <Dialog open={configOpen} onOpenChange={setConfigOpen}>
-        <DialogContent className={DIALOG_CONTENT_SIZE}>
-          <DialogHeader className="shrink-0 border-b px-6 py-4">
-            <DialogTitle>{t("configFile")}</DialogTitle>
-            <DialogDescription className="font-mono text-xs">
+        <DialogContent className={DIALOG_SIZE}>
+          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
+            <DialogTitle className="truncate font-mono">{t("configFile")}</DialogTitle>
+            <DialogDescription className="sr-only">
               {configFile?.path || t("configFileMissing")}
             </DialogDescription>
           </DialogHeader>
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-6 py-4">
-            <InputGroup className="h-full min-h-0 flex-1 flex-col items-stretch">
-              <InputGroupTextarea
-                className="min-h-0 flex-1 font-mono text-xs"
-                readOnly
-                value={configContent}
-              />
-            </InputGroup>
+
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className={DIALOG_DETAIL_GRID}>
+              <div className={DIALOG_DETAIL_RAIL}>
+                <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 rounded-lg text-center">
+                  <div className="min-w-0 w-full">
+                    <p className="truncate font-mono text-base font-semibold">
+                      {t("configFile")}
+                    </p>
+                    <p className="mt-1 break-all text-xs text-muted-foreground">
+                      {configFile?.path || t("configFileMissing")}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <aside className={DIALOG_DETAIL_ASIDE}>
+                <InputGroupTextarea
+                  className="min-h-0 flex-1 font-mono text-xs"
+                  readOnly
+                  value={configContent}
+                />
+              </aside>
+            </div>
+
+            <div className="shrink-0 border-t px-5 py-3.5">
+              <DialogFooter className="sm:justify-end">
+                <Button type="button" variant="outline" onClick={() => setConfigOpen(false)}>
+                  {t("close")}
+                </Button>
+              </DialogFooter>
+            </div>
           </div>
-          <DialogFooter className="shrink-0 border-t px-6 py-3.5">
-            <Button type="button" variant="outline" onClick={() => setConfigOpen(false)}>
-              {t("close")}
-            </Button>
-          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>

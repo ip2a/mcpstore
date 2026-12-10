@@ -1,4 +1,13 @@
-import { ChevronRightIcon, FolderSymlinkIcon } from "lucide-react"
+import { useState } from "react"
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { toast } from "sonner"
+import { appApi } from "@/lib/api/client"
+import { DIALOG_SIZE, DIALOG_DETAIL_GRID, DIALOG_DETAIL_RAIL, DIALOG_DETAIL_ASIDE } from "@/components/shared/dialog-size"
+import { JsonBlock } from "@/components/shared/json-block"
+import { Button } from "@/components/ui/button"
+import { Spinner } from "@/components/ui/spinner"
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog"
+import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction, AlertDialogTrigger } from "@/components/ui/alert-dialog"
 
 import { McpfsPathBrowser } from "@/features/mcpfs/mcpfs-path-browser"
 import { PanelCard } from "@/components/shared/panel-card"
@@ -64,7 +73,7 @@ export function McpfsScopeDetailView({
             value="path"
             className={`mt-0 flex min-h-0 flex-1 flex-col overflow-hidden ${WORKSPACE_LIST_INSET_CLASSNAME}`}
           >
-            <McpfsPathBrowser key={scopeId} scopeId={scopeId} />
+            <ScopePublication key={scopeId} scopeId={scopeId} detail />
           </TabsContent>
         </Tabs>
       </PanelCard>
@@ -83,9 +92,6 @@ export function McpfsScopeEntryRow({ scopeId, onOpen }: { scopeId: string; onOpe
       onClick={onOpen}
     >
       <div className="flex min-w-0 flex-1 items-center gap-3">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
-          <FolderSymlinkIcon className="size-4" />
-        </span>
         <div className="min-w-0 flex-1 space-y-0.5">
           <div className="text-sm leading-snug font-medium">{t("mcpfsScopeRow")}</div>
           <p className="truncate font-mono text-xs leading-normal text-muted-foreground">

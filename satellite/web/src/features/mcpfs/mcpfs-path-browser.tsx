@@ -4,9 +4,25 @@
 // publish manifest (`/mcpfs/list`) instead of the live disk, so files are
 // listed; navigation cannot climb above the published root; and a file row is
 // displayed, never executed.
-import { Fragment, useLayoutEffect, useRef, useState } from "react"
+import { Fragment, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { ArrowUpIcon, ChevronRightIcon, FileIcon, FolderIcon, RefreshCwIcon } from "lucide-react"
+import {
+  ArrowUpIcon,
+  ChevronRightIcon,
+  FileArchiveIcon,
+  FileAudioIcon,
+  FileBracesIcon,
+  FileCodeIcon,
+  FileCogIcon,
+  FileIcon,
+  FileImageIcon,
+  FileSpreadsheetIcon,
+  FileTerminalIcon,
+  FileTextIcon,
+  FileVideoIcon,
+  FolderIcon,
+  RefreshCwIcon,
+} from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import {
   Breadcrumb,
@@ -283,7 +299,7 @@ function PathBreadcrumbNav({
           <BreadcrumbLink asChild>
             <button
               type="button"
-              className="block max-w-full truncate"
+              className="block max-w-full cursor-pointer truncate transition-colors hover:text-blue-500 hover:underline"
               onClick={() => onNavigate(crumb.path)}
             >
               {crumb.label}
@@ -335,7 +351,7 @@ function PathBreadcrumbNav({
                   <DropdownMenuTrigger asChild>
                     <button
                       type="button"
-                      className="flex size-5 items-center justify-center rounded-md transition-colors hover:text-foreground"
+                      className="flex size-5 cursor-pointer items-center justify-center rounded-md transition-colors hover:text-blue-500"
                       aria-label={t("pathBrowserShowCollapsedSegments")}
                     >
                       <BreadcrumbEllipsis />
@@ -382,6 +398,30 @@ function entryLabel(path: string) {
   return segments.at(-1) ?? path
 }
 
+function snapshotIcon(entry: SnapshotListing["directories"][number]) {
+  if (entry.directory) return FolderIcon
+  const name = entry.name.toLowerCase()
+  if (/\.(json[cl5]?|ndjson|md|mdx|markdown)$/.test(name)) return FileBracesIcon
+  // Published tool wrappers and the root search script need no extension on Unix.
+  const relative = entry.path.replace(/^~\/\.mcpstore\/mcpfs\/[^/]+\//, "")
+  if (
+    /^(?:[^/]+\/)?tools\/[^/]+$/.test(relative) ||
+    relative === "search" ||
+    /\.(sh|bash|zsh|fish|ps1|cmd|bat|py|rb|pl|[cm]?js)$/.test(name)
+  )
+    return FileTerminalIcon
+  if (/\.(tsx?|jsx|rs|go|java|c|cpp|h|css|html?|xml|sql)$/.test(name)) return FileCodeIcon
+  if (/\.(ya?ml|toml|ini|conf|cfg|env)$/.test(name)) return FileCogIcon
+  if (/\.(csv|tsv|xlsx?|ods)$/.test(name)) return FileSpreadsheetIcon
+  if (/\.(png|jpe?g|gif|svg|webp|avif|ico|bmp|tiff?)$/.test(name)) return FileImageIcon
+  if (/\.(mp3|wav|ogg|flac|aac|m4a)$/.test(name)) return FileAudioIcon
+  if (/\.(mp4|webm|mov|mkv|avi)$/.test(name)) return FileVideoIcon
+  if (/\.(zip|tar|gz|tgz|bz2|xz|7z|rar)$/.test(name)) return FileArchiveIcon
+  if (/\.(txt|log|pdf|docx?|rtf)$/.test(name) || /^(readme|license|notice)$/.test(name))
+    return FileTextIcon
+  return FileIcon
+}
+
 /**
  * One row of a pane. A directory selects — in the list pane this previews its
  * contents on the other side, in the detail pane it drills in — and a file is
@@ -396,29 +436,29 @@ function SnapshotEntry({
   isCurrent: boolean
   onSelect: (path: string) => void
 }) {
-  if (!entry.directory) {
-    return (
-      <div className="flex h-auto w-full items-center px-2 py-2 font-normal" title={entry.path}>
-        <FileIcon
-          data-icon="inline-start"
-          className="text-muted-foreground [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0"
-        />
-        <span className="min-w-0 truncate">{entry.name}</span>
-      </div>
-    )
-  }
-  return (
+  const rowClass =
+    "flex h-9 w-full min-w-0 items-center justify-start gap-2 rounded-md px-3 text-sm font-normal"
+  const Icon = snapshotIcon(entry)
+  const label = (
+    <>
+      <Icon aria-hidden="true" className="size-4 shrink-0" />
+      <span className="min-w-0 truncate">{entry.name}</span>
+    </>
+  )
+  return entry.directory ? (
     <Button
-      key={entry.path}
       type="button"
       variant={isCurrent ? "secondary" : "ghost"}
       aria-current={isCurrent ? "true" : undefined}
-      className="h-auto w-full justify-start px-2 py-2 font-normal"
+      className={rowClass}
       onClick={() => onSelect(entry.path)}
     >
-      <FolderIcon data-icon="inline-start" />
-      <span className="truncate">{entry.name}</span>
+      {label}
     </Button>
+  ) : (
+    <div className={rowClass} title={entry.path}>
+      {label}
+    </div>
   )
 }
 
@@ -501,7 +541,7 @@ export function McpfsPathBrowser({ scopeId }: { scopeId: string }) {
     setPreviewPath(next === rootPath ? null : next)
   }
 
-  const crumbs = pathCrumbs(displayedPath)
+  const crumbs = useMemo(() => pathCrumbs(displayedPath), [displayedPath])
 
   return (
     <section className="flex min-h-0 flex-1 flex-col gap-2" aria-label={t("pathBrowserLabel")}>
@@ -555,9 +595,6 @@ export function McpfsPathBrowser({ scopeId }: { scopeId: string }) {
             aria-label={t("mcpfsDirectoryPane")}
           >
             <div className="flex min-w-0 items-center gap-2 border-b bg-muted/40 px-2.5 py-1.5">
-              <span className="shrink-0 text-xs font-medium text-muted-foreground">
-                {t("mcpfsDirectoryPane")}
-              </span>
               <span className="min-w-0 truncate text-xs">{entryLabel(path)}</span>
             </div>
             <ScrollArea className="min-h-0 flex-1">
@@ -577,12 +614,7 @@ export function McpfsPathBrowser({ scopeId }: { scopeId: string }) {
             aria-label={t("pathBrowserCurrentDirectory")}
           >
             <div className="flex min-w-0 items-center gap-2 border-b bg-muted/40 px-2.5 py-1.5">
-              <span className="shrink-0 text-xs font-medium text-muted-foreground">
-                {t("pathBrowserCurrent")}
-              </span>
-              <span className="min-w-0 truncate text-xs">
-                {entryLabel(displayedPath)}
-              </span>
+              <span className="min-w-0 truncate text-xs">{entryLabel(displayedPath)}</span>
             </div>
             <ScrollArea className="min-h-0 flex-1">
               {!previewPath ? (
