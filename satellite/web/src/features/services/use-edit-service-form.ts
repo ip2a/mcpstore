@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react"
-import { useQueryClient } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
 import {
@@ -11,7 +11,7 @@ import {
   type ServiceConfigFormat,
 } from "@/features/services/service-config-draft"
 import { getServiceScopeDescriptor, updateServiceScope } from "@/lib/api"
-import type { ServiceInstance } from "@/lib/api"
+import type { ServiceInstance, ServiceLifecycleConfig } from "@/lib/api"
 import { useI18n } from "@/lib/i18n-context"
 import { useServiceAuthQuery } from "@/features/services/queries"
 import { persistKeyringEdits } from "@/features/services/keyring-credentials"
@@ -40,6 +40,14 @@ export function useEditServiceForm({
   const [submitting, setSubmitting] = useState(false)
   const { t } = useI18n()
   const queryClient = useQueryClient()
+  const descriptorKey = ["service-scope-descriptor", service.service_name, service.scope] as const
+  const descriptorQuery = useQuery({
+    queryKey: descriptorKey,
+    queryFn: () => getServiceScopeDescriptor({ serviceName: service.service_name, scope: service.scope }),
+  })
+  const [policyEdits, setPolicyEdits] = useState<ServiceLifecycleConfig>({})
+  useEffect(() => setPolicyEdits({}), [service.instance_id])
+  const lifecycle = { ...descriptorQuery.data?.lifecycle, ...policyEdits }
   // The form shows whether the keyring already holds a value for the grant
   // being saved; an unreadable or not-yet-loaded status is "unknown", never
   // "absent". An edit that moves the slot leaves the stored value behind.
@@ -67,8 +75,7 @@ export function useEditServiceForm({
         throw new Error("http config requires url")
       }
 
-      // The PUT replaces the whole descriptor, and this form does not own
-      // lifecycle: echo back the current one so saving never drops it.
+      // Merge only edited policies into the latest descriptor; untouched keys may inherit defaults.
       const descriptor = await getServiceScopeDescriptor({
         serviceName: service.service_name,
         scope: service.scope,
@@ -78,11 +85,13 @@ export function useEditServiceForm({
         scope: service.scope,
         transport: configFields.transport,
         commandOrUrl: "",
-        config,
-        handshakeMode: configFields.handshakeMode,
-        protocolVersion: configFields.protocolVersion,
-        ...(descriptor?.lifecycle ? { lifecycle: descriptor.lifecycle } : {}),
+        config: descriptor?.config && JSON.stringify(config) === JSON.stringify(fieldsToConfig(initialFields)) ? descriptor.config : config,
+        handshakeMode: configFields.handshakeMode === initialFields.handshakeMode && descriptor ? descriptor.handshake_mode : configFields.handshakeMode,
+        protocolVersion: configFields.protocolVersion === initialFields.protocolVersion && descriptor ? descriptor.protocol_version : configFields.protocolVersion,
+        lifecycle: descriptor?.lifecycle || Object.keys(policyEdits).length ? { ...descriptor?.lifecycle, ...policyEdits } : undefined,
       })
+      await queryClient.invalidateQueries({ queryKey: descriptorKey })
+      setPolicyEdits({})
       toast.success("Service updated")
       // The keyring values are transient (never serialized into the config):
       // apply their edits after the descriptor save, which keyed their slot.
@@ -114,6 +123,14 @@ export function useEditServiceForm({
   }
 
   return {
+    policyProps: {
+      showLifecycleTab: descriptorQuery.isSuccess,
+      startupPolicy: lifecycle.startup_policy ?? "lazy",
+      restartPolicy: lifecycle.restart_policy ?? "no",
+      onStartupPolicyChange: (startup_policy: NonNullable<ServiceLifecycleConfig["startup_policy"]>) => setPolicyEdits(prev => ({ ...prev, startup_policy })),
+      onRestartPolicyChange: (restart_policy: NonNullable<ServiceLifecycleConfig["restart_policy"]>) => setPolicyEdits(prev => ({ ...prev, restart_policy })),
+    },
+    discardPolicies: () => setPolicyEdits({}),
     configFields,
     keyring,
     onSubmit,

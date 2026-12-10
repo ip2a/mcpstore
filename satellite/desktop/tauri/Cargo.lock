@@ -3040,8 +3040,10 @@ dependencies = [
  "clap",
  "colored",
  "crossterm 0.28.1",
+ "fs2",
  "futures-util",
  "inquire",
+ "libc",
  "maud",
  "mcpstore",
  "nucleo-matcher",
@@ -3052,6 +3054,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "tabled",
  "tokio",
@@ -3061,6 +3064,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3072,6 +3076,7 @@ dependencies = [
  "mcpstore-cli",
  "reqwest 0.12.28",
  "serde_json",
+ "sys-locale",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
@@ -5494,6 +5499,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "sys-locale"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

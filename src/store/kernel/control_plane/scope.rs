@@ -57,16 +57,16 @@ impl ControlPlane {
         // out of the descriptor before storing so it does not leak into scope
         // state, then apply it to the definition extension below.
         let handshake_override = descriptor.handshake_mode.take();
+        // This revision tracks the config applied by the live connection. Lifecycle
+        // policy is read from the definition at decision time, not at handshake.
         descriptor.revision = match extension.scopes.descriptor(scope) {
-            Some(existing)
-                if existing.config == descriptor.config
-                    && existing.lifecycle == descriptor.lifecycle =>
-            {
-                existing.revision.max(1)
-            }
+            Some(existing) if existing.config == descriptor.config => existing.revision.max(1),
             Some(existing) => existing.revision.max(1).saturating_add(1),
             None => 1,
         };
+        let policy_only = extension.scopes.descriptor(scope).is_some_and(|existing| {
+            existing.config == descriptor.config && existing.lifecycle != descriptor.lifecycle
+        }) && handshake_override.is_none_or(|mode| Some(mode) == extension.handshake_mode);
         if let Some(mode) = handshake_override {
             extension.handshake_mode = Some(mode);
         }
@@ -82,6 +82,14 @@ impl ControlPlane {
             store.kernel.control.config_manager.save(&config)?;
         }
 
+        if policy_only {
+            // No instance projection changed. In particular, don't replace a live
+            // registry entry with a snapshot racing a concurrent tool refresh.
+            store
+                .sync_definition_projection(service_name, &server, chrono::Utc::now().timestamp())
+                .await?;
+            return Ok(instance_id);
+        }
         let effective_config = server
             .effective_config(scope)
             .map_err(|message| Error::new(FailureCode::ConfigInvalid, message))?;

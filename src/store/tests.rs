@@ -6803,6 +6803,58 @@ mod scoped_contract {
     }
 
     #[tokio::test]
+    async fn connected_scope_policy_edit_survives_hydration_without_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let store =
+            MCPStore::setup_with_options(store_options(Some(path.display().to_string()))).unwrap();
+        let mut config = stdio_config();
+        config.command = Some("python3".to_string());
+        config.args = vec![format!(
+            "{}/satellite/cli/tests/fixtures/execution_mcp_server.py",
+            env!("CARGO_MANIFEST_DIR")
+        )];
+        store.add_service("fixture", config).await.unwrap();
+        let scope = store_scope();
+        let id = instance_id("fixture", scope.clone());
+        store.connect_service(id).await.unwrap();
+        let before = store.find_instance(id).await.unwrap();
+        let state = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        let pid = store.service_state(id).await.unwrap()["process"]["pid"]
+            .as_u64()
+            .unwrap();
+
+        let mut edit = store.get_service_scope_descriptor("fixture", &scope).await.unwrap().unwrap();
+        let policy = json!({"startup_policy": "manual", "keep_alive": false});
+        edit.lifecycle = Some(serde_json::from_value(policy.clone()).unwrap());
+        store.declare_service_scope("fixture", &scope, edit).await.unwrap();
+        store.load_from_db().await.unwrap();
+
+        let after = store.find_instance(id).await.unwrap();
+        assert!(!after.restart_required());
+        assert_eq!(before.applied_config_revision, after.applied_config_revision);
+        let runtime = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        assert_eq!(runtime.desired, state.desired);
+        assert_eq!(runtime.phase, state.phase);
+        assert_eq!(runtime.recovery, state.recovery);
+        assert_eq!(runtime.tools, state.tools);
+        assert_eq!(runtime.readiness, state.readiness);
+        assert_eq!(
+            store.service_state(id).await.unwrap()["process"]["pid"],
+            pid
+        );
+        assert!(!store.call_tool(id, "noop", json!({})).await.unwrap().is_error);
+        let persisted: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["mcpServers"]["fixture"]["_mcpstore"]["scopes"]["store"]["lifecycle"],
+            policy
+        );
+        store.disconnect_service(id).await.unwrap();
+        let error = store.call_tool(id, "noop", json!({})).await.unwrap_err();
+        assert!(error.to_string().contains("startup_policy=manual"));
+    }
+
+    #[tokio::test]
     async fn declare_scope_owns_revision_and_only_increments_for_actual_changes() {
         let path = temp_config_path();
         let store = MCPStore::setup_with_options(store_options(Some(path.clone()))).unwrap();

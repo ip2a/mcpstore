@@ -27,6 +27,7 @@ export function EditServiceForm({
     keyring,
     onSubmit,
     previewFormat,
+    policyProps,
     setConfigFields,
     setPreviewFormat,
     submitting,
@@ -70,6 +71,7 @@ export function EditServiceForm({
         </ScrollPane>
 
         <AddServicePlaygroundAside
+          {...policyProps}
           agentId={service.scope.type === "agent" ? service.scope.agent_id : ""}
           className="min-h-0 max-h-[min(40dvh,20rem)] overflow-hidden @min-[560px]:max-h-none"
           fields={configFields}

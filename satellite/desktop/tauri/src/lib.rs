@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, LogicalSize, Manager, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     WindowEvent,
@@ -553,12 +553,36 @@ fn stop_services(app: &AppHandle) {
     });
 }
 
+/// Tray labels follow the web i18n rule (web/src/lib/i18n-core.ts):
+/// zh system locale → Chinese, otherwise English. Menu IDs stay English keys.
+fn tray_labels() -> [&'static str; 4] {
+    let zh = sys_locale::get_locale()
+        .map(|locale| locale.to_ascii_lowercase().starts_with("zh"))
+        .unwrap_or(false);
+    if zh {
+        ["打开 mcpstore", "启动服务", "停止服务", "退出"]
+    } else {
+        ["Open mcpstore", "Start services", "Stop services", "Quit"]
+    }
+}
+
 fn build_tray(app: &AppHandle) -> Result<()> {
-    let open = MenuItem::with_id(app, "tray-open", "Open mcpstore", true, None::<&str>)?;
-    let start = MenuItem::with_id(app, "tray-start", "Start services", true, None::<&str>)?;
-    let stop = MenuItem::with_id(app, "tray-stop", "Stop services", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "tray-quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &start, &stop, &quit])?;
+    let [open_label, start_label, stop_label, quit_label] = tray_labels();
+    let open = MenuItem::with_id(app, "tray-open", open_label, true, None::<&str>)?;
+    let start = MenuItem::with_id(app, "tray-start", start_label, true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "tray-stop", stop_label, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray-quit", quit_label, true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open,
+            &PredefinedMenuItem::separator(app)?,
+            &start,
+            &stop,
+            &PredefinedMenuItem::separator(app)?,
+            &quit,
+        ],
+    )?;
 
     let mut tray = TrayIconBuilder::with_id("main")
         .tooltip("mcpstore")

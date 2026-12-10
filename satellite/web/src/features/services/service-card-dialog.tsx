@@ -45,6 +45,7 @@ import {
   ServiceConnectionButton,
 } from "@/features/services/service-connection-button"
 import { deriveServiceDisplayStatus } from "@/features/services/service-display-status"
+import { ServiceRestartPolicySelect, ServiceStartupPolicySelect } from "@/features/services/service-lifecycle-fields"
 import { useEditServiceForm } from "@/features/services/use-edit-service-form"
 import { useServiceCardSessionFrames } from "@/features/services/use-service-card-session-frames"
 import { FrameDetailPane } from "@/features/traces/frame-session-panes"
@@ -237,6 +238,8 @@ function ServiceCardDialogBody({
     keyring,
     onSubmit,
     previewFormat,
+    policyProps,
+    discardPolicies,
     setConfigFields,
     setPreviewFormat,
     submitting,
@@ -278,6 +281,7 @@ function ServiceCardDialogBody({
   }
 
   function cancelEditing() {
+    discardPolicies()
     if (isGatewayTab) routePaneRef.current?.discard()
     setActiveTab("preview")
   }
@@ -457,6 +461,10 @@ function ServiceCardDialogBody({
                           readOnly
                         />
                       </Field>
+                      {policyProps.showLifecycleTab && <>
+                        <ServiceStartupPolicySelect value={policyProps.startupPolicy} onChange={policyProps.onStartupPolicyChange} />
+                        <ServiceRestartPolicySelect value={policyProps.restartPolicy} onChange={policyProps.onRestartPolicyChange} />
+                      </>}
                       <ServiceConfigHandshakePane
                         fields={configFields}
                         onFieldsChange={setConfigFields}
