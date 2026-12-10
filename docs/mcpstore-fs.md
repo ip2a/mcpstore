@@ -14,6 +14,8 @@ mcpstore fs publish --scope store --mount http://127.0.0.1:1830/mcp --out ./stor
 mcpstore fs publish --scope agent --agent research --mount http://127.0.0.1:1830/mcp/research --out ./research-fs
 ```
 
+Without `--out`, a scope publishes to `~/.mcpstore/mcpfs/<scope>`: `store`, or `agent-<id>` for one agent's scope — one directory per scope.
+
 `/mcp` serves the whole store. `/mcp/<client_id>` is the mount of a wired client and serves that agent's scope.
 
 ```
@@ -26,7 +28,7 @@ Published /Users/me/store-fs (generation 1): 13 tools, 15 resources, 2 skill fil
 | --- | --- |
 | `--scope store`, `--scope agent --agent ID` | The scope the mount must serve. A mount that serves another scope is refused, so a directory never holds another scope's tools. |
 | `--mount URL` | `http` on this machine and `https` anywhere else; no user information, query or fragment. |
-| `--out DIR` | Directory to create. It must not exist yet. |
+| `--out DIR` | Directory to create. It must not exist yet. Without it the scope publishes to `~/.mcpstore/mcpfs/<scope>` — `store`, or `agent-<id>` — one directory per scope. |
 | `--resource URI` | A concrete URI of a listed resource template, published as a file. Repeatable. |
 | `--max-resource-bytes N` | Largest resource published. Default 32 MiB. |
 | `--max-total-bytes N` | Largest generation published. Default 512 MiB. |

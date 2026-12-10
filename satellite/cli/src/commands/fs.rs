@@ -24,7 +24,7 @@ pub(crate) const EXAMPLES: &str = r#"Examples:
   Publish the store's mount as a directory, and later replace it with what the mount serves now:
     mcpstore fs publish --scope store --mount http://127.0.0.1:1830/mcp --out ./store-fs
     mcpstore fs refresh --root ./store-fs
-  One agent's mount:
+  One agent's mount; without --out, a scope publishes to ~/.mcpstore/mcpfs/<scope>:
     mcpstore fs publish --scope agent --agent research --mount http://127.0.0.1:1830/mcp/research --out ./research-fs
 
   Bash, inside the directory (a tool's result is the next command's input):
@@ -115,9 +115,9 @@ pub struct PublishArgs {
     /// Gateway mount to publish, such as http://127.0.0.1:1830/mcp
     #[arg(long)]
     mount: String,
-    /// Directory to create; it must not exist yet
+    /// Directory to create; it must not exist yet. Defaults to ~/.mcpstore/mcpfs/<scope>, one directory per scope
     #[arg(long)]
-    out: PathBuf,
+    out: Option<PathBuf>,
     /// Concrete URI of a listed resource template to publish as a file; repeatable
     #[arg(long = "resource")]
     resources: Vec<String>,

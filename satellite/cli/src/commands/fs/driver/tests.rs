@@ -299,7 +299,7 @@ async fn published() -> Fixture {
             scope: ScopeArg::Store,
             agent: None,
             mount: format!("{url}/mcp"),
-            out,
+            out: Some(out),
             resources: Vec::new(),
             max_resource_bytes: None,
             max_total_bytes: None,

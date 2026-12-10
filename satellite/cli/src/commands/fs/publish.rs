@@ -31,6 +31,7 @@ use super::upstream::tree::{
 use super::upstream::{search, tool, CatalogBudget};
 use super::PublishArgs;
 use crate::gateway::{project_template_instance, FsBinding, FsCatalog, FsItem, FsKind};
+use mcpstore::ScopeRef;
 use crate::BoxErr;
 
 const MANIFEST: &str = "fs.json";
@@ -946,6 +947,20 @@ fn new_root(out: &Path) -> Result<PathBuf, BoxErr> {
     }
 }
 
+/// Where a publication lands when `--out` is absent: one directory per scope
+/// under the user's data directory, beside the registry (`fs/`) it is recorded
+/// in. `store` names the whole store's directory; an agent's directory carries
+/// its id through the on-disk name rules, prefixed to stay apart from it.
+fn default_out(scope: &ScopeRef) -> PathBuf {
+    let name = match scope {
+        ScopeRef::Store => "store".to_string(),
+        ScopeRef::Agent { agent_id } => format!("agent-{}", component(agent_id)),
+    };
+    mcpstore::config::resolver::default_user_data_dir()
+        .join("mcpfs")
+        .join(name)
+}
+
 fn taken(root: &Path) -> String {
     format!(
         "{} exists. Publish takes over a directory that does not exist yet; refresh an existing \
@@ -1075,7 +1090,8 @@ fn summary(verb: &str, root: &Path, manifest: &Manifest) {
 pub(crate) async fn publish(args: PublishArgs, registry: &Registry) -> Result<(), BoxErr> {
     let scope = args.scope()?;
     let (origin, path) = split_url(&args.mount)?;
-    let root = new_root(&args.out)?;
+    let out = args.out.clone().unwrap_or_else(|| default_out(&scope));
+    let root = new_root(&out)?;
     let mut mount = Mount::new(&args.mount, args.token_env.as_deref())?;
     let catalog = mount.catalog().await?;
     let expected = FsBinding {

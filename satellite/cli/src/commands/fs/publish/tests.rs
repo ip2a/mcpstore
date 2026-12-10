@@ -806,7 +806,7 @@ fn args(mount: &str, out: &Path) -> PublishArgs {
         scope: ScopeArg::Store,
         agent: None,
         mount: mount.to_string(),
-        out: out.to_path_buf(),
+        out: Some(out.to_path_buf()),
         resources: vec!["docs://guide/intro".to_string()],
         max_resource_bytes: None,
         max_total_bytes: None,

@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, LogicalSize, Manager, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     WindowEvent,
@@ -179,6 +179,19 @@ fn start_daemon(app: &AppHandle) -> Result<Child> {
 /// handle is ever killed.
 #[derive(Default)]
 struct OwnedPanelChild(Mutex<Option<Child>>);
+
+/// Lightweight mode: no UI at all. The main window is destroyed and the panel
+/// process we own is stopped; the daemon keeps running. The only way back is
+/// through the tray (exit lightweight, or Settings which exits it implicitly).
+#[derive(Default)]
+struct LightweightMode(Mutex<bool>);
+
+fn lightweight_active(app: &AppHandle) -> bool {
+    *app.state::<LightweightMode>()
+        .0
+        .lock()
+        .expect("lightweight lock")
+}
 
 fn start_panel(app: &AppHandle) -> Result<()> {
     let child = spawn_sidecar(app, "web", "desktop-panel.out", None)?;
@@ -457,15 +470,16 @@ fn reset_default_window_size(app: AppHandle) -> std::result::Result<(), String> 
 /// 2), MCPSTORE_TAURI_DEV_URL points the window at the Vite dev server so UI
 /// edits hot-reload inside the app; the panel still runs behind it because Vite
 /// proxies /api to the panel.
-fn window_url(app: &AppHandle) -> Result<String> {
+fn window_url(app: &AppHandle, path: &str) -> Result<String> {
     let panel = panel_url(app)?;
-    match std::env::var("MCPSTORE_TAURI_DEV_URL") {
-        Ok(dev) if !dev.trim().is_empty() => Ok(dev),
-        _ => Ok(panel),
-    }
+    let base = match std::env::var("MCPSTORE_TAURI_DEV_URL") {
+        Ok(dev) if !dev.trim().is_empty() => dev.trim().trim_end_matches('/').to_string(),
+        _ => panel,
+    };
+    Ok(format!("{base}{path}"))
 }
 
-fn build_main_window(app: &AppHandle) -> Result<WebviewWindow> {
+fn build_main_window(app: &AppHandle, url: String) -> Result<WebviewWindow> {
     let initial_state = WindowState {
         width: DEFAULT_INNER_WIDTH as u32,
         height: DEFAULT_INNER_HEIGHT as u32,
@@ -473,7 +487,7 @@ fn build_main_window(app: &AppHandle) -> Result<WebviewWindow> {
     let builder = WebviewWindowBuilder::new(
         app,
         "main",
-        WebviewUrl::External(window_url(app)?.parse().expect("desktop URL is valid")),
+        WebviewUrl::External(url.parse().expect("desktop URL is valid")),
     )
     .title("mcpstore");
     #[cfg(target_os = "macos")]
@@ -501,7 +515,11 @@ fn build_main_window(app: &AppHandle) -> Result<WebviewWindow> {
             apply_min_inner_size(&event_window);
         }
         // Closing the window keeps the app alive in the tray; reopen from there.
+        // In lightweight mode the window must really go away, so allow close.
         WindowEvent::CloseRequested { api, .. } => {
+            if lightweight_active(event_window.app_handle()) {
+                return;
+            }
             api.prevent_close();
             let _ = event_window.hide();
         }
@@ -511,15 +529,64 @@ fn build_main_window(app: &AppHandle) -> Result<WebviewWindow> {
     Ok(window)
 }
 
+/// Bring the UI up at `path`, deferring to a background thread: resolving the
+/// URL may wait seconds (daemon/panel ensure, e.g. after lightweight mode
+/// stopped the panel) and must never run on the main thread. Window creation
+/// itself is handed back to the main event loop.
+fn spawn_open_main_window(app: &AppHandle, path: &'static str) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let url = match window_url(&app, path) {
+            Ok(url) => url,
+            Err(error) => {
+                eprintln!("tray: failed to resolve panel URL: {error}");
+                return;
+            }
+        };
+        let _ = app.run_on_main_thread({
+            let app = app.clone();
+            move || {
+                match app.get_webview_window("main") {
+                    Some(window) => {
+                        // Plain "open" preserves the view the user was on;
+                        // explicit targets (Settings) navigate there.
+                        if path != "/" {
+                            if let Ok(parsed) = url.parse() {
+                                let _ = window.navigate(parsed);
+                            }
+                        }
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                    None => {
+                        let _ = build_main_window(&app, url);
+                    }
+                }
+            }
+        });
+    });
+}
+
 fn show_main_window(app: &AppHandle) {
-    match app.get_webview_window("main") {
-        Some(window) => {
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-        None => {
-            let _ = build_main_window(app);
-        }
+    spawn_open_main_window(app, "/");
+}
+
+/// Open (or refocus) the window on the panel's Settings view. Exits
+/// lightweight mode first — the caller is responsible for that contract.
+fn open_settings(app: &AppHandle) {
+    spawn_open_main_window(app, "/settings");
+}
+
+/// Kill only the panel process we spawned, if any.
+fn kill_owned_panel(app: &AppHandle) {
+    if let Some(mut child) = app
+        .state::<OwnedPanelChild>()
+        .0
+        .lock()
+        .expect("panel child lock")
+        .take()
+    {
+        let _ = child.kill();
     }
 }
 
@@ -540,42 +607,117 @@ fn stop_services(app: &AppHandle) {
             if let Err(error) = daemon_result {
                 eprintln!("tray: daemon stop failed (already stopped?): {error}");
             }
-            if let Some(mut child) = app
-                .state::<OwnedPanelChild>()
-                .0
-                .lock()
-                .expect("panel child lock")
-                .take()
-            {
-                let _ = child.kill();
-            }
+            kill_owned_panel(&app);
         }
     });
 }
 
 /// Tray labels follow the web i18n rule (web/src/lib/i18n-core.ts):
 /// zh system locale → Chinese, otherwise English. Menu IDs stay English keys.
-fn tray_labels() -> [&'static str; 4] {
+struct TrayLabels {
+    open: &'static str,
+    /// Label shown (disabled) on "open" while lightweight mode is active.
+    open_blocked: &'static str,
+    settings: &'static str,
+    lightweight: &'static str,
+    lightweight_tooltip: &'static str,
+    start: &'static str,
+    stop: &'static str,
+    quit: &'static str,
+}
+
+fn tray_labels() -> TrayLabels {
     let zh = sys_locale::get_locale()
         .map(|locale| locale.to_ascii_lowercase().starts_with("zh"))
         .unwrap_or(false);
     if zh {
-        ["打开 mcpstore", "启动服务", "停止服务", "退出"]
+        TrayLabels {
+            open: "打开 mcpstore",
+            open_blocked: "退出轻量模式后可打开界面",
+            settings: "设置",
+            lightweight: "轻量模式",
+            lightweight_tooltip: "mcpstore（轻量模式）",
+            start: "启动服务",
+            stop: "停止服务",
+            quit: "退出",
+        }
     } else {
-        ["Open mcpstore", "Start services", "Stop services", "Quit"]
+        TrayLabels {
+            open: "Open mcpstore",
+            open_blocked: "Exit lightweight mode to open the UI",
+            settings: "Settings",
+            lightweight: "Lightweight mode",
+            lightweight_tooltip: "mcpstore (lightweight)",
+            start: "Start services",
+            stop: "Stop services",
+            quit: "Quit",
+        }
+    }
+}
+
+/// Apply the lightweight-mode state: flag, menu affordances, and the actual
+/// window/panel lifecycle. Menu item mutation happens on the main thread only
+/// (menu event context). Entering destroys the window and stops our panel;
+/// exiting brings the UI back. Light weight still keeps the daemon running.
+fn set_lightweight(
+    app: &AppHandle,
+    enabled: bool,
+    open_item: &MenuItem<tauri::Wry>,
+    light_item: &CheckMenuItem<tauri::Wry>,
+) {
+    *app.state::<LightweightMode>()
+        .0
+        .lock()
+        .expect("lightweight lock") = enabled;
+    let labels = tray_labels();
+    let _ = open_item.set_enabled(!enabled);
+    let _ = open_item.set_text(if enabled {
+        labels.open_blocked
+    } else {
+        labels.open
+    });
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_tooltip(Some(if enabled {
+            labels.lightweight_tooltip
+        } else {
+            "mcpstore"
+        }));
+    }
+
+    if enabled {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.destroy();
+        }
+        kill_owned_panel(app);
+    } else {
+        let _ = light_item.set_checked(false);
+        // UI restore is the caller's job (show_main_window / open_settings),
+        // which also handles the daemon/panel warm-up off the main thread.
     }
 }
 
 fn build_tray(app: &AppHandle) -> Result<()> {
-    let [open_label, start_label, stop_label, quit_label] = tray_labels();
-    let open = MenuItem::with_id(app, "tray-open", open_label, true, None::<&str>)?;
-    let start = MenuItem::with_id(app, "tray-start", start_label, true, None::<&str>)?;
-    let stop = MenuItem::with_id(app, "tray-stop", stop_label, true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "tray-quit", quit_label, true, None::<&str>)?;
+    let labels = tray_labels();
+    let open = MenuItem::with_id(app, "tray-open", labels.open, true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "tray-settings", labels.settings, true, None::<&str>)?;
+    let lightweight = CheckMenuItem::with_id(
+        app,
+        "tray-lightweight",
+        labels.lightweight,
+        false,
+        true,
+        None::<&str>,
+    )?;
+    let start = MenuItem::with_id(app, "tray-start", labels.start, true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "tray-stop", labels.stop, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "tray-quit", labels.quit, true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[
             &open,
+            &settings,
+            &PredefinedMenuItem::separator(app)?,
+            &lightweight,
             &PredefinedMenuItem::separator(app)?,
             &start,
             &stop,
@@ -592,8 +734,26 @@ fn build_tray(app: &AppHandle) -> Result<()> {
         // menu bar recolor it for light/dark appearance.
         .icon(tauri::include_image!("icons/tray.png"))
         .icon_as_template(true)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            "tray-open" => show_main_window(app),
+        .on_menu_event(move |app, event| match event.id().as_ref() {
+            // While lightweight mode is active the item is disabled and its
+            // label explains why; this guard is just defense in depth.
+            "tray-open" => {
+                if !lightweight_active(app) {
+                    show_main_window(app);
+                }
+            }
+            // Settings implicitly exits lightweight mode (user contract).
+            "tray-settings" => {
+                set_lightweight(app, false, &open, &lightweight);
+                open_settings(app);
+            }
+            "tray-lightweight" => {
+                let enabled = lightweight.is_checked().unwrap_or(false);
+                set_lightweight(app, enabled, &open, &lightweight);
+                if !enabled {
+                    show_main_window(app);
+                }
+            }
             "tray-start" => ensure_services_started(app),
             "tray-stop" => stop_services(app),
             "tray-quit" => app.exit(0),
@@ -622,8 +782,11 @@ pub fn run() {
             }
 
             app.manage(OwnedPanelChild::default());
+            app.manage(LightweightMode::default());
             build_tray(app.handle())?;
-            build_main_window(app.handle())?;
+            // Cold start: blocking here while daemon/panel warm up is expected.
+            let url = window_url(app.handle(), "/")?;
+            build_main_window(app.handle(), url)?;
 
             Ok(())
         })
