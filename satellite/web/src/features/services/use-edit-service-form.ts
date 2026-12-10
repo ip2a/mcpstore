@@ -85,7 +85,9 @@ export function useEditServiceForm({
         scope: service.scope,
         transport: configFields.transport,
         commandOrUrl: "",
-        config: descriptor?.config && JSON.stringify(config) === JSON.stringify(fieldsToConfig(initialFields)) ? descriptor.config : config,
+        config: descriptor && JSON.stringify(config) === JSON.stringify(fieldsToConfig(initialFields))
+          ? descriptor.config ?? {}
+          : config,
         handshakeMode: configFields.handshakeMode === initialFields.handshakeMode && descriptor ? descriptor.handshake_mode : configFields.handshakeMode,
         protocolVersion: configFields.protocolVersion === initialFields.protocolVersion && descriptor ? descriptor.protocol_version : configFields.protocolVersion,
         lifecycle: descriptor?.lifecycle || Object.keys(policyEdits).length ? { ...descriptor?.lifecycle, ...policyEdits } : undefined,

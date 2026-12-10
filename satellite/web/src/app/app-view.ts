@@ -10,6 +10,7 @@ import {
   StickyNotesIcon,
   TreePalmIcon,
   WrenchIcon,
+  FolderSymlinkIcon,
 } from "lucide-react"
 import type { ServiceAddress } from "@/lib/api"
 import type { I18nKey } from "@/lib/i18n-core"
@@ -32,6 +33,7 @@ export type AppView =
   | { name: "prompts" }
   | { name: "prompt"; instanceId: string; promptName: string }
   | { name: "gateway" }
+  | { name: "mcpfs" }
   | {
       name: "traces"
       tab?:
@@ -65,6 +67,7 @@ const NAV_ENTRIES: NavEntry[] = [
   { view: "scope", labelKey: "navAgents", icon: SquareLibraryIcon, group: "work" },
   { view: "clients", labelKey: "navClients", icon: IdCardIcon, group: "work" },
   { view: "gateway", labelKey: "gateway", icon: ShipIcon, group: "work" },
+  { view: "mcpfs", labelKey: "mcpfs", icon: FolderSymlinkIcon, group: "work" },
   { view: "plugins", labelKey: "navPlugins", icon: TreePalmIcon, group: "extensions" },
   { view: "tools", labelKey: "navTools", icon: WrenchIcon, group: "primitives" },
   { view: "resources", labelKey: "navResources", icon: StickyNotesIcon, group: "primitives" },

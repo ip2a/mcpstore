@@ -152,6 +152,7 @@ function viewFromPath(pathname: string, search: string): AppView {
     return { name: "plugins", tab: "agents" }
   }
   if (pathname === "/gateway") return { name: "gateway" }
+  if (pathname === "/mcpfs") return { name: "mcpfs" }
   // Legacy /history bookmarks land on Traces → History tab.
   if (pathname === "/history") return { name: "traces", tab: "history" }
   // Legacy /cache bookmarks land on Traces → KV tab.

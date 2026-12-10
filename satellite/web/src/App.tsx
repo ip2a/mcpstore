@@ -11,6 +11,7 @@ import { useI18n } from "@/lib/i18n-context"
 import { useAgentActions } from "@/features/agents/use-agent-actions"
 import { ClientsView } from "@/features/clients/clients-view"
 import { GatewayView } from "@/features/gateway/gateway-view"
+import { McpfsView } from "@/features/mcpfs/mcpfs-view"
 import { OverviewView } from "@/features/overview/overview-view"
 import { TraceSessionDetailView } from "@/features/traces/trace-session-detail-view"
 import { TracesView } from "@/features/traces/traces-view"
@@ -261,6 +262,8 @@ export function App() {
                   />
                 ) : view.name === "plugins" ? (
                   <PluginsView initialTab={view.tab} />
+                ) : view.name === "mcpfs" ? (
+                  <McpfsView />
                 ) : view.name === "gateway" ? (
                   <GatewayView
                     onOpenScope={(scopeId) => setView({ name: "scope", scopeId })}
