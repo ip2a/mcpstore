@@ -12,7 +12,8 @@
   },
   "files": [
     "bin",
-    "README.md"
+    "README.md",
+    "licenses"
   ],
   "optionalDependencies": {
     "@ip2a/mcpstore-bin-darwin-arm64": "2.3.2",

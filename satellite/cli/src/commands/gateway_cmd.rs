@@ -12,7 +12,7 @@ use mcpstore::{MCPStore, ScopeRef};
 use crate::gateway::{
     normalize_http_path, report_gateway_boot, streamable_http_router, GatewayBoot,
     GatewayBootPhase, GatewayBootReporter, GatewayCallLog, GatewayCatalog, GatewayOptions,
-    GatewayServer,
+    GatewayServer, FS_CATALOG_ROUTE,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -538,11 +538,16 @@ async fn health_route(State(health): State<HealthState>) -> Response {
 }
 
 /// Only registered endpoints are routable, not children of the generic mount.
+/// The one child served is a mount's own FS catalog route.
 fn select_mount<'a>(
     path: &str,
     mounts: &'a std::collections::HashMap<String, LiveMount>,
 ) -> Option<&'a LiveMount> {
-    mounts.get(path.trim_end_matches('/'))
+    let path = path.trim_end_matches('/');
+    mounts.get(path).or_else(|| {
+        let mount = path.strip_suffix(FS_CATALOG_ROUTE)?.strip_suffix('/')?;
+        mounts.get(mount)
+    })
 }
 
 /// Dispatch a request onto its mount's router (wired `/mcp/<id>` or generic
@@ -933,6 +938,14 @@ mod tests {
             assert_eq!(selected.projection.caller, None);
             assert!(select_mount("/mcp/inactive", &map).is_none());
             assert!(select_mount("/mcp/claude/other", &map).is_none());
+
+            // Each mount's FS catalog route selects that mount alone.
+            let selected = select_mount("/mcp/claude/fs-catalog", &map).expect("client catalog");
+            assert_eq!(selected.projection.caller.as_deref(), Some("claude"));
+            let selected = select_mount("/mcp/fs-catalog", &map).expect("generic catalog");
+            assert_eq!(selected.projection.caller, None);
+            assert!(select_mount("/mcp/inactive/fs-catalog", &map).is_none());
+            assert!(select_mount("/mcp/claude/fs-catalog/other", &map).is_none());
         }
 
         // Empty ledger must not prune the generic mount.

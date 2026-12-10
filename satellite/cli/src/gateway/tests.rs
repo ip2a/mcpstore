@@ -920,6 +920,31 @@ mod tests {
         assert!(wire.get("_meta").is_none());
     }
 
+    /// The gateway's envelope for a call it stopped waiting for is told apart
+    /// from a tool's own error result: only the first leaves it open whether
+    /// the tool ran.
+    #[test]
+    fn only_the_gateways_timeout_envelope_leaves_a_call_pending() {
+        use mcpstore::error::FailureCode;
+
+        let envelope = |code| {
+            let result = super::super::handler::llm_error_result(&mcpstore::Error::new(code, "x"));
+            let CallToolResponse::Complete(result) = result else {
+                panic!("expected complete response");
+            };
+            serde_json::to_value(&result).unwrap()
+        };
+        assert!(call_left_pending(&envelope(FailureCode::CallTimedOut)));
+        assert!(!call_left_pending(&envelope(FailureCode::ToolFailed)));
+
+        // A tool's own result that spells the envelope's code is the tool's.
+        let tool = serde_json::json!({
+            "content": [{ "type": "text", "text": "{\"code\":\"call_timed_out\",\"message\":\"mine\"}" }],
+            "isError": true,
+        });
+        assert!(!call_left_pending(&tool));
+    }
+
     /// The mount-lifetime invalidator: on a per-instance mount a local
     /// McpToolsChanged rebuilds the catalog only for the owning instance;
     /// a generic mount rebuilds on any such event.

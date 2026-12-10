@@ -1969,8 +1969,10 @@ dependencies = [
  "clap",
  "colored",
  "crossterm 0.28.1",
+ "fs2",
  "futures-util",
  "inquire",
+ "libc",
  "maud",
  "mcpstore",
  "nucleo-matcher",
@@ -1981,6 +1983,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "tabled",
  "tokio",
@@ -1990,6 +1993,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

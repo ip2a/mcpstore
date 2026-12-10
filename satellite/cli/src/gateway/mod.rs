@@ -3,7 +3,7 @@
 //! options, not MCP-serving boilerplate.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -552,7 +552,12 @@ use search::{
 struct ToolRouteCandidate {
     instance_id: InstanceId,
     tool_name: String,
+    /// Real service name for audit records; differs from the public one
+    /// under a display-name override.
     service_name: String,
+    /// Service name the mount shows for this route: an override's display
+    /// name when one applies, the real name otherwise.
+    display_service_name: String,
     namespace_applied: bool,
     name_mapped: bool,
     weight: i32,
@@ -586,6 +591,17 @@ impl ToolBinding {
         let index = rand::Rng::gen_range(&mut rand::thread_rng(), 0..top.len());
         top[index]
     }
+
+    /// Public service names serving this tool, sorted without duplicates.
+    fn display_services(&self) -> Vec<String> {
+        self.candidates
+            .iter()
+            .map(|candidate| candidate.display_service_name.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -597,6 +613,7 @@ mod tool_binding_tests {
             instance_id: "11111111-1111-1111-1111-111111111111".parse().unwrap(),
             tool_name: tool_name.into(),
             service_name: "svc".into(),
+            display_service_name: "svc".into(),
             namespace_applied: false,
             name_mapped: true,
             weight,
@@ -1363,6 +1380,7 @@ impl GatewayCatalog {
 }
 
 mod catalog;
+mod fs_catalog;
 pub(crate) mod guards;
 mod handler;
 mod history;
@@ -1371,4 +1389,10 @@ mod tests;
 mod tools;
 mod transport;
 
+pub(crate) use catalog::project_template_instance;
+pub(crate) use fs_catalog::{
+    catalog_digest, encode_fs_binding, FsBinding, FsCatalog, FsItem, FsKind, FS_BINDING_HEADER,
+    FS_CATALOG_ROUTE,
+};
+pub(crate) use handler::call_left_pending;
 pub(crate) use transport::{normalize_http_path, streamable_http_router};

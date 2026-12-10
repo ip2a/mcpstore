@@ -89,6 +89,9 @@ pub enum Commands {
     MigrateStore(commands::mcp::MigrateStoreArgs),
     /// Standalone gateway process: wired per-client mounts + one generic /mcp mount
     Gateway(commands::gateway_cmd::GatewayArgs),
+    /// Publish a scope's gateway mount as a directory of executable tools and files
+    #[command(after_help = commands::fs::EXAMPLES)]
+    Fs(commands::fs::FsArgs),
     /// Standalone web panel process: frontend + panel API, no embedded store
     #[command(visible_alias = "ui")]
     Web {
@@ -135,6 +138,7 @@ impl Commands {
             Self::Complete(_) => "complete",
             Self::MigrateStore(_) => "migrate-store",
             Self::Gateway(_) => "gateway",
+            Self::Fs(_) => "fs",
             Self::Web { .. } => "web",
             Self::Tui(_) => "tui",
         }
@@ -213,6 +217,7 @@ impl Commands {
             | Self::Api { .. }
             | Self::Plugin { .. }
             | Self::Gateway(_)
+            | Self::Fs(_)
             | Self::Web { .. } => None,
         }
     }
@@ -374,6 +379,7 @@ fn run_inner(
                 commands::mcp::migrate_store(args, embedded, endpoint.clone()).await
             }
             Commands::Gateway(args) => commands::gateway_cmd::run(args).await,
+            Commands::Fs(args) => commands::fs::run(args).await,
             Commands::Web { host, port } => commands::web_panel::run(host, port).await,
             Commands::Tui(_) => unreachable!("Tui command handled before async block"),
         }

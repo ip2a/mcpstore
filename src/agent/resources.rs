@@ -160,6 +160,46 @@ impl MCPStore {
             .await
     }
 
+    /// Read a concrete URI that one of the instance's listed resource
+    /// templates matches. Which template a URI belongs to is the caller's
+    /// decision; the store checks that the instance declares the template and
+    /// that its route is enabled, then reads the URI as given.
+    pub async fn read_resource_of_template_scoped_with_trace(
+        &self,
+        instance_id: InstanceId,
+        uri_template: &str,
+        uri: &str,
+        trace: std::sync::Arc<crate::telemetry::CallTrace>,
+    ) -> Result<serde_json::Value> {
+        self.require_instance(instance_id).await?;
+        self.ensure_instance_connected(instance_id).await?;
+        let declared = self
+            .list_resource_templates(instance_id)
+            .await?
+            .iter()
+            .any(|template| template.uri_template == uri_template);
+        if !declared {
+            return Err(crate::Error::new(
+                FailureCode::Internal,
+                format!("Resource template '{uri_template}' not found in instance '{instance_id}'"),
+            ));
+        }
+        if self
+            .load_resource_template_route(instance_id, uri_template)
+            .await?
+            .is_some_and(|rule| rule.common.enabled == Some(false))
+        {
+            return Err(crate::Error::new(
+                FailureCode::Internal,
+                format!(
+                    "Resource template '{uri_template}' is disabled in instance '{instance_id}'"
+                ),
+            ));
+        }
+        self.read_resource_traced(instance_id, uri, Some(trace))
+            .await
+    }
+
     async fn read_resource_scoped_inner(
         &self,
         instance_id: InstanceId,

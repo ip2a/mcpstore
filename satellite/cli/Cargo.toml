@@ -57,7 +57,15 @@ rmcp = { version = "=3.12.1", features = ["auth", "auth-client-credentials-jwt",
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 blake3 = "1"
+sha2 = "0.10"
 subtle = "2.6"
+fs2 = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [dev-dependencies]
 mcpstore = { path = "../..", version = "2.3", default-features = false, features = ["test-agent-fixtures"] }

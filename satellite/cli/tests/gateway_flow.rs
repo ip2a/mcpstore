@@ -1693,7 +1693,7 @@ async fn gateway_client_mount_scope_isolation_and_live_lifecycle_inner() -> Test
     let response = reqwest::Client::new()
         .post(format!(
             "{}/services/demo/disconnect?scope=agent&agent_id=claude",
-            daemon.core_url
+            daemon.core_url()
         ))
         .send()
         .await?;
@@ -1715,13 +1715,20 @@ async fn gateway_client_mount_scope_isolation_and_live_lifecycle_inner() -> Test
 }
 
 /// One isolated daemon per test. Gateway children are owned by this daemon;
-/// dropping the fixture kills only that daemon, never the user's real one.
+/// dropping the fixture stops its gateways and kills only that daemon, never
+/// the user's real one.
 struct TestDaemon {
     child: tokio::process::Child,
-    core_url: String,
+    /// Where the daemon's HTTP API listens.
+    core: std::net::SocketAddr,
 }
 
 impl TestDaemon {
+    /// The base URL of the daemon's HTTP API.
+    fn core_url(&self) -> String {
+        format!("http://{}", self.core)
+    }
+
     async fn start(
         store_args: &[String],
     ) -> Result<std::sync::Arc<Self>, Box<dyn std::error::Error>> {
@@ -1731,16 +1738,17 @@ impl TestDaemon {
             .map(|pair| PathBuf::from(&pair[1]))
             .ok_or("test daemon requires --config-path")?;
         let dir = config_path.parent().ok_or("config path has no parent")?;
-        let core_port = reserve_local_port();
+        let core = std::net::SocketAddr::from(([127, 0, 0, 1], reserve_local_port()));
         std::fs::write(
             dir.join("config.toml"),
-            format!("[server]\nhost = \"127.0.0.1\"\nport = {core_port}\ncore_enabled = true\nweb_enabled = false\nrpc_port = 0\n"),
+            format!("[server]\nhost = \"127.0.0.1\"\nport = {}\ncore_enabled = true\nweb_enabled = false\nrpc_port = 0\n", core.port()),
         )?;
         // Keep the Unix socket below SUN_LEN even when macOS gives the test a
         // long per-user temp directory.
         let socket = PathBuf::from(format!(
-            "/tmp/mcpstore-gw-{}-{core_port}.sock",
-            std::process::id()
+            "/tmp/mcpstore-gw-{}-{}.sock",
+            std::process::id(),
+            core.port()
         ));
         let pid = dir.join("kernel.pid");
         let home = dir.join("home");
@@ -1758,7 +1766,7 @@ impl TestDaemon {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
             .spawn()?;
-        let core_url = format!("http://127.0.0.1:{core_port}");
+        let core_url = format!("http://{core}");
         let client = reqwest::Client::new();
         // Deadline, not iteration count: a fully parallel suite boots ~10
         // daemons + fixtures at once and daemon startup (plugin bootstrap,
@@ -1774,7 +1782,7 @@ impl TestDaemon {
                 .await
                 .is_ok_and(|response| response.status().is_success())
             {
-                return Ok(std::sync::Arc::new(Self { child, core_url }));
+                return Ok(std::sync::Arc::new(Self { child, core }));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1787,7 +1795,7 @@ impl TestDaemon {
 
     async fn connect_service(&self, service_name: &str, scope_query: &str) -> TestResult {
         let client = reqwest::Client::new();
-        let base = format!("{}/services/{service_name}", self.core_url);
+        let base = format!("{}/services/{service_name}", self.core_url());
         let response = client
             .post(format!("{base}/connect?{scope_query}"))
             .send()
@@ -1817,7 +1825,7 @@ impl TestDaemon {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while tokio::time::Instant::now() < deadline {
             let catalog: serde_json::Value = client
-                .get(format!("{}/tools/list?{scope_query}", self.core_url))
+                .get(format!("{}/tools/list?{scope_query}", self.core_url()))
                 .send()
                 .await?
                 .json()
@@ -1836,6 +1844,34 @@ impl TestDaemon {
     }
 }
 
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        // A gateway is this daemon's child and outlives a daemon that is
+        // killed. A test that failed after it started one would leave that
+        // gateway running, so the gateways go while the daemon still answers;
+        // `kill_on_drop` then follows for the daemon itself.
+        stop_gateways(self.core);
+    }
+}
+
+/// `POST /gateway/stop` from a `Drop`, which cannot await: one blocking
+/// request with short timeouts, given up on a daemon that no longer answers.
+fn stop_gateways(core: std::net::SocketAddr) {
+    use std::io::{Read, Write};
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&core, Duration::from_secs(2)) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let request = b"POST /gateway/stop HTTP/1.0\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+    if stream.write_all(request).is_err() {
+        return;
+    }
+    // The daemon answers once its gateway is gone; HTTP/1.0 closes after it.
+    let mut sink = [0u8; 1024];
+    while stream.read(&mut sink).is_ok_and(|read| read > 0) {}
+}
+
 struct GatewayChild {
     daemon: std::sync::Arc<TestDaemon>,
     port: u16,
@@ -1845,8 +1881,17 @@ async fn spawn_gateway(
     daemon: &std::sync::Arc<TestDaemon>,
     args: &[String],
 ) -> Result<GatewayChild, Box<dyn std::error::Error>> {
-    let port = reserve_local_port();
-    let mut url = reqwest::Url::parse(&format!("{}/gateway/start", daemon.core_url))?;
+    spawn_gateway_on(daemon, reserve_local_port(), args).await
+}
+
+/// Start the daemon's gateway proxy on a chosen port: a URL a published
+/// directory was bound to is re-served by starting on that port again.
+async fn spawn_gateway_on(
+    daemon: &std::sync::Arc<TestDaemon>,
+    port: u16,
+    args: &[String],
+) -> Result<GatewayChild, Box<dyn std::error::Error>> {
+    let mut url = reqwest::Url::parse(&format!("{}/gateway/start", daemon.core_url()))?;
     let mut query = vec![("port", port.to_string())];
     let mut index = 0;
     while index < args.len() {
@@ -1886,7 +1931,7 @@ async fn spawn_gateway(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while tokio::time::Instant::now() < deadline {
         let status: serde_json::Value = client
-            .get(format!("{}/gateway/status?port={port}", daemon.core_url))
+            .get(format!("{}/gateway/status?port={port}", daemon.core_url()))
             .send()
             .await?
             .json()
@@ -1908,7 +1953,7 @@ async fn spawn_gateway(
 impl GatewayChild {
     async fn shutdown(self) -> String {
         match reqwest::Client::new()
-            .post(format!("{}/gateway/stop", self.daemon.core_url))
+            .post(format!("{}/gateway/stop", self.daemon.core_url()))
             .send()
             .await
         {
@@ -1937,4 +1982,1820 @@ async fn connect_http_client(
     }
 
     Err(format!("streamable-http MCP handshake timed out: {last_error}").into())
+}
+
+// ---- FS catalog: the surface `mcpstore fs` publishes a directory from ----
+
+/// Unpadded base64url, as a published directory writes the binding header.
+fn base64url(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let bytes = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let packed = (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2]);
+        out.push(ALPHABET[(packed >> 18 & 63) as usize] as char);
+        out.push(ALPHABET[(packed >> 12 & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(packed >> 6 & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(packed & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// The `mcpstore-fs-binding` header a directory of this scope sends.
+fn fs_binding_header(scope: &ScopeRef, client_id: Option<&str>) -> String {
+    let document = serde_json::json!({ "scope": scope, "client_id": client_id });
+    base64url(&serde_json::to_vec(&document).expect("binding serializes"))
+}
+
+/// One POST to a mount, carrying a binding assertion when given.
+async fn post_mount(
+    url: &str,
+    binding: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> Result<(reqwest::StatusCode, serde_json::Value), Box<dyn std::error::Error>> {
+    let mut request = reqwest::Client::new()
+        .post(url)
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(binding) = binding {
+        request = request.header("mcpstore-fs-binding", binding);
+    }
+    if let Some(body) = &body {
+        request = request.json(body);
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    let event_stream = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    let text = response.text().await?;
+    let json = if event_stream {
+        let data = text
+            .lines()
+            .find_map(|line| line.strip_prefix("data:"))
+            .ok_or("event stream carried no data line")?;
+        serde_json::from_str(data.trim())?
+    } else {
+        serde_json::from_str(&text)?
+    };
+    Ok((status, json))
+}
+
+async fn fs_catalog(
+    mount_url: &str,
+    binding: Option<&str>,
+) -> Result<(reqwest::StatusCode, serde_json::Value), Box<dyn std::error::Error>> {
+    post_mount(&format!("{mount_url}/fs-catalog"), binding, None).await
+}
+
+fn greet_call(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "greet", "arguments": { "name": name } },
+    })
+}
+
+/// Text of the single text block a `greet` call returned.
+fn greeted(response: &serde_json::Value) -> &str {
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no greeting in {response}"))
+}
+
+/// Catalog items of one kind, keyed by their public key.
+fn items_of<'a>(
+    catalog: &'a serde_json::Value,
+    kind: &str,
+) -> std::collections::BTreeMap<String, &'a serde_json::Value> {
+    catalog["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["kind"] == kind)
+        .map(|item| (item["key"].as_str().expect("key").to_string(), item))
+        .collect()
+}
+
+/// An MCP list the mount served, keyed by its public key.
+fn served_by(
+    list: &[serde_json::Value],
+    key_field: &str,
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    list.iter()
+        .map(|entry| {
+            (
+                entry[key_field].as_str().expect("key").to_string(),
+                entry.clone(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn gateway_fs_catalog_matches_the_mount_and_pins_its_binding() -> TestResult {
+    run_test_with_timeout(
+        "gateway_fs_catalog_matches_the_mount_and_pins_its_binding",
+        gateway_fs_catalog_matches_the_mount_and_pins_its_binding_inner(),
+    )
+    .await
+}
+
+/// The FS catalog of a wired client mount states exactly what the mount's own
+/// lists serve — public keys, public ownership, original keys — and nothing
+/// private. Reading it publishes nothing. A request asserting that surface is
+/// served; one asserting another scope is refused before any tool runs.
+async fn gateway_fs_catalog_matches_the_mount_and_pins_its_binding_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    // Two services of agent:claude share `greet`, the README and `explain`:
+    // the tool keeps one public name with two owners; the others get two keys.
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "demo",
+            "claude",
+            &[
+                ("MCPSTORE_FIXTURE_TEMPLATE", "1".to_string()),
+                ("MCPSTORE_FIXTURE_EXTRA_PROMPTS", "9".to_string()),
+                ("MCPSTORE_PRIVATE_TOKEN", "FS_ENV_SECRET".to_string()),
+            ],
+        )),
+        "add agent demo",
+    );
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "mirror",
+            "claude",
+            &[("MCPSTORE_FIXTURE_LABEL", "mirror".to_string())],
+        )),
+        "add agent mirror",
+    );
+    // The wired ledger decides the mount's exposure: search is on here.
+    std::fs::write(
+        temp_dir.join("gateway-wired.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "entries": [{
+                "client_id": "claude",
+                "applied_at_unix_ms": 0,
+                "expose": {
+                    "session_state": false,
+                    "tool": false,
+                    "prompt": false,
+                    "resource": false,
+                    "openapi": false,
+                    "service": false,
+                    "kv": false,
+                    "search": true,
+                },
+            }]
+        }))?,
+    )?;
+
+    let store_args = vec![
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ];
+    let daemon = TestDaemon::start(&store_args).await?;
+    daemon
+        .connect_service("demo", "scope=agent&agent_id=claude")
+        .await?;
+    daemon
+        .connect_service("mirror", "scope=agent&agent_id=claude")
+        .await?;
+    let gateway_child = spawn_gateway(&daemon, &[]).await?;
+    let mount_url = format!("http://127.0.0.1:{}/mcp/claude", gateway_child.port);
+    let client = match connect_http_client(&mount_url).await {
+        Ok(client) => client,
+        Err(error) => {
+            let stderr_output = gateway_child.shutdown().await;
+            return Err(format!(
+                "client mount handshake failed: {error}; stderr:\n{stderr_output}"
+            )
+            .into());
+        }
+    };
+    let tools = wait_for_mount_tools(&client, &["greet".to_string()], 15).await?;
+    assert_eq!(tools, vec!["greet".to_string()]);
+
+    let claude = ScopeRef::Agent {
+        agent_id: "claude".to_string(),
+    };
+    let binding = fs_binding_header(&claude, Some("claude"));
+
+    // Read first. Ten prompts exist, yet no search helper is in the catalog
+    // until the mount's own list serves them: reading publishes nothing.
+    let (status, catalog) = fs_catalog(&mount_url, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        catalog["binding"],
+        serde_json::json!({ "scope": claude, "client_id": "claude" })
+    );
+    assert_eq!(catalog["services"], serde_json::json!(["demo", "mirror"]));
+    assert_eq!(
+        items_of(&catalog, "tool")["greet"]["display_services"],
+        serde_json::json!(["demo", "mirror"])
+    );
+
+    let resources = items_of(&catalog, "resource");
+    assert_eq!(resources.len(), 2);
+    let owners = resources
+        .values()
+        .map(|item| item["display_services"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        owners,
+        vec![serde_json::json!(["demo"]), serde_json::json!(["mirror"])]
+    );
+    for (key, item) in &resources {
+        assert!(
+            key.starts_with("mcpstore://gateway/") && key.ends_with("fixture:%2F%2Fdocs%2Freadme"),
+            "{key}"
+        );
+        assert_eq!(item["layout_key"], "fixture://docs/readme");
+    }
+
+    let templates = items_of(&catalog, "resource_template");
+    assert_eq!(templates.len(), 1, "only demo declares a template");
+    let (key, template) = templates.first_key_value().expect("template");
+    assert!(
+        key.contains("/template/") && key.ends_with("fixture:%2F%2Fdocs%2F%7Bname%7D"),
+        "{key}"
+    );
+    assert_eq!(template["layout_key"], "fixture://docs/{name}");
+    assert_eq!(template["display_services"], serde_json::json!(["demo"]));
+
+    let prompts = items_of(&catalog, "prompt");
+    assert_eq!(prompts.len(), 11);
+    let duplicated: Vec<&serde_json::Value> = prompts
+        .values()
+        .filter(|item| item["layout_key"] == "explain")
+        .copied()
+        .collect();
+    assert_eq!(duplicated.len(), 2);
+    for item in duplicated {
+        assert!(item["key"].as_str().unwrap().ends_with("__explain"));
+    }
+    for (key, item) in &prompts {
+        if item["layout_key"] != "explain" {
+            assert_eq!(item["key"], *key);
+            assert_eq!(item["display_services"], serde_json::json!(["demo"]));
+        }
+    }
+
+    // Every descriptor is what the mount's own list serves.
+    let served = [
+        (
+            serde_json::to_value(client.list_all_tools().await?)?,
+            "name",
+            "tool",
+        ),
+        (
+            serde_json::to_value(client.list_all_resources().await?)?,
+            "uri",
+            "resource",
+        ),
+        (
+            serde_json::to_value(client.list_all_resource_templates().await?)?,
+            "uriTemplate",
+            "resource_template",
+        ),
+        (
+            serde_json::to_value(client.list_all_prompts().await?)?,
+            "name",
+            "prompt",
+        ),
+    ];
+    for (list, key_field, kind) in served {
+        let descriptors: std::collections::BTreeMap<String, serde_json::Value> =
+            items_of(&catalog, kind)
+                .into_iter()
+                .map(|(key, item)| (key, item["descriptor"].clone()))
+                .collect();
+        assert_eq!(
+            descriptors,
+            served_by(list.as_array().expect("list"), key_field),
+            "{kind}"
+        );
+    }
+    let fixture = fixture_script().to_string_lossy().into_owned();
+    for secret in [
+        "FS_ENV_SECRET",
+        "MCPSTORE_PRIVATE_TOKEN",
+        "Authorization",
+        "PYTHONPATH",
+        fixture.as_str(),
+    ] {
+        assert!(
+            !catalog.to_string().contains(secret),
+            "fs catalog leaked sensitive configuration marker: {secret}"
+        );
+    }
+
+    // Listing the ten prompts through the mount activated search_prompt: only
+    // now is the helper part of the catalog, under a new digest.
+    let (status, activated) = fs_catalog(&mount_url, Some(&binding)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        activated["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .filter(|item| item["kind"] == "tool")
+            .map(|item| item["key"].as_str().expect("key"))
+            .collect::<Vec<_>>(),
+        vec!["greet", "search_prompt"]
+    );
+    assert_eq!(
+        items_of(&activated, "tool")["search_prompt"]["display_services"],
+        serde_json::json!([])
+    );
+    assert_ne!(activated["digest"], catalog["digest"]);
+    let (_, again) = fs_catalog(&mount_url, None).await?;
+    assert_eq!(again, activated);
+
+    // A directory of the whole store is another surface: refused on reads
+    // and on calls, naming the mount that actually serves.
+    let store_binding = fs_binding_header(&ScopeRef::Store, None);
+    let serving = serde_json::json!({ "scope": claude, "client_id": "claude" });
+    for (status, refused) in [
+        fs_catalog(&mount_url, Some(&store_binding)).await?,
+        post_mount(
+            &mount_url,
+            Some(&store_binding),
+            Some(greet_call("Refused")),
+        )
+        .await?,
+    ] {
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(refused["error"]["code"], "fs_binding_mismatch");
+        assert_eq!(refused["error"]["mount"], serving);
+    }
+    let (status, refused) =
+        post_mount(&mount_url, Some("%%%"), Some(greet_call("Refused"))).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["error"]["code"], "fs_binding_invalid");
+
+    // The directory's own calls run, asserted or not.
+    for binding in [Some(binding.as_str()), None] {
+        let (status, served) = post_mount(&mount_url, binding, Some(greet_call("Bound"))).await?;
+        assert_eq!(status, StatusCode::OK, "{served}");
+        let text = greeted(&served);
+        assert!(
+            text == "Hello, Bound!" || text == "mirror: Hello, Bound!",
+            "{text}"
+        );
+    }
+
+    // The descriptor sits behind the mount's own guards: POST-only, and only
+    // on a mount that exists.
+    let response = reqwest::Client::new()
+        .get(format!("{mount_url}/fs-catalog"))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(
+        response
+            .headers()
+            .get("allow")
+            .and_then(|value| value.to_str().ok()),
+        Some("POST")
+    );
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{}/mcp/inactive/fs-catalog",
+            gateway_child.port
+        ))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    client.cancel().await?;
+    let _ = gateway_child.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_reads_concrete_uris_of_listed_templates() -> TestResult {
+    run_test_with_timeout(
+        "gateway_reads_concrete_uris_of_listed_templates",
+        gateway_reads_concrete_uris_of_listed_templates_inner(),
+    )
+    .await
+}
+
+/// A directory materializes concrete URIs of a listed resource template. The
+/// mount reads them through the instance that lists the template, with the URI
+/// that instance declared; a URI no listing and no template claims is refused,
+/// and a disabled template leaves the catalog and stops serving.
+async fn gateway_reads_concrete_uris_of_listed_templates_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_args(
+            &config_path,
+            "demo",
+            &[("MCPSTORE_FIXTURE_TEMPLATE", "1".to_string())],
+        )),
+        "add demo",
+    );
+    let store_args = vec![
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ];
+    let daemon = TestDaemon::start(&store_args).await?;
+    daemon.connect_service("demo", "scope=store").await?;
+    let gateway_child = spawn_gateway(&daemon, &[]).await?;
+    let mount_url = format!("http://127.0.0.1:{}/mcp", gateway_child.port);
+    let binding = fs_binding_header(&ScopeRef::Store, None);
+    let (status, catalog) = fs_catalog(&mount_url, Some(&binding)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let templates = items_of(&catalog, "resource_template");
+    let resources = items_of(&catalog, "resource");
+    let template = templates
+        .first_key_value()
+        .expect("demo lists a template")
+        .0;
+    let readme = resources
+        .first_key_value()
+        .expect("demo lists a resource")
+        .0;
+    let read = |uri: &str| {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": { "uri": uri }
+        })
+    };
+
+    let guide = template.replace("%7Bname%7D", "guide");
+    let (status, served) = post_mount(&mount_url, Some(&binding), Some(read(&guide))).await?;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    assert_eq!(
+        served["result"]["contents"][0]["uri"],
+        "fixture://docs/guide"
+    );
+    assert_eq!(
+        served["result"]["contents"][0]["text"],
+        "Fixture document: guide"
+    );
+
+    // Neither listed nor an instance of the template.
+    let elsewhere = readme.replace("docs%2Freadme", "elsewhere%2Freadme");
+    let (_, refused) = post_mount(&mount_url, Some(&binding), Some(read(&elsewhere))).await?;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert!(refused["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Unknown gateway resource URI"));
+
+    // A disabled template is no longer part of the surface.
+    let mut route = reqwest::Url::parse(&format!(
+        "{}/services/demo/resource_template_routes",
+        daemon.core_url()
+    ))?;
+    route.query_pairs_mut().extend_pairs([
+        ("scope", "store"),
+        ("uri_template", "fixture://docs/{name}"),
+    ]);
+    let response = reqwest::Client::new()
+        .put(route)
+        .json(&serde_json::json!({ "enabled": false }))
+        .send()
+        .await?;
+    assert!(response.status().is_success(), "{}", response.text().await?);
+    let (status, catalog) = fs_catalog(&mount_url, Some(&binding)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        items_of(&catalog, "resource_template").is_empty(),
+        "{catalog}"
+    );
+    let (_, refused) = post_mount(&mount_url, Some(&binding), Some(read(&guide))).await?;
+    assert!(refused.get("result").is_none(), "{refused}");
+
+    let _ = gateway_child.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts() -> TestResult {
+    run_test_with_timeout(
+        "gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts",
+        gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts_inner(),
+    )
+    .await
+}
+
+/// A scope with an instance that cannot be listed has no catalog: the
+/// descriptor names the failure instead of serving a partial surface. A mount
+/// narrowed to one instance describes nothing, and runs nothing of a scope's
+/// directory either.
+async fn gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_args(&config_path, "demo", &[])),
+        "add demo",
+    );
+    // Registered but never connectable: every scope page skips it.
+    let dead_args = vec![
+        "add".to_string(),
+        "dead".to_string(),
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+        "--transport".to_string(),
+        "stdio".to_string(),
+        "--".to_string(),
+        "definitely-not-a-real-binary-xyz".to_string(),
+    ];
+    assert_success(&run_cli(&dead_args), "add dead");
+
+    let store_args = vec![
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ];
+    let daemon = TestDaemon::start(&store_args).await?;
+    daemon.connect_service("demo", "scope=store").await?;
+
+    let scope_child = spawn_gateway(&daemon, &[]).await?;
+    let (status, refused) =
+        fs_catalog(&format!("http://127.0.0.1:{}/mcp", scope_child.port), None).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(refused["error"]["code"], "fs_catalog_partial");
+    assert_eq!(
+        refused["error"]["details"],
+        serde_json::json!({ "kind": "resource", "skipped_instances": 1 })
+    );
+    let _ = scope_child.shutdown().await;
+
+    let instance_id = ServiceInstanceKey::new("demo", ScopeRef::Store).instance_id();
+    let instance_child = spawn_gateway(
+        &daemon,
+        &["--instance-id".to_string(), instance_id.to_string()],
+    )
+    .await?;
+    let instance_url = format!("http://127.0.0.1:{}/mcp", instance_child.port);
+    let (status, refused) = fs_catalog(&instance_url, None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(refused["error"]["code"], "fs_catalog_narrowed");
+
+    // A whole-store directory must not run against the narrowed view.
+    let store_binding = fs_binding_header(&ScopeRef::Store, None);
+    for (status, refused) in [
+        fs_catalog(&instance_url, Some(&store_binding)).await?,
+        post_mount(&instance_url, Some(&store_binding), Some(greet_call("Old"))).await?,
+    ] {
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(refused["error"]["code"], "fs_binding_mismatch");
+        assert_eq!(refused["error"]["mount"], serde_json::Value::Null);
+    }
+    let _ = instance_child.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_fs_binding_does_not_survive_a_recycled_mount_url() -> TestResult {
+    run_test_with_timeout(
+        "gateway_fs_binding_does_not_survive_a_recycled_mount_url",
+        gateway_fs_binding_does_not_survive_a_recycled_mount_url_inner(),
+    )
+    .await
+}
+
+/// A gateway URL reused for another scope is a different surface: the old
+/// directory's reads and calls are refused there, never run against the new
+/// scope, while the new scope's own traffic is served.
+async fn gateway_fs_binding_does_not_survive_a_recycled_mount_url_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    for (args, step) in [
+        (
+            fixture_add_args(
+                &config_path,
+                "demo",
+                &[("MCPSTORE_FIXTURE_LABEL", "store".to_string())],
+            ),
+            "add store demo",
+        ),
+        (
+            fixture_add_agent_args(
+                &config_path,
+                "demo",
+                "research",
+                &[("MCPSTORE_FIXTURE_LABEL", "research".to_string())],
+            ),
+            "add research demo",
+        ),
+    ] {
+        assert_success(&run_cli(&args), step);
+    }
+
+    let store_args = vec![
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ];
+    let daemon = TestDaemon::start(&store_args).await?;
+    daemon.connect_service("demo", "scope=store").await?;
+    daemon
+        .connect_service("demo", "scope=agent&agent_id=research")
+        .await?;
+
+    let port = reserve_local_port();
+    let mount_url = format!("http://127.0.0.1:{port}/mcp");
+    let store_child = spawn_gateway_on(&daemon, port, &[]).await?;
+    let (status, catalog) = fs_catalog(&mount_url, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        catalog["binding"],
+        serde_json::json!({ "scope": ScopeRef::Store, "client_id": null })
+    );
+    let store_binding = fs_binding_header(&ScopeRef::Store, None);
+    let (status, served) =
+        post_mount(&mount_url, Some(&store_binding), Some(greet_call("Store"))).await?;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    assert_eq!(greeted(&served), "store: Hello, Store!");
+    let _ = store_child.shutdown().await;
+
+    // Same URL, re-served as the generic mount of agent:research.
+    let research_child = spawn_gateway_on(
+        &daemon,
+        port,
+        &[
+            "--scope".to_string(),
+            "agent".to_string(),
+            "--agent".to_string(),
+            "research".to_string(),
+        ],
+    )
+    .await?;
+    let research = ScopeRef::Agent {
+        agent_id: "research".to_string(),
+    };
+    let research_binding = fs_binding_header(&research, None);
+    let serving = serde_json::json!({ "scope": research, "client_id": null });
+    for (status, refused) in [
+        fs_catalog(&mount_url, Some(&store_binding)).await?,
+        post_mount(&mount_url, Some(&store_binding), Some(greet_call("Old"))).await?,
+    ] {
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(refused["error"]["code"], "fs_binding_mismatch");
+        assert_eq!(refused["error"]["mount"], serving);
+    }
+    let (status, catalog) = fs_catalog(&mount_url, Some(&research_binding)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["binding"], serving);
+    let (status, served) =
+        post_mount(&mount_url, Some(&research_binding), Some(greet_call("New"))).await?;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    assert_eq!(greeted(&served), "research: Hello, New!");
+    let (status, served) = post_mount(&mount_url, None, Some(greet_call("New"))).await?;
+    assert_eq!(status, StatusCode::OK, "{served}");
+    assert_eq!(greeted(&served), "research: Hello, New!");
+    let _ = research_child.shutdown().await;
+    Ok(())
+}
+
+// ---- `mcpstore fs`: a mount published as a directory ----
+
+/// Run `mcpstore fs` as the user of `home`, whose private data directory
+/// holds the binding registry.
+fn run_fs(home: &Path, args: &[String], env: &[(&str, String)]) -> Output {
+    let mut command = Command::new(cli_bin());
+    command
+        .arg("fs")
+        .args(args)
+        .current_dir(repo_root())
+        .env("HOME", home);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("failed to run mcpstore fs")
+}
+
+/// Arguments publishing `mount` to `out`, with one instance of the fixture's
+/// resource template.
+fn fs_publish_args(
+    mount: &str,
+    scope: &str,
+    agent: Option<&str>,
+    out: &Path,
+    token_env: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "publish".to_string(),
+        "--scope".to_string(),
+        scope.to_string(),
+        "--mount".to_string(),
+        mount.to_string(),
+        "--out".to_string(),
+        out.display().to_string(),
+        "--resource".to_string(),
+        "fixture://docs/guide".to_string(),
+    ];
+    if let Some(agent) = agent {
+        args.extend(["--agent".to_string(), agent.to_string()]);
+    }
+    if let Some(token_env) = token_env {
+        args.extend(["--token-env".to_string(), token_env.to_string()]);
+    }
+    args
+}
+
+/// Every regular file below `dir`, `/`-separated paths relative to it.
+fn files_under(dir: &Path) -> Vec<String> {
+    fn walk(prefix: &str, dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("a published directory") {
+            let entry = entry.expect("a published entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = format!("{prefix}{name}");
+            if entry.file_type().expect("an entry type").is_dir() {
+                walk(&format!("{path}/"), &entry.path(), out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk("", dir, &mut out);
+    out.sort();
+    out
+}
+
+/// The text of one file of a published directory.
+fn published_text(root: &Path, relative: &str) -> String {
+    std::fs::read_to_string(root.join(relative))
+        .unwrap_or_else(|cause| panic!("{}: {cause}", root.join(relative).display()))
+}
+
+#[tokio::test]
+async fn fs_directory_follows_its_mount() -> TestResult {
+    run_test_with_timeout(
+        "fs_directory_follows_its_mount",
+        fs_directory_follows_its_mount_inner(),
+    )
+    .await
+}
+
+/// A published directory is what its mount serves, registered without a
+/// credential; `fs refresh` replaces only the exact generation it published,
+/// and only from the mount it was bound to. `search` reads the directory.
+async fn fs_directory_follows_its_mount_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    let template = ("MCPSTORE_FIXTURE_TEMPLATE", "1".to_string());
+    for (args, step) in [
+        (
+            fixture_add_args(
+                &config_path,
+                "demo",
+                &[
+                    template.clone(),
+                    ("MCPSTORE_FIXTURE_LABEL", "store".to_string()),
+                ],
+            ),
+            "add store demo",
+        ),
+        (
+            fixture_add_agent_args(
+                &config_path,
+                "demo",
+                "research",
+                &[
+                    template.clone(),
+                    ("MCPSTORE_FIXTURE_LABEL", "research".to_string()),
+                ],
+            ),
+            "add research demo",
+        ),
+    ] {
+        assert_success(&run_cli(&args), step);
+    }
+    let daemon = TestDaemon::start(&[
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ])
+    .await?;
+    daemon.connect_service("demo", "scope=store").await?;
+    daemon
+        .connect_service("demo", "scope=agent&agent_id=research")
+        .await?;
+    let port = reserve_local_port();
+    let mount = format!("http://127.0.0.1:{port}/mcp");
+    let gateway_child = spawn_gateway_on(&daemon, port, &[]).await?;
+    // The daemon's user publishes: the registry is in their data directory.
+    let home = temp_dir.join("home");
+    let registry_file = home.join(".mcpstore/fs/bindings.json");
+    let root = temp_dir.join("scope-fs");
+    let text_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let refused = |output: &Output, step: &str, expected: &str| {
+        assert!(
+            !output.status.success() && text_of(&output.stderr).contains(expected),
+            "{step}: status={}\nstdout=\n{}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        );
+    };
+    let manifest = |root: &Path| -> serde_json::Value {
+        serde_json::from_str(&published_text(root, ".mcpstore/fs.json"))
+            .expect("a directory manifest")
+    };
+
+    let published = run_fs(
+        &home,
+        &fs_publish_args(&mount, "store", None, &root, None),
+        &[],
+    );
+    assert_success(&published, "publish the store scope");
+    assert!(
+        text_of(&published.stdout).contains(&format!(
+            "Published {} (generation 1): 1 tools, 2 resources, 0 skill files, 1 prompts, 1 \
+             resource templates in 9 files, ",
+            root.canonicalize()?.display()
+        )),
+        "{}",
+        text_of(&published.stdout)
+    );
+    let tree = [
+        ".mcpstore/fs.json",
+        "demo/prompts/explain.json",
+        "demo/resources/fixture/docs/guide",
+        "demo/resources/fixture/docs/readme",
+        "demo/tools/greet",
+        "prompts/explain.json",
+        "resources/fixture/docs/guide",
+        "resources/fixture/docs/readme",
+        "search",
+        "tools/greet",
+    ];
+    assert_eq!(files_under(&root), tree);
+    for path in [
+        "resources/fixture/docs/readme",
+        "demo/resources/fixture/docs/readme",
+    ] {
+        assert_eq!(
+            published_text(&root, path),
+            "store: This is the MCPStore fixture resource.",
+            "{path}"
+        );
+    }
+    for path in [
+        "resources/fixture/docs/guide",
+        "demo/resources/fixture/docs/guide",
+    ] {
+        assert_eq!(
+            published_text(&root, path),
+            "store: Fixture document: guide",
+            "{path}"
+        );
+    }
+    let script = published_text(&root, "tools/greet");
+    assert_eq!(published_text(&root, "demo/tools/greet"), script);
+    assert!(
+        script.contains("Greet caller.") && script.ends_with("exec \"$driver\" \"${args[@]}\"\n"),
+        "{script}"
+    );
+    let prompt: serde_json::Value =
+        serde_json::from_str(&published_text(&root, "prompts/explain.json"))?;
+    assert_eq!(prompt["name"], "explain");
+    assert_eq!(prompt["arguments"][0]["name"], "topic");
+    let store = serde_json::json!({ "scope": ScopeRef::Store, "client_id": null });
+    assert_eq!(manifest(&root)["format"], 1);
+    assert_eq!(manifest(&root)["generation"], 1);
+    assert_eq!(manifest(&root)["binding"], store);
+    assert_eq!(manifest(&root)["services"], serde_json::json!(["demo"]));
+    assert_eq!(manifest(&root)["paths"]["tools/greet"]["executable"], true);
+    assert_eq!(
+        manifest(&root)["paths"]["resources/fixture/docs/readme"]["executable"],
+        false
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |relative: &str| {
+            std::fs::metadata(root.join(relative))
+                .expect("a published entry")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        for (relative, expected) in [
+            ("", 0o700),
+            (".mcpstore", 0o700),
+            ("tools", 0o700),
+            ("tools/greet", 0o700),
+            ("search", 0o700),
+            ("resources/fixture/docs/readme", 0o600),
+            ("prompts/explain.json", 0o600),
+            (".mcpstore/fs.json", 0o600),
+        ] {
+            assert_eq!(mode(relative), expected, "{relative}");
+        }
+    }
+    let registry = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&registry_file).expect("a binding registry"))
+            .expect("registry JSON")
+    };
+    let registered = |root: &Path| -> serde_json::Value {
+        let root = serde_json::json!(root.canonicalize().expect("a published root"));
+        registry()["bindings"]
+            .as_array()
+            .expect("bindings")
+            .iter()
+            .find(|binding| binding["root"] == root)
+            .cloned()
+            .expect("a registered root")
+    };
+    let registration = registered(&root);
+    assert_eq!(registration["origin"], format!("http://127.0.0.1:{port}"));
+    assert_eq!(registration["mount"], "/mcp");
+    assert_eq!(registration["binding"], store);
+    assert_eq!(registration["generation"], 1);
+    assert_eq!(registration["pending"], serde_json::Value::Null);
+    assert_eq!(registration["token_env"], serde_json::Value::Null);
+    assert_eq!(
+        registration["resources"],
+        serde_json::json!(["fixture://docs/guide"])
+    );
+
+    refused(
+        &run_fs(
+            &home,
+            &fs_publish_args(&mount, "store", None, &root, None),
+            &[],
+        ),
+        "publish over an existing directory",
+        "exists. Publish takes over a directory that does not exist yet",
+    );
+    refused(
+        &run_fs(
+            &home,
+            &fs_publish_args(
+                &mount,
+                "agent",
+                Some("research"),
+                &temp_dir.join("elsewhere"),
+                None,
+            ),
+            &[],
+        ),
+        "publish the store mount as agent:research",
+        "serves the store scope, not the agent:research scope named by --scope and --agent",
+    );
+    assert!(!temp_dir.join("elsewhere").exists());
+    assert_eq!(registry()["bindings"].as_array().unwrap().len(), 1);
+
+    let refresh = |root: &Path, env: &[(&str, String)]| {
+        run_fs(
+            &home,
+            &[
+                "refresh".to_string(),
+                "--root".to_string(),
+                root.display().to_string(),
+            ],
+            env,
+        )
+    };
+    // A file the user put in is neither replaced nor removed, and it keeps
+    // the generation from being replaced.
+    std::fs::write(root.join("notes.txt"), "keep me")?;
+    refused(
+        &refresh(&root, &[]),
+        "refresh over a user's file",
+        "holds generation 1, but notes.txt is not in the manifest. Refresh replaces only the \
+         exact generation it published",
+    );
+    assert_eq!(published_text(&root, "notes.txt"), "keep me");
+    assert_eq!(manifest(&root)["generation"], 1);
+    std::fs::remove_file(root.join("notes.txt"))?;
+    let refreshed = refresh(&root, &[]);
+    assert_success(&refreshed, "refresh");
+    assert!(
+        text_of(&refreshed.stdout).contains(&format!(
+            "Refreshed {} (generation 2): 1 tools, 2 resources, ",
+            root.canonicalize()?.display()
+        )),
+        "{}",
+        text_of(&refreshed.stdout)
+    );
+    assert_eq!(files_under(&root), tree);
+    assert_eq!(manifest(&root)["generation"], 2);
+    assert_eq!(registered(&root)["generation"], 2);
+    assert!(
+        !std::fs::read_dir(&temp_dir)?.any(|entry| {
+            entry
+                .expect("a temp entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".scope-fs.")
+        }),
+        "a staging or backup directory was left beside the root"
+    );
+
+    // The same URL served for another scope is another surface: the store's
+    // directory is not refreshed from it.
+    let _ = gateway_child.shutdown().await;
+    let research_child = spawn_gateway_on(
+        &daemon,
+        port,
+        &[
+            "--scope".to_string(),
+            "agent".to_string(),
+            "--agent".to_string(),
+            "research".to_string(),
+        ],
+    )
+    .await?;
+    refused(
+        &refresh(&root, &[]),
+        "refresh the store directory from a mount re-served as agent:research",
+        "fs_binding_mismatch",
+    );
+    assert_eq!(manifest(&root)["generation"], 2);
+    assert_eq!(registered(&root)["generation"], 2);
+
+    // The agent's own directory of the same URL is bound to the agent; its
+    // credential reaches the mount and no file or record of the machine.
+    let token = "MCPSTORE_TEST_FS_TOKEN";
+    let secret = "fs-fixture-secret-7f3a".to_string();
+    let research = temp_dir.join("research-fs");
+    let published = run_fs(
+        &home,
+        &fs_publish_args(&mount, "agent", Some("research"), &research, Some(token)),
+        &[(token, secret.clone())],
+    );
+    assert_success(&published, "publish the agent scope");
+    assert_eq!(
+        manifest(&research)["binding"],
+        serde_json::json!({
+            "scope": ScopeRef::Agent {
+                agent_id: "research".to_string()
+            },
+            "client_id": null
+        })
+    );
+    assert_eq!(
+        published_text(&research, "resources/fixture/docs/readme"),
+        "research: This is the MCPStore fixture resource."
+    );
+    assert_eq!(
+        published_text(&root, "resources/fixture/docs/readme"),
+        "store: This is the MCPStore fixture resource."
+    );
+    assert_eq!(registry()["bindings"].as_array().unwrap().len(), 2);
+    for dir in [&root, &research] {
+        for path in files_under(dir) {
+            let bytes = std::fs::read(dir.join(&path))?;
+            assert!(
+                !bytes
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes()),
+                "{} holds the credential",
+                dir.join(path).display()
+            );
+        }
+    }
+    assert!(!std::fs::read_to_string(&registry_file)?.contains(&secret));
+
+    // With the gateway gone nothing is replaced, and the directory still
+    // answers from its own files.
+    let _ = research_child.shutdown().await;
+    refused(
+        &refresh(&research, &[(token, secret)]),
+        "refresh with the gateway stopped",
+        "the mount could not be reached",
+    );
+    assert_eq!(manifest(&research)["generation"], 1);
+    fn searched(root: &Path, query: &str) -> Output {
+        Command::new("bash")
+            .arg(root.join("search"))
+            .args(query.split_whitespace())
+            .output()
+            .expect("failed to run a published search entry")
+    }
+    for (root, query, paths) in [
+        (&root, "greet", "tools/greet\n"),
+        (&root, "readme", "resources/fixture/docs/readme\n"),
+        (&root, "guide", "resources/fixture/docs/guide\n"),
+        (&root, "--prompts fixture", "prompts/explain.json\n"),
+        (&root, "nothing-matchable", ""),
+    ] {
+        let searched = searched(root, query);
+        assert_success(&searched, "search");
+        assert_eq!(text_of(&searched.stdout), paths, "{query}");
+    }
+    Ok(())
+}
+
+/// Run `mcpstore fs` as `run_fs` does, with `stdin` piped into it.
+#[cfg(unix)]
+fn run_fs_with_stdin(home: &Path, args: &[String], env: &[(&str, String)], stdin: &[u8]) -> Output {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut command = Command::new(cli_bin());
+    command
+        .arg("fs")
+        .args(args)
+        .current_dir(repo_root())
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().expect("failed to run mcpstore fs");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(stdin)
+        .expect("write stdin");
+    child.wait_with_output().expect("mcpstore fs exit")
+}
+
+/// A published entry is a command: it runs its tool, its prompt and its search
+/// through the mount its directory is bound to, from any directory, and the
+/// service behind the gateway is asked exactly once per call. A mount re-served
+/// for another scope, or gone, refuses or fails the entry without a call;
+/// `--help`, `search` and the files themselves never need the mount.
+#[cfg(unix)]
+#[tokio::test]
+async fn fs_entries_run_through_their_mount() -> TestResult {
+    run_test_with_timeout(
+        "fs_entries_run_through_their_mount",
+        fs_entries_run_through_their_mount_inner(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn fs_entries_run_through_their_mount_inner() -> TestResult {
+    use std::cell::RefCell;
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    let call_log = temp_dir.join("calls.log");
+    let template = ("MCPSTORE_FIXTURE_TEMPLATE", "1".to_string());
+    for (args, step) in [
+        (
+            fixture_add_args(
+                &config_path,
+                "demo",
+                &[
+                    template.clone(),
+                    ("MCPSTORE_FIXTURE_CALL_LOG", call_log.display().to_string()),
+                    ("MCPSTORE_FIXTURE_FS", "1".to_string()),
+                ],
+            ),
+            "add store demo",
+        ),
+        (
+            fixture_add_agent_args(
+                &config_path,
+                "demo",
+                "research",
+                &[
+                    template.clone(),
+                    ("MCPSTORE_FIXTURE_LABEL", "research".to_string()),
+                ],
+            ),
+            "add research demo",
+        ),
+    ] {
+        assert_success(&run_cli(&args), step);
+    }
+    let daemon = TestDaemon::start(&[
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ])
+    .await?;
+    daemon.connect_service("demo", "scope=store").await?;
+    daemon
+        .connect_service("demo", "scope=agent&agent_id=research")
+        .await?;
+    let port = reserve_local_port();
+    let mount = format!("http://127.0.0.1:{port}/mcp");
+    let gateway_child = spawn_gateway_on(&daemon, port, &[]).await?;
+    let home = temp_dir.join("home");
+    let root = temp_dir.join("scope-fs");
+    let publish_output = run_fs(
+        &home,
+        &fs_publish_args(&mount, "store", None, &root, None),
+        &[],
+    );
+    assert_success(&publish_output, "publish the store scope");
+    let elsewhere = temp_dir.join("elsewhere");
+    std::fs::create_dir(&elsewhere)?;
+    let entry = root.join("tools/greet");
+    let text_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    // A shell runs an entry from another directory, as the user of `home`.
+    let run = |entry: &Path, args: &[&str], stdin: &[u8]| -> Output {
+        let mut child = Command::new(entry)
+            .args(args)
+            .current_dir(&elsewhere)
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|cause| panic!("failed to run {}: {cause}", entry.display()));
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stdin)
+            .expect("write stdin");
+        child.wait_with_output().expect("entry exit")
+    };
+    // What the fixture was asked for, in order: the proof that a call reached
+    // the service behind the gateway, and how often.
+    let calls = || -> Vec<String> {
+        std::fs::read_to_string(&call_log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with("tool:") || line.starts_with("prompt:"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let asked = RefCell::new(Vec::<String>::new());
+    let greeting = |name: &str| format!("Hello, {name}!");
+    // The run printed exactly `stdout`, said nothing on stderr and asked the
+    // service once more.
+    let ran = |entry: &Path, args: &[&str], stdin: &[u8], stdout: String| {
+        let output = run(entry, args, stdin);
+        assert!(
+            output.status.success()
+                && text_of(&output.stdout) == stdout
+                && output.stderr.is_empty(),
+            "{args:?}: status={}\nstdout=\n{}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        );
+        asked.borrow_mut().push("tool:greet".to_string());
+        assert_eq!(calls(), *asked.borrow(), "{args:?}");
+    };
+    ran(&entry, &["--name=Ann"], b"", greeting("Ann"));
+    // Spaces, both quote marks and non-ASCII are one value, and never shell.
+    ran(
+        &entry,
+        &["--name", "Ann O'Brien \"雪\" $(printf WRONG)"],
+        b"",
+        greeting("Ann O'Brien \"雪\" $(printf WRONG)"),
+    );
+    ran(&entry, &[], b"{\"name\":\"Bea\"}\n", greeting("Bea"));
+    ran(&entry, &["{\"name\":\"Cy\"}"], b"", greeting("Cy"));
+    ran(&entry, &["--pretty", "--name=Ann"], b"", greeting("Ann"));
+    ran(&entry, &["--", "--name=Di"], b"", greeting("Di"));
+    // The service's own entry is the same command.
+    ran(
+        &root.join("demo/tools/greet"),
+        &["--name=Eve"],
+        b"",
+        greeting("Eve"),
+    );
+    // The output is another command's input.
+    let piped = Command::new("bash")
+        .arg("-c")
+        .arg(format!("'{}' --name=Ann | tr a-z A-Z", entry.display()))
+        .current_dir(&elsewhere)
+        .env("HOME", &home)
+        .output()?;
+    assert!(
+        piped.status.success()
+            && text_of(&piped.stdout) == greeting("Ann").to_uppercase()
+            && piped.stderr.is_empty(),
+        "pipe: status={}\nstdout={:?}\nstderr={:?}",
+        piped.status,
+        piped.stdout,
+        piped.stderr
+    );
+    asked.borrow_mut().push("tool:greet".to_string());
+    assert_eq!(calls(), *asked.borrow());
+
+    // A wrong use is said on stderr, exit 2, and nothing is asked.
+    for (args, message) in [
+        (&["--help=1"][..], "--help takes no value.\n"),
+        (&["--pretty=maybe"][..], "--pretty expects true or false.\n"),
+        (&["--", "--"][..], "Expected a name after --.\n"),
+        (
+            &["--name=Ann", "Bea"],
+            "Expected an option of the form --name VALUE or --name=VALUE.\n",
+        ),
+        (
+            &["Ann"],
+            "expected a JSON object: expected value at line 1 column 1\n",
+        ),
+    ] {
+        let output = run(&entry, args, b"");
+        assert_eq!(
+            (
+                output.status.code(),
+                text_of(&output.stdout),
+                text_of(&output.stderr)
+            ),
+            (
+                Some(2),
+                String::new(),
+                format!("{message}Run this tool with --help for usage.\n")
+            ),
+            "{args:?}"
+        );
+    }
+    assert_eq!(calls(), *asked.borrow());
+
+    // `--help` is the entry's own header, byte for byte.
+    let header = published_text(&root, "tools/greet")
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with('#'))
+        .map(|line| line.strip_prefix("# ").unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert!(header.starts_with("NAME\n  greet\n"), "{header}");
+    let helped = run(&entry, &["--help"], b"");
+    assert_eq!(
+        (
+            helped.status.code(),
+            text_of(&helped.stdout),
+            text_of(&helped.stderr)
+        ),
+        (Some(0), header.clone(), String::new())
+    );
+    assert_eq!(calls(), *asked.borrow());
+
+    // The search entry answers `--help` with its usage: an entry hands its
+    // words over as the command line's values, behind `--`, and a query that
+    // is spelled like an option stays a query. Nothing is asked for either.
+    let search_entry = root.join("search");
+    let searched = |args: &[&str]| -> (Option<i32>, String, String) {
+        let output = run(&search_entry, args, b"");
+        (
+            output.status.code(),
+            text_of(&output.stdout),
+            text_of(&output.stderr),
+        )
+    };
+    assert_eq!(
+        searched(&["--help"]),
+        (
+            Some(0),
+            "Usage: search [--tools] [--resources] [--skills] [--prompts] [--] QUERY\nSearch \
+             names and descriptions for a case-insensitive literal substring.\nPrint matching \
+             paths relative to the published root.\n"
+                .to_owned(),
+            String::new()
+        )
+    );
+    assert_eq!(
+        searched(&["--", "--help"]),
+        (Some(0), String::new(), String::new())
+    );
+    assert_eq!(calls(), *asked.borrow());
+
+    // What the wire states decides stdout: structured content, or else the
+    // content array, as one JSON line; `--pretty` indents the line.
+    let line = |entry: &Path, args: &[&str], stdin: &[u8], tool: &str| -> serde_json::Value {
+        let output = run(entry, args, stdin);
+        let stdout = text_of(&output.stdout);
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{args:?}: status={}\nstdout=\n{stdout}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stderr)
+        );
+        assert!(
+            stdout.ends_with('\n') && !stdout[..stdout.len() - 1].contains('\n'),
+            "{args:?}: {stdout}"
+        );
+        asked.borrow_mut().push(format!("tool:{tool}"));
+        assert_eq!(calls(), *asked.borrow(), "{args:?}");
+        serde_json::from_str(&stdout[..stdout.len() - 1]).expect("one line of JSON")
+    };
+    let bundle = root.join("tools/bundle");
+    assert_eq!(
+        line(&bundle, &["--name=Ann"], b"", "bundle"),
+        serde_json::json!({"name": "Ann", "none": null})
+    );
+    // A tool that declares parameters takes them from standard input as one
+    // JSON object: `{}` leaves them at their defaults.
+    assert_eq!(
+        line(&bundle, &[], b"{}\n", "bundle"),
+        serde_json::json!({"name": "x", "none": null})
+    );
+    let parts = line(&root.join("tools/parts"), &["--name=Ann"], b"", "parts");
+    assert_eq!(parts.as_array().map(Vec::len), Some(2), "{parts}");
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(parts[0]["text"], "first Ann");
+    assert_eq!(parts[1]["type"], "image");
+    assert_eq!(parts[1]["data"], "AAEC");
+    assert_eq!(parts[1]["mimeType"], "image/png");
+    // A tool that declares no parameters sends `{}` when it is given nothing.
+    assert_eq!(
+        line(&root.join("tools/blank"), &[], b"", "blank"),
+        serde_json::json!([])
+    );
+    let output = run(&bundle, &["--pretty", "--name=Ann"], b"");
+    assert_eq!(
+        (
+            output.status.code(),
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        ),
+        (
+            Some(0),
+            "{\n  \"name\": \"Ann\",\n  \"none\": null\n}\n".to_string(),
+            String::new()
+        )
+    );
+    asked.borrow_mut().push("tool:bundle".to_string());
+    assert_eq!(calls(), *asked.borrow());
+
+    // A tool that reports an error in its result: the whole result on stdout,
+    // exit 1, nothing on stderr; the service was asked once and keeps
+    // answering.
+    let refused = run(&root.join("tools/refuse"), &["--reason=because"], b"");
+    assert_eq!(
+        (refused.status.code(), refused.stderr.is_empty()),
+        (Some(1), true),
+        "{}",
+        text_of(&refused.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&refused.stdout)?;
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(result["content"][0]["text"], "refused: because", "{result}");
+    asked.borrow_mut().push("tool:refuse".to_string());
+    assert_eq!(calls(), *asked.borrow());
+    ran(&entry, &["--name=Ann"], b"", greeting("Ann"));
+
+    // A prompt is rendered by the mount: without arguments, from a file, or
+    // from standard input; `--pretty` indents.
+    let prompt_entry = root.join("prompts/explain.json");
+    let strings =
+        |words: &[&str]| -> Vec<String> { words.iter().map(|word| word.to_string()).collect() };
+    let rendered = |args: &[String], stdin: &[u8]| -> serde_json::Value {
+        let output = run_fs_with_stdin(&home, args, &[], stdin);
+        assert!(
+            output.status.success(),
+            "{args:?}: status={}\nstdout=\n{}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        asked.borrow_mut().push("prompt:explain".to_string());
+        assert_eq!(calls(), *asked.borrow(), "{args:?}");
+        serde_json::from_slice(&output.stdout).expect("the prompt result as JSON")
+    };
+    let text_of_prompt = |prompt: &serde_json::Value| -> String {
+        prompt["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no message in {prompt}"))
+            .to_string()
+    };
+    let entry_arg = prompt_entry.display().to_string();
+    let no_arguments = rendered(&strings(&["render", &entry_arg]), b"");
+    assert_eq!(
+        text_of_prompt(&no_arguments),
+        "Explain overview via fixture prompt."
+    );
+    let arguments = temp_dir.join("args.json");
+    std::fs::write(&arguments, "{\"topic\":\"fs\"}")?;
+    let file_arg = arguments.display().to_string();
+    let from_file = rendered(
+        &strings(&["render", &entry_arg, "--args-file", &file_arg]),
+        b"",
+    );
+    assert_eq!(text_of_prompt(&from_file), "Explain fs via fixture prompt.");
+    let from_stdin = rendered(
+        &strings(&["render", &entry_arg, "--pretty", "--args-file", "-"]),
+        "{\"topic\":\"snow 雪和\"}\n".as_bytes(),
+    );
+    assert_eq!(
+        text_of_prompt(&from_stdin),
+        "Explain snow 雪和 via fixture prompt."
+    );
+    let pretty = run_fs_with_stdin(
+        &home,
+        &strings(&["render", &entry_arg, "--pretty", "--args-file", "-"]),
+        &[],
+        "{\"topic\":\"snow 雪和\"}\n".as_bytes(),
+    );
+    assert!(
+        pretty.stdout.starts_with(b"{\n  ") && pretty.stdout.ends_with(b"}\n"),
+        "{}",
+        text_of(&pretty.stdout)
+    );
+    asked.borrow_mut().push("prompt:explain".to_string());
+    assert_eq!(calls(), *asked.borrow());
+    // The service's own prompt file is the same prompt.
+    let service_prompt = root.join("demo/prompts/explain.json");
+    let service_arg = service_prompt.display().to_string();
+    let from_service = rendered(&strings(&["render", &service_arg]), b"");
+    assert_eq!(from_service, no_arguments);
+
+    // `fs invoke` runs an entry without its script, with the same words, and
+    // `--entry` with what the Bash entry hands over.
+    let entry_arg = entry.display().to_string();
+    for words in [
+        strings(&["invoke", &entry_arg, "--", "--name=Ann"]),
+        strings(&["invoke", &entry_arg, "--name=Ann"]),
+        strings(&["invoke", &entry_arg, "--pretty", "--name=Ann"]),
+        strings(&[
+            "invoke",
+            &entry_arg,
+            "--entry",
+            "--",
+            "--fields",
+            "name",
+            "string",
+            "Ann",
+        ]),
+    ] {
+        let output = run_fs(&home, &words, &[]);
+        assert!(
+            output.status.success()
+                && text_of(&output.stdout) == greeting("Ann")
+                && output.stderr.is_empty(),
+            "{words:?}: status={}\nstdout=\n{}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        );
+        asked.borrow_mut().push("tool:greet".to_string());
+        assert_eq!(calls(), *asked.borrow(), "{words:?}");
+    }
+    // `fs search` is the search entry without its script.
+    let search_arg = search_entry.display().to_string();
+    let searched = run_fs(&home, &strings(&["search", &search_arg, "greet"]), &[]);
+    assert_eq!(
+        (searched.status.code(), text_of(&searched.stdout)),
+        (Some(0), "tools/greet\n".to_string())
+    );
+    // A query spelled like an option takes the entry's own `--`, behind the
+    // one that ends this command line's options; the usage is what the words
+    // `--help` alone ask for.
+    let literal = run_fs(
+        &home,
+        &strings(&["search", &search_arg, "--", "--", "--help"]),
+        &[],
+    );
+    assert_eq!(
+        (literal.status.code(), text_of(&literal.stdout)),
+        (Some(0), String::new())
+    );
+    let usage = run_fs(&home, &strings(&["search", &search_arg, "--", "--help"]), &[]);
+    assert_eq!(
+        (usage.status.code(), text_of(&usage.stdout)),
+        (
+            Some(0),
+            "Usage: search [--tools] [--resources] [--skills] [--prompts] [--] QUERY\nSearch \
+             names and descriptions for a case-insensitive literal substring.\nPrint matching \
+             paths relative to the published root.\n"
+                .to_owned()
+        )
+    );
+
+    // Given nothing, a direct call reads standard input as the entry does:
+    // `{}` for a tool that declares no parameters, and for one that declares
+    // some a wrong use, said once and asked nowhere.
+    let outcome = |output: &Output| {
+        (
+            output.status.code(),
+            text_of(&output.stdout),
+            text_of(&output.stderr),
+        )
+    };
+    let blank_arg = root.join("tools/blank").display().to_string();
+    let output = run_fs_with_stdin(&home, &strings(&["invoke", &blank_arg]), &[], b"");
+    assert_eq!(
+        outcome(&output),
+        (Some(0), "[]\n".to_string(), String::new())
+    );
+    asked.borrow_mut().push("tool:blank".to_string());
+    assert_eq!(calls(), *asked.borrow());
+    let output = run_fs_with_stdin(&home, &strings(&["invoke", &entry_arg]), &[], b"");
+    assert_eq!(
+        outcome(&output),
+        (
+            Some(2),
+            String::new(),
+            "expected a JSON object on stdin; use {} for a call with no arguments\nRun this tool \
+             with --help for usage.\n"
+                .to_string()
+        )
+    );
+    assert_eq!(calls(), *asked.borrow());
+
+    // A Windows entry's envelope is read from the pipe it named, by number,
+    // and the standard input behind it only once the words call for it. The
+    // envelope arrives on a descriptor of its own, as a Windows entry's pipe
+    // is a handle of its own.
+    let over_a_pipe =
+        |command: &str, entry: &Path, words: &[&str], piped: Option<&[u8]>, stdin: &str| {
+            use base64::Engine as _;
+            let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+            let envelope = format!(
+                "{{\"args\":\"{}\",\"stdin\":{}}}",
+                encode(
+                    words
+                        .iter()
+                        .map(|word| format!("{word}\0"))
+                        .collect::<String>()
+                        .as_bytes()
+                ),
+                piped.map_or("null".to_owned(), |piped| format!("\"{}\"", encode(piped)))
+            );
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(envelope.as_bytes()).unwrap();
+            drop(writer);
+            // The output goes to files: the process that keeps the standard input
+            // open outlives the call, and must not be waited for here.
+            let (out, err) = (temp_dir.join("pipe.out"), temp_dir.join("pipe.err"));
+            let mut child = Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "exec 3<&0 {}; exec '{}' fs {command} --pipe 3 \"$1\"",
+                    stdin,
+                    cli_bin().display()
+                ))
+                .arg("entry")
+                .arg(entry)
+                .current_dir(repo_root())
+                .env("HOME", &home)
+                .stdin(reader)
+                .stdout(Stdio::from(std::fs::File::create(&out).unwrap()))
+                .stderr(Stdio::from(std::fs::File::create(&err).unwrap()))
+                .spawn()
+                .unwrap();
+            // A call whose words are complete does not wait for the input behind
+            // it: still running ten seconds later is having read it.
+            let started = std::time::Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(10),
+                    "fs {command} {words:?} waited for standard input"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            (
+                child.wait().unwrap().code(),
+                std::fs::read_to_string(&out).unwrap(),
+                std::fs::read_to_string(&err).unwrap(),
+            )
+        };
+    // An open standard input nobody writes to, as a person's console is.
+    let silent = "< <(sleep 30 2>&-)";
+    let arguments = temp_dir.join("greet.json");
+    std::fs::write(&arguments, "{\"name\":\"Cy\"}\n")?;
+    let from_file = format!("< '{}'", arguments.display());
+    let answered = |name: &str| (Some(0), greeting(name), String::new());
+    for (words, piped, stdin, name) in [
+        (&["-"][..], None, from_file.as_str(), "Cy"),
+        (&["--name=Ann"][..], None, silent, "Ann"),
+        (&[][..], Some(&b"{\"name\":\"Bea\"}\n"[..]), silent, "Bea"),
+    ] {
+        let output = over_a_pipe("invoke", &entry, words, piped, stdin);
+        assert_eq!(output, answered(name), "{words:?}");
+        asked.borrow_mut().push("tool:greet".to_string());
+        assert_eq!(calls(), *asked.borrow(), "{words:?}");
+    }
+    assert_eq!(
+        over_a_pipe("invoke", &entry, &["--help"], None, silent),
+        (Some(0), header.clone(), String::new())
+    );
+    assert_eq!(
+        over_a_pipe("search", &search_entry, &["greet"], Some(b""), silent),
+        (Some(0), "tools/greet\n".to_string(), String::new())
+    );
+    assert_eq!(calls(), *asked.borrow());
+
+    // Words next to `--pipe` are refused by the command line: a Windows
+    // entry's words come over its pipe only.
+    for words in [
+        strings(&["invoke", "--pipe", "0", &entry_arg, "--name=Ann"]),
+        strings(&["search", "--pipe", "0", &search_arg, "greet"]),
+    ] {
+        let output = run_fs(&home, &words, &[]);
+        assert_eq!(output.status.code(), Some(2), "{words:?}");
+        assert!(output.stdout.is_empty(), "{words:?}");
+        assert!(text_of(&output.stderr).contains("--pipe"), "{words:?}");
+    }
+    assert_eq!(calls(), *asked.borrow());
+
+    // A call the service rejects before the tool runs is an error result too:
+    // exit 1, the result on stdout, nothing on stderr, and the service's own
+    // log unchanged. The entry does not ask again.
+    let failed = run(&entry, &[], b"{}\n");
+    assert_eq!(
+        (failed.status.code(), failed.stderr.is_empty()),
+        (Some(1), true),
+        "{}",
+        text_of(&failed.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&failed.stdout)?;
+    assert_eq!(result["isError"], true, "{result}");
+    assert_eq!(calls(), *asked.borrow());
+
+    // The same URL served for another scope is another surface: the store's
+    // entry is refused by the gateway, and nothing is asked.
+    let _ = gateway_child.shutdown().await;
+    let research_child = spawn_gateway_on(
+        &daemon,
+        port,
+        &[
+            "--scope".to_string(),
+            "agent".to_string(),
+            "--agent".to_string(),
+            "research".to_string(),
+        ],
+    )
+    .await?;
+    let refused = run(&entry, &["--name=Ann"], b"");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    let stderr = text_of(&refused.stderr);
+    assert!(
+        stderr.contains("fs_binding_mismatch") && stderr.contains(&entry.display().to_string()),
+        "{stderr}"
+    );
+    assert_eq!(calls(), *asked.borrow());
+
+    // With the gateway gone the entry fails, says why, and asks nothing;
+    // `--help`, `search` and the files still answer from the directory.
+    let _ = research_child.shutdown().await;
+    let gone = run(&entry, &["--name=Ann"], b"");
+    assert_eq!(gone.status.code(), Some(1));
+    assert!(gone.stdout.is_empty());
+    assert!(
+        text_of(&gone.stderr).contains("the mount could not be reached"),
+        "{}",
+        text_of(&gone.stderr)
+    );
+    assert_eq!(calls(), *asked.borrow());
+    let helped = run(&entry, &["--help"], b"");
+    assert_eq!(
+        (helped.status.code(), text_of(&helped.stdout)),
+        (Some(0), header)
+    );
+    let searched = Command::new("bash")
+        .arg(root.join("search"))
+        .args(["readme"])
+        .current_dir(&elsewhere)
+        .env("HOME", &home)
+        .output()?;
+    assert_eq!(
+        (searched.status.code(), text_of(&searched.stdout)),
+        (Some(0), "resources/fixture/docs/readme\n".to_string())
+    );
+    assert_eq!(
+        published_text(&root, "resources/fixture/docs/readme"),
+        "This is the MCPStore fixture resource."
+    );
+    assert_eq!(calls(), *asked.borrow());
+
+    // A directory this machine did not publish is refused before any request.
+    let stranger = temp_dir.join("stranger");
+    std::fs::create_dir(&stranger)?;
+    let copied = stranger.join("greet");
+    std::fs::copy(&entry, &copied)?;
+    let output = Command::new("bash")
+        .arg(&copied)
+        .args(["--name=Ann"])
+        .current_dir(&elsewhere)
+        .env("HOME", &home)
+        .output()?;
+    assert_eq!(
+        (output.status.code(), text_of(&output.stderr)),
+        (
+            Some(2),
+            format!(
+                "{}: is not inside a directory this machine published with `mcpstore fs \
+                 publish`. A directory copied from another machine carries no binding: publish \
+                 it again\n",
+                copied.display()
+            )
+        ),
+        "{}",
+        text_of(&output.stderr)
+    );
+    assert_eq!(calls(), *asked.borrow());
+    Ok(())
 }

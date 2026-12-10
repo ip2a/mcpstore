@@ -77,6 +77,15 @@ Expose an HTTP API:
 mcpstore api --host 127.0.0.1 --port 1820
 ```
 
+Start a gateway mount, then publish a scope as a directory of executable tools for an agent to run with pipes:
+
+```bash
+curl -X POST 'http://127.0.0.1:1820/gateway/start?port=1830&path=/mcp'
+mcpstore fs publish --scope store --mount http://127.0.0.1:1830/mcp --out ./store-fs
+```
+
+Inside it, `./search` finds a tool, `./tools/<tool> --help` prints its manual and `./tools/<tool> --name value` runs it. `mcpstore fs --help` lists examples for Bash and for Windows PowerShell. See [docs/mcpstore-fs.md](docs/mcpstore-fs.md).
+
 ## Desktop App (Beta)
 
 The GUI is the control plane: manage MCP services and tools, inspect parameters, and try invocations. Currently in Beta — download from [GitHub Releases](https://github.com/ip2a/mcpstore/releases/latest).
