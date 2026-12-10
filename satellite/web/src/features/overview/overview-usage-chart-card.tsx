@@ -366,8 +366,12 @@ export function OverviewUsageChartCard({ className }: { className?: string }) {
 
         <aside className="min-h-0 min-w-0 overflow-y-auto border-t pt-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden @2xl:border-t-0 @2xl:border-l @2xl:pt-0 @2xl:pl-4">
           <div className="flex items-baseline justify-between gap-2 border-b pb-2">
-            <h3 className="text-sm font-semibold">Top {split === "service" ? "services" : split === "method" ? "methods" : "primitives"}</h3>
-            <span className="text-xs text-muted-foreground">{split === "primitive" ? "Calls" : "Frames"}</span>
+            <h3 className="text-sm font-semibold">
+              Top {split === "service" ? "services" : split === "method" ? "methods" : "primitives"}
+            </h3>
+            <span className="text-xs text-muted-foreground">
+              {split === "primitive" ? "Calls" : "Frames"}
+            </span>
           </div>
           {leadingTotal === 0 ? (
             <p className="py-4 text-sm text-muted-foreground">No activity in this period</p>
@@ -375,9 +379,17 @@ export function OverviewUsageChartCard({ className }: { className?: string }) {
             <ol className="divide-y divide-border/50">
               {ranking.map((s) => (
                 <li key={s.key} className="flex min-h-16 items-center gap-3 py-4">
-                  <span aria-hidden="true" className="size-2 shrink-0 rounded-sm" style={{ backgroundColor: s.color }} />
-                  <span title={s.key} className="min-w-0 flex-1 truncate text-sm">{s.key}</span>
-                  <span className="text-sm font-medium tabular-nums">{s.total.toLocaleString()}</span>
+                  <span
+                    aria-hidden="true"
+                    className="size-2 shrink-0 rounded-sm"
+                    style={{ backgroundColor: s.color }}
+                  />
+                  <span title={s.key} className="min-w-0 flex-1 truncate text-sm">
+                    {s.key}
+                  </span>
+                  <span className="text-sm font-medium tabular-nums">
+                    {s.total.toLocaleString()}
+                  </span>
                 </li>
               ))}
             </ol>
