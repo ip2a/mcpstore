@@ -116,17 +116,6 @@ function AgentDetailIcon({ plugin }: { plugin: PluginItem }) {
   return <TerminalIcon className="size-16" aria-hidden />
 }
 
-function formatDetectStatus(
-  detect: PluginItem["detect"],
-  t: (
-    key: "clientPluginDetected" | "clientPluginNotDetected" | "clientPluginDetectUnknown",
-  ) => string,
-) {
-  if (detect) return t("clientPluginDetected")
-  if (detect === null) return t("clientPluginNotDetected")
-  return t("clientPluginDetectUnknown")
-}
-
 export function AgentPluginDetailDialog({
   busy = false,
   onClose,
@@ -144,12 +133,6 @@ export function AgentPluginDetailDialog({
   const displayName = plugin.title.trim() || plugin.name
   const canInstall = Boolean(onInstall) && !plugin.installed
   const canUpdate = Boolean(onUpdate) && plugin.installed && Boolean(plugin.updateAvailable)
-  const statusLabel = plugin.installed
-    ? plugin.updateAvailable
-      ? t("clientPluginUpdateAvailable", { version: plugin.marketVersion || plugin.version })
-      : t("clientPluginInstalled")
-    : plugin.author.trim() || plugin.name
-
   const confirmLabel = canInstall
     ? t("clientPluginInstall")
     : canUpdate
@@ -204,19 +187,6 @@ export function AgentPluginDetailDialog({
                 </span>
                 <div className="min-w-0 w-full">
                   <p className="truncate px-7 font-mono text-base font-semibold">{displayName}</p>
-                  <p
-                    className={cn(
-                      "mt-1 text-xs",
-                      plugin.installed
-                        ? "text-emerald-600 dark:text-emerald-500"
-                        : "text-muted-foreground",
-                    )}
-                  >
-                    {statusLabel}
-                  </p>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    {formatDetectStatus(plugin.detect, t)}
-                  </p>
                 </div>
               </div>
             </QuietScroll>

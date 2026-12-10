@@ -8,7 +8,8 @@ use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    AppHandle, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, LogicalSize, Manager, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
 };
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
@@ -219,6 +220,107 @@ fn apply_min_inner_size(window: &WebviewWindow) {
     let _ = window.set_min_size(Some(LogicalSize::new(min_size.width, min_size.height)));
 }
 
+/// A restored window state is considered **abnormal** when any of these
+/// conditions hold:
+///
+/// 1. **Size exceeds any visible monitor** – e.g. the user had a 5 K
+///    external display, maximised / stretched the window to 5416 × 2160,
+///    then unplugged it. The saved state is perfectly valid on that display
+///    but absurd on a laptop screen.
+/// 2. **Window is fully off-screen** – neither the window origin nor its
+///    centre falls inside any monitor's work area (all monitors were
+///    disconnected, or the OS moved the window far away).
+/// 3. **Less than 50 % of the window's horizontal span is visible** – the
+///    user dragged the window so far right/left that most content is hidden
+///    and unreachable.
+///
+/// When any condition is true the function resets size to
+/// [`DEFAULT_INNER_WIDTH`] × [`DEFAULT_INNER_HEIGHT`] and centres the
+/// window, then persists the corrected state.
+fn sanitize_restored_window(window: &WebviewWindow) {
+    let monitors = match window.available_monitors() {
+        Ok(m) if !m.is_empty() => m,
+        _ => return, // no monitors — can't judge, leave as-is
+    };
+
+    let scale = monitors
+        .iter()
+        .map(|m| m.scale_factor())
+        .find(|&s| s > 0.0)
+        .unwrap_or(1.0);
+
+    let (outer_size, outer_pos) = match (window.outer_size(), window.outer_position()) {
+        (Ok(s), Ok(p)) => (s, p),
+        _ => return,
+    };
+
+    // --- anomaly 1: size exceeds every monitor --------------------------
+    let size_too_large = monitors
+        .iter()
+        .all(|m| {
+            let area = m.size();
+            outer_size.width > area.width || outer_size.height > area.height
+        });
+
+    // --- anomaly 2 / 3: position check ----------------------------------
+    let (position_offscreen, position_mostly_hidden) = {
+        let right = outer_pos.x + outer_size.width as i32;
+        let bottom = outer_pos.y + outer_size.height as i32;
+
+        let fully_off = !monitors.iter().any(|m| {
+            let a = m.position();
+            let a_right = a.x + m.size().width as i32;
+            let a_bottom = a.y + m.size().height as i32;
+            // Overlap on both axes (strict inequality – touching edge
+            // doesn't count as visible).
+            outer_pos.x < a_right
+                && right > a.x
+                && outer_pos.y < a_bottom
+                && bottom > a.y
+        });
+
+        let visible_width: i32 = monitors
+            .iter()
+            .map(|m| {
+                let a = m.position();
+                let a_right = a.x + m.size().width as i32;
+                let overlap_left = outer_pos.x.max(a.x);
+                let overlap_right = right.min(a_right);
+                (overlap_right - overlap_left).max(0)
+            })
+            .sum();
+
+        let mostly_hidden =
+            !fully_off && visible_width * 2 < outer_size.width as i32;
+
+        (fully_off, mostly_hidden)
+    };
+
+    if !size_too_large && !position_offscreen && !position_mostly_hidden {
+        return; // state looks healthy
+    }
+
+    eprintln!(
+        "[window-state] restored window is abnormal \
+         (size_too_large={size_too_large}, offscreen={position_offscreen}, \
+         mostly_hidden={position_mostly_hidden}) \
+         — {}x{} at ({},{}) — resetting to defaults",
+        outer_size.width, outer_size.height, outer_pos.x, outer_pos.y,
+    );
+
+    // Reset to design defaults and centre.
+    let _ = window.set_size(PhysicalSize::new(
+        (DEFAULT_INNER_WIDTH * scale) as u32,
+        (DEFAULT_INNER_HEIGHT * scale) as u32,
+    ));
+    let _ = window.center();
+
+    // Persist the corrected state so the bad values don't survive.
+    let _ = window
+        .app_handle()
+        .save_window_state(StateFlags::all());
+}
+
 fn prime_desktop_environment() {
     ensure_loopback_no_proxy();
 
@@ -382,6 +484,11 @@ fn build_main_window(app: &AppHandle) -> Result<WebviewWindow> {
         .zoom_hotkeys_enabled(false)
         .center()
         .build()?;
+
+    // The window-state plugin restores saved size/position automatically
+    // during build(). Validate and auto-fix if the restored state is
+    // abnormal (e.g. from a disconnected external display).
+    sanitize_restored_window(&window);
 
     apply_min_inner_size(&window);
 

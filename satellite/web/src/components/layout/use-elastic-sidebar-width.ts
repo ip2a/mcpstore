@@ -8,7 +8,9 @@ import {
 } from "react"
 
 const STORAGE_KEY = "mcpstore.sidebar.width"
-export const SIDEBAR_DEFAULT_PX = 192
+/** Fired by the settings "reset" button so the sidebar snaps back live. */
+export const SIDEBAR_RESET_EVENT = "mcpstore:sidebar-reset"
+export const SIDEBAR_DEFAULT_PX = 160
 /** Icon rail — narrowest draggable width. */
 export const SIDEBAR_MIN_PX = 56
 export const SIDEBAR_MAX_PX = 240
@@ -280,6 +282,15 @@ export function useElasticSidebarWidth() {
     },
     [release, setTarget],
   )
+
+  useEffect(() => {
+    function onReset() {
+      try { localStorage.removeItem(STORAGE_KEY) } catch { /* ignore */ }
+      setTarget(SIDEBAR_DEFAULT_PX)
+    }
+    window.addEventListener(SIDEBAR_RESET_EVENT, onReset)
+    return () => window.removeEventListener(SIDEBAR_RESET_EVENT, onReset)
+  }, [setTarget])
 
   return {
     preferred,

@@ -5,6 +5,7 @@ import { relaunch } from "@tauri-apps/plugin-process"
 import { DownloadIcon, RotateCwIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { SIDEBAR_RESET_EVENT } from "@/components/layout/use-elastic-sidebar-width"
 import { Button } from "@/components/ui/button"
 import { useI18n } from "@/lib/i18n-context"
 
@@ -12,6 +13,7 @@ export const isDesktopShell = typeof window !== "undefined" && "__TAURI_INTERNAL
 
 export async function resetDefaultWindowSize() {
   await invoke("reset_default_window_size")
+  window.dispatchEvent(new CustomEvent(SIDEBAR_RESET_EVENT))
 }
 
 export function useAppVersionLabel() {
