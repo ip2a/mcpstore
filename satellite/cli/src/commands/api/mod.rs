@@ -423,6 +423,8 @@ fn resource_routes(state: Arc<ApiState>) -> Router {
 fn core_routes(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/mcpfs/list", get(filesystem::mcpfs_list))
+        .route("/mcpfs/status", get(filesystem::mcpfs_status))
+        .route("/mcpfs/manage", post(filesystem::mcpfs_manage))
         // ===== agents / scopes =====
         .route("/agents/list", get(service::list_agents))
         .route("/agents/:agent_id", get(service::agent_info))

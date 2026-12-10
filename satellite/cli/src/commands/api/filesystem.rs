@@ -39,7 +39,81 @@ pub(super) async fn mcpfs_list(Query(query): Query<McpfsListQuery>) -> ApiResult
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(ApiError::invalid_request)?;
-    Ok(success("Published directory listing fetched successfully", listing))
+    Ok(success(
+        "Published directory listing fetched successfully",
+        listing,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ManagementRequest {
+    scope: String,
+    action: String,
+}
+
+fn managed_scope(id: String) -> Result<mcpstore::ScopeRef, ApiError> {
+    match id.as_str() {
+        "store" => Ok(mcpstore::ScopeRef::Store),
+        "" => Err(ApiError::invalid_request("Missing scope")),
+        _ => Ok(mcpstore::ScopeRef::Agent { agent_id: id }),
+    }
+}
+
+pub(super) async fn mcpfs_status(Query(query): Query<McpfsListQuery>) -> ApiResult {
+    let scope = managed_scope(query.scope)?;
+    let status = tokio::task::spawn_blocking(move || super::super::fs::management_status(&scope))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(ApiError::invalid_request)?;
+    Ok(success("Publication status", status))
+}
+
+pub(super) async fn mcpfs_manage(
+    State(state): State<Arc<super::ApiState>>,
+    axum::Json(request): axum::Json<ManagementRequest>,
+) -> ApiResult {
+    let scope = managed_scope(request.scope)?;
+    let mount = if request.action == "publish" {
+        let gateway = state
+            .gateway
+            .lock()
+            .map_err(|_| ApiError::internal("Gateway unavailable"))?;
+        let process = gateway
+            .as_ref()
+            .ok_or_else(|| ApiError::invalid_request("Start the gateway before publishing"))?;
+        let mut url = url::Url::parse(&process.descriptor.url)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        if matches!(url.host_str(), Some("0.0.0.0" | "[::]")) {
+            url.set_host(Some("localhost"))
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+        if let mcpstore::ScopeRef::Agent { agent_id } = &scope {
+            url.set_path("/mcp");
+            url.path_segments_mut()
+                .map_err(|_| ApiError::invalid_request("Invalid gateway URL"))?
+                .push(agent_id);
+        }
+        Some(url.to_string())
+    } else {
+        None
+    };
+    // Snapshot assembly uses thread-local buffers; keep it off the HTTP worker.
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?
+            .block_on(super::super::fs::manage_scope(
+                scope,
+                &request.action,
+                mount,
+            ))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(ApiError::invalid_request)?;
+    Ok(success("Publication updated", json!({})))
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -140,7 +214,10 @@ mod tests {
         let Some(home) = home_dir() else { return };
         assert_eq!(expand_home("~").unwrap(), home);
         assert_eq!(expand_home("~/").unwrap(), home);
-        assert_eq!(expand_home("~/.mcpstore/mcpfs/store").unwrap(), home.join(".mcpstore/mcpfs/store"));
+        assert_eq!(
+            expand_home("~/.mcpstore/mcpfs/store").unwrap(),
+            home.join(".mcpstore/mcpfs/store")
+        );
     }
 
     #[test]

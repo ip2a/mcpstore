@@ -46,7 +46,7 @@ managementMcpEnabledDescription: "Expose mcpstore panel/API management capabilit
 pluginMarket: "Plugin market"
 pluginMarketDescription: "Client plugin catalog source and optional proxy. Applies only to catalog refresh and plugin downloads."
 pluginMarketSource: "Market source"
-pluginMarketSourceDescription: "Official market base URLs, one per line, tried in order (index.json lives under each path)."
+pluginMarketSourceDescription: "Configure market sources and proxy."
 pluginMarketSourcePlaceholder: "One URL per line, first reachable source wins"
 pluginMarketSourceEditTitle: "Edit market sources"
 pluginMarketProxyUrl: "Proxy"

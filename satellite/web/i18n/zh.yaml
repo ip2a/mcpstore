@@ -46,7 +46,7 @@ managementMcpEnabledDescription: "将 mcpstore 面板/API 管理能力作为独�
 pluginMarket: "插件市场"
 pluginMarketDescription: "客户端插件目录来源与可选代理。仅作用于目录刷新和插件下载。"
 pluginMarketSource: "市场源"
-pluginMarketSourceDescription: "官方市场源基础 URL，每行一个，按顺序尝试（每个路径下应有 index.json）。"
+pluginMarketSourceDescription: "可配置市场源和代理。"
 pluginMarketSourcePlaceholder: "每行一个 URL，第一个可用源生效"
 pluginMarketSourceEditTitle: "编辑市场源列表"
 pluginMarketProxyUrl: "代理"

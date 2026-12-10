@@ -25,9 +25,7 @@ import { PageError, PageSkeleton } from "@/components/shared/page-states"
 import { McpstoreAsciiBanner } from "@/components/shared/mcpstore-ascii-banner"
 import {
   CodeBlock,
-  CodeBlockActions,
   CodeBlockBody,
-  CodeBlockCopyButton,
   CodeBlockHeader,
 } from "@/components/ui/code-block"
 import { Button } from "@/components/ui/button"
@@ -337,14 +335,19 @@ export function SettingsView() {
                   </SettingsSection>
 
                   <SettingsSection title={t("configFile")}>
-                    <SettingsRow
-                      title={t("settingsConfigExists")}
-                      description={configFile?.path || t("configFileMissing")}
+                    <button
+                      type="button"
+                      className="flex w-full cursor-pointer items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/40"
+                      onClick={() => setConfigOpen(true)}
                     >
-                      <Button size="sm" variant="outline" onClick={() => setConfigOpen(true)}>
-                        {t("view")}
-                      </Button>
-                    </SettingsRow>
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-sm leading-snug font-medium">{t("settingsConfigExists")}</div>
+                        <p className="text-xs leading-normal text-muted-foreground">
+                          {configFile?.path || t("configFileMissing")}
+                        </p>
+                      </div>
+                      <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
+                    </button>
                   </SettingsSection>
                 </section>
               </ScrollPane>
@@ -570,9 +573,6 @@ export function SettingsView() {
                     <span className="font-mono text-xs">
                       {configFile?.format ? configFile.format.toUpperCase() : "config"}
                     </span>
-                    <CodeBlockActions>
-                      <CodeBlockCopyButton value={configContent} />
-                    </CodeBlockActions>
                   </CodeBlockHeader>
                   <CodeBlockBody fill nativeScroll className="flex-1">
                     {configContent || t("configFileMissing")}
@@ -709,8 +709,6 @@ function ToggleField({
   )
 }
 
-type PluginMarketEditField = "marketUrls" | "proxy"
-
 function PluginMarketSettingsSection({
   draft,
   patchDraft,
@@ -719,101 +717,61 @@ function PluginMarketSettingsSection({
   patchDraft: (patch: Partial<SettingsDraft>) => void
 }) {
   const { t } = useI18n()
-  const [editing, setEditing] = useState<PluginMarketEditField | null>(null)
-  const [draftValue, setDraftValue] = useState("")
-
-  function openEdit(field: PluginMarketEditField) {
-    setDraftValue(
-      field === "marketUrls" ? draft.plugins.marketUrls.join("\n") : draft.plugins.proxy,
-    )
-    setEditing(field)
-  }
-
-  function closeEdit() {
-    setEditing(null)
-    setDraftValue("")
-  }
-
-  function saveEdit() {
-    if (editing === "marketUrls") {
-      const next = draftValue
-        .split("\n")
-        .map((url) => url.trim())
-        .filter(Boolean)
-      patchDraft({ plugins: { ...draft.plugins, marketUrls: next } })
-    } else if (editing === "proxy") {
-      patchDraft({ plugins: { ...draft.plugins, proxy: draftValue.trim() } })
-    }
-    closeEdit()
-  }
+  const [open, setOpen] = useState(false)
+  const [marketUrlsValue, setMarketUrlsValue] = useState("")
+  const [proxyValue, setProxyValue] = useState("")
 
   const proxyDisplay = draft.plugins.proxy.trim()
     ? draft.plugins.proxy.trim()
     : t("pluginMarketProxyDirect")
 
+  function openDialog() {
+    setMarketUrlsValue(draft.plugins.marketUrls.join("\n"))
+    setProxyValue(draft.plugins.proxy)
+    setOpen(true)
+  }
+
+  function closeDialog() {
+    setOpen(false)
+    setMarketUrlsValue("")
+    setProxyValue("")
+  }
+
+  function save() {
+    const next = marketUrlsValue
+      .split("\n")
+      .map((url) => url.trim())
+      .filter(Boolean)
+    patchDraft({ plugins: { ...draft.plugins, marketUrls: next, proxy: proxyValue.trim() } })
+    closeDialog()
+  }
+
   return (
     <>
       <SettingsSection title={t("pluginMarket")}>
-        <SettingsRow
-          title={t("pluginMarketSource")}
-          description={t("pluginMarketSourceDescription")}
+        <button
+          type="button"
+          className="flex w-full cursor-pointer items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/40"
+          onClick={openDialog}
         >
-          <div className="flex max-w-[min(28rem,55vw)] items-center gap-2">
-            <span
-              className="min-w-0 truncate font-mono text-xs text-muted-foreground"
-              title={draft.plugins.marketUrls.join("\n")}
-            >
-              {draft.plugins.marketUrls.join("  ·  ")}
-            </span>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => openEdit("marketUrls")}
-            >
-              {t("edit")}
-            </Button>
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="text-sm leading-snug font-medium">{t("pluginMarketSource")}</div>
+            <p className="text-xs leading-normal text-muted-foreground">
+              {t("pluginMarketSourceDescription")}
+            </p>
           </div>
-        </SettingsRow>
-        <SettingsRow
-          title={t("pluginMarketProxyUrl")}
-          description={t("pluginMarketProxyUrlDescription")}
-        >
-          <div className="flex max-w-[min(28rem,55vw)] items-center gap-2">
-            <span
-              className={
-                draft.plugins.proxy.trim()
-                  ? "min-w-0 truncate font-mono text-xs text-muted-foreground"
-                  : "min-w-0 truncate text-xs text-muted-foreground"
-              }
-              title={proxyDisplay}
-            >
-              {proxyDisplay}
-            </span>
-            <Button type="button" size="sm" variant="outline" onClick={() => openEdit("proxy")}>
-              {t("edit")}
-            </Button>
-          </div>
-        </SettingsRow>
+          <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
+        </button>
       </SettingsSection>
 
-      <Dialog
-        open={editing != null}
-        onOpenChange={(open) => {
-          if (!open) closeEdit()
-        }}
-      >
+      <Dialog open={open} onOpenChange={(next) => { if (!next) closeDialog() }}>
         <DialogContent className={DIALOG_SIZE}>
           <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
             <DialogTitle className="truncate font-mono">
-              {editing === "marketUrls"
-                ? t("pluginMarketSourceEditTitle")
-                : t("pluginMarketProxyEditTitle")}
+              {t("pluginMarketSourceEditTitle")}
             </DialogTitle>
             <DialogDescription className="sr-only">
-              {editing === "marketUrls"
-                ? t("pluginMarketSourceDescription")
-                : t("pluginMarketProxyUrlDescription")}
+              {t("pluginMarketSourceDescription")}
             </DialogDescription>
           </DialogHeader>
 
@@ -824,71 +782,58 @@ function PluginMarketSettingsSection({
                   <TreePalmIcon className="size-16 text-muted-foreground" aria-hidden />
                   <div className="min-w-0 w-full">
                     <p className="truncate font-mono text-base font-semibold">
-                      {editing === "marketUrls"
-                        ? t("pluginMarketSource")
-                        : t("pluginMarketProxyUrl")}
+                      {t("pluginMarketSource")}
                     </p>
                   </div>
                 </div>
               </div>
 
               <aside className={DIALOG_DETAIL_ASIDE}>
-                <div className="flex flex-col gap-4 pt-2">
-                  <Label htmlFor="plugin-market-edit-value">
-                    {editing === "marketUrls" ? t("pluginMarketSource") : t("pluginMarketProxyUrl")}
-                  </Label>
-                  {editing === "marketUrls" ? (
+                <div className="flex flex-col gap-5 overflow-y-auto pt-2 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="plugin-market-urls">{t("pluginMarketSource")}</Label>
                     <Textarea
-                      id="plugin-market-edit-value"
+                      id="plugin-market-urls"
                       autoFocus
-                      rows={6}
-                      value={draftValue}
+                      rows={4}
+                      value={marketUrlsValue}
                       placeholder={t("pluginMarketSourcePlaceholder")}
-                      onChange={(event) => setDraftValue(event.target.value)}
+                      onChange={(event) => setMarketUrlsValue(event.target.value)}
                     />
-                  ) : (
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="plugin-market-proxy">{t("pluginMarketProxyUrl")}</Label>
                     <InputGroup>
                       <InputGroupInput
-                        id="plugin-market-edit-value"
+                        id="plugin-market-proxy"
                         type="url"
-                        autoFocus
-                        value={draftValue}
+                        value={proxyValue}
                         placeholder={t("pluginMarketProxyPlaceholder")}
-                        onChange={(event) => setDraftValue(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") {
-                            event.preventDefault()
-                            saveEdit()
-                          }
-                        }}
+                        onChange={(event) => setProxyValue(event.target.value)}
                       />
                     </InputGroup>
-                  )}
+                    {proxyValue.trim() ? (
+                      <button
+                        type="button"
+                        className="w-fit text-xs text-muted-foreground underline-offset-2 hover:underline"
+                        onClick={() => setProxyValue("")}
+                      >
+                        {t("pluginMarketProxyClear")}
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </aside>
             </div>
 
             <div className="shrink-0 border-t px-5 py-3.5">
               <DialogFooter className="sm:justify-between">
-                <div className="flex items-center gap-2">
-                  {editing === "proxy" && draftValue.trim() ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      onClick={() => setDraftValue("")}
-                    >
-                      {t("pluginMarketProxyClear")}
-                    </Button>
-                  ) : null}
-                </div>
-                <div className="flex items-center gap-2">
-                  <Button type="button" variant="outline" onClick={closeEdit}>
-                    {t("cancel")}
-                  </Button>
-                  <Button type="button" onClick={saveEdit}>
-                    {t("save")}
-                  </Button>
-                </div>
+                <Button type="button" variant="outline" onClick={closeDialog}>
+                  {t("cancel")}
+                </Button>
+                <Button type="button" onClick={save}>
+                  {t("save")}
+                </Button>
               </DialogFooter>
             </div>
           </div>
