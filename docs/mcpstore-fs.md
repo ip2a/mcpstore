@@ -238,7 +238,8 @@ Refreshing:
 | macOS | Bash entries measured end to end on Darwin 27 (arm64) against an isolated daemon, gateway and twenty services in four scopes. |
 | Linux | The same run on Debian 12 (arm64), as root and as an unprivileged user. |
 | Windows entries (`.ps1`) | Measured under PowerShell 7.6 on Linux (arm64), with the Windows layout, the real driver, a real gateway mount and real services: started with `pwsh -File`, and called inside a session. |
-| Windows itself, and Windows PowerShell 5.1 | Not run. The publisher's access rule for the directory, and the replacement of a directory one of whose files is open, are written for Windows and were checked by the compiler only. |
+| The CLI built for Windows, under Wine | The same end-to-end run driven by the CLI cross-built for `x86_64-pc-windows-gnu`, under WineHQ Wine 11 in an amd64 Debian 12 container on Rosetta: the Windows layout, the registry, its lock, refresh's renames, the stdin rule, the direct calls, Unicode arguments, the budget, and the offline behaviour. The library tests of the same build ran one by one under Wine: 283 passed, 2 failed (Wine's own file-sharing and letter-case behaviour on the run's filesystem), 50 left unjudged by the container emulator's trap at their exit. |
+| Windows itself, and Windows PowerShell 5.1 | Not run. What only Windows itself answers — the directory's access rule, the replacement of a directory one of whose files is open, and PowerShell 5.1's reading of the entries — is unmeasured; everything else of the Windows branch ran under Wine (the row above). |
 
 ## License
 

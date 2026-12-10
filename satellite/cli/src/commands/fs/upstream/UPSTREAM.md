@@ -166,6 +166,24 @@ JSON object, a file piped in, output piped into the next command, search,
 help, wrong use, a tool's error, a call that outlives the gateway's budget,
 and a call with the gateway stopped.
 
+The CLI cross-built for `x86_64-pc-windows-gnu` (rustc 1.100.0) ran the same
+end-to-end run itself, under WineHQ Wine 11.0.0 in an amd64 Debian 12
+container on Rosetta (Docker Desktop on an Apple Mac): the Windows layout
+published by that CLI, its registry (the profile it knows as its own, on
+`drive_c`), its registry lock, its refresh's renames and journal recovery,
+its stdin rule at a console and under a pipe, the direct calls of its
+entries, Unicode arguments, the budget, and the behaviour with the gateway
+stopped. This is Wine, not Windows: what only Windows itself answers — the
+directory's access rule, the replacement of a directory one of whose files
+is open, and PowerShell 5.1's reading of the entries — is still not
+measured. The container's emulator ends some processes at their exit with
+its own trap (exit 133); the harness counts such a process as judged only
+when the command's own result is on record, and the library-test sweep of
+the same binary keeps its trapped cases as unjudged rather than passed
+(335 cases: 283 passed, 2 failed — one file-sharing and one letter-case
+behaviour of Wine on the run's own filesystem, not of this code — 50
+unjudged).
+
 ## Behaviour differences
 
 What someone who used upstream would meet as different, each with its reason.
