@@ -961,12 +961,14 @@ async fn a_prompt_is_rendered_by_its_mount() {
     }
     let missing = fixture.scratch.join("missing.json");
     let text = asked(&fixture.registry, &entry, &missing).await;
-    assert!(
-        text.starts_with(&format!(
-            "--args-file {}: No such file or directory",
-            missing.display()
-        )),
-        "{text}"
+    // The reason is the operating system's own, for the file that is not there.
+    assert_eq!(
+        text,
+        format!(
+            "--args-file {}: {}\n{RENDER_ADVICE}\n",
+            missing.display(),
+            fs::File::open(&missing).unwrap_err()
+        )
     );
     let list = fixture.scratch.join("list.json");
     fs::write(&list, "[1]").unwrap();

@@ -385,19 +385,34 @@ fn a_fixed_catalog_becomes_the_tree_upstream_rules_derive() {
         .lines()
         .filter(|line| line.starts_with("#["))
         .collect();
+    // A tool row is searched under the name its file has on disk and under
+    // the tool's own name; the two differ where entries are PowerShell scripts.
+    let tool_rows: [&str; 2] = if cfg!(windows) {
+        [
+            "#[\"tools/greet.ps1\",\"greet.ps1\\u0000greet\\u0000greet a caller.\"]",
+            "#[\"tools/shared.ps1\",\"shared.ps1\\u0000shared\"]",
+        ]
+    } else {
+        [
+            "#[\"tools/greet\",\"greet\\u0000greet a caller.\"]",
+            "#[\"tools/shared\",\"shared\"]",
+        ]
+    };
     assert_eq!(
         rows,
         [
-            format!("#[\"{}\",\"greet\\u0000greet a caller.\"]", tool("tools/greet")).as_str(),
-            format!("#[\"{}\",\"shared\"]", tool("tools/shared")).as_str(),
-            "#[\"resources/dir/tree\",\"tree\\u0000dir://tree\"]",
-            "#[\"resources/docs/guide/intro\",\"intro\\u0000docs://guide/intro\"]",
-            "#[\"resources/docs/readme\",\"readme\\u0000docs://readme\\u0000readme\"]",
-            "#[\"resources/skill/demo/SKILL.md\",\"skill.md\\u0000skill://demo/skill.md\\u0000demo \
-             skill\"]",
-            "#[\"skills/demo/SKILL.md\",\"demo\\u0000demo skill\"]",
-            "#[\"prompts/summarize.json\",\"summarize\\u0000summarize a topic.\"]",
+            tool_rows.as_slice(),
+            &[
+                "#[\"resources/dir/tree\",\"tree\\u0000dir://tree\"]",
+                "#[\"resources/docs/guide/intro\",\"intro\\u0000docs://guide/intro\"]",
+                "#[\"resources/docs/readme\",\"readme\\u0000docs://readme\\u0000readme\"]",
+                "#[\"resources/skill/demo/SKILL.md\",\"skill.md\\u0000skill://demo/skill.md\\u0000demo \
+                 skill\"]",
+                "#[\"skills/demo/SKILL.md\",\"demo\\u0000demo skill\"]",
+                "#[\"prompts/summarize.json\",\"summarize\\u0000summarize a topic.\"]",
+            ],
         ]
+        .concat()
     );
 
     // A prompt is its definition; a resource is its content.
