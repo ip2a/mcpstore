@@ -5830,13 +5830,22 @@ async fn service_state_and_list_expose_stdio_process_resources() {
     let process = state
         .get("process")
         .expect("stdio service_state must carry a process block");
-    assert!(process.get("pid").and_then(serde_json::Value::as_u64).is_some());
+    assert!(process
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .is_some());
     assert!(
-        process.get("rss_bytes").and_then(serde_json::Value::as_u64).unwrap_or(0) > 0,
+        process
+            .get("rss_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            > 0,
         "RSS must be non-zero: {process}"
     );
     assert_eq!(
-        process.get("cpu_percent").and_then(serde_json::Value::as_f64),
+        process
+            .get("cpu_percent")
+            .and_then(serde_json::Value::as_f64),
         None,
         "first sample has no CPU window yet"
     );
@@ -5845,9 +5854,17 @@ async fn service_state_and_list_expose_stdio_process_resources() {
     let services = store.list_services().await.unwrap();
     let row = services
         .iter()
-        .find(|service| service.get("service_name").and_then(serde_json::Value::as_str) == Some("proc-res"))
+        .find(|service| {
+            service
+                .get("service_name")
+                .and_then(serde_json::Value::as_str)
+                == Some("proc-res")
+        })
         .expect("proc-res in list");
-    assert!(row.get("process").is_some(), "list row must carry process block");
+    assert!(
+        row.get("process").is_some(),
+        "list row must carry process block"
+    );
 
     // HTTP services never report a process block.
     let http_config = ServerConfig {

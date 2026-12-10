@@ -12,14 +12,21 @@ impl MCPStore {
         })?;
         // Live stdio process usage (CPU/RSS/uptime of the process tree).
         // Absent for HTTP services and exited processes — never persisted.
-        if let Some(process) = self.kernel.execution.pool.process_resources(instance_id).await {
+        if let Some(process) = self
+            .kernel
+            .execution
+            .pool
+            .process_resources(instance_id)
+            .await
+        {
             if let serde_json::Value::Object(object) = &mut value {
                 object.insert(
                     "process".to_string(),
                     serde_json::to_value(process).map_err(|error| {
-                        Error::new(FailureCode::Internal, format!(
-                            "Process resource serialization failed: {error}"
-                        ))
+                        Error::new(
+                            FailureCode::Internal,
+                            format!("Process resource serialization failed: {error}"),
+                        )
                     })?,
                 );
             }

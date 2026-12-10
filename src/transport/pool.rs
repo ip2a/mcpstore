@@ -107,7 +107,9 @@ impl ConnectionPool {
             stdio_stderr,
             upstream_frames,
             frame_telemetry: Arc::new(std::sync::OnceLock::new()),
-            process_monitor: Arc::new(crate::health::process_monitor::ProcessResourceMonitor::default()),
+            process_monitor: Arc::new(
+                crate::health::process_monitor::ProcessResourceMonitor::default(),
+            ),
         }
     }
 
@@ -607,7 +609,9 @@ impl ConnectionPool {
             .sample_trees(&roots)
             .into_iter()
             .filter_map(|(pid, sample)| {
-                owner_of_pid.remove(&pid).map(|instance_id| (instance_id, sample))
+                owner_of_pid
+                    .remove(&pid)
+                    .map(|instance_id| (instance_id, sample))
             })
             .collect()
     }

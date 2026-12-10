@@ -90,9 +90,7 @@ impl ProcessResourceMonitor {
 
         {
             let sweep = self.sweep.lock().unwrap();
-            let fresh = sweep
-                .at
-                .is_some_and(|at| at.elapsed() < self.sweep_ttl)
+            let fresh = sweep.at.is_some_and(|at| at.elapsed() < self.sweep_ttl)
                 && wanted.iter().all(|pid| sweep.by_pid.contains_key(pid));
             if fresh {
                 return wanted
@@ -203,7 +201,9 @@ mod tests {
 
         // A made-up PID maps to nothing.
         assert!(
-            !monitor.sample_trees(&[u32::MAX - 1]).contains_key(&(u32::MAX - 1)),
+            !monitor
+                .sample_trees(&[u32::MAX - 1])
+                .contains_key(&(u32::MAX - 1)),
             "dead PID must be absent"
         );
 

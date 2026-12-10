@@ -298,16 +298,19 @@ pub(super) async fn connect(
         name.to_string(),
         "stdio",
     );
-    let lifecycle_mode = crate::transport::client_lifecycle_mode(
-        config.handshake_mode(),
-        config.protocol_version(),
+    let lifecycle_mode =
+        crate::transport::client_lifecycle_mode(config.handshake_mode(), config.protocol_version())
+            .map_err(|message| {
+                crate::error::Error::new(crate::error::FailureCode::ConfigInvalid, message)
+            })?;
+    let client = match rmcp::service::serve_client_with_lifecycle(
+        handler,
+        transport,
+        lifecycle_mode,
     )
-    .map_err(|message| {
-        crate::error::Error::new(crate::error::FailureCode::ConfigInvalid, message)
-    })?;
-    let client =
-        match rmcp::service::serve_client_with_lifecycle(handler, transport, lifecycle_mode).await {
-            Ok(client) => client,
+    .await
+    {
+        Ok(client) => client,
         Err(err) => {
             // Give the child a moment to flush stderr before we snapshot it.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

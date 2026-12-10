@@ -3,8 +3,8 @@ use reqwest::Client;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
@@ -102,24 +102,14 @@ async fn ensure_backend_ready(app: &AppHandle) -> Result<String> {
         .no_proxy()
         .build()
         .map_err(|error| anyhow!("failed to build panel probe client: {error}"))?;
-    if client
-        .get(format!("{url}/api/health"))
-        .send()
-        .await
-        .is_ok()
-    {
+    if client.get(format!("{url}/api/health")).send().await.is_ok() {
         return Ok(url);
     }
     start_panel(app)?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if client
-            .get(format!("{url}/api/health"))
-            .send()
-            .await
-            .is_ok()
-        {
+        if client.get(format!("{url}/api/health")).send().await.is_ok() {
             return Ok(url);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -249,17 +239,13 @@ fn merge_no_proxy_value(existing: Option<&str>) -> String {
     let mut merged = Vec::new();
     let mut seen = HashSet::new();
 
-    for host in LOOPBACK_NO_PROXY_HOSTS
-        .iter()
-        .copied()
-        .chain(
-            existing
-                .into_iter()
-                .flat_map(|value| value.split(','))
-                .map(str::trim)
-                .filter(|part| !part.is_empty()),
-        )
-    {
+    for host in LOOPBACK_NO_PROXY_HOSTS.iter().copied().chain(
+        existing
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|part| !part.is_empty()),
+    ) {
         let key = host.to_ascii_lowercase();
         if seen.insert(key) {
             merged.push(host.to_string());
@@ -385,11 +371,7 @@ fn build_main_window(app: &AppHandle) -> Result<WebviewWindow> {
     let builder = WebviewWindowBuilder::new(
         app,
         "main",
-        WebviewUrl::External(
-            window_url(app)?
-                .parse()
-                .expect("desktop URL is valid"),
-        ),
+        WebviewUrl::External(window_url(app)?.parse().expect("desktop URL is valid")),
     )
     .title("mcpstore");
     #[cfg(target_os = "macos")]
@@ -524,10 +506,7 @@ mod tests {
 
     #[test]
     fn merge_no_proxy_adds_loopback_hosts() {
-        assert_eq!(
-            merge_no_proxy_value(None),
-            "127.0.0.1,localhost,::1"
-        );
+        assert_eq!(merge_no_proxy_value(None), "127.0.0.1,localhost,::1");
     }
 
     #[test]

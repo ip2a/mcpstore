@@ -157,7 +157,12 @@ impl MCPStore {
             .await
             .ok_or_else(|| Error::new(FailureCode::ServiceNotFound, instance_id.to_string()))?;
         let route_rule = self.get_service_route(instance_id).await?;
-        let process = self.kernel.execution.pool.process_resources(instance_id).await;
+        let process = self
+            .kernel
+            .execution
+            .pool
+            .process_resources(instance_id)
+            .await;
         self.enrich_service(
             instance,
             route_rule.as_ref(),
