@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { ChevronRightIcon } from "lucide-react"
 import { toast } from "sonner"
 import { appApi } from "@/lib/api/client"
 import {
@@ -227,17 +228,24 @@ function ScopePublication({
   )
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-        <div className="min-w-0">
-          <p className="text-sm font-medium">
+      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <div className="text-sm leading-snug font-medium">
             {t(published ? "mcpfsScopeRow" : "mcpfsUnpublishedLabel")}
+          </div>
+          <p className="text-xs leading-normal text-muted-foreground">
+            <span className="break-all font-mono">{path}</span>
           </p>
-          <p className="break-all font-mono text-xs text-muted-foreground">{path}</p>
         </div>
         {published && !detail ? (
-          <Button size="sm" variant="outline" disabled={busy} onClick={() => setViewOpen(true)}>
-            {t("view")}
-          </Button>
+          <button
+            type="button"
+            className="flex shrink-0 cursor-pointer items-center"
+            disabled={busy}
+            onClick={() => setViewOpen(true)}
+          >
+            <ChevronRightIcon className="size-4 text-muted-foreground" />
+          </button>
         ) : (
           actions
         )}
