@@ -1,17 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 
 import { useQueryClient } from "@tanstack/react-query"
-import { ChevronRightIcon, DownloadIcon, PlusIcon, RotateCwIcon } from "lucide-react"
+import { ChevronRightIcon, DownloadIcon, FileBracesCornerIcon, PlusIcon, RotateCwIcon, ServerIcon, TreePalmIcon } from "lucide-react"
 import { useTheme } from "next-themes"
 import { toast } from "sonner"
 
 import { AsciiOceanBackground } from "@/components/shared/ascii-ocean-background"
 import {
-  DIALOG_COMPACT_WIDE_SIZE,
   DIALOG_DETAIL_ASIDE,
   DIALOG_DETAIL_GRID,
   DIALOG_DETAIL_RAIL,
-  DIALOG_FORM_SIZE,
   DIALOG_SIZE,
 } from "@/components/shared/dialog-size"
 import { FocusThemeSwitch } from "@/components/shared/focus-switch"
@@ -25,6 +23,13 @@ import { WorkspaceTabsList } from "@/components/shared/workspace-tabs-list"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { PageError, PageSkeleton } from "@/components/shared/page-states"
 import { McpstoreAsciiBanner } from "@/components/shared/mcpstore-ascii-banner"
+import {
+  CodeBlock,
+  CodeBlockActions,
+  CodeBlockBody,
+  CodeBlockCopyButton,
+  CodeBlockHeader,
+} from "@/components/ui/code-block"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -547,6 +552,7 @@ export function SettingsView() {
             <div className={DIALOG_DETAIL_GRID}>
               <div className={DIALOG_DETAIL_RAIL}>
                 <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 rounded-lg text-center">
+                  <FileBracesCornerIcon className="size-16 text-muted-foreground" aria-hidden />
                   <div className="min-w-0 w-full">
                     <p className="truncate font-mono text-base font-semibold">
                       {t("configFile")}
@@ -559,11 +565,19 @@ export function SettingsView() {
               </div>
 
               <aside className={DIALOG_DETAIL_ASIDE}>
-                <InputGroupTextarea
-                  className="min-h-0 flex-1 font-mono text-xs"
-                  readOnly
-                  value={configContent}
-                />
+                <CodeBlock className="flex min-h-0 flex-1 flex-col" variant="response">
+                  <CodeBlockHeader>
+                    <span className="font-mono text-xs">
+                      {configFile?.format ? configFile.format.toUpperCase() : "config"}
+                    </span>
+                    <CodeBlockActions>
+                      <CodeBlockCopyButton value={configContent} />
+                    </CodeBlockActions>
+                  </CodeBlockHeader>
+                  <CodeBlockBody fill nativeScroll className="flex-1">
+                    {configContent || t("configFileMissing")}
+                  </CodeBlockBody>
+                </CodeBlock>
               </aside>
             </div>
 
@@ -789,69 +803,95 @@ function PluginMarketSettingsSection({
           if (!open) closeEdit()
         }}
       >
-        <DialogContent className={DIALOG_COMPACT_WIDE_SIZE}>
-          <DialogHeader>
-            <DialogTitle>
+        <DialogContent className={DIALOG_SIZE}>
+          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
+            <DialogTitle className="truncate font-mono">
               {editing === "marketUrls"
                 ? t("pluginMarketSourceEditTitle")
                 : t("pluginMarketProxyEditTitle")}
             </DialogTitle>
-            <DialogDescription>
+            <DialogDescription className="sr-only">
               {editing === "marketUrls"
                 ? t("pluginMarketSourceDescription")
                 : t("pluginMarketProxyUrlDescription")}
             </DialogDescription>
           </DialogHeader>
-          <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-            <Label htmlFor="plugin-market-edit-value">
-              {editing === "marketUrls" ? t("pluginMarketSource") : t("pluginMarketProxyUrl")}
-            </Label>
-            {editing === "marketUrls" ? (
-              <Textarea
-                id="plugin-market-edit-value"
-                autoFocus
-                rows={4}
-                value={draftValue}
-                placeholder={t("pluginMarketSourcePlaceholder")}
-                onChange={(event) => setDraftValue(event.target.value)}
-              />
-            ) : (
-              <InputGroup>
-                <InputGroupInput
-                  id="plugin-market-edit-value"
-                  type="url"
-                  autoFocus
-                  value={draftValue}
-                  placeholder={t("pluginMarketProxyPlaceholder")}
-                  onChange={(event) => setDraftValue(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault()
-                      saveEdit()
-                    }
-                  }}
-                />
-              </InputGroup>
-            )}
+
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className={DIALOG_DETAIL_GRID}>
+              <div className={DIALOG_DETAIL_RAIL}>
+                <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 rounded-lg text-center">
+                  <TreePalmIcon className="size-16 text-muted-foreground" aria-hidden />
+                  <div className="min-w-0 w-full">
+                    <p className="truncate font-mono text-base font-semibold">
+                      {editing === "marketUrls"
+                        ? t("pluginMarketSource")
+                        : t("pluginMarketProxyUrl")}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <aside className={DIALOG_DETAIL_ASIDE}>
+                <div className="flex flex-col gap-4 pt-2">
+                  <Label htmlFor="plugin-market-edit-value">
+                    {editing === "marketUrls" ? t("pluginMarketSource") : t("pluginMarketProxyUrl")}
+                  </Label>
+                  {editing === "marketUrls" ? (
+                    <Textarea
+                      id="plugin-market-edit-value"
+                      autoFocus
+                      rows={6}
+                      value={draftValue}
+                      placeholder={t("pluginMarketSourcePlaceholder")}
+                      onChange={(event) => setDraftValue(event.target.value)}
+                    />
+                  ) : (
+                    <InputGroup>
+                      <InputGroupInput
+                        id="plugin-market-edit-value"
+                        type="url"
+                        autoFocus
+                        value={draftValue}
+                        placeholder={t("pluginMarketProxyPlaceholder")}
+                        onChange={(event) => setDraftValue(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault()
+                            saveEdit()
+                          }
+                        }}
+                      />
+                    </InputGroup>
+                  )}
+                </div>
+              </aside>
+            </div>
+
+            <div className="shrink-0 border-t px-5 py-3.5">
+              <DialogFooter className="sm:justify-between">
+                <div className="flex items-center gap-2">
+                  {editing === "proxy" && draftValue.trim() ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onClick={() => setDraftValue("")}
+                    >
+                      {t("pluginMarketProxyClear")}
+                    </Button>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button type="button" variant="outline" onClick={closeEdit}>
+                    {t("cancel")}
+                  </Button>
+                  <Button type="button" onClick={saveEdit}>
+                    {t("save")}
+                  </Button>
+                </div>
+              </DialogFooter>
+            </div>
           </div>
-          <DialogFooter className="gap-2 sm:gap-2">
-            {editing === "proxy" && draftValue.trim() ? (
-              <Button
-                type="button"
-                variant="ghost"
-                className="mr-auto"
-                onClick={() => setDraftValue("")}
-              >
-                {t("pluginMarketProxyClear")}
-              </Button>
-            ) : null}
-            <Button type="button" variant="outline" onClick={closeEdit}>
-              {t("cancel")}
-            </Button>
-            <Button type="button" onClick={saveEdit}>
-              {t("save")}
-            </Button>
-          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>
@@ -1407,169 +1447,228 @@ function ConnectionSection({
         </Collapsible>
       </SettingsSection>
 
-      {editingHost ? (
-        <div className="rounded-lg border border-border/50 bg-card p-4">
-          <p className="mb-3 text-sm font-medium">{t("edit")}</p>
-          <div className="flex flex-col gap-3">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor={`host-name-${editingHost.name}`}>{t("host")}</Label>
-              <InputGroup>
-                <InputGroupInput
-                  id={`host-name-${editingHost.name}`}
-                  value={editName}
-                  onChange={(event) => setEditName(event.target.value)}
-                  placeholder={t("host")}
-                />
-              </InputGroup>
-            </div>
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-              <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                <Label htmlFor={`host-url-${editingHost.name}`}>{t("coreBackendUrlLabel")}</Label>
-                <InputGroup>
-                  <InputGroupTextarea
-                    id={`host-url-${editingHost.name}`}
-                    className="min-h-20 font-mono text-xs"
-                    value={editUrls}
-                    onChange={(event) => setEditUrls(event.target.value)}
-                    placeholder={t("coreBackendUrlPlaceholder")}
-                  />
-                </InputGroup>
-                <p className="text-xs text-muted-foreground">{t("coreBackendUrlHint")}</p>
-              </div>
-              <div className="flex gap-2">
-                <Button type="button" size="sm" onClick={saveEdit}>
-                  {t("save")}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setEditingName(null)}
-                >
-                  {t("cancel")}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      <Dialog open={addingOpen} onOpenChange={handleAddDialogOpenChange}>
-        <DialogContent className={DIALOG_FORM_SIZE}>
-          <DialogHeader className="shrink-0 border-b px-6 py-4">
-            <DialogTitle>{t("addHost")}</DialogTitle>
-            <DialogDescription>{t("connectionDescription")}</DialogDescription>
+      <Dialog
+        open={editingHost != null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setEditingName(null)
+            setEditName("")
+            setEditUrls("")
+          }
+        }}
+      >
+        <DialogContent className={DIALOG_SIZE}>
+          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
+            <DialogTitle className="truncate font-mono">{t("edit")}</DialogTitle>
+            <DialogDescription className="sr-only">
+              {editingHost?.name}
+            </DialogDescription>
           </DialogHeader>
 
-          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="pending-host-name">{t("host")}</Label>
-              <InputGroup>
-                <InputGroupInput
-                  id="pending-host-name"
-                  autoFocus
-                  value={pendingName}
-                  onChange={(event) => setPendingName(event.target.value)}
-                  placeholder={t("host")}
-                  className={cn(
-                    pendingName.trim() &&
-                      Object.hasOwn(draft.hosts.entries, pendingName.trim()) &&
-                      "border-destructive/50",
-                  )}
-                />
-              </InputGroup>
-            </div>
-
-            {pendingFullUrlMode ? (
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="connection-full-url">{t("fullUrl")}</Label>
-                <div className="flex items-center gap-2">
-                  <span className="shrink-0 font-mono text-sm text-muted-foreground">
-                    {pendingSecure ? "https://" : "http://"}
-                  </span>
-                  <InputGroup className="min-w-0 flex-1">
-                    <InputGroupInput
-                      id="connection-full-url"
-                      value={pendingFullUrlBody}
-                      onChange={(event) => {
-                        const next = parseFullUrlBodyInput(event.target.value)
-                        setPendingFullUrlBody(next.body)
-                        if (next.secure != null) setPendingSecure(next.secure)
-                      }}
-                      placeholder="127.0.0.1:1820/api"
-                      className={cn(
-                        pendingFullUrlBody.trim() && !parsedRawUrl && "border-destructive/50",
-                      )}
-                    />
-                  </InputGroup>
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className={DIALOG_DETAIL_GRID}>
+              <div className={DIALOG_DETAIL_RAIL}>
+                <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 rounded-lg text-center">
+                  <ServerIcon className="size-16 text-muted-foreground" aria-hidden />
+                  <div className="min-w-0 w-full">
+                    <p className="truncate font-mono text-base font-semibold">
+                      {editingHost?.name}
+                    </p>
+                  </div>
                 </div>
               </div>
-            ) : (
-              <div className="flex flex-col gap-4 sm:flex-row">
-                <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                  <Label htmlFor="connection-host">{t("coreBackendUrlLabel")}</Label>
-                  <div className="flex items-center gap-2">
-                    <span className="shrink-0 font-mono text-sm text-muted-foreground">
-                      {pendingSecure ? "https://" : "http://"}
-                    </span>
-                    <InputGroup className="min-w-0 flex-1">
+
+              <aside className={DIALOG_DETAIL_ASIDE}>
+                <div className="flex flex-col gap-4 pt-2">
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor={`dialog-host-name-${editingHost?.name}`}>{t("host")}</Label>
+                    <InputGroup>
                       <InputGroupInput
-                        id="connection-host"
-                        value={pendingHost}
-                        onChange={(event) => setPendingHost(event.target.value)}
-                        placeholder="127.0.0.1"
+                        id={`dialog-host-name-${editingHost?.name}`}
+                        value={editName}
+                        onChange={(event) => setEditName(event.target.value)}
+                        placeholder={t("host")}
                       />
                     </InputGroup>
                   </div>
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor={`dialog-host-url-${editingHost?.name}`}>
+                      {t("coreBackendUrlLabel")}
+                    </Label>
+                    <InputGroup>
+                      <InputGroupTextarea
+                        id={`dialog-host-url-${editingHost?.name}`}
+                        className="min-h-24 font-mono text-xs"
+                        value={editUrls}
+                        onChange={(event) => setEditUrls(event.target.value)}
+                        placeholder={t("coreBackendUrlPlaceholder")}
+                      />
+                    </InputGroup>
+                    <p className="text-xs text-muted-foreground">{t("coreBackendUrlHint")}</p>
+                  </div>
                 </div>
-                <div className="flex w-full flex-col gap-1.5 sm:w-32">
-                  <Label htmlFor="connection-port">{t("port")}</Label>
-                  <InputGroup>
-                    <InputGroupInput
-                      id="connection-port"
-                      inputMode="numeric"
-                      value={pendingPort}
-                      onChange={(event) => setPendingPort(event.target.value.replace(/\D/g, ""))}
-                      placeholder="1820"
-                    />
-                  </InputGroup>
-                </div>
-              </div>
-            )}
+              </aside>
+            </div>
 
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-              <div className="flex items-center gap-2 text-sm">
-                <Switch
-                  checked={pendingSecure}
-                  onCheckedChange={setPendingSecure}
-                  aria-label={t("useHttps")}
-                />
-                {t("useHttps")}
-              </div>
-              <div className="flex items-center gap-2 text-sm">
-                <Switch
-                  checked={pendingFullUrlMode}
-                  onCheckedChange={setFullUrlMode}
-                  aria-label={t("useFullUrl")}
-                />
-                {t("useFullUrl")}
-              </div>
+            <div className="shrink-0 border-t px-5 py-3.5">
+              <DialogFooter className="sm:justify-between">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setEditingName(null)
+                    setEditName("")
+                    setEditUrls("")
+                  }}
+                >
+                  {t("cancel")}
+                </Button>
+                <Button type="button" size="sm" onClick={saveEdit}>
+                  {t("save")}
+                </Button>
+              </DialogFooter>
             </div>
           </div>
+        </DialogContent>
+      </Dialog>
 
-          <DialogFooter className="shrink-0 border-t px-6 py-3.5">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => handleAddDialogOpenChange(false)}
-            >
-              {t("cancel")}
-            </Button>
-            <Button type="button" disabled={!pendingValid} onClick={addHost}>
-              <PlusIcon data-icon="inline-start" />
-              {t("addHost")}
-            </Button>
-          </DialogFooter>
+      <Dialog open={addingOpen} onOpenChange={handleAddDialogOpenChange}>
+        <DialogContent className={DIALOG_SIZE}>
+          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
+            <DialogTitle className="truncate font-mono">{t("addHost")}</DialogTitle>
+            <DialogDescription className="sr-only">
+              {t("connectionDescription")}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className={DIALOG_DETAIL_GRID}>
+              <div className={DIALOG_DETAIL_RAIL}>
+                <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 rounded-lg text-center">
+                  <ServerIcon className="size-16 text-muted-foreground" aria-hidden />
+                  <div className="min-w-0 w-full">
+                    <p className="truncate font-mono text-base font-semibold">
+                      {pendingName || t("host")}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <aside className={DIALOG_DETAIL_ASIDE}>
+                <div className="flex flex-col gap-4 overflow-y-auto pt-2 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="pending-host-name">{t("host")}</Label>
+                    <InputGroup>
+                      <InputGroupInput
+                        id="pending-host-name"
+                        autoFocus
+                        value={pendingName}
+                        onChange={(event) => setPendingName(event.target.value)}
+                        placeholder={t("host")}
+                        className={cn(
+                          pendingName.trim() &&
+                            Object.hasOwn(draft.hosts.entries, pendingName.trim()) &&
+                            "border-destructive/50",
+                        )}
+                      />
+                    </InputGroup>
+                  </div>
+
+                  {pendingFullUrlMode ? (
+                    <div className="flex flex-col gap-1.5">
+                      <Label htmlFor="connection-full-url">{t("fullUrl")}</Label>
+                      <div className="flex items-center gap-2">
+                        <span className="shrink-0 font-mono text-sm text-muted-foreground">
+                          {pendingSecure ? "https://" : "http://"}
+                        </span>
+                        <InputGroup className="min-w-0 flex-1">
+                          <InputGroupInput
+                            id="connection-full-url"
+                            value={pendingFullUrlBody}
+                            onChange={(event) => {
+                              const next = parseFullUrlBodyInput(event.target.value)
+                              setPendingFullUrlBody(next.body)
+                              if (next.secure != null) setPendingSecure(next.secure)
+                            }}
+                            placeholder="127.0.0.1:1820/api"
+                            className={cn(
+                              pendingFullUrlBody.trim() && !parsedRawUrl && "border-destructive/50",
+                            )}
+                          />
+                        </InputGroup>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-4 sm:flex-row">
+                      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                        <Label htmlFor="connection-host">{t("coreBackendUrlLabel")}</Label>
+                        <div className="flex items-center gap-2">
+                          <span className="shrink-0 font-mono text-sm text-muted-foreground">
+                            {pendingSecure ? "https://" : "http://"}
+                          </span>
+                          <InputGroup className="min-w-0 flex-1">
+                            <InputGroupInput
+                              id="connection-host"
+                              value={pendingHost}
+                              onChange={(event) => setPendingHost(event.target.value)}
+                              placeholder="127.0.0.1"
+                            />
+                          </InputGroup>
+                        </div>
+                      </div>
+                      <div className="flex w-full flex-col gap-1.5 sm:w-32">
+                        <Label htmlFor="connection-port">{t("port")}</Label>
+                        <InputGroup>
+                          <InputGroupInput
+                            id="connection-port"
+                            inputMode="numeric"
+                            value={pendingPort}
+                            onChange={(event) => setPendingPort(event.target.value.replace(/\D/g, ""))}
+                            placeholder="1820"
+                          />
+                        </InputGroup>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                    <div className="flex items-center gap-2 text-sm">
+                      <Switch
+                        checked={pendingSecure}
+                        onCheckedChange={setPendingSecure}
+                        aria-label={t("useHttps")}
+                      />
+                      {t("useHttps")}
+                    </div>
+                    <div className="flex items-center gap-2 text-sm">
+                      <Switch
+                        checked={pendingFullUrlMode}
+                        onCheckedChange={setFullUrlMode}
+                        aria-label={t("useFullUrl")}
+                      />
+                      {t("useFullUrl")}
+                    </div>
+                  </div>
+                </div>
+              </aside>
+            </div>
+
+            <div className="shrink-0 border-t px-5 py-3.5">
+              <DialogFooter className="sm:justify-between">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => handleAddDialogOpenChange(false)}
+                >
+                  {t("cancel")}
+                </Button>
+                <Button type="button" disabled={!pendingValid} onClick={addHost}>
+                  <PlusIcon data-icon="inline-start" />
+                  {t("addHost")}
+                </Button>
+              </DialogFooter>
+            </div>
+          </div>
         </DialogContent>
       </Dialog>
     </>

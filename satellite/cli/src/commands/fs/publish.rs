@@ -31,14 +31,15 @@ use super::upstream::tree::{
 use super::upstream::{search, tool, CatalogBudget};
 use super::PublishArgs;
 use crate::gateway::{project_template_instance, FsBinding, FsCatalog, FsItem, FsKind};
-use mcpstore::ScopeRef;
 use crate::BoxErr;
+use mcpstore::ScopeRef;
 
 mod management;
 pub(crate) use management::{manage_scope, management_status};
 
 fn require_directory(path: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path).map_err(|cause| format!("{}: {cause}", path.display()))?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|cause| format!("{}: {cause}", path.display()))?;
     if !metadata.is_dir() || platform::is_link(&metadata) {
         return Err(format!("{} is not a plain directory", path.display()));
     }
@@ -192,7 +193,8 @@ struct Staging {
 
 impl Staging {
     fn at(path: PathBuf) -> Self {
-        Self { path, keep: false }
+        // Cleanup is armed only once this run creates the staging directory.
+        Self { path, keep: true }
     }
 
     /// Move the staged generation to `root`.
@@ -504,9 +506,14 @@ fn within(total: usize, name: &str, limit: usize) -> Result<(), BoxErr> {
 
 /// Write a generation to a directory that does not exist yet, then read it
 /// back: what is written is what verifies.
+#[cfg(test)]
 fn write(dir: &Path, generation: &Generation) -> Result<(), String> {
+    platform::create_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    write_contents(dir, generation)
+}
+
+fn write_contents(dir: &Path, generation: &Generation) -> Result<(), String> {
     let failed = |path: &Path, cause: io::Error| format!("{}: {cause}", path.display());
-    platform::create_dir(dir).map_err(|cause| failed(dir, cause))?;
     let expected = generation.manifest.expected();
     for directory in &expected.directories {
         let path = join(dir, directory);
@@ -542,7 +549,12 @@ fn entries(dir: &Path) -> io::Result<Vec<(Vec<String>, fs::Metadata)>> {
         for child in children {
             let metadata = child.metadata()?;
             let mut path = prefix.to_vec();
-            path.push(child.file_name().to_string_lossy().into_owned());
+            path.push(child.file_name().into_string().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected non-UTF-8 entry name",
+                )
+            })?);
             if metadata.is_dir() && !platform::is_link(&metadata) {
                 out.push((path.clone(), metadata));
                 walk(&path, &child.path(), out)?;
@@ -576,6 +588,8 @@ fn verify(root: &Path, manifest: &Manifest) -> Result<(), String> {
             if !expected.directories.contains(path) {
                 problems.push(format!("{name} is a directory the manifest does not state"));
             }
+        } else if !metadata.is_file() {
+            problems.push(format!("{name} is not a regular file"));
         } else {
             found_files.insert(path.clone());
             match manifest.paths.get(&name) {
@@ -985,7 +999,9 @@ pub(crate) fn snapshot_listing(scope: &ScopeRef, requested: Option<&str>) -> Res
         .iter()
         .filter(|b| &b.binding.scope == scope && b.generation > 0)
         .find(|b| b.root == root)
-        .ok_or_else(|| "no directory published for this scope under ~/.mcpstore/mcpfs".to_string())?;
+        .ok_or_else(|| {
+            "no directory published for this scope under ~/.mcpstore/mcpfs".to_string()
+        })?;
     let manifest = read_manifest(&binding.root)?;
     if manifest.binding_id != binding.id || manifest.binding != binding.binding {
         return Err("Published directory does not match its registration".into());
@@ -1027,7 +1043,9 @@ pub(crate) fn snapshot_listing(scope: &ScopeRef, requested: Option<&str>) -> Res
             .chain(manifest.paths.keys())
             .any(|path| path.starts_with(&prefix))
     {
-        return Err(format!("{prefix} does not exist in the published directory"));
+        return Err(format!(
+            "{prefix} does not exist in the published directory"
+        ));
     }
 
     let mut children: Vec<(String, bool)> = Vec::new();
@@ -1044,15 +1062,12 @@ pub(crate) fn snapshot_listing(scope: &ScopeRef, requested: Option<&str>) -> Res
         }
     }
     children.sort_by(|left, right| {
-        right
-            .1
-            .cmp(&left.1)
-            .then_with(|| {
-                left.0
-                    .to_lowercase()
-                    .cmp(&right.0.to_lowercase())
-                    .then_with(|| left.0.cmp(&right.0))
-            })
+        right.1.cmp(&left.1).then_with(|| {
+            left.0
+                .to_lowercase()
+                .cmp(&right.0.to_lowercase())
+                .then_with(|| left.0.cmp(&right.0))
+        })
     });
     children.dedup_by(|left, right| left.0 == right.0);
 
@@ -1068,7 +1083,9 @@ pub(crate) fn snapshot_listing(scope: &ScopeRef, requested: Option<&str>) -> Res
     let shown = if prefix.is_empty() {
         display_root.clone()
     } else {
-        format!("{display_root}/{prefix}").trim_end_matches('/').to_string()
+        format!("{display_root}/{prefix}")
+            .trim_end_matches('/')
+            .to_string()
     };
     Ok(serde_json::json!({
         "path": shown,
@@ -1169,11 +1186,11 @@ async fn build(
     mount: &Mount,
     catalog: &FsCatalog,
     instances: HashMap<usize, usize>,
-    staging: &Path,
+    staging: &mut Staging,
     registration: &Binding,
     number: u64,
 ) -> Result<Generation, BoxErr> {
-    let plan = Plan::of(catalog, staging)?;
+    let plan = Plan::of(catalog, &staging.path)?;
     let contents = read_resources(mount, catalog, &plan, registration.limits).await?;
     // The catalog is read again once the resources are in: a surface that
     // moved underneath makes the generation a mix, which is not published.
@@ -1191,7 +1208,9 @@ async fn build(
         instances,
     };
     let generation = generation(&loaded, registration, number, &std::env::current_exe()?)?;
-    write(staging, &generation)?;
+    platform::create_dir(&staging.path)?;
+    staging.keep = false;
+    write_contents(&staging.path, &generation)?;
     Ok(generation)
 }
 
@@ -1223,7 +1242,11 @@ pub(crate) async fn publish(args: PublishArgs, registry: &Registry) -> Result<()
     publish_inner(args, registry, false).await
 }
 
-async fn publish_inner(args: PublishArgs, registry: &Registry, managed: bool) -> Result<(), BoxErr> {
+async fn publish_inner(
+    args: PublishArgs,
+    registry: &Registry,
+    managed: bool,
+) -> Result<(), BoxErr> {
     let scope = args.scope()?;
     let (origin, path) = split_url(&args.mount)?;
     // An explicit --out keeps the strict rules (the parent must exist); a
@@ -1294,10 +1317,13 @@ async fn publish_inner(args: PublishArgs, registry: &Registry, managed: bool) ->
     if !absent(&root)? {
         return Err(taken(&root).into());
     }
+    if managed && registry.read()?.iter().any(|entry| entry.root == root) {
+        return Err("default directory already has a registration".into());
+    }
     register(registry, &registration).await?;
     mount.assert(&catalog.binding)?;
     let mut staging = Staging::at(locations.staging.clone());
-    let generation = match build(&mount, &catalog, instances, &staging.path, &registration, 1).await
+    let generation = match build(&mount, &catalog, instances, &mut staging, &registration, 1).await
     {
         Ok(generation) => generation,
         Err(error) => {
@@ -1366,9 +1392,16 @@ pub(crate) async fn refresh(root: &Path, registry: &Registry) -> Result<(), BoxE
     rebuild_locked(root, registry, registration, locations).await
 }
 
-async fn rebuild_locked(root: PathBuf, registry: &Registry, registration: Binding, locations: Locations) -> Result<(), BoxErr> {
+async fn rebuild_locked(
+    root: PathBuf,
+    registry: &Registry,
+    registration: Binding,
+    locations: Locations,
+) -> Result<(), BoxErr> {
     let previous = registration.generation;
-    previous.checked_add(1).ok_or("generation counter exhausted")?;
+    previous
+        .checked_add(1)
+        .ok_or("generation counter exhausted")?;
     let mut mount = Mount::new(&registration.url(), registration.token_env.as_deref())?;
     mount.assert(&registration.binding)?;
     let catalog = mount.catalog().await?;
@@ -1390,7 +1423,7 @@ async fn rebuild_locked(root: PathBuf, registry: &Registry, registration: Bindin
         &mount,
         &catalog,
         instances,
-        &staging.path,
+        &mut staging,
         &registration,
         previous + 1,
     )
@@ -1398,7 +1431,10 @@ async fn rebuild_locked(root: PathBuf, registry: &Registry, registration: Bindin
     // The root is checked again under the lock, right before it is set aside:
     // only the exact generation it published is replaced.
     let manifest = read_manifest(&root).map_err(|error| format!("{}: {error}", root.display()))?;
-    if manifest.binding_id != registration.id || manifest.binding != registration.binding || manifest.generation != previous {
+    if manifest.binding_id != registration.id
+        || manifest.binding != registration.binding
+        || manifest.generation != previous
+    {
         return Err("published directory changed during rebuild; nothing was replaced".into());
     }
     if let Err(difference) = verify(&root, &manifest) {

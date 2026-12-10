@@ -89,7 +89,9 @@ impl Registry {
     }
 
     pub(crate) fn read_only(user_data: &Path) -> Self {
-        Self { dir: user_data.join("fs") }
+        Self {
+            dir: user_data.join("fs"),
+        }
     }
 
     pub(crate) fn at(user_data: &Path) -> Result<Self, String> {

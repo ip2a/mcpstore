@@ -18,7 +18,7 @@ use crate::gateway::{catalog_digest, encode_fs_binding, FS_BINDING_HEADER};
 
 const README: &str = "Read me.\n";
 
-fn scratch(tag: &str) -> PathBuf {
+pub(super) fn scratch(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "mcpstore-fs-publish-{tag}-{}-{:x}",
         std::process::id(),
@@ -148,7 +148,7 @@ fn catalog(binding: FsBinding, readme_description: &str) -> FsCatalog {
     }
 }
 
-fn registration(root: &Path) -> Binding {
+pub(super) fn registration(root: &Path) -> Binding {
     Binding {
         id: new_id(),
         root: root.to_path_buf(),
@@ -191,7 +191,12 @@ fn read_contents(catalog: &FsCatalog, readme: &str) -> HashMap<usize, (Rc<[u8]>,
 
 /// Generation `number` of the fixed catalog, with the template instance the
 /// registration names; nothing is written.
-fn fixed_generation(root: &Path, registration: &Binding, number: u64, readme: &str) -> Generation {
+pub(super) fn fixed_generation(
+    root: &Path,
+    registration: &Binding,
+    number: u64,
+    readme: &str,
+) -> Generation {
     let (catalog, instances) =
         with_resources(catalog(store_binding(), "readme"), &registration.resources).unwrap();
     let plan = Plan::of(&catalog, root).unwrap();
