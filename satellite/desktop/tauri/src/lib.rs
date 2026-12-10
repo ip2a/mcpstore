@@ -228,9 +228,29 @@ fn compute_min_inner_size(window: &WebviewWindow) -> MinInnerSize {
     }
 }
 
+fn compute_max_inner_size(window: &WebviewWindow) -> Option<LogicalSize<f64>> {
+    // Max size should not exceed the current monitor's work area.
+    if let Ok(Some(monitor)) = window.current_monitor() {
+        let scale_factor = monitor.scale_factor();
+        if scale_factor > 0.0 {
+            let area = monitor.work_area().size;
+            let max_width = (area.width as f64) / scale_factor;
+            let max_height = (area.height as f64) / scale_factor;
+            return Some(LogicalSize::new(max_width, max_height));
+        }
+    }
+    None
+}
+
 fn apply_min_inner_size(window: &WebviewWindow) {
     let min_size = compute_min_inner_size(window);
     let _ = window.set_min_size(Some(LogicalSize::new(min_size.width, min_size.height)));
+}
+
+fn apply_max_inner_size(window: &WebviewWindow) {
+    if let Some(max_size) = compute_max_inner_size(window) {
+        let _ = window.set_max_size(Some(max_size));
+    }
 }
 
 /// A restored window state is considered **abnormal** when any of these
@@ -243,9 +263,9 @@ fn apply_min_inner_size(window: &WebviewWindow) {
 /// 2. **Window is fully off-screen** – neither the window origin nor its
 ///    centre falls inside any monitor's work area (all monitors were
 ///    disconnected, or the OS moved the window far away).
-/// 3. **Less than 50 % of the window's horizontal span is visible** – the
-///    user dragged the window so far right/left that most content is hidden
-///    and unreachable.
+/// 3. **Less than 50 % of the window's horizontal or vertical span is
+///    visible** – the user dragged the window so far that most content is
+///    hidden and unreachable.
 ///
 /// When any condition is true the function resets size to
 /// [`DEFAULT_INNER_WIDTH`] × [`DEFAULT_INNER_HEIGHT`] and centres the
@@ -303,8 +323,20 @@ fn sanitize_restored_window(window: &WebviewWindow) {
             })
             .sum();
 
-        let mostly_hidden =
-            !fully_off && visible_width * 2 < outer_size.width as i32;
+        let visible_height: i32 = monitors
+            .iter()
+            .map(|m| {
+                let a = m.position();
+                let a_bottom = a.y + m.size().height as i32;
+                let overlap_top = outer_pos.y.max(a.y);
+                let overlap_bottom = bottom.min(a_bottom);
+                (overlap_bottom - overlap_top).max(0)
+            })
+            .sum();
+
+        let mostly_hidden = !fully_off
+            && (visible_width * 2 < outer_size.width as i32
+                || visible_height * 2 < outer_size.height as i32);
 
         (fully_off, mostly_hidden)
     };
@@ -460,6 +492,7 @@ fn reset_default_window_size(app: AppHandle) -> std::result::Result<(), String> 
         .map_err(|error| error.to_string())?;
     window.center().map_err(|error| error.to_string())?;
     apply_min_inner_size(&window);
+    apply_max_inner_size(&window);
 
     app.save_window_state(StateFlags::all())
         .map_err(|error| error.to_string())?;
@@ -505,14 +538,25 @@ fn build_main_window(app: &AppHandle, url: String) -> Result<WebviewWindow> {
     sanitize_restored_window(&window);
 
     apply_min_inner_size(&window);
+    apply_max_inner_size(&window);
 
     let event_window = window.clone();
     window.on_window_event(move |event| match event {
         WindowEvent::Moved(_) => {
             apply_min_inner_size(&event_window);
+            apply_max_inner_size(&event_window);
+            // Re-sanitize when window moves to a different monitor.
+            sanitize_restored_window(&event_window);
+        }
+        WindowEvent::Resized(_) => {
+            apply_min_inner_size(&event_window);
+            apply_max_inner_size(&event_window);
         }
         WindowEvent::ScaleFactorChanged { .. } => {
             apply_min_inner_size(&event_window);
+            apply_max_inner_size(&event_window);
+            // Scale factor change often means monitor change (HiDPI switch).
+            sanitize_restored_window(&event_window);
         }
         // Closing the window keeps the app alive in the tray; reopen from there.
         // In lightweight mode the window must really go away, so allow close.
