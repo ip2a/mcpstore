@@ -144,6 +144,7 @@ fn catalog(binding: FsBinding, readme_description: &str) -> FsCatalog {
         digest,
         services,
         items,
+        degraded: Vec::new(),
     }
 }
 

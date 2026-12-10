@@ -10,14 +10,14 @@ impl MCPStore {
     ) -> Result<ScopedCatalogPage<serde_json::Value>> {
         let instances = self.list_scope_instances(scope).await?;
         let mut resources = Vec::new();
-        let mut skipped_instances = 0usize;
+        let mut skipped_services = Vec::new();
         for instance in instances {
             // Partial tolerance: one unreachable instance must not blank the
             // whole scope catalog (matches tools; per-instance routes stay loud).
             match self.list_resources_for_instance(instance.instance_id).await {
                 Ok(instance_resources) => resources.extend(instance_resources),
                 Err(error) => {
-                    skipped_instances += 1;
+                    skipped_services.push(instance.service_name.clone());
                     tracing::warn!(
                         %error,
                         service = %instance.service_name,
@@ -42,7 +42,7 @@ impl MCPStore {
         });
         Ok(ScopedCatalogPage {
             entries: resources,
-            skipped_instances,
+            skipped_services,
         })
     }
 
@@ -52,7 +52,7 @@ impl MCPStore {
     ) -> Result<ScopedCatalogPage<serde_json::Value>> {
         let instances = self.list_scope_instances(scope).await?;
         let mut templates = Vec::new();
-        let mut skipped_instances = 0usize;
+        let mut skipped_services = Vec::new();
         for instance in instances {
             match self
                 .list_resource_templates_for_instance(instance.instance_id)
@@ -60,7 +60,7 @@ impl MCPStore {
             {
                 Ok(instance_templates) => templates.extend(instance_templates),
                 Err(error) => {
-                    skipped_instances += 1;
+                    skipped_services.push(instance.service_name.clone());
                     tracing::warn!(
                         %error,
                         service = %instance.service_name,
@@ -89,7 +89,7 @@ impl MCPStore {
         });
         Ok(ScopedCatalogPage {
             entries: templates,
-            skipped_instances,
+            skipped_services,
         })
     }
 }

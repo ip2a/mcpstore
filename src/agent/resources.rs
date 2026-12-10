@@ -6,8 +6,8 @@ impl MCPStore {
         Ok(self.collect_scope_resources_scoped(scope).await?.entries)
     }
 
-    /// Scope-wide resource catalog with skip accounting. A non-zero
-    /// `skipped_instances` means the page is partial — gateway discovery
+    /// Scope-wide resource catalog with skip accounting. A non-empty
+    /// `skipped_services` means the page is partial — gateway discovery
     /// sampling refuses to publish it as a complete catalog.
     pub async fn list_resources_scoped_page(
         &self,
@@ -48,8 +48,8 @@ impl MCPStore {
     }
 
     /// Scope-view resource catalog in one page. A failed instance
-    /// (disconnected, auth pending) is skipped — counted in
-    /// `skipped_instances`, never blanks the page; the per-instance route
+    /// (disconnected, auth pending) is skipped — named in
+    /// `skipped_services`, never blanks the page; the per-instance route
     /// stays loud.
     pub async fn list_resources_viewed(
         &self,
@@ -57,12 +57,12 @@ impl MCPStore {
     ) -> Result<ScopedCatalogPage<serde_json::Value>> {
         let instances = self.list_view_instances(view).await?;
         let mut entries = Vec::new();
-        let mut skipped_instances = 0usize;
+        let mut skipped_services = Vec::new();
         for instance in &instances {
             match self.list_resources_for_instance(instance.instance_id).await {
                 Ok(instance_resources) => entries.extend(instance_resources),
                 Err(error) => {
-                    skipped_instances += 1;
+                    skipped_services.push(instance.service_name.clone());
                     tracing::warn!(
                         %error,
                         service = %instance.service_name,
@@ -87,7 +87,7 @@ impl MCPStore {
         });
         Ok(ScopedCatalogPage {
             entries,
-            skipped_instances,
+            skipped_services,
         })
     }
 

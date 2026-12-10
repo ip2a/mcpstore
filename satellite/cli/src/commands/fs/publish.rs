@@ -1090,7 +1090,19 @@ fn summary(verb: &str, root: &Path, manifest: &Manifest) {
 pub(crate) async fn publish(args: PublishArgs, registry: &Registry) -> Result<(), BoxErr> {
     let scope = args.scope()?;
     let (origin, path) = split_url(&args.mount)?;
-    let out = args.out.clone().unwrap_or_else(|| default_out(&scope));
+    // An explicit --out keeps the strict rules (the parent must exist); a
+    // default path creates its parent, since nothing else was there to do it.
+    let out = match &args.out {
+        Some(out) => out.clone(),
+        None => {
+            let out = default_out(&scope);
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|cause| format!("{}: {cause}", parent.display()))?;
+            }
+            out
+        }
+    };
     let root = new_root(&out)?;
     let mut mount = Mount::new(&args.mount, args.token_env.as_deref())?;
     let catalog = mount.catalog().await?;
@@ -1131,6 +1143,12 @@ pub(crate) async fn publish(args: PublishArgs, registry: &Registry) -> Result<()
         args.mount,
         root.display()
     );
+    for service in &catalog.degraded {
+        eprintln!(
+            "[Warn] {service} could not be listed, so its entries are absent from this \
+             publication; a refresh after it recovers adds them"
+        );
+    }
     eprintln!(
         "The directory is a copy of what the mount serves now: access revoked afterwards does \
          not recall it."
@@ -1220,6 +1238,12 @@ pub(crate) async fn refresh(root: &Path, registry: &Registry) -> Result<(), BoxE
         registration.url(),
         root.display()
     );
+    for service in &catalog.degraded {
+        eprintln!(
+            "[Warn] {service} could not be listed, so its entries are absent from this \
+             generation; a later refresh after it recovers adds them"
+        );
+    }
     let mut staging = Staging::at(locations.staging.clone());
     let generation = build(
         &mount,

@@ -113,6 +113,7 @@ fn catalog(binding: FsBinding) -> FsCatalog {
         binding,
         services,
         items,
+        degraded: Vec::new(),
     }
 }
 

@@ -22,20 +22,29 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// A path of the shape `~`, `~/` or `~/...` — what the panel's path browser
+/// carries for the user's own directories, since the browser cannot know the
+/// panel host's home. Expand it here; the result is absolute.
+fn expand_home(requested: &str) -> Result<PathBuf, ApiError> {
+    let rest = match requested.strip_prefix('~') {
+        Some(rest) => rest,
+        None => return Ok(PathBuf::from(requested)),
+    };
+    let Some(home) = home_dir() else {
+        return Err(ApiError::invalid_request(
+            "The panel host has no home directory to expand ~ with.",
+        ));
+    };
+    let rest = rest.trim_start_matches(['/', '\\']);
+    Ok(home.join(rest))
+}
+
 fn directory_listing(requested_path: Option<&str>) -> Result<Value, ApiError> {
     let requested = requested_path
         .map(str::trim)
         .filter(|path| !path.is_empty());
     let candidate = match requested {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            if !path.is_absolute() {
-                return Err(ApiError::invalid_request(
-                    "Directory path must be absolute.",
-                ));
-            }
-            path
-        }
+        Some(path) => expand_home(path)?,
         None => home_dir().unwrap_or_else(|| PathBuf::from(".")),
     };
 
@@ -87,4 +96,30 @@ pub(super) async fn directories_list<T: PanelCtx>(
 ) -> ApiResult {
     let listing = directory_listing(query.path.as_deref())?;
     Ok(success("Directory listing fetched successfully", listing))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_with_no_tilde_is_taken_as_it_is() {
+        let path = expand_home("/Volumes/data").unwrap();
+        assert_eq!(path, PathBuf::from("/Volumes/data"));
+        assert!(path.is_absolute());
+    }
+
+    #[test]
+    fn a_tilde_expands_to_the_home_directory() {
+        let Some(home) = home_dir() else { return };
+        assert_eq!(expand_home("~").unwrap(), home);
+        assert_eq!(expand_home("~/").unwrap(), home);
+        assert_eq!(expand_home("~/.mcpstore/mcpfs/store").unwrap(), home.join(".mcpstore/mcpfs/store"));
+    }
+
+    #[test]
+    fn a_tilde_in_the_middle_of_a_path_is_not_a_home_prefix() {
+        let path = expand_home("/tmp/~user").unwrap();
+        assert_eq!(path, PathBuf::from("/tmp/~user"));
+    }
 }

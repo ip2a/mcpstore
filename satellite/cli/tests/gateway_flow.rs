@@ -2489,19 +2489,20 @@ async fn gateway_reads_concrete_uris_of_listed_templates_inner() -> TestResult {
 }
 
 #[tokio::test]
-async fn gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts() -> TestResult {
+async fn gateway_fs_catalog_degrades_around_a_dead_scope_member_and_narrowed_mounts() -> TestResult {
     run_test_with_timeout(
-        "gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts",
-        gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts_inner(),
+        "gateway_fs_catalog_degrades_around_a_dead_scope_member_and_narrowed_mounts",
+        gateway_fs_catalog_degrades_around_a_dead_scope_member_and_narrowed_mounts_inner(),
     )
     .await
 }
 
-/// A scope with an instance that cannot be listed has no catalog: the
-/// descriptor names the failure instead of serving a partial surface. A mount
-/// narrowed to one instance describes nothing, and runs nothing of a scope's
-/// directory either.
-async fn gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts_inner() -> TestResult {
+/// A scope with an instance that cannot be listed still serves a catalog: the
+/// dead member is named in `degraded`, absent from `services` and its entries
+/// are gone. A mount narrowed to one instance describes nothing, and runs
+/// nothing of a scope's directory either.
+async fn gateway_fs_catalog_degrades_around_a_dead_scope_member_and_narrowed_mounts_inner()
+-> TestResult {
     use reqwest::StatusCode;
     let temp_dir = unique_temp_dir();
     let config_path = temp_dir.join("mcp.json");
@@ -2530,13 +2531,20 @@ async fn gateway_fs_catalog_refuses_partial_scope_and_narrowed_mounts_inner() ->
     daemon.connect_service("demo", "scope=store").await?;
 
     let scope_child = spawn_gateway(&daemon, &[]).await?;
-    let (status, refused) =
+    let (status, catalog) =
         fs_catalog(&format!("http://127.0.0.1:{}/mcp", scope_child.port), None).await?;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(refused["error"]["code"], "fs_catalog_partial");
-    assert_eq!(
-        refused["error"]["details"],
-        serde_json::json!({ "kind": "resource", "skipped_instances": 1 })
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["degraded"], serde_json::json!(["dead"]));
+    let services = catalog["services"]
+        .as_array()
+        .expect("services array");
+    assert!(
+        !services.iter().any(|service| service == "dead"),
+        "a degraded service keeps no directory: {catalog}"
+    );
+    assert!(
+        !catalog.to_string().contains("definitely-not-a-real-binary"),
+        "no entry of a degraded service may appear: {catalog}"
     );
     let _ = scope_child.shutdown().await;
 

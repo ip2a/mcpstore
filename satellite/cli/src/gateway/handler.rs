@@ -421,7 +421,7 @@ impl ServerHandler for GatewayServer {
             self.publish_discovery(
                 capture,
                 DiscoveryKind::Resources,
-                page.skipped_instances,
+                page.skipped_services.len(),
                 entries_from_resources(&resources),
             )
             .await;
@@ -443,7 +443,7 @@ impl ServerHandler for GatewayServer {
             self.publish_discovery(
                 capture,
                 DiscoveryKind::Templates,
-                page.skipped_instances,
+                page.skipped_services.len(),
                 entries_from_templates(&templates),
             )
             .await;
@@ -551,7 +551,7 @@ impl ServerHandler for GatewayServer {
             self.publish_discovery(
                 capture,
                 DiscoveryKind::Prompts,
-                page.skipped_instances,
+                page.skipped_services.len(),
                 entries_from_prompts(&prompts),
             )
             .await;

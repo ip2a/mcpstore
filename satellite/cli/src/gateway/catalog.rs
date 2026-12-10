@@ -18,9 +18,9 @@ pub(super) enum DiscoveryKind {
 pub(super) struct DiscoveryPage {
     pub(super) kind: DiscoveryKind,
     pub(super) payloads: Vec<Value>,
-    /// Instances the scope view skipped because they failed. Session and
-    /// instance views fail instead of skipping.
-    pub(super) skipped_instances: usize,
+    /// Public service names whose listing failed, routed like the entries
+    /// themselves. Session and instance views fail instead of skipping.
+    pub(super) skipped_services: Vec<String>,
 }
 
 impl DiscoveryKind {
@@ -59,7 +59,7 @@ impl DiscoveryKind {
     /// service drops out, an overridden one carries its display name.
     pub(super) async fn read(self, server: &GatewayServer) -> Result<DiscoveryPage, ErrorData> {
         let store = &server.store;
-        let (payloads, skipped_instances) = if let Some(session_key) = server.session_key.as_deref()
+        let (payloads, skipped_services) = if let Some(session_key) = server.session_key.as_deref()
         {
             let payloads = match self {
                 Self::Resources => store.list_resources_in_session(session_key).await,
@@ -67,7 +67,7 @@ impl DiscoveryKind {
                 Self::Prompts => store.list_prompts_in_session(session_key).await,
             }
             .map_err(map_store_error)?;
-            (payloads, 0)
+            (payloads, Vec::new())
         } else if let Some(instance_id) = server.instance_id {
             let payloads = match self {
                 Self::Resources => store.list_resources_for_instance(instance_id).await,
@@ -79,7 +79,7 @@ impl DiscoveryKind {
                 Self::Prompts => store.list_prompts_for_instance(instance_id).await,
             }
             .map_err(map_store_error)?;
-            (payloads, 0)
+            (payloads, Vec::new())
         } else {
             let page = match self {
                 Self::Resources => store.list_resources_scoped_page(&server.scope).await,
@@ -91,14 +91,21 @@ impl DiscoveryKind {
                 Self::Prompts => store.list_prompts_scoped_page(&server.scope).await,
             }
             .map_err(map_store_error)?;
-            (page.entries, page.skipped_instances)
+            (page.entries, page.skipped_services)
         };
         let routes = service_route_map(store).await.map_err(map_store_error)?;
         let payloads = apply_service_routes(payloads, &routes)?;
+        // A skipped service keeps its configured public name: the routes map
+        // by instance id, which a page that failed to list no longer holds.
+        let skipped_services: Vec<String> = skipped_services
+            .into_iter()
+            .map(|service_name| serde_json::json!({ "service_name": service_name }))
+            .filter_map(|payload| payload["service_name"].as_str().map(str::to_string))
+            .collect();
         Ok(DiscoveryPage {
             kind: self,
             payloads,
-            skipped_instances,
+            skipped_services,
         })
     }
 }

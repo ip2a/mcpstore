@@ -5,8 +5,9 @@
 //! The catalog is derived through the projections the mount's own list
 //! handlers serve — never from raw store state — so it equals what
 //! `tools/list`, `resources/list`, `resources/templates/list` and
-//! `prompts/list` return on this mount. An incomplete page is an error, never
-//! a partial catalog.
+//! `prompts/list` return on this mount. A service that fails to list degrades
+//! the catalog around it: its entries are absent and its name is in
+//! `degraded`, not an error.
 
 use std::collections::{hash_map, BTreeSet, HashMap};
 use std::fmt;
@@ -91,23 +92,23 @@ pub(crate) struct FsCatalog {
     /// BLAKE3 of the canonical JSON of `binding`, `services` and `items`.
     pub(crate) digest: String,
     /// Public name of every service this mount shows, with or without
-    /// entries; sorted.
+    /// entries; sorted. Services listed under `degraded` are absent.
     pub(crate) services: Vec<String>,
     /// Sorted by kind, then key.
     pub(crate) items: Vec<FsItem>,
+    /// Services of the scope that could not be listed right now, sorted and
+    /// deduplicated. Their entries are absent from this catalog; a refresh
+    /// after they recover brings them back. Empty on a complete surface.
+    #[serde(default)]
+    pub(crate) degraded: Vec<String>,
 }
 
-/// Why a mount cannot describe its whole surface. A partial catalog is never
-/// published: the condition is named and the caller resolves it.
+/// Why a mount cannot describe its surface at all. A service that fails to
+/// list is not this: the catalog degrades around it, naming it.
 #[derive(Debug)]
 pub(crate) enum FsCatalogError {
     /// The mount is narrowed to one instance or one business session.
     Narrowed,
-    /// A scope page skipped failed instances while listing this kind.
-    Partial {
-        kind: &'static str,
-        skipped_instances: usize,
-    },
     /// Listing this kind failed.
     Read { kind: &'static str, message: String },
 }
@@ -129,14 +130,6 @@ impl fmt::Display for FsCatalogError {
                 "this mount is narrowed to one instance or one business session; a directory is \
                  published from a whole scope"
             ),
-            Self::Partial {
-                kind,
-                skipped_instances,
-            } => write!(
-                f,
-                "{skipped_instances} instance(s) in this scope failed to list {kind}s, so the \
-                 catalog is partial; connect or disable them, then publish again"
-            ),
             Self::Read { kind, message } => {
                 write!(f, "listing {kind}s failed on this mount: {message}")
             }
@@ -151,14 +144,6 @@ impl IntoResponse for FsCatalogError {
                 StatusCode::NOT_FOUND,
                 "fs_catalog_narrowed",
                 serde_json::json!({}),
-            ),
-            Self::Partial {
-                kind,
-                skipped_instances,
-            } => (
-                StatusCode::CONFLICT,
-                "fs_catalog_partial",
-                serde_json::json!({ "kind": kind, "skipped_instances": skipped_instances }),
             ),
             Self::Read { kind, .. } => (
                 StatusCode::BAD_GATEWAY,
@@ -420,25 +405,23 @@ impl GatewayServer {
 
     /// The whole public surface of this mount, read through the projections
     /// its list handlers serve. Reading publishes nothing: a search helper is
-    /// in the catalog exactly when `tools/list` serves it now.
+    /// in the catalog exactly when `tools/list` serves it now. A service that
+    /// fails to list does not fail the catalog — it is named in `degraded`
+    /// and its entries are absent; refresh brings them back once it recovers.
     pub(crate) async fn fs_catalog(&self) -> Result<FsCatalog, FsCatalogError> {
         let binding = self.fs_binding().ok_or(FsCatalogError::Narrowed)?;
         let routes = service_route_map(&self.store)
             .await
             .map_err(|error| FsCatalogError::read("service", error))?;
         let mut services = BTreeSet::new();
+        let mut degraded = BTreeSet::new();
         let mut items = Vec::new();
         for discovery in DiscoveryKind::ALL {
             let page = discovery
                 .read(self)
                 .await
                 .map_err(|error| FsCatalogError::read(discovery.label(), error))?;
-            if page.skipped_instances > 0 {
-                return Err(FsCatalogError::Partial {
-                    kind: discovery.label(),
-                    skipped_instances: page.skipped_instances,
-                });
-            }
+            degraded.extend(page.skipped_services.iter().cloned());
             for item in discovery
                 .fs_items(page)
                 .map_err(|error| FsCatalogError::read(discovery.label(), error))?
@@ -469,7 +452,8 @@ impl GatewayServer {
         }
 
         // Every service of the scope is a directory, with or without entries.
-        // The same routes decide its public name and whether it is shown.
+        // The same routes decide its public name and whether it is shown; a
+        // degraded service loses its directory until it lists completely again.
         let identities: Vec<Value> = self
             .store
             .list_scope_instances(&self.scope)
@@ -497,8 +481,16 @@ impl GatewayServer {
             );
         }
 
+        let degraded: Vec<String> = degraded
+            .intersection(&services)
+            .cloned()
+            .collect();
+        let degraded_set: BTreeSet<_> = degraded.iter().cloned().collect();
+        let services: Vec<String> = services
+            .difference(&degraded_set)
+            .cloned()
+            .collect();
         let items = one_entry_per_key(items);
-        let services: Vec<String> = services.into_iter().collect();
         let digest = catalog_digest(&binding, &services, &items)
             .map_err(|error| FsCatalogError::read("catalog", error))?;
         Ok(FsCatalog {
@@ -506,6 +498,7 @@ impl GatewayServer {
             digest,
             services,
             items,
+            degraded,
         })
     }
 }
@@ -696,6 +689,7 @@ mod tests {
             digest: digest.clone(),
             services: services.clone(),
             items: items.clone(),
+            degraded: Vec::new(),
         };
         let wire: FsCatalog =
             serde_json::from_value(serde_json::to_value(&catalog).unwrap()).unwrap();

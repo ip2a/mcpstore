@@ -152,7 +152,18 @@ function viewFromPath(pathname: string, search: string): AppView {
     return { name: "plugins", tab: "agents" }
   }
   if (pathname === "/gateway") return { name: "gateway" }
-  if (pathname === "/mcpfs") return { name: "mcpfs" }
+  // Legacy /mcpfs bookmarks land on the store scope's directory.
+  if (pathname === "/mcpfs") return { name: "mcpfsScope", scopeId: "store" }
+  if (pathname.startsWith("/mcpfs/")) {
+    let scopeId = pathname.slice("/mcpfs/".length)
+    try {
+      scopeId = decodeURIComponent(scopeId)
+    } catch {
+      // keep the raw segment; an agent id with a stray percent is still a name
+    }
+    if (scopeId) return { name: "mcpfsScope", scopeId }
+    return { name: "mcpfsScope", scopeId: "store" }
+  }
   // Legacy /history bookmarks land on Traces → History tab.
   if (pathname === "/history") return { name: "traces", tab: "history" }
   // Legacy /cache bookmarks land on Traces → KV tab.
@@ -277,6 +288,7 @@ function pathForView(view: AppView): string {
   if (view.name === "scope" && view.scopeId) {
     return `/scope?id=${encodeURIComponent(view.scopeId)}`
   }
+  if (view.name === "mcpfsScope") return `/mcpfs/${encodeURIComponent(view.scopeId)}`
   if (view.name === "clients") {
     const params = new URLSearchParams()
     if (view.clientId) params.set("id", view.clientId)

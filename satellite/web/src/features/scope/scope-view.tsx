@@ -40,6 +40,7 @@ import { Field, FieldLabel } from "@/components/ui/field"
 import { Spinner } from "@/components/ui/spinner"
 import { useScopeServicesQuery, useScopesQuery } from "@/features/agents/queries"
 import { getAgentId } from "@/features/agents/model"
+import { McpfsScopeEntryRow } from "@/features/mcpfs/mcpfs-scope-detail"
 import { useGatewayStatusQuery, useWiredClientsQuery } from "@/features/clients/queries"
 import {
   SettingsCardAddRow,
@@ -127,6 +128,7 @@ export function ScopeView(props: {
   scopeId?: string
   onScopeIdChange?: (scopeId: string | null) => void
   onOpenService?: (service: ServiceInstance) => void
+  onOpenMcpfs?: (scopeId: string) => void
 }) {
   const { t } = useI18n()
   const client = useQueryClient()
@@ -305,6 +307,17 @@ export function ScopeView(props: {
                       ))
                     )}
                     <SettingsCardAddRow label={t("add")} onClick={() => setAddServiceOpen(true)} />
+                  </SettingsSection>
+
+                  <SettingsSection title={t("mcpfs")}>
+                    <McpfsScopeEntryRow
+                      scopeId={selectedScope.type === "agent" ? selectedScope.agent_id : "store"}
+                      onOpen={() =>
+                        props.onOpenMcpfs?.(
+                          selectedScope.type === "agent" ? selectedScope.agent_id : "store",
+                        )
+                      }
+                    />
                   </SettingsSection>
                 </section>
               )}

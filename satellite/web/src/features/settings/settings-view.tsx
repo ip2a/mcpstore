@@ -485,7 +485,8 @@ export function SettingsView() {
               value="about"
               className="relative mt-0 flex min-h-0 flex-1 flex-col overflow-hidden bg-transparent"
             >
-              <AsciiOceanBackground />
+              {/* 鲨鱼游动效果 — 为了性能考虑，先不上线 */}
+              {/* <AsciiOceanBackground /> */}
               <ScrollPane
                 className="relative z-10 min-h-0 flex-1 bg-transparent"
                 innerClassName="px-4 py-2"
@@ -716,7 +717,7 @@ function PluginMarketSettingsSection({
 
   return (
     <>
-      <SettingsSection title={t("pluginMarket")} description={t("pluginMarketDescription")}>
+      <SettingsSection title={t("pluginMarket")}>
         <SettingsRow
           title={t("pluginMarketSource")}
           description={t("pluginMarketSourceDescription")}

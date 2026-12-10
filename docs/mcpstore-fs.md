@@ -35,7 +35,7 @@ Published /Users/me/store-fs (generation 1): 13 tools, 15 resources, 2 skill fil
 | `--token-env NAME` | Environment variable that holds the mount's bearer token. Only its name is recorded; the value is read when a request is made. |
 
 - The directory holds what the mount lists, no more and no less: a hidden tool is absent, a renamed tool appears under its public name, and a tool name that several services answer is one entry.
-- A service of the scope that fails to list its resources makes the surface partial; nothing is published until it is connected or disabled.
+- A service of the scope that fails to list its resources degrades the publication: its name is printed as a warning, its entries are absent, and the rest publishes. A refresh after the service recovers adds its entries.
 - Each resource is read once, through the mount, while publishing. A resource that fails to read or exceeds a limit publishes nothing.
 - The generation is written to a private staging directory beside `--out` and moved into place when it is complete.
 - On macOS and Linux the directories and entries are `0700` and the data files `0600`. On Windows the publisher gives the directory an access rule for its owner only; that code has not been run on Windows (see Platform status).
@@ -176,7 +176,7 @@ Refresh is refused and the directory is left as it was when:
 
 - no registration of this machine names the directory;
 - the directory is not the exact generation that was published — a file was added, changed or removed, a mode was changed, or a link is inside;
-- the mount cannot be reached, serves another scope, lists a partial surface, or a resource fails to read or exceeds a limit;
+- the mount cannot be reached, serves another scope, fails to list a kind outright, or a resource fails to read or exceeds a limit;
 - another publish or refresh of the same directory is running;
 - the old generation cannot be set aside, or the new one cannot take its place.
 
@@ -192,7 +192,7 @@ Publishing:
 | --- | --- |
 | ``--mount http://127.0.0.1:1830/mcp serves the store scope, not the agent:research scope named by --scope and --agent; name the mount of that scope with --mount`` | the mount is not the one that serves the named scope |
 | ``--mount http://127.0.0.1:1830/mcp must not carry user information; name a variable with --token-env``, ``… must not carry a query or a fragment``, ``--mount http://192.0.2.1:1830/mcp is not on this machine and must use https: a credential would be sent in the clear`` | the mount URL breaks a rule of the table above; what is repeated is never the credential |
-| ``the mount refused the request (fs_catalog_partial, HTTP 409): 1 instance(s) in this scope failed to list resources, so the catalog is partial; connect or disable them, then publish again`` | a service failed to list; nothing is published |
+| ``[Warn] demo1 could not be listed, so its entries are absent from this publication; a refresh after it recovers adds them`` | a service of the scope failed to list; the rest publishes around it |
 | ``reading accept://alpha/logo: the resource is 264 bytes, over the 200 byte limit of this directory; publish again with --max-resource-bytes`` | a resource is over a limit; nothing is published |
 | ``the mount's surface changed while its resources were being read; nothing was published. Run the command again`` | a list changed while the resources were read |
 | `` store-fs exists. Publish takes over a directory that does not exist yet; refresh an existing one with `mcpstore fs refresh --root store-fs` `` | `--out` names a directory, or a link, that exists |

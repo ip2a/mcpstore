@@ -499,6 +499,7 @@ mod tests {
             digest,
             services,
             items,
+            degraded: Vec::new(),
         }
     }
 
@@ -597,11 +598,11 @@ mod tests {
                 "/partial/mcp/fs-catalog",
                 post(|| async move {
                     (
-                        StatusCode::CONFLICT,
+                        StatusCode::BAD_GATEWAY,
                         Json(json!({ "error": {
-                            "code": "fs_catalog_partial",
-                            "message": "1 instance(s) in this scope failed to list resources, so the catalog is partial; connect or disable them, then publish again",
-                            "details": { "kind": "resources", "skipped_instances": 1 },
+                            "code": "fs_catalog_read_failed",
+                            "message": "listing resources failed on this mount: the upstream is gone",
+                            "details": { "kind": "resource" },
                         }})),
                     )
                 }),
@@ -686,13 +687,12 @@ mod tests {
             "the mount returned an error (-32602): Unknown gateway resource URI"
         );
 
-        // A partial catalog is refused with the gateway's own code and message.
+        // A listing failure inside the gateway is passed through as-is.
         let partial = Mount::new(&format!("{url}/partial/mcp"), None).unwrap();
         assert_eq!(
             partial.catalog().await.unwrap_err().to_string(),
-            "the mount refused the request (fs_catalog_partial, HTTP 409): 1 instance(s) in this \
-             scope failed to list resources, so the catalog is partial; connect or disable them, \
-             then publish again"
+            "the mount refused the request (fs_catalog_read_failed, HTTP 502): listing resources \
+             failed on this mount: the upstream is gone"
         );
 
         let empty = Mount::new(&format!("{url}/empty/mcp"), None).unwrap();
