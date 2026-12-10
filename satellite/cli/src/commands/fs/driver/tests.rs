@@ -29,12 +29,13 @@ fn store() -> FsBinding {
     }
 }
 
+/// The name a tool entry has on disk: a PowerShell script on Windows.
+fn tool(path: &str) -> String {
+    format!("{path}{}", publish::TOOL_SUFFIX)
+}
+
 fn search() -> &'static str {
-    if cfg!(windows) {
-        "search.ps1"
-    } else {
-        "search"
-    }
+    publish::SEARCH
 }
 
 fn words(args: &[&str]) -> Vec<OsString> {
@@ -326,7 +327,7 @@ async fn json_call(fixture: &Fixture, flags: &[&str], arguments: Value) -> Resul
     let object = arguments.to_string();
     let mut form = flags.to_vec();
     form.push(object.as_str());
-    fixture.run("tools/greet", &form).await
+    fixture.run(&tool("tools/greet"), &form).await
 }
 
 #[tokio::test]
@@ -345,7 +346,7 @@ async fn an_entry_calls_the_public_tool_of_its_mount() {
         vec!["--", "{\"name\":\"Ann\",\"times\":2,\"on\":true}"],
     ] {
         assert_eq!(
-            fixture.run("tools/greet", &form).await.unwrap(),
+            fixture.run(&tool("tools/greet"), &form).await.unwrap(),
             Outcome::Done(b"Hello, Ann!".to_vec()),
             "{form:?}"
         );
@@ -378,14 +379,14 @@ async fn an_entry_calls_the_public_tool_of_its_mount() {
             None => {
                 invoke_in(
                     &fixture.registry,
-                    fixture.entry("tools/greet"),
+                    fixture.entry(&tool("tools/greet")),
                     Piped::Process,
                     words(&form),
                     true,
                 )
                 .await
             }
-            Some(stdin) => fixture.piped("tools/greet", &form, &stdin).await,
+            Some(stdin) => fixture.piped(&tool("tools/greet"), &form, &stdin).await,
         }
         .unwrap();
         assert_eq!(outcome, Outcome::Done(b"Hello, Ann!".to_vec()), "{form:?}");
@@ -395,7 +396,7 @@ async fn an_entry_calls_the_public_tool_of_its_mount() {
     // The service's own entry is the same public tool.
     assert_eq!(
         fixture
-            .run("alpha/tools/greet", &["--name=Ann"])
+            .run(&tool("alpha/tools/greet"), &["--name=Ann"])
             .await
             .unwrap(),
         Outcome::Done(b"Hello, Ann!".to_vec())
@@ -429,7 +430,7 @@ async fn an_entry_calls_the_public_tool_of_its_mount() {
     // A tool that declares no parameters is called with `{}` when it is
     // given nothing.
     assert_eq!(
-        fixture.run("tools/ping", &[]).await.unwrap(),
+        fixture.run(&tool("tools/ping"), &[]).await.unwrap(),
         Outcome::Done(b"Hello, !".to_vec())
     );
     assert_eq!(fixture.last().1, json!({"name": "ping", "arguments": {}}));
@@ -437,14 +438,14 @@ async fn an_entry_calls_the_public_tool_of_its_mount() {
     // Standard input is the arguments.
     assert_eq!(
         fixture
-            .piped("tools/ping", &[], b"{\"name\":\"Bea\"}\n")
+            .piped(&tool("tools/ping"), &[], b"{\"name\":\"Bea\"}\n")
             .await
             .unwrap(),
         Outcome::Done(b"Hello, Bea!".to_vec())
     );
     assert_eq!(
         fixture
-            .piped("tools/greet", &[], b"{\"name\":\"Cy\"}\n")
+            .piped(&tool("tools/greet"), &[], b"{\"name\":\"Cy\"}\n")
             .await
             .unwrap(),
         Outcome::Done(b"Hello, Cy!".to_vec())
@@ -452,12 +453,15 @@ async fn an_entry_calls_the_public_tool_of_its_mount() {
     // Empty standard input is `{}` only for a tool that declares no
     // parameters.
     assert_eq!(
-        fixture.piped("tools/ping", &[], b"").await.unwrap(),
+        fixture.piped(&tool("tools/ping"), &[], b"").await.unwrap(),
         Outcome::Done(b"Hello, !".to_vec())
     );
     for form in [vec![], vec!["-"]] {
         assert_eq!(
-            fixture.piped("tools/greet", &form, b" \n").await.unwrap(),
+            fixture
+                .piped(&tool("tools/greet"), &form, b" \n")
+                .await
+                .unwrap(),
             Outcome::Misused(format!(
                 "expected a JSON object on stdin; use {{}} for a call with no arguments\n{ADVICE}\n"
             )),
@@ -580,7 +584,7 @@ async fn a_call_that_did_not_come_back_is_not_made_twice() {
         Some(
             format!(
                 "{}: the tool may already have run: check its effect before calling it again",
-                fixture.entry("tools/greet").display()
+                fixture.entry(&tool("tools/greet")).display()
             )
             .as_str()
         )
@@ -593,7 +597,7 @@ async fn a_call_that_did_not_come_back_is_not_made_twice() {
         origin: "http://127.0.0.1:9".into(),
         ..registration.clone()
     });
-    let entry = fixture.entry("tools/greet");
+    let entry = fixture.entry(&tool("tools/greet"));
     let error = invoke_in(
         &offline,
         entry.clone(),
@@ -621,7 +625,7 @@ async fn a_call_that_did_not_come_back_is_not_made_twice() {
         client_id: None,
     };
     let error = fixture
-        .run("tools/greet", &["--name=Ann"])
+        .run(&tool("tools/greet"), &["--name=Ann"])
         .await
         .unwrap_err();
     assert_eq!(
@@ -648,7 +652,7 @@ async fn a_call_that_did_not_come_back_is_not_made_twice() {
 #[tokio::test]
 async fn what_is_not_a_tool_of_a_registered_directory_does_not_run() {
     let fixture = published().await;
-    let entry = fixture.entry("tools/greet");
+    let entry = fixture.entry(&tool("tools/greet"));
 
     // Outside every published directory.
     let elsewhere = fixture.scratch.join("elsewhere/tools/greet");
@@ -758,9 +762,12 @@ async fn an_entry_of_a_registered_directory_that_is_not_on_disk_names_the_refres
             fixture.root.display()
         )
     };
-    let entry = fixture.entry("tools/greet");
+    let entry = fixture.entry(&tool("tools/greet"));
     assert_eq!(
-        fixture.run("tools/greet", &["--name=Ann"]).await.unwrap(),
+        fixture
+            .run(&tool("tools/greet"), &["--name=Ann"])
+            .await
+            .unwrap(),
         Outcome::Misused(said(&entry))
     );
     // The same directory, spelled as its unresolved parent spells it.
@@ -797,6 +804,87 @@ async fn an_entry_of_a_registered_directory_that_is_not_on_disk_names_the_refres
         .await
         .unwrap(),
         Outcome::Misused(format!("{}: {NOT_PUBLISHED}\n", elsewhere.display()))
+    );
+    assert!(fixture.requests().is_empty());
+}
+
+#[tokio::test]
+async fn an_entry_that_is_not_on_disk_inside_a_published_directory_names_the_search_entry() {
+    let fixture = published().await;
+    let said = |entry: &Path| {
+        format!(
+            "{}: no such entry in {}. Run the directory's search entry to list what it \
+             published\n",
+            entry.display(),
+            fixture.root.display()
+        )
+    };
+    // Misspelt, below a directory that is not there, and by the unresolved
+    // spelling of its parent. On Windows a tool named without `.ps1` is among
+    // these.
+    for path in [
+        fixture.entry(&tool("tools/gret")),
+        fixture.entry(&tool("tools/nope/greet")),
+        fixture.scratch.join("scope-fs").join(tool("tools/gret")),
+    ] {
+        assert_eq!(
+            invoke_in(
+                &fixture.registry,
+                path.clone(),
+                Piped::Process,
+                words(&["--name=Ann"]),
+                false
+            )
+            .await
+            .unwrap(),
+            Outcome::Misused(said(&path)),
+            "{}",
+            path.display()
+        );
+    }
+    // A prompt that is not there is said the same way.
+    let prompt = fixture.entry("prompts/nope.json");
+    assert_eq!(
+        render_in(&fixture.registry, prompt.clone(), false, None)
+            .await
+            .unwrap(),
+        Outcome::Misused(said(&prompt))
+    );
+
+    // Of two published directories, one inside the other, the inner one is
+    // what a path under it is in; its directory not being on disk is said,
+    // not that the outer one holds no such entry.
+    let registration = fixture.registration();
+    let inner = fixture.root.join("inner");
+    let nested = Registry::at(&fixture.scratch.join(binding::new_id())).unwrap();
+    nested
+        .write(&[
+            registration.clone(),
+            Binding {
+                root: inner.clone(),
+                ..registration
+            },
+        ])
+        .unwrap();
+    let path = inner.join(tool("tools/gret"));
+    assert_eq!(
+        invoke_in(
+            &nested,
+            path.clone(),
+            Piped::Process,
+            words(&["--name=Ann"]),
+            false
+        )
+        .await
+        .unwrap(),
+        Outcome::Misused(format!(
+            "{}: is inside {}, which this machine published and which is not on disk now. Run \
+             `mcpstore fs refresh --root {}`: it finishes a refresh that stopped between its two \
+             renames\n",
+            path.display(),
+            inner.display(),
+            inner.display()
+        ))
     );
     assert!(fixture.requests().is_empty());
 }
@@ -891,12 +979,17 @@ async fn a_prompt_is_rendered_by_its_mount() {
         "{text}"
     );
     assert_eq!(
-        render_in(&fixture.registry, fixture.entry("tools/greet"), false, None)
-            .await
-            .unwrap(),
+        render_in(
+            &fixture.registry,
+            fixture.entry(&tool("tools/greet")),
+            false,
+            None
+        )
+        .await
+        .unwrap(),
         Outcome::Misused(format!(
             "{}: this file is a tool entry, not a prompt definition.\n{RENDER_ADVICE}\n",
-            fixture.entry("tools/greet").display()
+            fixture.entry(&tool("tools/greet")).display()
         ))
     );
     assert_eq!(fixture.requests().len(), 3);
@@ -909,7 +1002,7 @@ async fn a_prompt_is_rendered_by_its_mount() {
 #[tokio::test]
 async fn help_is_the_entrys_own_manual_and_needs_no_mount() {
     let fixture = published().await;
-    let manual = manual(&fixture.entry("tools/greet")).unwrap();
+    let manual = manual(&fixture.entry(&tool("tools/greet"))).unwrap();
     let text = String::from_utf8(manual.clone()).unwrap();
     assert!(text.starts_with("NAME\n  greet\n"), "{text}");
     assert!(
@@ -918,13 +1011,16 @@ async fn help_is_the_entrys_own_manual_and_needs_no_mount() {
     );
 
     assert_eq!(
-        fixture.run("tools/greet", &["--help"]).await.unwrap(),
+        fixture
+            .run(&tool("tools/greet"), &["--help"])
+            .await
+            .unwrap(),
         Outcome::Done(manual)
     );
     // Behind `--`, `--help` is the tool's own option: one it does not declare.
     assert_eq!(
         fixture
-            .run("tools/greet", &["--", "--help=x"])
+            .run(&tool("tools/greet"), &["--", "--help=x"])
             .await
             .unwrap(),
         Outcome::Misused(format!("unknown option --help\n{ADVICE}\n"))
@@ -989,7 +1085,7 @@ async fn a_wrong_use_says_what_the_bash_entry_says() {
             "expected a JSON object: expected value at line 1 column 1",
         ),
     ] {
-        let outcome = fixture.run("tools/greet", &form).await.unwrap();
+        let outcome = fixture.run(&tool("tools/greet"), &form).await.unwrap();
         assert_eq!(
             outcome,
             Outcome::Misused(format!("{message}\n{ADVICE}\n")),

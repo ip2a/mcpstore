@@ -195,17 +195,24 @@ fn failed(entry: &Path, error: MountError, run: &str) -> String {
     message
 }
 
-/// Why an entry is neither run nor rendered: it is in no directory on disk
-/// that this machine published. When a registration names the directory it is
-/// in and that directory is not on disk — a refresh stopped between its two
-/// renames leaves it so until the next — the command that goes on is named.
+/// Why an entry is neither run nor rendered: no directory on disk that this
+/// machine published holds it. When a registration names the directory it is
+/// in, what is missing is that directory or the entry, and the command or
+/// the entry that goes on is named.
 fn not_published(entry: &Path, registry: &Registry) -> String {
-    let cause = match absent_root(entry, registry) {
-        Some(root) => format!(
+    let absent = |root: &Path| {
+        fs::symlink_metadata(root).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    };
+    let cause = match registered_root(entry, registry) {
+        Some(root) if absent(&root) => format!(
             "is inside {}, which this machine published and which is not on disk now. Run \
              `mcpstore fs refresh --root {}`: it finishes a refresh that stopped between its two \
              renames",
             root.display(),
+            root.display()
+        ),
+        Some(root) => format!(
+            "no such entry in {}. Run the directory's search entry to list what it published",
             root.display()
         ),
         None => NOT_PUBLISHED.to_string(),
@@ -213,11 +220,12 @@ fn not_published(entry: &Path, registry: &Registry) -> String {
     format!("{}: {cause}\n", entry.display())
 }
 
-/// The registered directory `entry` is in, when nothing is on disk there. The
-/// nearest directory on disk is resolved, so the paths compare with a
-/// registered root, whose parent was resolved when it was registered; the
-/// words below it are compared as written.
-fn absent_root(entry: &Path, registry: &Registry) -> Option<PathBuf> {
+/// The root of the registered directory `entry` is in, when no directory on
+/// disk holds it: of the deepest one, on disk or not. The nearest directory
+/// on disk is resolved, so the paths compare with a registered root, whose
+/// parent was resolved when it was registered; the words below it are
+/// compared as written.
+fn registered_root(entry: &Path, registry: &Registry) -> Option<PathBuf> {
     let entry = std::path::absolute(entry).ok()?;
     if entry
         .components()
@@ -238,11 +246,8 @@ fn absent_root(entry: &Path, registry: &Registry) -> Option<PathBuf> {
         .read()
         .ok()?
         .into_iter()
-        .find(|registration| {
-            entry.starts_with(&registration.root)
-                && fs::symlink_metadata(&registration.root)
-                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        })
+        .filter(|registration| entry.starts_with(&registration.root))
+        .max_by_key(|registration| registration.root.components().count())
         .map(|registration| registration.root)
 }
 

@@ -66,6 +66,11 @@ fn store_binding() -> FsBinding {
     }
 }
 
+/// The name a tool entry has on disk: a PowerShell script on Windows.
+fn tool(path: &str) -> String {
+    format!("{path}{TOOL_SUFFIX}")
+}
+
 /// `alpha` serves a tool, a shared tool, a readme, a template and a prompt;
 /// `beta` the shared tool, a directory resource and a skill file; `gamma`
 /// nothing. Catalog order: by kind, then key.
@@ -212,7 +217,7 @@ fn a_fixed_catalog_becomes_the_tree_upstream_rules_derive() {
     let generation = fixed_generation(&root, &registration, 1, README);
     write(&root, &generation).unwrap();
 
-    let expected: Vec<String> = [
+    let mut expected: Vec<String> = [
         ".mcpstore/",
         ".mcpstore/fs.json",
         // The service view of everything one service owns.
@@ -225,7 +230,6 @@ fn a_fixed_catalog_becomes_the_tree_upstream_rules_derive() {
         "alpha/resources/docs/guide/intro",
         "alpha/resources/docs/readme",
         "alpha/tools/",
-        "alpha/tools/greet",
         // A skill file is a resource and a skill file.
         "beta/",
         "beta/resources/",
@@ -252,18 +256,23 @@ fn a_fixed_catalog_becomes_the_tree_upstream_rules_derive() {
         "resources/skill/",
         "resources/skill/demo/",
         "resources/skill/demo/SKILL.md",
-        "search",
         "skills/",
         "skills/demo/",
         "skills/demo/SKILL.md",
         "tools/",
-        "tools/greet",
-        // Two services serve it: no single service's view claims it.
-        "tools/shared",
     ]
     .into_iter()
     .map(String::from)
+    // The entries, named as the platform runs them.
+    .chain([
+        tool("alpha/tools/greet"),
+        SEARCH.to_string(),
+        tool("tools/greet"),
+        // Two services serve it: no single service's view claims it.
+        tool("tools/shared"),
+    ])
     .collect();
+    expected.sort_unstable();
     assert_eq!(tree(&root), expected);
     // A destination that exists is never written over.
     let error = write(&root, &generation).unwrap_err();
@@ -302,11 +311,11 @@ fn a_fixed_catalog_becomes_the_tree_upstream_rules_derive() {
             "{name}"
         );
     }
-    assert_eq!(manifest.paths["tools/greet"].item, Some(0));
-    assert!(manifest.paths["tools/greet"].executable);
-    assert_eq!(manifest.paths["search"].item, None);
+    assert_eq!(manifest.paths[tool("tools/greet").as_str()].item, Some(0));
+    assert!(manifest.paths[tool("tools/greet").as_str()].executable);
+    assert_eq!(manifest.paths[SEARCH].item, None);
     assert_eq!(manifest.paths["resources/docs/readme"].executable, false);
-    assert!(manifest.paths.contains_key("tools/shared"));
+    assert!(manifest.paths.contains_key(tool("tools/shared").as_str()));
     assert!(!manifest.paths.contains_key("alpha/tools/shared"));
     assert!(!manifest.paths.contains_key("beta/tools/shared"));
     // A template is a definition, not a file; its instance names it.
@@ -336,20 +345,42 @@ fn a_fixed_catalog_becomes_the_tree_upstream_rules_derive() {
         Some("text/plain")
     );
 
-    // Tools are the upstream bash entry, ending in the trusted driver.
-    let greet = fs::read_to_string(root.join("tools/greet")).unwrap();
-    assert!(greet.starts_with("#!/bin/bash\n"));
-    assert!(greet.contains("\ndriver='/opt/bin/mcpstore'\n"));
-    assert!(greet.contains("\nargs=(fs invoke \"$0\" --entry --)\n"));
-    assert!(greet.ends_with("exec \"$driver\" \"${args[@]}\"\n"));
+    // A tool entry is the script of its platform, ending in the trusted driver.
+    let greet = fs::read_to_string(root.join(tool("tools/greet"))).unwrap();
+    #[cfg(unix)]
+    {
+        assert!(greet.starts_with("#!/bin/bash\n"));
+        assert!(greet.contains("\ndriver='/opt/bin/mcpstore'\n"));
+        assert!(greet.contains("\nargs=(fs invoke \"$0\" --entry --)\n"));
+        assert!(greet.ends_with("exec \"$driver\" \"${args[@]}\"\n"));
+    }
+    #[cfg(windows)]
+    {
+        assert!(greet.starts_with('\u{feff}'));
+        assert!(
+            greet.contains("# mcpstore tool entry for Windows PowerShell 5.1 and PowerShell 7.")
+        );
+        assert!(greet.contains("# --- Executable logic ---\n"));
+        assert!(greet.ends_with("exit $process.ExitCode\n"));
+    }
 
     // The search index covers the merged namespaces, directory resources
     // included, and `prompts` like any other.
-    let search = fs::read_to_string(root.join("search")).unwrap();
+    let search = fs::read_to_string(root.join(SEARCH)).unwrap();
+    #[cfg(unix)]
     assert!(search.starts_with(
         "#!/bin/bash\n# Search published MCP names and descriptions. Run with --help for \
          usage.\nexec '/opt/bin/mcpstore' fs search \"$0\" -- \"$@\"\n\n# Catalog snapshot\n"
     ));
+    #[cfg(windows)]
+    {
+        assert!(search.starts_with('\u{feff}'));
+        assert!(
+            search.contains("# mcpstore search entry for Windows PowerShell 5.1 and PowerShell 7.")
+        );
+        assert!(search.contains("$command = 'fs search --pipe'\n"));
+        assert!(search.contains("\n# Catalog snapshot\n"));
+    }
     let rows: Vec<&str> = search
         .lines()
         .filter(|line| line.starts_with("#["))
@@ -357,8 +388,8 @@ fn a_fixed_catalog_becomes_the_tree_upstream_rules_derive() {
     assert_eq!(
         rows,
         [
-            "#[\"tools/greet\",\"greet\\u0000greet a caller.\"]",
-            "#[\"tools/shared\",\"shared\"]",
+            format!("#[\"{}\",\"greet\\u0000greet a caller.\"]", tool("tools/greet")).as_str(),
+            format!("#[\"{}\",\"shared\"]", tool("tools/shared")).as_str(),
             "#[\"resources/dir/tree\",\"tree\\u0000dir://tree\"]",
             "#[\"resources/docs/guide/intro\",\"intro\\u0000docs://guide/intro\"]",
             "#[\"resources/docs/readme\",\"readme\\u0000docs://readme\\u0000readme\"]",
@@ -410,7 +441,7 @@ fn verify_refuses_every_change_a_user_could_make() {
         name: &'static str,
         apply: fn(&Path),
         /// `None` when the manifest itself is what no longer reads.
-        verify: Option<&'static str>,
+        verify: Option<String>,
         state: &'static str,
     }
     let mut changes = Vec::new();
@@ -418,37 +449,39 @@ fn verify_refuses_every_change_a_user_could_make() {
         Change {
             name: "inserted file",
             apply: |root| fs::write(root.join("notes.txt"), "mine").unwrap(),
-            verify: Some("notes.txt is not in the manifest"),
+            verify: Some("notes.txt is not in the manifest".into()),
             state: "holds generation 1, but notes.txt is not in the manifest",
         },
         Change {
             name: "removed tool",
-            apply: |root| fs::remove_file(root.join("tools/greet")).unwrap(),
-            verify: Some("tools/greet is missing"),
-            state: "holds generation 1, but tools/greet is missing",
+            apply: |root| fs::remove_file(root.join(tool("tools/greet"))).unwrap(),
+            verify: Some(format!("{} is missing", tool("tools/greet"))),
+            state: "holds generation 1, but tools/greet",
         },
         Change {
             name: "edited resource",
             apply: |root| fs::write(root.join("resources/docs/readme"), "Short!\n").unwrap(),
-            verify: Some("resources/docs/readme is 7 bytes; the manifest states 9"),
+            verify: Some("resources/docs/readme is 7 bytes; the manifest states 9".into()),
             state: "holds generation 1, but resources/docs/readme is 7 bytes",
         },
         Change {
             name: "inserted directory",
             apply: |root| fs::create_dir(root.join("tools/extra")).unwrap(),
-            verify: Some("tools/extra is a directory the manifest does not state"),
+            verify: Some("tools/extra is a directory the manifest does not state".into()),
             state: "holds generation 1, but tools/extra is a directory",
         },
         Change {
             name: "removed empty service directory",
             apply: |root| fs::remove_dir(root.join("gamma")).unwrap(),
-            verify: Some("gamma is missing"),
+            verify: Some("gamma is missing".into()),
             state: "holds generation 1, but gamma is missing",
         },
         Change {
             name: "same-size edit",
             apply: |root| fs::write(root.join("resources/docs/readme"), "Read me!\n").unwrap(),
-            verify: Some("resources/docs/readme no longer holds the bytes the manifest states"),
+            verify: Some(
+                "resources/docs/readme no longer holds the bytes the manifest states".into(),
+            ),
             state: "holds generation 1, but resources/docs/readme no longer holds",
         },
         Change {
@@ -470,7 +503,7 @@ fn verify_refuses_every_change_a_user_could_make() {
                 fs::set_permissions(root.join("tools/greet"), fs::Permissions::from_mode(0o600))
                     .unwrap();
             },
-            verify: Some("tools/greet no longer has the mode the manifest states"),
+            verify: Some("tools/greet no longer has the mode the manifest states".into()),
             state: "holds generation 1, but tools/greet no longer has the mode",
         },
         Change {
@@ -478,7 +511,7 @@ fn verify_refuses_every_change_a_user_could_make() {
             apply: |root| {
                 std::os::unix::fs::symlink("/etc/hosts", root.join("tools/alias")).unwrap();
             },
-            verify: Some("tools/alias is a link"),
+            verify: Some("tools/alias is a link".into()),
             state: "holds generation 1, but tools/alias is a link",
         },
     ]);
@@ -493,7 +526,7 @@ fn verify_refuses_every_change_a_user_could_make() {
         match (change.verify, manifest) {
             (Some(expected), Ok(manifest)) => {
                 let error = verify(&root, &manifest).unwrap_err();
-                assert!(error.contains(expected), "{}: {error}", change.name);
+                assert!(error.contains(&expected), "{}: {error}", change.name);
             }
             (None, Err(error)) => {
                 assert!(error.contains("not a manifest"), "{}: {error}", change.name)
@@ -830,7 +863,7 @@ async fn publish_and_refresh_go_through_the_mount_and_keep_what_they_published()
         );
         assert_eq!(published.limits.max_total_bytes, DEFAULT_MAX_TOTAL_BYTES);
     }
-    assert!(tree(&root).contains(&"tools/greet".to_string()));
+    assert!(tree(&root).contains(&tool("tools/greet")));
     assert_eq!(
         fs::read_to_string(root.join("resources/docs/readme")).unwrap(),
         README
@@ -1013,9 +1046,7 @@ async fn publish_and_refresh_go_through_the_mount_and_keep_what_they_published()
         &fixed_generation(&staged_root, &staged, 1, README),
     )
     .unwrap();
-    registry
-        .write(&[journal(&staged, 0, Some(1))])
-        .unwrap();
+    registry.write(&[journal(&staged, 0, Some(1))]).unwrap();
     assert!(absent(&staged_root).unwrap());
     refresh(&staged_root, &registry).await.unwrap();
     assert_eq!(read_manifest(&staged_root).unwrap().generation, 2);

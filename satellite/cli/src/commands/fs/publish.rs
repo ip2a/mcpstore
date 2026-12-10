@@ -36,8 +36,8 @@ use crate::BoxErr;
 const MANIFEST: &str = "fs.json";
 const MANIFEST_FORMAT: u32 = 1;
 /// A tool entry is a Bash script; on Windows it is a PowerShell script.
-const TOOL_SUFFIX: &str = if cfg!(windows) { ".ps1" } else { "" };
-const SEARCH: &str = if cfg!(windows) {
+pub(super) const TOOL_SUFFIX: &str = if cfg!(windows) { ".ps1" } else { "" };
+pub(super) const SEARCH: &str = if cfg!(windows) {
     "search.ps1"
 } else {
     "search"
