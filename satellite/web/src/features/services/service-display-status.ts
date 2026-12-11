@@ -1,9 +1,28 @@
 import type { ServiceState } from "@/lib/api"
 
-export type ServiceDisplayStatus = "connected" | "connecting" | "disconnected" | "error"
+import { isRecord } from "@/features/services/service-config-draft"
 
-export function deriveServiceDisplayStatus(state: ServiceState): ServiceDisplayStatus {
+export function effectiveAuthMethod(config: unknown) {
+  if (!isRecord(config)) return "auto"
+  const method = config.auth_method
+  if (method === "none" || method === "bearer" || method === "oauth" ||
+      method === "client_credentials" || method === "jwt_bearer") return method
+  const type = isRecord(config.auth) ? config.auth.type : undefined
+  if (type === "oauth_authorization_code") return "oauth"
+  if (type === "oauth_client_credentials") return "client_credentials"
+  if (type === "oauth_jwt_bearer") return "jwt_bearer"
+  return "auto"
+}
+
+export type ServiceDisplayStatus = "connected" | "connecting" | "disconnected" | "auth_required" | "error"
+
+export function deriveServiceDisplayStatus(state: ServiceState, config?: unknown): ServiceDisplayStatus {
   if (state.desired === "stopped") return "disconnected"
+  if (state.phase === "stopped" && (state.failure?.code === "connection_auth_required" ||
+      (!state.failure && state.auth.status === "unauthenticated"))) {
+    const method = effectiveAuthMethod(config)
+    if (method === "auto" || method === "oauth") return "auth_required"
+  }
   if (state.recovery.status === "exhausted") return "error"
   if (
     state.phase === "starting" ||

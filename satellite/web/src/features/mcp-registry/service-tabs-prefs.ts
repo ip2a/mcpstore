@@ -44,7 +44,7 @@ export function filterAndSortScopeInstances(
   prefs: ServiceTabsPrefs,
 ): ServiceInstance[] {
   const filtered = instances.filter((instance) =>
-    isTabVisible(deriveServiceDisplayStatus(instance.state), prefs.showDisconnected),
+    isTabVisible(deriveServiceDisplayStatus(instance.state, instance.effective_config), prefs.showDisconnected),
   )
 
   const sorted = filtered.slice()

@@ -1,4 +1,4 @@
-import { AlertCircleIcon, CircleCheckBigIcon, Loader2Icon, UnlinkIcon } from "lucide-react"
+import { AlertCircleIcon, CircleCheckBigIcon, Loader2Icon, LockKeyholeIcon, UnlinkIcon } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 import {
@@ -13,6 +13,7 @@ export const SERVICE_STATUS_LABEL_KEYS = {
   connected: "statusConnected",
   connecting: "statusConnecting",
   disconnected: "statusDisconnected",
+  auth_required: "oauthLoginRequiredState",
   error: "statusError",
 } as const
 
@@ -22,6 +23,7 @@ const STATUS_ICONS = {
   connected: CircleCheckBigIcon,
   connecting: Loader2Icon,
   disconnected: UnlinkIcon,
+  auth_required: LockKeyholeIcon,
   error: AlertCircleIcon,
 } as const
 
@@ -31,9 +33,9 @@ function statusVariant(status: ServiceDisplayStatus) {
   return "secondary" as const
 }
 
-export function ServiceStatusBadge({ state }: { state: ServiceState }) {
+export function ServiceStatusBadge({ state, config }: { state: ServiceState; config?: unknown }) {
   const { t } = useI18n()
-  const status = deriveServiceDisplayStatus(state)
+  const status = deriveServiceDisplayStatus(state, config)
 
   return (
     <Badge variant={statusVariant(status)} title={`${state.readiness.reason} · ${state.health}`}>

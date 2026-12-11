@@ -1,7 +1,15 @@
 import { useState } from "react"
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import {
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type UseMutationResult,
+} from "@tanstack/react-query"
 import { ChevronRightIcon } from "lucide-react"
 import { toast } from "sonner"
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
+import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
 import { appApi } from "@/lib/api/client"
 import {
   DIALOG_SIZE,
@@ -35,14 +43,11 @@ import {
 import { McpfsPathBrowser } from "@/features/mcpfs/mcpfs-path-browser"
 import { PanelCard } from "@/components/shared/panel-card"
 import { breadcrumbUppercase, WorkspaceBreadcrumb } from "@/components/shared/workspace-page-header"
-import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
 import {
   WORKSPACE_LIST_INSET_CLASSNAME,
   WORKSPACE_PANEL_CLASSNAME,
-  WORKSPACE_TABS_CLASSNAME,
   WORKSPACE_TOOLBAR_CLASSNAME,
 } from "@/components/shared/workspace-toolbar"
-import { WorkspaceTabsList } from "@/components/shared/workspace-tabs-list"
 import { useI18n } from "@/lib/i18n-context"
 
 /** Where the scope's default publish lands: ~/.mcpstore/mcpfs/<scope>. */
@@ -60,6 +65,9 @@ export function mcpfsScopeDirName(scopeId: string): string {
  * the root, every entry below is what the last publish or refresh wrote.
  * Files are shown as entries; none of them runs. The surface preview lands
  * here later as another tab.
+ *
+ * The publish path and its actions sit in the tab toolbar, right-aligned next
+ * to the tab strip, so the whole body below is browsing surface.
  */
 export function McpfsScopeDetailView({
   scopeId,
@@ -70,6 +78,7 @@ export function McpfsScopeDetailView({
 }) {
   const { t } = useI18n()
   const scopeTitle = scopeId === "store" ? t("store") : scopeId
+  const { status, busy, manage, published, path, generation } = useScopePublication(scopeId)
 
   return (
     <>
@@ -84,21 +93,52 @@ export function McpfsScopeDetailView({
       />
 
       <PanelCard className={WORKSPACE_PANEL_CLASSNAME}>
-        <Tabs defaultValue="path" className={WORKSPACE_TABS_CLASSNAME}>
-          <div className={WORKSPACE_TOOLBAR_CLASSNAME}>
-            <WorkspaceTabsList value="path">
-              <TabsTrigger value="path" className="flex-none">
-                {t("mcpfsPathTab")}
-              </TabsTrigger>
-            </WorkspaceTabsList>
-          </div>
-          <TabsContent
-            value="path"
-            className={`mt-0 flex min-h-0 flex-1 flex-col overflow-hidden ${WORKSPACE_LIST_INSET_CLASSNAME}`}
-          >
-            <ScopePublication key={scopeId} scopeId={scopeId} detail />
-          </TabsContent>
-        </Tabs>
+        <div className={WORKSPACE_TOOLBAR_CLASSNAME}>
+          {published && path ? (
+            <span
+              className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground"
+              title={path}
+            >
+              {path}
+            </span>
+          ) : (
+            <span className="flex-1" />
+          )}
+          <ScopeActions scopeId={scopeId} published={published} busy={busy} manage={manage} />
+        </div>
+        <div
+          className={`flex min-h-0 flex-1 flex-col overflow-hidden ${WORKSPACE_LIST_INSET_CLASSNAME}`}
+        >
+          {status.isError ? (
+            <div className="flex flex-wrap items-center gap-2 px-1 py-2 text-sm" role="alert">
+              <span>
+                {t("mcpfsStatusError")}: {status.error.message}
+              </span>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={status.isFetching}
+                onClick={() => void status.refetch()}
+              >
+                {t("retry")}
+              </Button>
+            </div>
+          ) : !status.data ? (
+            <div className="flex items-center gap-2 px-1 py-2 text-sm" role="status">
+              <Spinner />
+              {t("loading")}
+            </div>
+          ) : published ? (
+            <McpfsPathBrowser key={generation} scopeId={scopeId} />
+          ) : (
+            <Empty className="min-h-40">
+              <EmptyHeader>
+                <EmptyTitle>{t("mcpfsUnpublishedTitle")}</EmptyTitle>
+                <EmptyDescription>{t("mcpfsUnpublished")}</EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          )}
+        </div>
       </PanelCard>
     </>
   )
@@ -111,18 +151,10 @@ export function McpfsScopeEntryRow({ scopeId, onOpen }: { scopeId: string; onOpe
 type ScopeStatus = { published: boolean; path: string; generation: number | null }
 type Action = "publish" | "refresh" | "reset" | "delete"
 
-function ScopePublication({
-  scopeId,
-  detail,
-  onOpen,
-}: {
-  scopeId: string
-  detail?: boolean
-  onOpen?: () => void
-}) {
+/** Status query + manage mutation for one scope, shared by every surface. */
+function useScopePublication(scopeId: string, onDeleted?: () => void) {
   const { t } = useI18n()
   const client = useQueryClient()
-  const [viewOpen, setViewOpen] = useState(false)
   const status = useQuery({
     queryKey: ["mcpfs", "status", scopeId],
     queryFn: () => appApi<ScopeStatus>(`/mcpfs/status?scope=${encodeURIComponent(scopeId)}`),
@@ -137,7 +169,7 @@ function ScopePublication({
         body: JSON.stringify({ scope: scopeId, action }),
       }),
     onSuccess: async (_, action) => {
-      if (action === "delete") setViewOpen(false)
+      if (action === "delete") onDeleted?.()
       await client.invalidateQueries({
         queryKey: ["mcpfs"],
         predicate: (q) => q.queryKey[2] === scopeId,
@@ -146,38 +178,34 @@ function ScopePublication({
     },
     onError: (error) => toast.error(error.message),
   })
-  if (!status.data || status.isError) {
-    return (
-      <div
-        className="flex flex-wrap items-center gap-2 px-4 py-3 text-sm"
-        role={status.isError ? "alert" : "status"}
-      >
-        {status.isError ? (
-          <>
-            <span>
-              {t("mcpfsStatusError")}: {status.error.message}
-            </span>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={status.isFetching}
-              onClick={() => void status.refetch()}
-            >
-              {t("retry")}
-            </Button>
-          </>
-        ) : (
-          <>
-            <Spinner />
-            {t("loading")}
-          </>
-        )}
-      </div>
-    )
+
+  return {
+    status,
+    busy,
+    manage,
+    published: status.data?.published ?? false,
+    path: status.data?.path,
+    generation: status.data?.generation ?? null,
   }
-  const { published, path, generation } = status.data
-  const actions = (
-    <div className="flex flex-wrap items-center gap-2" aria-busy={busy}>
+}
+
+type ManageMutation = UseMutationResult<unknown, Error, Action>
+
+/** Publish / refresh / reset / delete controls for one scope's snapshot. */
+function ScopeActions({
+  scopeId,
+  published,
+  busy,
+  manage,
+}: {
+  scopeId: string
+  published: boolean
+  busy: boolean
+  manage: ManageMutation
+}) {
+  const { t } = useI18n()
+  return (
+    <div className="flex shrink-0 flex-wrap items-center gap-2" aria-busy={busy}>
       {busy && <Spinner aria-label={t("loading")} />}
       {published ? (
         <>
@@ -187,6 +215,7 @@ function ScopePublication({
             disabled={busy}
             onClick={() => manage.mutate("refresh")}
           >
+            <RefreshCwSpinIcon data-icon="inline-start" spinning={busy} />
             {t("refresh")}
           </Button>
           {(["reset", "delete"] as const).map((action) => (
@@ -226,6 +255,43 @@ function ScopePublication({
       )}
     </div>
   )
+}
+
+function ScopePublication({ scopeId, onOpen }: { scopeId: string; onOpen?: () => void }) {
+  const { t } = useI18n()
+  const [viewOpen, setViewOpen] = useState(false)
+  const { status, busy, manage, published, path } = useScopePublication(scopeId, () =>
+    setViewOpen(false),
+  )
+
+  if (status.isError) {
+    return (
+      <div className="flex flex-wrap items-center gap-2 px-4 py-3 text-sm" role="alert">
+        <span>
+          {t("mcpfsStatusError")}: {status.error.message}
+        </span>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={status.isFetching}
+          onClick={() => void status.refetch()}
+        >
+          {t("retry")}
+        </Button>
+      </div>
+    )
+  }
+  if (!status.data) {
+    return (
+      <div className="flex flex-wrap items-center gap-2 px-4 py-3 text-sm" role="status">
+        <Spinner />
+        {t("loading")}
+      </div>
+    )
+  }
+  const actions = (
+    <ScopeActions scopeId={scopeId} published={published} busy={busy} manage={manage} />
+  )
   return (
     <>
       <div className="flex items-center justify-between gap-4 px-4 py-3.5">
@@ -237,7 +303,7 @@ function ScopePublication({
             <span className="break-all font-mono">{path}</span>
           </p>
         </div>
-        {published && !detail ? (
+        {published ? (
           <button
             type="button"
             className="flex shrink-0 cursor-pointer items-center"
@@ -250,16 +316,13 @@ function ScopePublication({
           actions
         )}
       </div>
-      {published &&
-        (detail ? (
-          <McpfsPathBrowser key={generation} scopeId={scopeId} />
-        ) : (
-          <Dialog open={viewOpen} onOpenChange={setViewOpen}>
-            <SnapshotDialog scopeId={scopeId} path={path} onOpen={onOpen}>
-              {actions}
-            </SnapshotDialog>
-          </Dialog>
-        ))}
+      {published && (
+        <Dialog open={viewOpen} onOpenChange={setViewOpen}>
+          <SnapshotDialog scopeId={scopeId} path={path ?? ""} onOpen={onOpen}>
+            {actions}
+          </SnapshotDialog>
+        </Dialog>
+      )}
     </>
   )
 }

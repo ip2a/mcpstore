@@ -1,4 +1,4 @@
-import { AlertCircleIcon, CircleCheckBigIcon, Loader2Icon } from "lucide-react"
+import { AlertCircleIcon, CircleCheckBigIcon, Loader2Icon, LockKeyholeIcon } from "lucide-react"
 
 import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
@@ -44,12 +44,12 @@ export function ServiceListCard({
     String(service.effective_config?.description || "").trim() ||
     endpoint
   const scopeLabel = service.scope.type === "store" ? "store" : service.scope.agent_id
-  const status = deriveServiceDisplayStatus(service.state)
+  const status = deriveServiceDisplayStatus(service.state, service.effective_config)
   const connected = status === "connected"
   const statusColorClass =
     status === "connected"
       ? "text-emerald-500"
-      : status === "connecting"
+      : status === "connecting" || status === "auth_required"
         ? "text-amber-500"
         : status === "error"
           ? "text-destructive"
@@ -84,6 +84,8 @@ export function ServiceListCard({
             <CircleCheckBigIcon className={cn("size-3.5 shrink-0", statusColorClass)} />
           ) : status === "connecting" ? (
             <Loader2Icon className={cn("size-3.5 shrink-0 animate-spin", statusColorClass)} />
+          ) : status === "auth_required" ? (
+            <LockKeyholeIcon className={cn("size-3.5 shrink-0", statusColorClass)} />
           ) : status === "error" ? (
             <AlertCircleIcon className={cn("size-3.5 shrink-0", statusColorClass)} />
           ) : null}

@@ -36,6 +36,7 @@ const STATUS_LABEL_KEYS: Record<ServiceDisplayStatus, string> = {
   connected: "filterConnected",
   connecting: "filterConnecting",
   disconnected: "filterDisconnected",
+  auth_required: "oauthLoginRequiredState",
   error: "filterError",
 }
 const rowClass = "grid min-w-0 gap-2"

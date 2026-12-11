@@ -1018,7 +1018,6 @@ mcpfsPickADirectoryDescription: "从左侧列表中选择一项，查看它的�
 mcpfsRootParentEmpty: "这已是发布目录的顶层。"
 mcpfsUnpublishedTitle: "尚未发布目录"
 mcpfsUnpublished: "此作用域尚未在本机发布目录。"
-mcpfsPathTab: "浏览路径"
 clientsWorkspaceTitle: "Agents"
 clientsWorkspaceDescription: "{count} 个 Agent · 分别管理网关访问和客户端配置"
 clientsLoadFailed: "客户端清单加载失败"

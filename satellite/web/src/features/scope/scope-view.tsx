@@ -4,6 +4,7 @@ import {
   AlertCircleIcon,
   ChevronRightIcon,
   CircleCheckBigIcon,
+  LockKeyholeIcon,
   Loader2Icon,
   PlusIcon,
 } from "lucide-react"
@@ -83,6 +84,7 @@ function scopeMcpUrl(
 const SCOPE_STATUS_ORDER: ServiceDisplayStatus[] = [
   "connected",
   "disconnected",
+  "auth_required",
   "error",
   "connecting",
 ]
@@ -91,6 +93,7 @@ const SCOPE_STATUS_COLOR: Record<ServiceDisplayStatus, string> = {
   connected: "text-emerald-500",
   connecting: "text-amber-500",
   disconnected: "text-muted-foreground",
+  auth_required: "text-amber-500",
   error: "text-destructive",
 }
 
@@ -503,7 +506,7 @@ function ScopeServiceRow({
   const title = service.display_name?.trim() || service.service_name
   const endpoint = getServiceEndpointLabel(service)
   const configLine = endpoint || service.service_name
-  const status = deriveServiceDisplayStatus(service.state)
+  const status = deriveServiceDisplayStatus(service.state, service.effective_config)
   const toolCount = service.tool_count ?? service.tools?.length ?? 0
   const transport = getServiceTransport(service)
   const transportLabel =
@@ -513,6 +516,8 @@ function ScopeServiceRow({
       <CircleCheckBigIcon className="size-3.5 shrink-0 text-emerald-500" />
     ) : status === "connecting" ? (
       <Loader2Icon className="size-3.5 shrink-0 animate-spin text-amber-500" />
+    ) : status === "auth_required" ? (
+      <LockKeyholeIcon aria-label={t("oauthLoginRequiredState")} className="size-3.5 shrink-0 text-amber-500" />
     ) : status === "error" ? (
       <AlertCircleIcon className="size-3.5 shrink-0 text-destructive" />
     ) : null
@@ -559,10 +564,11 @@ function ScopeListCard({
       connected: 0,
       connecting: 0,
       disconnected: 0,
+      auth_required: 0,
       error: 0,
     }
     for (const service of services) {
-      counts[deriveServiceDisplayStatus(service.state)] += 1
+      counts[deriveServiceDisplayStatus(service.state, service.effective_config)] += 1
     }
     return SCOPE_STATUS_ORDER.flatMap((status) => {
       const count = counts[status]

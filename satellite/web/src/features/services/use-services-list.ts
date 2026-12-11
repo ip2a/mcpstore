@@ -22,12 +22,14 @@ export const SERVICE_STATUS_OPTIONS: ServiceDisplayStatus[] = [
   "connected",
   "connecting",
   "disconnected",
+  "auth_required",
   "error",
 ]
 
 export const DEFAULT_STATUS_SORT_PRIORITY: ServiceDisplayStatus[] = [
   "connected",
   "connecting",
+  "auth_required",
   "error",
   "disconnected",
 ]
@@ -76,8 +78,8 @@ function compareBySort(
       return ordered || compareName(a, b)
     }
     return (
-      statusRank(spec.priority, deriveServiceDisplayStatus(a.state)) -
-        statusRank(spec.priority, deriveServiceDisplayStatus(b.state)) || compareName(a, b)
+      statusRank(spec.priority, deriveServiceDisplayStatus(a.state, a.effective_config)) -
+        statusRank(spec.priority, deriveServiceDisplayStatus(b.state, b.effective_config)) || compareName(a, b)
     )
   }
 }
@@ -165,7 +167,7 @@ export function useServicesList(services: ServiceInstance[]) {
         if (agentFilter && service.scope.agent_id !== agentFilter) return false
       }
 
-      if (statusSet && !statusSet.has(deriveServiceDisplayStatus(service.state))) return false
+      if (statusSet && !statusSet.has(deriveServiceDisplayStatus(service.state, service.effective_config))) return false
       return true
     })
   }, [agentFilter, orderedServices, query, scopeFilter, statusFilter])

@@ -61,35 +61,7 @@ import {
 
 type Translate = ReturnType<typeof useI18n>["t"]
 
-/** The user's authentication method intent, derived from the effective
- * config (`auth_method` field + grant type). Mirrors the backend
- * `AuthMethod` enum; absent field = Auto. */
-export type EffectiveAuthMethod =
-  | "auto"
-  | "none"
-  | "bearer"
-  | "oauth"
-  | "client_credentials"
-  | "jwt_bearer"
-
-export function effectiveAuthMethod(effectiveConfig: unknown): EffectiveAuthMethod {
-  if (!isRecord(effectiveConfig)) return "auto"
-  const method = effectiveConfig.auth_method
-  if (
-    method === "none" ||
-    method === "bearer" ||
-    method === "oauth" ||
-    method === "client_credentials" ||
-    method === "jwt_bearer"
-  ) {
-    return method
-  }
-  const authType = isRecord(effectiveConfig.auth) ? effectiveConfig.auth.type : undefined
-  if (authType === "oauth_authorization_code") return "oauth"
-  if (authType === "oauth_client_credentials") return "client_credentials"
-  if (authType === "oauth_jwt_bearer") return "jwt_bearer"
-  return "auto"
-}
+import { effectiveAuthMethod } from "@/features/services/service-display-status"
 
 const KEYRING_MISSING_KEYS: Record<KeyringCredential, string> = {
   secret: "authChallengeKeyringSecretMissing",

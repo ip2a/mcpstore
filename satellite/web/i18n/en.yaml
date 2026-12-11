@@ -1017,7 +1017,6 @@ mcpfsPickADirectoryDescription: "Choose one from the list on the left to see wha
 mcpfsRootParentEmpty: "This is the top of the published directory."
 mcpfsUnpublishedTitle: "No published directory"
 mcpfsUnpublished: "No directory has been published for this scope on this machine."
-mcpfsPathTab: "Browse path"
 clientsWorkspaceTitle: "Agents"
 clientsWorkspaceDescription: "{count} agents · manage gateway access and client configuration separately"
 clientsLoadFailed: "Failed to load clients"

@@ -44,7 +44,7 @@ export function ServiceStatusActionsDialog({
         </DialogHeader>
         <div className="flex items-center gap-2">
           <span className="text-sm text-muted-foreground">{t("current")}</span>
-          <ServiceStatusBadge state={currentState} />
+          <ServiceStatusBadge state={currentState} config={service.effective_config} />
         </div>
         <div className="flex flex-col gap-2">
           <ServiceConnectionButton

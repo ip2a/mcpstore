@@ -261,7 +261,7 @@ function ServiceCardDialogBody({
   }, [connectWatchFromMs, connecting, sessionFrames.sessionId])
 
   const connected = isServiceRunning(service.state)
-  const status = deriveServiceDisplayStatus(service.state)
+  const status = deriveServiceDisplayStatus(service.state, service.effective_config)
   // Dialog chrome uses list projection first; route query stays for the editor pane.
   const routeQuery = useServiceRouteQuery(service.service_name, service.scope)
   const serviceRoute = routeQuery.data?.override
@@ -312,7 +312,7 @@ function ServiceCardDialogBody({
         {/* A sign-in need the user can act on here: a 401 on the connection
             (recorded as a failure) or a challenge on a tool result (the
             session stays open, so only the auth view carries it). */}
-        {(isAuthFailure(service) || authChallenge) && (
+        {(status === "auth_required" || isAuthFailure(service) || authChallenge) && (
           <div className="shrink-0 border-b px-5 py-3" aria-live="polite">
             <ServiceAuthPanel service={service} />
           </div>
