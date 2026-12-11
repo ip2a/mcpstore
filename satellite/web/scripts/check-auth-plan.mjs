@@ -38,6 +38,34 @@ async function main() {
     }
   }
 
+  // Capture the actual POST without touching the user's daemon or OAuth state.
+  const { addServiceFromConfig } = await jiti.import(`${WEB}/src/lib/api/service-config.ts`)
+  const savedFetch = globalThis.fetch
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage")
+  try {
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null } })
+    const base = { transport: "streamable-http", url: "https://example.invalid/mcp" }
+    const grant = { type: "oauth_authorization_code" }
+    let posted
+    globalThis.fetch = async (path, options) => {
+      if (path === "/api/config?format=native") {
+        return Response.json({ success: true, data: { mcpServers: { ali: base } } })
+      }
+      if (path !== "/api/services/ali" || options.method !== "POST") throw new Error(`Unexpected request ${path}`)
+      posted = JSON.parse(options.body)
+      return Response.json({ success: true, data: {} })
+    }
+    const config = fieldsToConfig(configToFields({ ...base, auth_method: "auto", auth: grant }))
+    await addServiceFromConfig({ name: "ali", scope: { type: "agent", agent_id: "codex" }, config })
+    check("adding logged-in service in another scope preserves shared base", posted, {
+      ...base, _mcpstore: { scopes: { agents: { codex: { config: { auth: grant } } } } },
+    })
+  } finally {
+    globalThis.fetch = savedFetch
+    if (storage) Object.defineProperty(globalThis, "localStorage", storage)
+    else delete globalThis.localStorage
+  }
+
   const machine = (overrides = {}) => ({
     ...DEFAULT_SERVICE_CONFIG_FIELDS,
     transport: "streamable-http",

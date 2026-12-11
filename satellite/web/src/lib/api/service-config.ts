@@ -65,7 +65,25 @@ export async function addServiceFromConfig(input: {
   handshakeMode?: HandshakeMode
   protocolVersion?: string
 }) {
+  const base = { ...input.config }
   const descriptor: ScopeDescriptor = {}
+  if ("auth" in base || "auth_method" in base) {
+    // Older definitions may already own a shared grant. Preserve that base
+    // exactly; the form describes authentication for the selected scope.
+    const native = await api<{ mcpServers: Record<string, Record<string, unknown>> }>(
+      "/config?format=native",
+    )
+    if (Object.prototype.hasOwnProperty.call(native.mcpServers, input.name)) {
+      const definition = native.mcpServers[input.name]
+      const scopeConfig: Record<string, unknown> = {}
+      for (const key of ["auth", "auth_method"]) {
+        if (key in base) scopeConfig[key] = base[key]
+        if (key in definition) base[key] = definition[key]
+        else delete base[key]
+      }
+      descriptor.config = scopeConfig
+    }
+  }
   const scopes =
     input.scope.type === "store"
       ? { store: descriptor }
@@ -75,7 +93,7 @@ export async function addServiceFromConfig(input: {
       ? (input.config._mcpstore as Record<string, unknown>)
       : {}
   const payload = {
-    ...input.config,
+    ...base,
     _mcpstore: {
       ...existing,
       scopes,
