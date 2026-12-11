@@ -242,7 +242,7 @@ export function AddServicePlaygroundAside({
           className="h-9 w-fit max-w-full shrink-0 justify-start overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
         >
           <TabsTrigger value="preview" className="flex-none">
-            Preview
+            {t("preview")}
           </TabsTrigger>
           <TabsTrigger value="profile" className="flex-none">
             {t("profile")}
@@ -284,7 +284,7 @@ export function AddServicePlaygroundAside({
                       onAgentIdChange?.(value)
                     }}
                   >
-                    <SelectTrigger id="aside-add-service-scope" className="w-40 max-w-[10rem]">
+                    <SelectTrigger id="aside-add-service-scope" className="w-52 max-w-[13rem]">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>

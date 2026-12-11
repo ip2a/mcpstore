@@ -422,7 +422,7 @@ function ServiceCardDialogBody({
                   className="h-9 w-fit max-w-full shrink-0 justify-start overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
                 >
                   <TabsTrigger value="preview" className="flex-none">
-                    Preview
+                    {t("preview")}
                   </TabsTrigger>
                   <TabsTrigger value="edit" className="flex-none">
                     {t("edit")}
@@ -434,7 +434,7 @@ function ServiceCardDialogBody({
                     {t("gateway")}
                   </TabsTrigger>
                   <TabsTrigger value="sessions" className="flex-none">
-                    Sessions
+                    {t("sessions")}
                   </TabsTrigger>
                 </TabsList>
 
@@ -475,7 +475,7 @@ function ServiceCardDialogBody({
                         <FieldLabel htmlFor="card-service-scope">{t("scope")}</FieldLabel>
                         <Input
                           id="card-service-scope"
-                          className="w-40 max-w-[10rem]"
+                          className="w-52 max-w-[13rem]"
                           value={scopeLabel}
                           readOnly
                         />

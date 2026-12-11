@@ -20,7 +20,6 @@ import {
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
 import { useServiceTabsPrefsMutation } from "@/features/mcp-registry/use-service-tabs-prefs-mutation"
-import { scopeLabelFromView } from "@/features/mcp-registry/scope-view"
 import { ToolsFilterDialog, type ToolSortBy } from "@/features/tools/tools-filter-dialog"
 import { useToolsRegistry } from "@/features/tools/use-tools-registry"
 import { useI18n } from "@/lib/i18n-context"
@@ -40,19 +39,20 @@ export function ToolsView(props: {
   const { saveServiceTabsPrefs } = useServiceTabsPrefsMutation()
   const {
     activeFilterCount,
-    agentId,
     agentIds,
+    allInstances,
+    scopedInstances,
     error,
     errorMessage,
     loadTools,
     loading,
     query,
-    selectedScope,
+    scopeKeys,
     instanceId,
     scopeInstances,
     serviceTabsPrefs,
     setQuery,
-    setSelectedScope,
+    setScopeKeys,
     setInstanceId,
     clearToolPolicy,
     setVisibilityFilter,
@@ -66,9 +66,11 @@ export function ToolsView(props: {
   useEffect(() => {
     if (!focusInstanceId) return
     if (!scopeInstances.some((instance) => instance.instance_id === focusInstanceId)) {
-      // Narrowed scope filter may hide it — widen to All first.
-      if (selectedScope.type !== "all") {
-        setSelectedScope({ type: "all" })
+      if (loading || !allInstances.some((instance) => instance.instance_id === focusInstanceId)) return
+      if (!scopedInstances.some((instance) => instance.instance_id === focusInstanceId)) {
+        setScopeKeys(null)
+      } else if (visibilityFilter !== "all") {
+        setVisibilityFilter("all")
       }
       return
     }
@@ -79,9 +81,13 @@ export function ToolsView(props: {
     instanceId,
     onFocusConsumed,
     scopeInstances,
-    selectedScope.type,
+    loading,
+    allInstances,
+    scopedInstances,
+    visibilityFilter,
+    setVisibilityFilter,
     setInstanceId,
-    setSelectedScope,
+    setScopeKeys,
   ])
 
   const sortedTools = useMemo(() => {
@@ -114,6 +120,7 @@ export function ToolsView(props: {
       serviceTabs.find((tab) => tab.id === instanceId)?.label ||
       t("filterAll"),
   )
+  const scopeLabel = scopeKeys === null ? t("filterAll") : scopeKeys.length === 0 ? "0" : scopeKeys.map((key) => key === "store" ? t("store") : `${t("agent")} · ${key.slice(6)}`).join(", ")
   const isAllServices = instanceId === "all"
   const listCrumbs = isAllServices
     ? [
@@ -128,7 +135,7 @@ export function ToolsView(props: {
                 store: t("store"),
                 all: t("filterAll"),
               })
-            : breadcrumbUppercase(scopeLabelFromView(selectedScope, t)),
+            : breadcrumbUppercase(scopeLabel),
           onClick: () => setInstanceId("all"),
         },
         { label: serviceTabLabel },
@@ -143,7 +150,7 @@ export function ToolsView(props: {
         crumbs={listCrumbs}
         subtitle={t("toolRegistryDescription", {
           count: visibleTools.length,
-          scope: scopeLabelFromView(selectedScope, t),
+          scope: scopeLabel,
         })}
       />
 
@@ -166,7 +173,6 @@ export function ToolsView(props: {
               />
               <ToolsFilterDialog
                 activeFilterCount={activeFilterCount}
-                agentId={agentId}
                 agentIds={agentIds}
                 hideServiceFilter
                 instanceId={instanceId}
@@ -181,11 +187,11 @@ export function ToolsView(props: {
                     : undefined
                 }
                 onInstanceIdChange={setInstanceId}
-                onSelectedScopeChange={setSelectedScope}
+                onScopeKeysChange={setScopeKeys}
                 onServiceTabsPrefsChange={(prefs) => void saveServiceTabsPrefs(prefs)}
                 onSort={setSortBy}
                 onVisibilityFilterChange={setVisibilityFilter}
-                selectedScope={selectedScope}
+                scopeKeys={scopeKeys}
                 scopeInstances={scopeInstances}
                 serviceTabsPrefs={serviceTabsPrefs}
                 sortBy={sortBy}

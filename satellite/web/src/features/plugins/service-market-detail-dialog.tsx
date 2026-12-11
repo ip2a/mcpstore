@@ -211,7 +211,7 @@ export function ServiceMarketDetailDialog({
                   className="h-9 w-fit max-w-full shrink-0 justify-start overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
                 >
                   <TabsTrigger value="preview" className="flex-none">
-                    Preview
+                    {t("preview")}
                   </TabsTrigger>
                   <TabsTrigger value="info" className="flex-none">
                     {t("detail")}

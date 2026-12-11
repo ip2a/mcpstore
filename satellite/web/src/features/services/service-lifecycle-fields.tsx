@@ -17,7 +17,7 @@ import { useI18n } from "@/lib/i18n-context"
 import type { ServiceRestartPolicy, ServiceStartupPolicy } from "@/lib/api"
 
 const policyFieldClassName = "justify-between [&>[data-slot=field-label]]:flex-none"
-const policyTriggerClassName = "w-44 max-w-[11rem]"
+const policyTriggerClassName = "w-52 max-w-[13rem]"
 
 export function ServiceStartupPolicySelect({
   onChange,
@@ -32,7 +32,7 @@ export function ServiceStartupPolicySelect({
   return (
     <FieldGroup className="gap-2">
       <Field orientation="horizontal" className={policyFieldClassName}>
-        <FieldLabel>startup_policy</FieldLabel>
+        <FieldLabel>{t("startupPolicy")}</FieldLabel>
         <Select value={value} onValueChange={(next) => onChange(next as ServiceStartupPolicy)}>
           <SelectTrigger className={policyTriggerClassName}>
             <SelectValue />
@@ -70,7 +70,7 @@ export function ServiceRestartPolicySelect({
   return (
     <FieldGroup className="gap-2">
       <Field orientation="horizontal" className={policyFieldClassName}>
-        <FieldLabel>restart_policy</FieldLabel>
+        <FieldLabel>{t("restartPolicy")}</FieldLabel>
         <Select value={value} onValueChange={(next) => onChange(next as ServiceRestartPolicy)}>
           <SelectTrigger className={policyTriggerClassName}>
             <SelectValue />

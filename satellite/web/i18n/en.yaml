@@ -1424,3 +1424,8 @@ clientMcpClearWorkspaceTitle: Stop watching {name}?
 clientMcpClearWorkspaceHint: Removes this project from the list only. MCP config files and services on disk are not deleted.
 clientMcpProjectEmpty: This project has no MCP entries yet.
 clientsServersGlobal: Global
+preview: "Preview"
+sessions: "Sessions"
+log: "Log"
+startupPolicy: "Startup policy"
+restartPolicy: "Restart policy"
