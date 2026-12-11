@@ -25,7 +25,7 @@ export function useMcpRegistryEntries<T extends { instance_id: string }>({
   noun: string
 }) {
   const scopeState = useMcpRegistryScope({ agents, services })
-  const entryQuery = useScopeQuery(scopeState.selectedScope)
+  const entryQuery = useScopeQuery({ type: "all" })
   const instanceById = useMemo(
     () => new Map(scopeState.scopeInstances.map((instance) => [instance.instance_id, instance])),
     [scopeState.scopeInstances],
@@ -52,8 +52,6 @@ export function useMcpRegistryEntries<T extends { instance_id: string }>({
 
   async function reload() {
     try {
-      // refetch() ignores enabled:false — never force agent-scoped calls without an id.
-      if (scopeState.selectedScope.type === "agent" && !scopeState.selectedScope.agent_id) return
       const results = await Promise.allSettled([
         scopeState.scopeServicesQuery.refetch(),
         entryQuery.refetch(),

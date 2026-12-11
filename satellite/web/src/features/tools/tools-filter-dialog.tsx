@@ -1,7 +1,13 @@
 import { useState } from "react"
 import { FishingRodIcon } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
-import { DIALOG_DETAIL_GRID, DIALOG_DETAIL_RAIL, DIALOG_DETAIL_ASIDE, DIALOG_SIZE } from "@/components/shared/dialog-size"
+import {
+  DIALOG_DETAIL_GRID,
+  DIALOG_DETAIL_RAIL,
+  DIALOG_DETAIL_ASIDE,
+  DIALOG_SIZE,
+} from "@/components/shared/dialog-size"
+import { SketchCheckbox } from "@/components/shared/sketch-checkbox"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -14,8 +20,6 @@ import {
 } from "@/components/ui/dialog"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
-import { Label } from "@/components/ui/label"
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import {
   Select,
   SelectContent,
@@ -26,29 +30,13 @@ import {
 } from "@/components/ui/select"
 import {
   DEFAULT_SERVICE_TABS_PREFS,
-  type ServiceTabSort,
   type ServiceTabsPrefs,
 } from "@/features/mcp-registry/service-tabs-prefs"
-import { Switch } from "@/components/ui/switch"
 import { useI18n } from "@/lib/i18n-context"
-import { Checkbox } from "@/components/ui/checkbox"
 import type { ServiceInstance, ToolVisibilityFilter } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
 export type ToolSortBy = "name" | "service"
-
-function FilterChoice({ label, checked, onChange }: {
-  label: string
-  checked: boolean
-  onChange: (checked: boolean) => void
-}) {
-  return (
-    <label className="flex min-h-9 min-w-0 cursor-pointer items-center gap-2 rounded-md border px-3 py-2 text-sm hover:bg-muted/60 has-[[data-state=checked]]:border-primary/40 has-[[data-state=checked]]:bg-primary/5">
-      <Checkbox checked={checked} onCheckedChange={(value) => onChange(value === true)} />
-      <span className="truncate" title={label}>{label}</span>
-    </label>
-  )
-}
 
 export function ToolsFilterDialog(props: {
   activeFilterCount: number
@@ -61,6 +49,8 @@ export function ToolsFilterDialog(props: {
   onSort?: (value: ToolSortBy) => void
   onScopeKeysChange: (value: string[] | null) => void
   onVisibilityFilterChange: (value: ToolVisibilityFilter | "none") => void
+  /** Registry noun shown as the sort-group heading. */
+  noun: string
   scopeKeys: string[] | null
   scopeInstances: ServiceInstance[]
   serviceTabsPrefs?: ServiceTabsPrefs
@@ -156,50 +146,78 @@ export function ToolsFilterDialog(props: {
             </div>
           </div>
           <aside className={DIALOG_DETAIL_ASIDE}>
-            <Tabs defaultValue="filter" className="flex min-h-0 flex-1 flex-col gap-3 @min-[560px]:gap-4">
-              <TabsList variant="line" className="h-9 w-fit max-w-full shrink-0 justify-start overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+            <Tabs
+              defaultValue="filter"
+              className="flex min-h-0 flex-1 flex-col gap-3 @min-[560px]:gap-4"
+            >
+              <TabsList
+                variant="line"
+                className="h-9 w-fit max-w-full shrink-0 justify-start overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+              >
                 <TabsTrigger value="filter">{t("filter")}</TabsTrigger>
-                {props.onSort ? (
+                {props.onSort || props.onServiceTabsPrefsChange ? (
                   <TabsTrigger value="sort">{t("sortLabel")}</TabsTrigger>
-                ) : null}
-                {props.onServiceTabsPrefsChange ? (
-                  <TabsTrigger value="serviceTabs">{t("serviceTabsPrefsLabel")}</TabsTrigger>
                 ) : null}
               </TabsList>
 
-              <TabsContent value="filter" className="min-h-0 overflow-y-auto [scrollbar-width:none]">
+              <TabsContent
+                value="filter"
+                className="min-h-0 overflow-y-auto [scrollbar-width:none]"
+              >
                 <FieldGroup>
                   <div className="flex flex-col gap-6">
                     <fieldset className="min-w-0">
                       <legend className="mb-2 text-sm font-medium">{t("availability")}</legend>
                       <div className="grid grid-cols-2 gap-2">
                         {(["available", "removed"] as const).map((status) => (
-                          <FilterChoice key={status} label={t(status === "available" ? "available" : "filterRemoved")}
+                          <SketchCheckbox
+                            key={status}
                             checked={draftVisibility === "all" || draftVisibility === status}
-                            onChange={(checked) => {
+                            onCheckedChange={(checked) => {
                               const other = status === "available" ? "removed" : "available"
-                              const hasOther = draftVisibility === other || draftVisibility === "all"
-                              setDraftVisibility(checked ? (hasOther ? "all" : status) : (hasOther ? other : "none"))
+                              const hasOther =
+                                draftVisibility === other || draftVisibility === "all"
+                              setDraftVisibility(
+                                checked ? (hasOther ? "all" : status) : hasOther ? other : "none",
+                              )
                             }}
-                          />
+                          >
+                            <span
+                              className="truncate"
+                              title={t(status === "available" ? "available" : "filterRemoved")}
+                            >
+                              {t(status === "available" ? "available" : "filterRemoved")}
+                            </span>
+                          </SketchCheckbox>
                         ))}
                       </div>
                     </fieldset>
                     <fieldset className="min-w-0 border-t pt-3">
                       <legend className="sr-only">{t("scope")}</legend>
-                      <div className="mb-2 flex items-center justify-between gap-2">
-                        <span className="text-sm font-medium">{t("scope")}</span>
-                        <FilterChoice label={t("filterAll")}
+                      <div className="grid grid-cols-1 gap-2 @min-[400px]:grid-cols-3">
+                        <SketchCheckbox
                           checked={selected.length === scopeKeys.length}
-                          onChange={(checked) => setDraftScopes(checked ? null : [])}
-                        />
-                      </div>
-                      <div className="grid grid-cols-1 gap-2 @min-[400px]:grid-cols-2">
+                          onCheckedChange={(checked) => setDraftScopes(checked ? null : [])}
+                        >
+                          <span className="truncate" title={t("filterAll")}>
+                            {t("filterAll")}
+                          </span>
+                        </SketchCheckbox>
                         {scopeOptions.map(({ key, label }) => (
-                          <FilterChoice key={key} label={label} checked={selected.includes(key)} onChange={(checked) => {
-                            const next = checked ? [...selected, key] : selected.filter((item) => item !== key)
-                            setDraftScopes(next.length === scopeKeys.length ? null : next)
-                          }} />
+                          <SketchCheckbox
+                            key={key}
+                            checked={selected.includes(key)}
+                            onCheckedChange={(checked) => {
+                              const next = checked
+                                ? [...selected, key]
+                                : selected.filter((item) => item !== key)
+                              setDraftScopes(next.length === scopeKeys.length ? null : next)
+                            }}
+                          >
+                            <span className="truncate" title={label}>
+                              {label}
+                            </span>
+                          </SketchCheckbox>
                         ))}
                       </div>
                     </fieldset>
@@ -234,76 +252,76 @@ export function ToolsFilterDialog(props: {
                 </FieldGroup>
               </TabsContent>
 
-              {props.onSort ? (
-                <TabsContent value="sort" className="min-h-0 overflow-y-auto [scrollbar-width:none]">
-                  <div className="flex flex-col gap-3">
-                    <p className="text-sm text-muted-foreground">{t("sortHint")}</p>
-                    <RadioGroup
-                      value={pendingSort ?? undefined}
-                      onValueChange={(value) => setPendingSort(value as ToolSortBy)}
-                      className="flex flex-col gap-3"
-                    >
-                      <Field orientation="horizontal" className="items-center gap-2">
-                        <RadioGroupItem value="name" id="tool-sort-name" />
-                        <Label htmlFor="tool-sort-name" className="font-normal">
-                          {t("sortName")}
-                        </Label>
-                      </Field>
-                      <Field orientation="horizontal" className="items-center gap-2">
-                        <RadioGroupItem value="service" id="tool-sort-service" />
-                        <Label htmlFor="tool-sort-service" className="font-normal">
-                          {t("service")}
-                        </Label>
-                      </Field>
-                    </RadioGroup>
-                  </div>
-                </TabsContent>
-              ) : null}
+              {props.onSort || props.onServiceTabsPrefsChange ? (
+                <TabsContent
+                  value="sort"
+                  className="min-h-0 overflow-y-auto [scrollbar-width:none]"
+                >
+                  <div className="flex flex-col gap-6">
+                    {props.onSort ? (
+                      <fieldset className="min-w-0">
+                        <legend className="mb-2 text-sm font-medium">{props.noun}</legend>
+                        <div className="grid grid-cols-1 gap-2 @min-[400px]:grid-cols-2">
+                          {(["name", "service"] as const).map((value) => (
+                            <SketchCheckbox
+                              key={value}
+                              checked={pendingSort === value}
+                              onCheckedChange={(checked) => setPendingSort(checked ? value : null)}
+                            >
+                              <span
+                                className="truncate"
+                                title={t(value === "name" ? "sortName" : "service")}
+                              >
+                                {t(value === "name" ? "sortName" : "service")}
+                              </span>
+                            </SketchCheckbox>
+                          ))}
+                        </div>
+                      </fieldset>
+                    ) : null}
 
-              {props.onServiceTabsPrefsChange ? (
-                <TabsContent value="serviceTabs" className="min-h-0 overflow-y-auto [scrollbar-width:none]">
-                  <div className="flex flex-col gap-3">
-                    <RadioGroup
-                      value={draftServiceTabs.sort}
-                      onValueChange={(value) =>
-                        setDraftServiceTabs((current) => ({
-                          ...current,
-                          sort: value as ServiceTabSort,
-                        }))
-                      }
-                      className="flex flex-col gap-3"
-                    >
-                      <Field orientation="horizontal" className="items-center gap-2">
-                        <RadioGroupItem value="name" id="tool-service-tab-sort-name" />
-                        <Label htmlFor="tool-service-tab-sort-name" className="font-normal">
-                          {t("serviceTabsSortName")}
-                        </Label>
-                      </Field>
-                      <Field orientation="horizontal" className="items-center gap-2">
-                        <RadioGroupItem value="added_newest" id="tool-service-tab-sort-newest" />
-                        <Label htmlFor="tool-service-tab-sort-newest" className="font-normal">
-                          {t("serviceTabsSortAddedNewest")}
-                        </Label>
-                      </Field>
-                      <Field orientation="horizontal" className="items-center gap-2">
-                        <RadioGroupItem value="added_oldest" id="tool-service-tab-sort-oldest" />
-                        <Label htmlFor="tool-service-tab-sort-oldest" className="font-normal">
-                          {t("serviceTabsSortAddedOldest")}
-                        </Label>
-                      </Field>
-                    </RadioGroup>
-                    <Field orientation="horizontal" className="items-center justify-between gap-2">
-                      <Label htmlFor="tool-service-tab-show-disconnected" className="font-normal">
-                        {t("serviceTabsShowDisconnected")}
-                      </Label>
-                      <Switch
-                        id="tool-service-tab-show-disconnected"
-                        checked={draftServiceTabs.showDisconnected}
-                        onCheckedChange={(showDisconnected) =>
-                          setDraftServiceTabs((current) => ({ ...current, showDisconnected }))
-                        }
-                      />
-                    </Field>
+                    {props.onServiceTabsPrefsChange ? (
+                      <fieldset className="min-w-0 border-t pt-3">
+                        <legend className="mb-2 text-sm font-medium">Tab</legend>
+                        <div className="flex flex-wrap gap-2">
+                          {(
+                            [
+                              ["name", "serviceTabsSortName"],
+                              ["added_newest", "serviceTabsSortAddedNewest"],
+                              ["added_oldest", "serviceTabsSortAddedOldest"],
+                            ] as const
+                          ).map(([value, labelKey]) => (
+                            <SketchCheckbox
+                              key={value}
+                              className="w-auto"
+                              checked={draftServiceTabs.sort === value}
+                              onCheckedChange={(checked) => {
+                                if (!checked) return
+                                setDraftServiceTabs((current) => ({ ...current, sort: value }))
+                              }}
+                            >
+                              <span title={t(labelKey)}>{t(labelKey)}</span>
+                            </SketchCheckbox>
+                          ))}
+                        </div>
+                      </fieldset>
+                    ) : null}
+
+                    {props.onServiceTabsPrefsChange ? (
+                      <fieldset className="min-w-0 border-t pt-3">
+                        <legend className="mb-2 text-sm font-medium">{t("serviceTabsMisc")}</legend>
+                        <SketchCheckbox
+                          checked={draftServiceTabs.showDisconnected}
+                          onCheckedChange={(showDisconnected) =>
+                            setDraftServiceTabs((current) => ({ ...current, showDisconnected }))
+                          }
+                        >
+                          <span className="truncate" title={t("serviceTabsShowDisconnected")}>
+                            {t("serviceTabsShowDisconnected")}
+                          </span>
+                        </SketchCheckbox>
+                      </fieldset>
+                    ) : null}
                   </div>
                 </TabsContent>
               ) : null}

@@ -24,7 +24,6 @@ import {
   type RegistrySortBy,
 } from "@/features/mcp-registry/mcp-registry-filter-dialog"
 import { useServiceTabsPrefsMutation } from "@/features/mcp-registry/use-service-tabs-prefs-mutation"
-import { scopeLabelFromView } from "@/features/mcp-registry/scope-view"
 import { usePromptsRegistry } from "@/features/prompts/use-prompts-registry"
 import { useI18n } from "@/lib/i18n-context"
 import type { AgentItem, PromptInfo, ServiceInstance } from "@/lib/api"
@@ -39,7 +38,6 @@ export function PromptsView(props: {
   const { saveServiceTabsPrefs } = useServiceTabsPrefsMutation()
   const {
     activeFilterCount,
-    agentId,
     agentIds,
     error,
     errorMessage,
@@ -47,12 +45,12 @@ export function PromptsView(props: {
     loadPrompts,
     loading,
     query,
-    selectedScope,
     scopeInstances,
+    scopeKeys,
     serviceTabsPrefs,
     setInstanceId,
     setQuery,
-    setSelectedScope,
+    setScopeKeys,
     visiblePrompts,
   } = usePromptsRegistry({ agents: props.agents, services: props.services })
 
@@ -86,6 +84,14 @@ export function PromptsView(props: {
       serviceTabs.find((tab) => tab.id === instanceId)?.label ||
       t("filterAll"),
   )
+  const scopeLabel =
+    scopeKeys === null
+      ? t("allScopes")
+      : scopeKeys.length === 0
+        ? "—"
+        : scopeKeys
+            .map((key) => (key === "store" ? t("store") : `${t("agent")} · ${key.slice(6)}`))
+            .join(", ")
   const isAllServices = instanceId === "all"
   const listCrumbs = isAllServices
     ? [
@@ -100,7 +106,7 @@ export function PromptsView(props: {
                 store: t("store"),
                 all: t("filterAll"),
               })
-            : breadcrumbUppercase(scopeLabelFromView(selectedScope, t)),
+            : breadcrumbUppercase(scopeLabel),
           onClick: () => setInstanceId("all"),
         },
         { label: serviceTabLabel },
@@ -115,7 +121,7 @@ export function PromptsView(props: {
         crumbs={listCrumbs}
         subtitle={t("promptRegistryDescription", {
           count: visiblePrompts.length,
-          scope: scopeLabelFromView(selectedScope, t),
+          scope: scopeLabel,
         })}
       />
 
@@ -138,16 +144,16 @@ export function PromptsView(props: {
               />
               <McpRegistryFilterDialog
                 activeFilterCount={activeFilterCount}
-                agentId={agentId}
                 agentIds={agentIds}
                 hideServiceFilter
                 instanceId={instanceId}
+                noun={t("navPrompts")}
                 onInstanceIdChange={setInstanceId}
-                onSelectedScopeChange={setSelectedScope}
+                onScopeKeysChange={setScopeKeys}
                 onServiceTabsPrefsChange={(prefs) => void saveServiceTabsPrefs(prefs)}
                 onSort={setSortBy}
-                selectedScope={selectedScope}
                 scopeInstances={scopeInstances}
+                scopeKeys={scopeKeys}
                 serviceTabsPrefs={serviceTabsPrefs}
                 sortBy={sortBy}
               />
