@@ -27,10 +27,12 @@ const ABSOLUTE_MIN_INNER_WIDTH: f64 = 720.0;
 /// Height can shrink more aggressively than width; list pages scroll internally.
 const DESIGN_MIN_INNER_HEIGHT: f64 = 480.0;
 
-/// Default size targets Services 3×3 card grid with equal L/R insets:
-/// sidebar 192 + shell 24 + list px-4 32 + 3×256 + 2×16 gap = 1048;
+/// Default size targets Services 3×3 card grid with equal L/R insets.
+/// Sidebar 160 + shell 24 + list px-4 32 + pr-1 4 + 3×254.7 + 2×16 gap
+/// ≈ 1016; content area right of the sidebar stays 856px, matching the
+/// pre-resize design (was 1048 with a 192px sidebar).
 /// height ≈ chrome + 3×152 card rows (no 4th row peek).
-const DEFAULT_INNER_WIDTH: f64 = 1048.0;
+const DEFAULT_INNER_WIDTH: f64 = 1016.0;
 const DEFAULT_INNER_HEIGHT: f64 = 720.0;
 
 /// Loopback hosts that must bypass HTTP(S)_PROXY. The desktop shell and its

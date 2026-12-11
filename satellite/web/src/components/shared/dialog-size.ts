@@ -10,7 +10,7 @@
  * rail pinned to 28% so switching tabs never moves the column boundary.
  */
 
-/** Detail / settings / filter sheets: ~811×502 at the 1048×720 default window, max ~877×542. */
+/** Detail / settings / filter sheets: ~811×502 at the 1016×720 default window, max ~877×542. */
 export const DIALOG_SIZE =
   "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none [--dialog-h:min(70dvh,542px)] h-[var(--dialog-h)] w-[min(90vw,calc(var(--dialog-h)*1.618))]"
 
