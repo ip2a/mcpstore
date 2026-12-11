@@ -3,7 +3,7 @@ import { PlusIcon } from "lucide-react"
 
 import { AddServiceForm } from "@/features/services/add-service-form"
 import { Button } from "@/components/ui/button"
-import { DIALOG_FORM_SIZE } from "@/components/shared/dialog-size"
+import { DIALOG_SIZE } from "@/components/shared/dialog-size"
 import {
   Dialog,
   DialogContent,
@@ -53,7 +53,7 @@ export function AddServiceDialog(props: {
           </Button>
         </DialogTrigger>
       ) : null}
-      <DialogContent className={DIALOG_FORM_SIZE}>
+      <DialogContent className={DIALOG_SIZE}>
         <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle>{t("navAddService")}</DialogTitle>
         </DialogHeader>

@@ -10,7 +10,13 @@ import {
 const STORAGE_KEY = "mcpstore.sidebar.width"
 /** Fired by the settings "reset" button so the sidebar snaps back live. */
 export const SIDEBAR_RESET_EVENT = "mcpstore:sidebar-reset"
-export const SIDEBAR_DEFAULT_PX = 160
+/**
+ * Must stay paired with the desktop window default in
+ * `satellite/desktop/tauri/src/lib.rs` (`DEFAULT_INNER_WIDTH`): 192 + shell 24
+ * + list px-4 32 + 3×256 + 2×16 gap = 1048. Any other value leaves a dead
+ * strip on the right of the three-column card grid at the default window.
+ */
+export const SIDEBAR_DEFAULT_PX = 192
 /** Icon rail — narrowest draggable width. */
 export const SIDEBAR_MIN_PX = 56
 export const SIDEBAR_MAX_PX = 240
