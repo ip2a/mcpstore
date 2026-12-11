@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{
-    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::TrayIconBuilder,
     AppHandle, LogicalSize, Manager, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     WindowEvent,
@@ -665,6 +665,8 @@ struct TrayLabels {
     settings: &'static str,
     lightweight: &'static str,
     lightweight_tooltip: &'static str,
+    /// Submenu grouping the backend control items (▸ chevron is native).
+    gateway: &'static str,
     start: &'static str,
     stop: &'static str,
     quit: &'static str,
@@ -681,6 +683,7 @@ fn tray_labels() -> TrayLabels {
             settings: "设置",
             lightweight: "轻量模式",
             lightweight_tooltip: "mcpstore（轻量模式）",
+            gateway: "网关",
             start: "启动服务",
             stop: "停止服务",
             quit: "退出",
@@ -692,6 +695,7 @@ fn tray_labels() -> TrayLabels {
             settings: "Settings",
             lightweight: "Lightweight mode",
             lightweight_tooltip: "mcpstore (lightweight)",
+            gateway: "Gateway",
             start: "Start services",
             stop: "Stop services",
             quit: "Quit",
@@ -754,6 +758,7 @@ fn build_tray(app: &AppHandle) -> Result<()> {
     )?;
     let start = MenuItem::with_id(app, "tray-start", labels.start, true, None::<&str>)?;
     let stop = MenuItem::with_id(app, "tray-stop", labels.stop, true, None::<&str>)?;
+    let gateway = Submenu::with_items(app, labels.gateway, true, &[&start, &stop])?;
     let quit = MenuItem::with_id(app, "tray-quit", labels.quit, true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
@@ -763,8 +768,7 @@ fn build_tray(app: &AppHandle) -> Result<()> {
             &PredefinedMenuItem::separator(app)?,
             &lightweight,
             &PredefinedMenuItem::separator(app)?,
-            &start,
-            &stop,
+            &gateway,
             &PredefinedMenuItem::separator(app)?,
             &quit,
         ],

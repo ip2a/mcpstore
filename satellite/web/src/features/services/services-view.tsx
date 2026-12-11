@@ -62,7 +62,7 @@ export function ServicesView(props: {
   onOpenCardConsumed?: () => void
   onCheck: () => void
   onConnect: (service: ServiceInstance) => void
-  onAdded: () => Promise<void>
+  onAdded: (connectedInstanceId?: string) => Promise<void>
   onDelete: (service: ServiceInstance) => void
   onDisconnect: (service: ServiceInstance) => void
   onOpen: (service: ServiceInstance) => void

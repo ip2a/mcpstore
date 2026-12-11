@@ -127,6 +127,7 @@ function servicesForScope(services: ServiceInstance[], scope: ApiScopeView): Ser
 }
 
 export function ScopeView(props: {
+  onAddedAndConnecting?: (instanceId: string) => Promise<void>
   agents?: AgentItem[]
   scopeId?: string
   onScopeIdChange?: (scopeId: string | null) => void
@@ -374,8 +375,9 @@ export function ScopeView(props: {
         open={addServiceOpen}
         showTrigger={false}
         onOpenChange={setAddServiceOpen}
-        onAdded={async () => {
+        onAdded={async (id) => {
           await Promise.all([
+            id && props.onAddedAndConnecting?.(id),
             liveServicesQuery.refetch(),
             client.invalidateQueries({ queryKey: queryKeys.scopes }),
           ])

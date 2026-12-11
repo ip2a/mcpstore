@@ -109,7 +109,8 @@ export function App() {
     resetTarget,
     setDeleteTarget,
   } = useAppConfirmations({ refreshConfigQueries, runAction })
-  const handleServiceAdded = async () => {
+  const handleServiceAdded = async (connectedInstanceId?: string) => {
+    if (connectedInstanceId) setView({ name: "services", cardInstanceId: connectedInstanceId, cardTab: "sessions" })
     await refresh()
     await refreshServiceRegistryQueries()
   }
@@ -235,6 +236,7 @@ export function App() {
                   />
                 ) : view.name === "scope" ? (
                   <ScopeView
+                    onAddedAndConnecting={handleServiceAdded}
                     agents={agents}
                     scopeId={view.scopeId}
                     onScopeIdChange={(scopeId) =>
@@ -355,7 +357,7 @@ export function App() {
                     }}
                     onCheck={checkAllServices}
                     onConnect={connectServiceEntry}
-                    onDelete={setDeleteTarget}
+                    onDelete={removeServiceEntry}
                     onDisconnect={disconnectServiceEntry}
                     onOpen={(service) => setView({ name: "instance", addr: service })}
                     onRefresh={refresh}

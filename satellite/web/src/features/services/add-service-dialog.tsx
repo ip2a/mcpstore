@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils"
 export function AddServiceDialog(props: {
   className?: string
   initialScope?: ScopeView
-  onAdded: () => Promise<void>
+  onAdded: (connectedInstanceId?: string) => Promise<void>
   onOpenChange?: (open: boolean) => void
   open?: boolean
   showTrigger?: boolean
@@ -38,9 +38,9 @@ export function AddServiceDialog(props: {
     if (next) setSession((value) => value + 1)
   }
 
-  async function handleAdded() {
-    await props.onAdded()
+  async function handleAdded(connectedInstanceId?: string) {
     onOpenChange(false)
+    await props.onAdded(connectedInstanceId)
   }
 
   return (

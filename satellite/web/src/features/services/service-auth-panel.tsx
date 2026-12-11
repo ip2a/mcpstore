@@ -1,4 +1,5 @@
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react"
+import { createContext, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from "react"
+import { createPortal } from "react-dom"
 import {
   CopyIcon,
   ExternalLinkIcon,
@@ -59,7 +60,11 @@ import {
   type KeyringCredential,
 } from "@/features/services/service-config-draft"
 
+import { translate } from "@/lib/i18n-core"
+
+const SessionCardContext = createContext(false)
 type Translate = ReturnType<typeof useI18n>["t"]
+const english: Translate = (key, vars) => translate("en", key, vars)
 
 import { effectiveAuthMethod } from "@/features/services/service-display-status"
 
@@ -678,13 +683,11 @@ function ProtectedServiceGuidance({
     )
   }
 
-  if (handoff.dismissedAt) {
-    return (
-      <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-        <span>{t("authChallengeDismissed")}</span>
+  const loginActions = (
+      <LoginActions>
         <Button
-          size="sm"
-          variant="outline"
+          type="button"
+          variant={handoff.dismissedAt ? "outline" : "default"}
           onClick={() =>
             run(
               "login",
@@ -717,8 +720,19 @@ function ProtectedServiceGuidance({
           )}
           {t("oauthBrowserLogin")}
         </Button>
-      </div>
-    )
+        {!handoff.dismissedAt && (
+          <Button type="button" variant="ghost" disabled={Boolean(busy)}
+            onClick={() => dismissAuthHandoffPrompt(controller.handoffKey)}>
+            {t("authChallengeNotNow")}
+          </Button>
+        )}
+      </LoginActions>
+  )
+
+  if (handoff.dismissedAt) {
+    return <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+      <span>{t("authChallengeDismissed")}</span>{loginActions}
+    </div>
   }
 
   return (
@@ -731,52 +745,16 @@ function ProtectedServiceGuidance({
         <SignInReason challenge={auth?.tool_result_challenge} />
       )}
       <ServiceAuthHandoffError controller={controller} />
-      <div className="flex flex-wrap gap-2">
-        <Button
-          size="sm"
-          onClick={() =>
-            run(
-              "login",
-              async () => {
-                // The click is the opt-in: persist the Auto-resolved grant
-                // (pre-registered client when configured, else dynamic
-                // registration) via the auth-only scope patch — the method
-                // intent stays Auto — then start the browser login.
-                await patchServiceScopeAuth({
-                  serviceName: service.service_name,
-                  scope: service.scope,
-                  auth:
-                    isRecord(service.effective_config) && isRecord(service.effective_config.auth)
-                      ? { ...service.effective_config.auth }
-                      : { type: "oauth_authorization_code" },
-                  authMethod: "auto",
-                })
-                void queryClient.invalidateQueries({ queryKey: queryKeys.instance(service) })
-                return startInstanceAuthorization(service)
-              },
-              true,
-            )
-          }
-          disabled={Boolean(busy)}
-        >
-          {busy === "login" ? (
-            <Spinner data-icon="inline-start" />
-          ) : (
-            <LogInIcon data-icon="inline-start" />
-          )}
-          {t("oauthBrowserLogin")}
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => dismissAuthHandoffPrompt(controller.handoffKey)}
-          disabled={Boolean(busy)}
-        >
-          {t("authChallengeNotNow")}
-        </Button>
-      </div>
+      {loginActions}
     </div>
   )
+}
+
+export const LoginActionsTarget = createContext<HTMLElement | null>(null)
+
+function LoginActions({ children }: { children: ReactNode }) {
+  const target = useContext(LoginActionsTarget)
+  return target ? createPortal(children, target) : <div className="flex flex-wrap gap-2">{children}</div>
 }
 
 /** Why a sign-in is needed. For a challenge carried by a tool result (the
@@ -784,7 +762,8 @@ function ProtectedServiceGuidance({
  * that mcpstore does not replay the call, the user runs it again. Otherwise
  * the endpoint refused the connection itself. */
 function SignInReason({ challenge }: { challenge: ToolResultChallenge | null | undefined }) {
-  const { t } = useI18n()
+  const locale = useI18n()
+  const t = useContext(SessionCardContext) ? english : locale.t
   if (!challenge) {
     return <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
   }
@@ -832,14 +811,16 @@ export function ServiceAuthConnectionFields({
   })
 }
 
-export function ServiceAuthPanel({ service }: { service: ServiceInstance }) {
+export function ServiceAuthPanel({ service, sessionCard = false }: { service: ServiceInstance; sessionCard?: boolean }) {
   const controller = useServiceAuthController(service)
 
   return (
-    <div className="flex flex-col gap-3">
-      <ServiceAuthStatusView service={service} {...controller} />
-      <ServiceAuthFailure service={service} />
-      <ServiceAuthActionsView service={service} controller={controller} />
-    </div>
+    <SessionCardContext.Provider value={sessionCard}>
+      <div className={sessionCard ? "flex flex-col gap-0.5 text-xs" : "flex flex-col gap-3"}>
+        <ServiceAuthStatusView service={service} {...controller} compact={sessionCard} t={sessionCard ? english : controller.t} />
+        <ServiceAuthFailure service={service} />
+        <ServiceAuthActionsView service={service} controller={controller} />
+      </div>
+    </SessionCardContext.Provider>
   )
 }

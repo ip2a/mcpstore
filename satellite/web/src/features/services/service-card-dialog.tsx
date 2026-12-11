@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { useQueryClient } from "@tanstack/react-query"
-import { ArrowDownIcon, ArrowUpIcon, EyeIcon, RotateCwIcon, Trash2Icon } from "lucide-react"
+import { ArrowDownIcon, ArrowUpIcon, EyeIcon, LockKeyholeIcon, RotateCwIcon } from "lucide-react"
+import { AnimatedTrashIcon } from "@/components/ui/animated-trash-icon"
 
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
 import {
@@ -37,7 +38,7 @@ import {
   type ServiceRoutePaneHandle,
 } from "@/features/services/service-route-pane"
 import { isAuthFailure } from "@/features/services/auth-failure-hint"
-import { ServiceAuthPanel } from "@/features/services/service-auth-panel"
+import { LoginActionsTarget, ServiceAuthPanel } from "@/features/services/service-auth-panel"
 import { ServiceConfigFormFields } from "@/features/services/service-config-form-fields"
 import {
   isServiceRunning,
@@ -216,6 +217,9 @@ function ServiceCardDialogBody({
   const { t } = useI18n()
   const queryClient = useQueryClient()
   const [activeTab, setActiveTab] = useState<DetailAsideTab>(initialTab)
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [authSelected, setAuthSelected] = useState(false)
+  const [loginTarget, setLoginTarget] = useState<HTMLDivElement | null>(null)
   const [gatewayBusy, setGatewayBusy] = useState(false)
   /** After Connect, ignore older sessions so the left rail tracks this attempt. */
   const [connectWatchFromMs, setConnectWatchFromMs] = useState(0)
@@ -275,6 +279,12 @@ function ServiceCardDialogBody({
   const editScope = service.scope.type === "store" ? "store" : "agent"
   const editAgentId = service.scope.type === "agent" ? service.scope.agent_id : ""
 
+  const authPanel = (status === "auth_required" || isAuthFailure(service) || authChallenge) && (
+    <LoginActionsTarget.Provider value={loginTarget}>
+      <ServiceAuthPanel service={service} sessionCard={isSessionsTab} />
+    </LoginActionsTarget.Provider>
+  )
+
   function closeThen(action: () => void) {
     onOpenChange(false)
     action()
@@ -312,18 +322,14 @@ function ServiceCardDialogBody({
         {/* A sign-in need the user can act on here: a 401 on the connection
             (recorded as a failure) or a challenge on a tool result (the
             session stays open, so only the auth view carries it). */}
-        {(status === "auth_required" || isAuthFailure(service) || authChallenge) && (
-          <div className="shrink-0 border-b px-5 py-3" aria-live="polite">
-            <ServiceAuthPanel service={service} />
-          </div>
-        )}
+        {(!authSelected || !isSessionsTab) && <div hidden>{authPanel}</div>}
 
         <form
           className="flex min-h-0 flex-1 flex-col"
           onSubmit={(event) => void onFormSubmit(event)}
         >
           <div className={DIALOG_DETAIL_GRID}>
-            <QuietScroll className={DIALOG_DETAIL_RAIL}>
+            <QuietScroll className={cn(DIALOG_DETAIL_RAIL, isSessionsTab && authPanel && "flex max-h-48 @min-[560px]:max-h-none")}>
               {isSessionsTab ? (
                 <div className="flex h-full min-h-0 w-full flex-col gap-1">
                   {sessionFrames.loading ? (
@@ -347,10 +353,23 @@ function ServiceCardDialogBody({
                         key={frame.id}
                         frame={frame}
                         methods={sessionMethods}
-                        selected={frame.id === sessionFrames.selectedId}
-                        onSelect={() => sessionFrames.setSelectedId(frame.id)}
+                        selected={!(authSelected && authPanel) && frame.id === sessionFrames.selectedId}
+                        onSelect={() => {
+                          setAuthSelected(false)
+                          sessionFrames.setSelectedId(frame.id)
+                        }}
                       />
                     ))
+                  )}
+                  {authPanel && (
+                    <button type="button" lang="en" aria-pressed={authSelected} onClick={() => setAuthSelected(true)}
+                      className={cn("flex w-full min-w-0 shrink-0 flex-col gap-0.5 rounded-md border px-2.5 py-2 text-left", authSelected ? "border-border bg-secondary" : "border-border/60 hover:bg-muted/40")}>
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <LockKeyholeIcon aria-hidden className="size-3 shrink-0 text-amber-500" />
+                        <span className="truncate font-mono text-xs font-medium">{status === "auth_required" ? "Sign-in required" : "Authentication"}</span>
+                      </span>
+                      <span className="truncate pl-[1.125rem] text-[10px] text-muted-foreground">{status === "auth_required" ? "Browser login" : "View auth details"}</span>
+                    </button>
                   )}
                 </div>
               ) : (
@@ -493,7 +512,9 @@ function ServiceCardDialogBody({
                   value="sessions"
                   className="flex min-h-0 flex-1 flex-col overflow-hidden"
                 >
-                  {sessionFrames.loading ? (
+                  {authSelected && authPanel ? (
+                    <QuietScroll className="min-h-0 p-3">{authPanel}</QuietScroll>
+                  ) : sessionFrames.loading ? (
                     <PageSkeleton />
                   ) : sessionFrames.selected ? (
                     <FrameDetailPane frame={sessionFrames.selected} insetClassName="px-0 py-0" />
@@ -524,11 +545,32 @@ function ServiceCardDialogBody({
                 <Button
                   type="button"
                   variant="destructive"
+                  className="group/delete"
                   disabled={Boolean(busy)}
-                  onClick={() => closeThen(() => onDelete(service))}
+                  onClick={() => {
+                    if (confirmingDelete) closeThen(() => onDelete(service))
+                    else setConfirmingDelete(true)
+                  }}
                 >
-                  <Trash2Icon data-icon="inline-start" />
-                  {t("delete")}
+                  <AnimatedTrashIcon data-icon="inline-start" />
+                  <span className="relative inline-grid h-5 min-w-8 overflow-hidden text-center">
+                    <span
+                      className={cn(
+                        "col-start-1 row-start-1 transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)]",
+                        confirmingDelete ? "-translate-y-5" : "translate-y-0",
+                      )}
+                    >
+                      {t("delete")}
+                    </span>
+                    <span
+                      className={cn(
+                        "col-start-1 row-start-1 translate-y-5 transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)]",
+                        confirmingDelete && "translate-y-0",
+                      )}
+                    >
+                      {t("confirm")}
+                    </span>
+                  </span>
                 </Button>
               </div>
               {showSaveFooter ? (
@@ -544,7 +586,8 @@ function ServiceCardDialogBody({
                   </Button>
                 </div>
               ) : (
-                <div className="flex flex-col-reverse gap-2 sm:flex-row">
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <div ref={setLoginTarget} className="contents" />
                   <ServiceConnectionButton
                     busy={busy}
                     instanceId={service.instance_id}

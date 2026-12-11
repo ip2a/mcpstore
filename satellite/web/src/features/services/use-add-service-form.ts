@@ -45,11 +45,9 @@ function resolveIntent(event: FormEvent<HTMLFormElement>): AddServiceIntent {
 export function useAddServiceForm({
   initialScope,
   onAdded,
-  onBack,
 }: {
   initialScope?: ScopeView
-  onAdded: () => Promise<void>
-  onBack: () => void
+  onAdded: (connectedInstanceId?: string) => Promise<void>
 }) {
   const initial = defaultsFromScope(initialScope)
   const [scope, setScope] = useState<AddServiceScope>(initial.scope)
@@ -109,15 +107,12 @@ export function useAddServiceForm({
       await persistKeyringEdits({ serviceName: name, scope: scopeRef }, configFields, t)
 
       if (intent === "add-connect") {
-        // One-shot connect for this add only — does not change startup_policy.
-        await connectInstance({ service_name: name, scope: scopeRef })
-        toast.success("Service added and connecting")
+        const state = await connectInstance({ service_name: name, scope: scopeRef })
+        await onAdded(state.instance_id)
       } else {
         toast.success("Service added")
+        await onAdded()
       }
-
-      await onAdded()
-      onBack()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Add service failed")
     } finally {

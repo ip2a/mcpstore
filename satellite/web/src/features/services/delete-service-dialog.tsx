@@ -1,4 +1,4 @@
-import { Trash2Icon } from "lucide-react"
+import { AnimatedBinIcon } from "@/components/ui/animated-bin-icon"
 
 import {
   AlertDialog,
@@ -33,7 +33,7 @@ export function DeleteServiceDialog({
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogMedia className="text-destructive">
-            <Trash2Icon />
+            <AnimatedBinIcon />
           </AlertDialogMedia>
           <AlertDialogTitle>{t("deleteServiceTitle")}</AlertDialogTitle>
           <AlertDialogDescription>

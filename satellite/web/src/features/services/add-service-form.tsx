@@ -35,7 +35,7 @@ export function AddServiceForm({
 }: {
   className?: string
   initialScope?: ScopeView
-  onAdded: () => Promise<void>
+  onAdded: (connectedInstanceId?: string) => Promise<void>
   onCancel?: () => void
   showActions?: boolean
 }) {
@@ -77,7 +77,6 @@ export function AddServiceForm({
   } = useAddServiceForm({
     initialScope,
     onAdded,
-    onBack: () => onCancel?.(),
   })
 
   const connectionMode = getUiTransportMode(configFields.transport)
