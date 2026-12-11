@@ -432,7 +432,48 @@ impl GatewayCallLog {
             .collect();
         (latest, page)
     }
+
+    /// Durable call log from the telemetry DB, for reads while no gateway child
+    /// owns the in-memory log. Returns `(latest_seq, records_after_after)`.
+    ///
+    /// Calls left mid-flight by a shutdown are reported as failed. The DB keeps
+    /// the untouched snapshot; only this view is adjusted, so the next boot's
+    /// [`Self::open`] remains the single authority on repairing and re-seq'ing
+    /// interrupted records.
+    pub fn load_persisted(
+        path: &std::path::Path,
+        config: &GatewayCallsConfig,
+        after: u64,
+    ) -> rusqlite::Result<(u64, Vec<GatewayCallRecord>)> {
+        let (latest, mut saved) = history::load_saved(path, config)?;
+        for record in &mut saved {
+            if !matches!(
+                record.phase,
+                GatewayCallPhase::Routing | GatewayCallPhase::CallingUpstream
+            ) {
+                continue;
+            }
+            record.phase = GatewayCallPhase::Failed;
+            record.success = false;
+            record.error = Some(STOPPED_BEFORE_COMPLETION.to_string());
+            record.duration_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .saturating_sub(record.at_unix_ms as u128) as u64;
+        }
+        let page = saved
+            .into_iter()
+            .filter(|record| record.seq > after)
+            .collect();
+        Ok((latest, page))
+    }
 }
+
+/// Shown for a call the gateway stopped on before it could finish. Distinct
+/// from [`Self::open`]'s restart wording, which describes the same record from
+/// the next boot's point of view.
+const STOPPED_BEFORE_COMPLETION: &str = "Gateway stopped before this call completed";
 
 /// Publishes a failed terminal snapshot if the handler future is cancelled or
 /// returns early. Successful completion disarms the guard exactly once.

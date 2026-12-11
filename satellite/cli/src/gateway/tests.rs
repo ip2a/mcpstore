@@ -599,6 +599,61 @@ mod tests {
         std::fs::remove_file(path.with_extension("db-shm")).ok();
     }
 
+    /// Reading the durable log while the gateway is stopped must show an
+    /// interrupted call as failed, yet leave the stored snapshot and its seq
+    /// alone so the next boot still owns the real repair.
+    #[test]
+    fn stopped_read_reports_interrupted_call_failed_without_rewriting_it() {
+        let path = std::env::temp_dir().join(format!(
+            "mcpstore-gateway-stopped-read-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = mcpstore::config::GatewayCallsConfig::default();
+        let seed = GatewayCallLog::new();
+        let mut saved = seed.new_record(None, GatewayCallKind::Tool, "demo__active", None, "");
+        saved.phase = GatewayCallPhase::CallingUpstream;
+        saved.seq = 7;
+        let call_id = saved.call_id.clone();
+        let (history, _) = super::super::history::GatewayCallHistory::open(&path, &config).unwrap();
+        history.save(saved);
+        history.flush();
+        drop(history);
+
+        let (latest, records) = GatewayCallLog::load_persisted(&path, &config, 0).unwrap();
+        assert_eq!(latest, 7);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].call_id, call_id);
+        assert_eq!(records[0].phase, GatewayCallPhase::Failed);
+        assert!(!records[0].success);
+        assert_eq!(
+            records[0].error.as_deref(),
+            Some("Gateway stopped before this call completed")
+        );
+        // The stored seq is untouched, so a later boot re-seqs from the same base.
+        assert_eq!(records[0].seq, 7);
+
+        let stored: String = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.query_row(
+                "SELECT record_json FROM gateway_calls WHERE call_id = ?1",
+                [&call_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let stored: GatewayCallRecord = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored.phase, GatewayCallPhase::CallingUpstream);
+        assert_eq!(stored.seq, 7);
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("db-wal")).ok();
+        std::fs::remove_file(path.with_extension("db-shm")).ok();
+    }
+
     #[test]
     fn disabled_call_capture_keeps_old_history_without_publishing_new_calls() {
         let path = std::env::temp_dir().join(format!(

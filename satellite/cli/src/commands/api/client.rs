@@ -665,9 +665,38 @@ pub(super) async fn gateway_requests(
         None
     };
     let Some(calls_url) = calls_url else {
+        // The gateway child owns the live in-memory log, but its terminal
+        // snapshots survive in the telemetry DB. Serve those so the panel
+        // keeps showing the last known calls instead of an empty history.
+        // The read is a blocking SQLite query, so it stays off the async worker.
+        let persisted_state = Arc::clone(&state);
+        let persisted =
+            tokio::task::spawn_blocking(move || persisted_gateway_calls(&persisted_state))
+                .await
+                .map_err(|error| {
+                    ApiError::internal(format!("Gateway call read task failed: {error}"))
+                })?;
+        let (latest_seq, records) = match persisted {
+            Ok(Some((latest_seq, records))) => (latest_seq, records),
+            // No DB yet, or an unreadable one: stay on the old empty response
+            // rather than failing the whole panel over diagnostics data.
+            Ok(None) => (0, Vec::new()),
+            Err(error) => {
+                tracing::warn!(%error, "persisted gateway calls read failed");
+                (0, Vec::new())
+            }
+        };
+        let requests: Vec<Value> = records
+            .iter()
+            .map(|record| serde_json::to_value(record).unwrap_or(Value::Null))
+            .collect();
         return Ok(success(
             "Gateway is not running",
-            json!({ "running": false, "requests": [], "latest_seq": 0 }),
+            json!({
+                "running": false,
+                "requests": requests,
+                "latest_seq": latest_seq,
+            }),
         ));
     };
     // Read the daemon-owned call log through the proxy, preserving the same
@@ -693,6 +722,32 @@ pub(super) async fn gateway_requests(
     Ok(success(
         "Gateway request records fetched successfully",
         payload["data"].clone(),
+    ))
+}
+
+/// Durable call records for a stopped gateway. `Ok(None)` means the DB has no
+/// call log at all, which is distinct from "has one but it is empty".
+///
+/// The error stays concrete because the result crosses a `spawn_blocking`
+/// boundary, which `Box<dyn Error>` would not.
+fn persisted_gateway_calls(
+    state: &ApiState,
+) -> Result<
+    Option<(u64, Vec<crate::gateway::GatewayCallRecord>)>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let config_manager = state.store.config_manager();
+    let app_config = config_manager.load_app_config_or_default()?;
+    let calls_config = &app_config.diagnostics.gateway_calls;
+    if !calls_config.enabled {
+        return Ok(None);
+    }
+    let path = crate::telemetry::db_path(config_manager);
+    if !path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(
+        crate::gateway::GatewayCallLog::load_persisted(&path, calls_config, 0)?,
     ))
 }
 

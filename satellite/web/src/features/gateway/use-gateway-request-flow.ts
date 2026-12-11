@@ -21,10 +21,10 @@ export function useGatewayRequestFlow(): GatewayRequestRecord[] {
           const page = await getGatewayRequests(after, 25_000)
           if (cancelled) return
           if (page.latest_seq < after) {
-            // Backend restarted (seq went backwards) — reset cursor.
-            // Only clear displayed records when the gateway is actually running;
-            // when it's stopped the backend returns latest_seq=0 which would
-            // wipe the history the user was looking at.
+            // Backend restarted (seq went backwards) — reset the cursor.
+            // Only drop what is on screen when the gateway is actually running
+            // again: a stopped gateway serves its persisted log, and wiping
+            // then would blank the history the user is still reading.
             after = 0
             if (page.running) {
               setRecords([])

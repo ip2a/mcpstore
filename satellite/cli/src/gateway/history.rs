@@ -143,6 +143,56 @@ impl GatewayCallHistory {
     }
 }
 
+/// Read-only view of the durable call log, used by the app plane while the
+/// gateway child is stopped so the panel keeps showing the last known calls.
+///
+/// Unlike [`GatewayCallHistory::open`] this never spawns the writer thread,
+/// purges expired rows, or repairs interrupted calls: the child owns those
+/// responsibilities on boot, and a read-only caller must not rewrite history
+/// it is only trying to display.
+pub(super) fn load_saved(
+    path: &Path,
+    config: &GatewayCallsConfig,
+) -> rusqlite::Result<(u64, Vec<GatewayCallRecord>)> {
+    // Read-only connection so a stopped gateway can never contend with the
+    // writer thread of a concurrently running one.
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'gateway_calls'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    if exists.is_none() {
+        return Ok((0, Vec::new()));
+    }
+    let limit = i64::try_from(config.memory_capacity).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare(
+        "SELECT seq, record_json FROM gateway_calls ORDER BY seq DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map([limit], |row| {
+            let json: String = row.get(1)?;
+            serde_json::from_str::<GatewayCallRecord>(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let latest = rows.first().map_or(0, |record| record.seq);
+    let mut saved = rows;
+    saved.sort_by_key(|record| record.seq);
+    Ok((latest, saved))
+}
+
 fn purge_expired(conn: &Connection, config: &GatewayCallsConfig) -> rusqlite::Result<()> {
     if let Some(days) = config.retention_days {
         let age = i64::try_from(days)
@@ -284,6 +334,75 @@ mod tests {
         let (_, restored) = GatewayCallHistory::open(&path, &config).unwrap();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].call_id, "new-call");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// The raw durable-log read must surface the persisted rows without
+    /// rewriting them: no repair of interrupted calls, no retention purge.
+    /// Presentation-level adjustment of an interrupted call belongs to
+    /// `GatewayCallLog::load_persisted`, one layer up.
+    #[test]
+    fn read_only_load_restores_records_without_rewriting_them() {
+        let path = std::env::temp_dir().join(format!(
+            "mcpstore-gateway-history-readonly-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        let config = GatewayCallsConfig::default();
+        let first = record();
+        let mut second = record();
+        second.call_id = "second-call".to_string();
+        second.seq = 2;
+        {
+            let (history, _) = GatewayCallHistory::open(&path, &config).unwrap();
+            history.save(first);
+            history.save(second);
+            history.flush();
+        }
+
+        // The raw rows keep the interrupted phase; load_persisted adjusts it.
+        let (latest, restored) = load_saved(&path, &config).unwrap();
+        assert_eq!(latest, 2);
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].seq, 1);
+        assert_eq!(restored[1].call_id, "second-call");
+        assert!(matches!(
+            restored[0].phase,
+            GatewayCallPhase::CallingUpstream
+        ));
+
+        // Nothing was rewritten by the read.
+        let conn = Connection::open(&path).unwrap();
+        let untouched: i64 = conn
+            .query_row(
+                "SELECT updated_at_unix_ms FROM gateway_calls WHERE call_id = 'persistent-call'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(untouched > 0);
+        drop(conn);
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// A DB that never saw the gateway must read as empty rather than error.
+    #[test]
+    fn read_only_load_tolerates_a_missing_call_table() {
+        let path = std::env::temp_dir().join(format!(
+            "mcpstore-gateway-history-no-table-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        let config = GatewayCallsConfig::default();
+        let (latest, restored) = load_saved(&path, &config).unwrap();
+        assert_eq!(latest, 0);
+        assert!(restored.is_empty());
         std::fs::remove_file(path).ok();
     }
 }
