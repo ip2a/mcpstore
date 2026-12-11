@@ -288,7 +288,7 @@ export function ServicesFilterDialog(props: {
                           ))}
                         </ol>
                       )}
-                    </fieldset>
+                    </div>
                   </div>
                 </TabsContent>
               ) : null}
