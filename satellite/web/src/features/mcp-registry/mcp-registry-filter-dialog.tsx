@@ -161,18 +161,18 @@ export function McpRegistryFilterDialog(props: {
                   <div className="flex flex-col gap-6">
                     <fieldset className="min-w-0">
                       <legend className="mb-2 text-sm font-medium">{t("scope")}</legend>
-                      <div className="grid grid-cols-1 gap-2 @min-[400px]:grid-cols-3">
+                      <div className="flex flex-wrap gap-2">
                         <SketchCheckbox
+                          className="w-auto"
                           checked={selected.length === allScopeKeys.length}
                           onCheckedChange={(checked) => setDraftScopes(checked ? null : [])}
                         >
-                          <span className="truncate" title={t("filterAll")}>
-                            {t("filterAll")}
-                          </span>
+                          <span title={t("filterAll")}>{t("filterAll")}</span>
                         </SketchCheckbox>
                         {scopeOptions.map(({ key, label }) => (
                           <SketchCheckbox
                             key={key}
+                            className="w-auto"
                             checked={selected.includes(key)}
                             onCheckedChange={(checked) => {
                               const next = checked
@@ -181,9 +181,7 @@ export function McpRegistryFilterDialog(props: {
                               setDraftScopes(next.length === allScopeKeys.length ? null : next)
                             }}
                           >
-                            <span className="truncate" title={label}>
-                              {label}
-                            </span>
+                            <span title={label}>{label}</span>
                           </SketchCheckbox>
                         ))}
                       </div>
@@ -223,17 +221,15 @@ export function McpRegistryFilterDialog(props: {
                     {props.onSort ? (
                       <fieldset className="min-w-0">
                         <legend className="mb-2 text-sm font-medium">{props.noun}</legend>
-                        <div className="grid grid-cols-1 gap-2 @min-[400px]:grid-cols-2">
+                        <div className="flex flex-wrap gap-2">
                           {(["name", "service"] as const).map((value) => (
                             <SketchCheckbox
                               key={value}
+                              className="w-auto"
                               checked={pendingSort === value}
                               onCheckedChange={(checked) => setPendingSort(checked ? value : null)}
                             >
-                              <span
-                                className="truncate"
-                                title={t(value === "name" ? "sortName" : "service")}
-                              >
+                              <span title={t(value === "name" ? "sortName" : "service")}>
                                 {t(value === "name" ? "sortName" : "service")}
                               </span>
                             </SketchCheckbox>

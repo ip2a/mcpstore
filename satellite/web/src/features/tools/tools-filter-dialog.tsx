@@ -168,10 +168,11 @@ export function ToolsFilterDialog(props: {
                   <div className="flex flex-col gap-6">
                     <fieldset className="min-w-0">
                       <legend className="mb-2 text-sm font-medium">{t("availability")}</legend>
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="flex flex-wrap gap-2">
                         {(["available", "removed"] as const).map((status) => (
                           <SketchCheckbox
                             key={status}
+                            className="w-auto"
                             checked={draftVisibility === "all" || draftVisibility === status}
                             onCheckedChange={(checked) => {
                               const other = status === "available" ? "removed" : "available"
@@ -182,10 +183,7 @@ export function ToolsFilterDialog(props: {
                               )
                             }}
                           >
-                            <span
-                              className="truncate"
-                              title={t(status === "available" ? "available" : "filterRemoved")}
-                            >
+                            <span title={t(status === "available" ? "available" : "filterRemoved")}>
                               {t(status === "available" ? "available" : "filterRemoved")}
                             </span>
                           </SketchCheckbox>
@@ -193,19 +191,19 @@ export function ToolsFilterDialog(props: {
                       </div>
                     </fieldset>
                     <fieldset className="min-w-0 border-t pt-3">
-                      <legend className="sr-only">{t("scope")}</legend>
-                      <div className="grid grid-cols-1 gap-2 @min-[400px]:grid-cols-3">
+                      <legend className="mb-2 text-sm font-medium">{t("scope")}</legend>
+                      <div className="flex flex-wrap gap-2">
                         <SketchCheckbox
+                          className="w-auto"
                           checked={selected.length === scopeKeys.length}
                           onCheckedChange={(checked) => setDraftScopes(checked ? null : [])}
                         >
-                          <span className="truncate" title={t("filterAll")}>
-                            {t("filterAll")}
-                          </span>
+                          <span title={t("filterAll")}>{t("filterAll")}</span>
                         </SketchCheckbox>
                         {scopeOptions.map(({ key, label }) => (
                           <SketchCheckbox
                             key={key}
+                            className="w-auto"
                             checked={selected.includes(key)}
                             onCheckedChange={(checked) => {
                               const next = checked
@@ -214,9 +212,7 @@ export function ToolsFilterDialog(props: {
                               setDraftScopes(next.length === scopeKeys.length ? null : next)
                             }}
                           >
-                            <span className="truncate" title={label}>
-                              {label}
-                            </span>
+                            <span title={label}>{label}</span>
                           </SketchCheckbox>
                         ))}
                       </div>
@@ -261,17 +257,15 @@ export function ToolsFilterDialog(props: {
                     {props.onSort ? (
                       <fieldset className="min-w-0">
                         <legend className="mb-2 text-sm font-medium">{props.noun}</legend>
-                        <div className="grid grid-cols-1 gap-2 @min-[400px]:grid-cols-2">
+                        <div className="flex flex-wrap gap-2">
                           {(["name", "service"] as const).map((value) => (
                             <SketchCheckbox
                               key={value}
+                              className="w-auto"
                               checked={pendingSort === value}
                               onCheckedChange={(checked) => setPendingSort(checked ? value : null)}
                             >
-                              <span
-                                className="truncate"
-                                title={t(value === "name" ? "sortName" : "service")}
-                              >
+                              <span title={t(value === "name" ? "sortName" : "service")}>
                                 {t(value === "name" ? "sortName" : "service")}
                               </span>
                             </SketchCheckbox>

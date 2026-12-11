@@ -23,7 +23,7 @@ export function SketchCheckbox({
     // biome-ignore lint/a11y/noLabelWithoutControl: label wraps a visually-hidden Radix checkbox
     <label
       className={cn(
-        "group flex min-h-9 min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-2 text-sm hover:bg-muted/60",
+        "group flex min-h-9 min-w-0 cursor-pointer items-center gap-2 rounded-md py-2 text-sm hover:bg-muted/60",
         className,
       )}
     >

@@ -53,6 +53,7 @@ import {
   deriveServiceDisplayStatus,
   type ServiceDisplayStatus,
 } from "@/features/services/service-display-status"
+import { ServicesFilterDialog } from "@/features/services/services-filter-dialog"
 import { serviceListLiveQueryOptions } from "@/features/services/service-live-query"
 import {
   createAgentShell,
@@ -145,6 +146,7 @@ export function ScopeView(props: {
   const selectedScopeId = props.onScopeIdChange ? (props.scopeId ?? null) : localScopeId
   const setSelectedScopeId = props.onScopeIdChange ?? setLocalScopeId
   const [searchQuery, setSearchQuery] = useState("")
+  const [statusFilter, setStatusFilter] = useState<ServiceDisplayStatus[]>([])
   const [addScopeOpen, setAddScopeOpen] = useState(false)
   const [addServiceOpen, setAddServiceOpen] = useState(false)
   const existingAgentIds = useMemo(
@@ -183,10 +185,16 @@ export function ScopeView(props: {
 
   // List payload already embeds tools[] — no per-service /tools/list fan-out.
   const filteredServices = useMemo(() => {
-    const needle = searchQuery.trim().toLowerCase()
-    if (!needle) return scopeServices
-
+    const statusSet = statusFilter.length > 0 ? new Set(statusFilter) : null
     return scopeServices.filter((service) => {
+      if (
+        statusSet &&
+        !statusSet.has(deriveServiceDisplayStatus(service.state, service.effective_config))
+      ) {
+        return false
+      }
+      const needle = searchQuery.trim().toLowerCase()
+      if (!needle) return true
       if (service.service_name.toLowerCase().includes(needle)) return true
       return (service.tools || []).some((tool) => {
         const displayName = tool.title?.trim() || tool.name
@@ -194,7 +202,7 @@ export function ScopeView(props: {
         return text.includes(needle)
       })
     })
-  }, [scopeServices, searchQuery])
+  }, [scopeServices, searchQuery, statusFilter])
 
   const selectedSummary = scopes.find((summary) => scopeIdFromSummary(summary) === selectedScopeId)
   const selectedScopeTitle = selectedSummary ? scopeTitleFromSummary(selectedSummary, t) : ""
@@ -252,6 +260,13 @@ export function ScopeView(props: {
                   placeholder={t("searchToolsAndServices")}
                   value={searchQuery}
                   onChange={setSearchQuery}
+                />
+              ) : null}
+              {selectedScope ? (
+                <ServicesFilterDialog
+                  activeFilterCount={statusFilter.length}
+                  onStatusFilterChange={setStatusFilter}
+                  statusFilter={statusFilter}
                 />
               ) : null}
               <Button size="sm" variant="outline" onClick={handleRefresh} disabled={loading}>
@@ -519,7 +534,10 @@ function ScopeServiceRow({
     ) : status === "connecting" ? (
       <Loader2Icon className="size-3.5 shrink-0 animate-spin text-amber-500" />
     ) : status === "auth_required" ? (
-      <LockKeyholeIcon aria-label={t("oauthLoginRequiredState")} className="size-3.5 shrink-0 text-amber-500" />
+      <LockKeyholeIcon
+        aria-label={t("oauthLoginRequiredState")}
+        className="size-3.5 shrink-0 text-amber-500"
+      />
     ) : status === "error" ? (
       <AlertCircleIcon className="size-3.5 shrink-0 text-destructive" />
     ) : null

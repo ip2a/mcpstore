@@ -66,7 +66,8 @@ export function ToolsView(props: {
   useEffect(() => {
     if (!focusInstanceId) return
     if (!scopeInstances.some((instance) => instance.instance_id === focusInstanceId)) {
-      if (loading || !allInstances.some((instance) => instance.instance_id === focusInstanceId)) return
+      if (loading || !allInstances.some((instance) => instance.instance_id === focusInstanceId))
+        return
       if (!scopedInstances.some((instance) => instance.instance_id === focusInstanceId)) {
         setScopeKeys(null)
       } else if (visibilityFilter !== "all") {
@@ -120,7 +121,14 @@ export function ToolsView(props: {
       serviceTabs.find((tab) => tab.id === instanceId)?.label ||
       t("filterAll"),
   )
-  const scopeLabel = scopeKeys === null ? t("filterAll") : scopeKeys.length === 0 ? "0" : scopeKeys.map((key) => key === "store" ? t("store") : `${t("agent")} · ${key.slice(6)}`).join(", ")
+  const scopeLabel =
+    scopeKeys === null
+      ? t("filterAll")
+      : scopeKeys.length === 0
+        ? "0"
+        : scopeKeys
+            .map((key) => (key === "store" ? t("store") : `${t("agent")} · ${key.slice(6)}`))
+            .join(", ")
   const isAllServices = instanceId === "all"
   const listCrumbs = isAllServices
     ? [
@@ -176,6 +184,7 @@ export function ToolsView(props: {
                 agentIds={agentIds}
                 hideServiceFilter
                 instanceId={instanceId}
+                noun={t("navTools")}
                 onClearPolicy={
                   instanceId !== "all"
                     ? () => {

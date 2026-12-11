@@ -158,7 +158,7 @@ export const dictionaries = {
     "authStatusScopeUpgradeRequired": "Additional scope required",
     "authStatusUnauthenticated": "Sign-in required",
     "auto": "Auto",
-    "availability": "availability",
+    "availability": "Availability",
     "available": "Available",
     "availableTools": "Available tools",
     "back": "Back",
