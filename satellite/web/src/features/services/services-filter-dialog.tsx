@@ -235,11 +235,17 @@ export function ServicesFilterDialog(props: {
                       </div>
                     </fieldset>
 
-                    <fieldset className="min-w-0 border-t pt-3">
-                      <legend className="mb-2 flex w-full items-center justify-between gap-2 text-sm font-medium">
-                        <span>By Status</span>
+                    <div className="min-w-0">
+                      <div className="relative mb-3 flex items-center gap-2">
+                        <div
+                          aria-hidden="true"
+                          className="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 bg-border"
+                        />
+                        <span className="relative bg-background pr-2 text-sm font-medium">
+                          By Status
+                        </span>
                         <SketchCheckbox
-                          className="w-auto min-h-0 py-0"
+                          className="relative ml-auto min-h-0 bg-background py-0 pl-2"
                           checked={pendingSort?.by === "status"}
                           onCheckedChange={(checked) => {
                             if (checked)
@@ -251,9 +257,9 @@ export function ServicesFilterDialog(props: {
                         >
                           <span title={t("sortStatus")}>{t("sortStatus")}</span>
                         </SketchCheckbox>
-                      </legend>
+                      </div>
                       {pendingSort?.by === "status" && (
-                        <ol className="mt-2 divide-y divide-border/50">
+                        <ol className="divide-y divide-border/50">
                           {pendingSort.priority.map((status, index) => (
                             <li key={status} className="flex min-h-10 items-center gap-2 text-sm">
                               <span className="w-4 text-xs text-muted-foreground tabular-nums">
