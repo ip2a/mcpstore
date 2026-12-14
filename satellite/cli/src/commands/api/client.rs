@@ -1368,6 +1368,12 @@ fn client_inventory<T: PanelCtx>(
                 config.gateway.port,
                 &entry.client_id,
             )));
+            // Entry-shape rules from the plugin manifest: the panel renders its
+            // "add MCP" form from these instead of guessing field names.
+            value["entry_schema"] = setup
+                .entry_schema()
+                .and_then(|schema| serde_json::to_value(schema).ok())
+                .unwrap_or(Value::Null);
             Ok(value)
         })
         .collect()

@@ -149,12 +149,27 @@ pub struct GatewayProfile {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CommandShape {
     #[default]
     String,
     Array,
+}
+
+/// Serialized entry-shape rules handed to the panel so it can render an add
+/// form that writes entries in this client's native schema.
+#[derive(Debug, Clone, Serialize)]
+pub struct EntrySchema {
+    pub supported_fields: Vec<String>,
+    pub command_shape: CommandShape,
+    pub env_key: String,
+    /// type value → `command` | `url`; empty when the client has no type map.
+    pub type_map: HashMap<String, String>,
+    /// Fixed members a gateway (remote) entry carries; empty when unsupported.
+    pub gateway_extra: HashMap<String, Value>,
+    /// Key holding the gateway URL in a remote entry (`None` = no remote support).
+    pub gateway_url_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -638,6 +653,19 @@ impl ClientSetup for ManifestSetup {
         self.supported_fields
     }
 
+    fn entry_schema(&self) -> Option<EntrySchema> {
+        let profile = self.primary_import_profile()?;
+        let gateway = self.primary_gateway_profile();
+        Some(EntrySchema {
+            supported_fields: profile.supported_fields.clone(),
+            command_shape: profile.command_shape,
+            env_key: profile.env_key.clone().unwrap_or_else(|| "env".to_string()),
+            type_map: profile.type_map.clone().unwrap_or_default(),
+            gateway_extra: gateway.map(|p| p.extra.clone()).unwrap_or_default(),
+            gateway_url_key: gateway.map(|p| p.url_key.clone()),
+        })
+    }
+
     fn entry_value(&self, url: &str) -> Result<Value> {
         let Some(profile) = self.primary_gateway_profile() else {
             return Err(Error::new(
@@ -916,6 +944,27 @@ config_paths = ["~/.claude.json"]
             .import_service("a", &serde_json::json!({"command": "node"}))
             .is_err());
         assert!(gamma.entry_value("http://g/mcp").is_err());
+        // Detect-only: no import profile → no entry schema.
+        assert!(gamma.entry_schema().is_none());
+    }
+
+    #[test]
+    fn entry_schema_reports_manifest_shape_rules() {
+        // Alpha: plain string commands, url gateway, extra type member.
+        let alpha = ManifestSetup::from_toml(JSON_AGENT).unwrap();
+        let schema = alpha.entry_schema().expect("alpha declares an import profile");
+        assert_eq!(schema.command_shape, CommandShape::String);
+        assert_eq!(schema.env_key, "env");
+        assert_eq!(schema.gateway_url_key.as_deref(), Some("url"));
+        assert_eq!(
+            schema.gateway_extra.get("type").and_then(Value::as_str),
+            Some("http")
+        );
+        assert!(schema.type_map.is_empty());
+        // It round-trips to JSON for the panel.
+        let wire = serde_json::to_value(&schema).unwrap();
+        assert_eq!(wire["command_shape"], "string");
+        assert_eq!(wire["gateway_url_key"], "url");
     }
 
     #[test]

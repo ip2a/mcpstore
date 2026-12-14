@@ -32,6 +32,13 @@ pub trait ClientSetup: Send + Sync {
     /// Entry fields this client's MCP schema accepts; anything else is
     /// reported as unsupported and blocks import.
     fn supported_fields(&self) -> &'static [&'static str];
+    /// The entry shape rules the plugin manifest declares (field names, type
+    /// mapping, command shape, env key, gateway entry shape). The panel uses
+    /// it to render an add form that writes entries in the client's native
+    /// schema instead of guessing.
+    fn entry_schema(&self) -> Option<manifest_setup::EntrySchema> {
+        None
+    }
     /// The recommended gateway entry, in the client's native schema.
     fn entry_value(&self, url: &str) -> Result<Value>;
     /// Convert one of the client's MCP entries into a store service config.

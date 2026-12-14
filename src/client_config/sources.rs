@@ -47,6 +47,7 @@ pub fn read_document_in_workspace(
         "url": url,
         "recommended": setup.entry_value(url).ok(),
         "items": report.items,
+        "sections": super::sources::declared_sections(setup.as_ref(), workspace)?,
         "diagnostics": report.diagnostics,
     }))
 }
@@ -634,8 +635,92 @@ pub(super) fn resolve_entry_mutation(
     ))
 }
 
-fn find_entry_address(node: &Value, segments: &[String], name: &str) -> Option<Vec<String>> {
-    match segments.split_first() {
+/// Resolve the write target for a bare `add` into a declared scope. `None`
+/// means "use the primary document" (default behaviour); `Some(None)` is
+/// impossible — an unmatched/non-writable scope falls back to the primary.
+/// `scope = "project_shared"` lands on the workspace-file locator so the panel
+/// can honour a specific section; every other value keeps the primary.
+pub(super) fn add_target(
+    setup: &dyn ClientSetup,
+    workspace: Option<&Path>,
+    scope: Option<&str>,
+) -> Result<Option<(PathBuf, Vec<String>, String, bool, bool)>> {
+    if scope != Some("project_shared") {
+        return Ok(None);
+    }
+    for document in setup.document_sections() {
+        if document.workspace_file.is_none() {
+            continue;
+        }
+        let locator = document
+            .locators
+            .iter()
+            .find(|locator| locator.scope == Scope::ProjectShared);
+        let Some(locator) = locator else {
+            continue;
+        };
+        let path = match resolve_path(document, workspace)? {
+            Some(path) => path,
+            None => continue,
+        };
+        return Ok(Some((
+            path,
+            locator.table.clone(),
+            document.format.clone(),
+            locator.create_container,
+            locator.create_file,
+        )));
+    }
+    Ok(None)
+}
+
+/// Per-declared-document write targets: the section key the panel sends back on
+/// add (`user` / `project_shared`), its resolved path, format, and current
+/// content hash ("" when the file does not exist yet). One entry per declared
+/// locator so the panel can write to a specific document instead of guessing.
+pub(crate) fn declared_sections(
+    setup: &dyn ClientSetup,
+    workspace: Option<&Path>,
+) -> Result<Vec<Value>> {
+    let workspace = workspace.map(workspace_root).transpose()?;
+    let mut out = Vec::new();
+    for document in setup.document_sections() {
+        let path = match resolve_path(document, workspace.as_deref()) {
+            Ok(Some(path)) => path,
+            Ok(None) => continue,
+            Err(_) => continue,
+        };
+        let revision = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => open_snapshot(&path)
+                .map(|snapshot| snapshot.revision)
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        for locator in &document.locators {
+            let (scope, project) = match locator.scope {
+                Scope::User => ("user", None),
+                Scope::ProjectShared => (
+                    "project_shared",
+                    workspace.as_deref().and_then(Path::to_str).map(str::to_owned),
+                ),
+                Scope::ProjectLocal => continue,
+            };
+            out.push(json!({
+                "scope": scope,
+                "project": project,
+                "path": path.display().to_string(),
+                "format": document.format,
+                "revision": revision,
+                "writable": true,
+                "create_file": locator.create_file,
+                "create_container": locator.create_container,
+            }));
+        }
+    }
+    Ok(out)
+}
+
+fn find_entry_address(node: &Value, segments: &[String], name: &str) -> Option<Vec<String>> {    match segments.split_first() {
         None => node
             .as_object()
             .filter(|map| map.contains_key(name))
