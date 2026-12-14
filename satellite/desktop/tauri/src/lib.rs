@@ -3,6 +3,7 @@ use reqwest::Client;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{
@@ -41,6 +42,11 @@ const DEFAULT_INNER_HEIGHT: f64 = 720.0;
 /// WebView look "blank" even though the panel is fine. External hosts (GitHub,
 /// plugin marketplaces, remote MCP) stay on the user's proxy.
 const LOOPBACK_NO_PROXY_HOSTS: &[&str] = &["127.0.0.1", "localhost", "::1"];
+
+/// Guard against infinite recursion: `sanitize_restored_window` calls
+/// `set_size`/`center` which fire `Resized`/`Moved` events that would
+/// re-enter the sanitizer.
+static SANITIZING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 struct MinInnerSize {
@@ -273,9 +279,18 @@ fn apply_max_inner_size(window: &WebviewWindow) {
 /// [`DEFAULT_INNER_WIDTH`] × [`DEFAULT_INNER_HEIGHT`] and centres the
 /// window, then persists the corrected state.
 fn sanitize_restored_window(window: &WebviewWindow) {
+    // Prevent re-entrance: our own set_size/center fires Resized/Moved
+    // which would call us again.
+    if SANITIZING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
     let monitors = match window.available_monitors() {
         Ok(m) if !m.is_empty() => m,
-        _ => return, // no monitors — can't judge, leave as-is
+        _ => {
+            SANITIZING.store(false, Ordering::Release);
+            return; // no monitors — can't judge, leave as-is
+        }
     };
 
     let scale = monitors
@@ -286,7 +301,10 @@ fn sanitize_restored_window(window: &WebviewWindow) {
 
     let (outer_size, outer_pos) = match (window.outer_size(), window.outer_position()) {
         (Ok(s), Ok(p)) => (s, p),
-        _ => return,
+        _ => {
+            SANITIZING.store(false, Ordering::Release);
+            return;
+        }
     };
 
     // --- anomaly 1: size exceeds every monitor --------------------------
@@ -344,6 +362,7 @@ fn sanitize_restored_window(window: &WebviewWindow) {
     };
 
     if !size_too_large && !position_offscreen && !position_mostly_hidden {
+        SANITIZING.store(false, Ordering::Release);
         return; // state looks healthy
     }
 
@@ -366,6 +385,8 @@ fn sanitize_restored_window(window: &WebviewWindow) {
     let _ = window
         .app_handle()
         .save_window_state(StateFlags::all());
+
+    SANITIZING.store(false, Ordering::Release);
 }
 
 fn prime_desktop_environment() {
@@ -534,10 +555,13 @@ fn build_main_window(app: &AppHandle, url: String) -> Result<WebviewWindow> {
         .center()
         .build()?;
 
-    // The window-state plugin restores saved size/position automatically
-    // during build(). Validate and auto-fix if the restored state is
-    // abnormal (e.g. from a disconnected external display).
-    sanitize_restored_window(&window);
+    // NOTE: The window-state plugin restores saved size/position in its
+    // on_window_ready hook, which fires *after* build() returns.  A
+    // synchronous sanitize call here would always see the builder's initial
+    // (healthy) size and be a no-op.  Instead we let the Resized / Moved /
+    // ScaleFactorChanged event handlers below do the checking — the plugin's
+    // set_size / set_position fire those events, and sanitize_restored_window
+    // is guarded by an atomic flag to prevent recursion.
 
     apply_min_inner_size(&window);
     apply_max_inner_size(&window);
@@ -553,6 +577,9 @@ fn build_main_window(app: &AppHandle, url: String) -> Result<WebviewWindow> {
         WindowEvent::Resized(_) => {
             apply_min_inner_size(&event_window);
             apply_max_inner_size(&event_window);
+            // The window-state plugin calls set_size during on_window_ready
+            // which fires this event — sanitize the restored state here.
+            sanitize_restored_window(&event_window);
         }
         WindowEvent::ScaleFactorChanged { .. } => {
             apply_min_inner_size(&event_window);
