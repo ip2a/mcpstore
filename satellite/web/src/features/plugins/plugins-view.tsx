@@ -183,9 +183,7 @@ export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
     <>
       <WorkspacePageHeader
         title={<h1 className="text-lg font-semibold">{t("pluginRegistryTitle")}</h1>}
-        subtitle={t("pluginRegistryDescription", {
-          count: tab === "agents" ? visiblePlugins.length : agentPlugins.length,
-        })}
+        subtitle={t("pluginRegistryDescription")}
       />
 
       <PanelCard className="h-full min-h-0 flex-1 gap-0 p-0">

@@ -124,7 +124,7 @@ export function ServicesView(props: {
           },
           { label: breadcrumbUppercase(selectedScopeTitle) },
         ]}
-        subtitle={t("servicesWorkspaceDescription", { count: scopeServices.length })}
+        subtitle={t("servicesWorkspaceDescription")}
       />
 
       <PanelCard className="h-full min-h-0 flex-1 gap-0 p-0">
