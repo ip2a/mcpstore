@@ -140,7 +140,11 @@ export function AgentPluginDetailDialog({
       : t("confirm")
 
   const detected = Boolean(plugin.detect)
-  const pathShown = plugin.detect?.path?.trim() || plugin.discoverPath?.trim() || null
+  const templatePath = plugin.discoverPath?.trim() || ""
+  // Show the plugin's declared template (generic, e.g. `~/.claude.json`) rather than
+  // this machine's resolved path.
+  const pathShown = templatePath || plugin.detect?.path?.trim() || null
+  const detectedPath = plugin.detect?.path?.trim() || ""
   const sameId = plugin.id === plugin.name
 
   function onConfirm() {
@@ -271,13 +275,17 @@ export function AgentPluginDetailDialog({
                       label="Path"
                       value={
                         pathShown ? (
-                          <span className={cn(detected && "text-amber-600 dark:text-amber-400")}>
+                          <span
+                            className={cn(detected && "text-emerald-600 dark:text-emerald-400")}
+                          >
                             {pathShown}
                           </span>
                         ) : null
                       }
                     />
-                    <Row label="Template" value={plugin.discoverPath || null} />
+                    {detectedPath && detectedPath !== pathShown ? (
+                      <Row label="Detected path" value={detectedPath} />
+                    ) : null}
                     <Row label="By" value={plugin.detect?.by || null} last={!plugin.detect} />
                     {plugin.detect ? (
                       <>

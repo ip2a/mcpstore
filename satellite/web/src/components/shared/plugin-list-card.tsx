@@ -87,9 +87,10 @@ export function PluginListCard({
   const updateAvailable = Boolean(plugin.updateAvailable)
   const description = plugin.description.trim()
   const detected = Boolean(plugin.detect)
-  const detectPath = plugin.detect?.path?.trim() || ""
   const templatePath = plugin.discoverPath?.trim() || ""
-  const pathText = detectPath || templatePath
+  const detectPath = plugin.detect?.path?.trim() || ""
+  // Prefer the plugin's declared template so the card shows the generic path, not this machine's.
+  const pathText = templatePath || detectPath
   const publisher = plugin.author.trim() || plugin.name
   const canInstall = Boolean(onInstall) && !plugin.installed
   const canUpdate = Boolean(onUpdate) && plugin.installed && updateAvailable
@@ -149,7 +150,7 @@ export function PluginListCard({
           className={cn(
             "line-clamp-2 break-all",
             plugin.kind === "agent" && pathText && "font-mono",
-            plugin.kind === "agent" && detected && "text-amber-600 dark:text-amber-400",
+            plugin.kind === "agent" && detected && "text-emerald-500 dark:text-emerald-400",
           )}
         >
           {bodyText}
@@ -165,7 +166,7 @@ export function PluginListCard({
               className={cn(
                 "shrink-0",
                 plugin.detect
-                  ? "text-blue-600 dark:text-blue-400"
+                  ? "text-emerald-600 dark:text-emerald-400"
                   : plugin.detect === null
                     ? "text-foreground"
                     : "text-muted-foreground",
