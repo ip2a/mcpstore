@@ -21,7 +21,7 @@ import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
 import { CallPayloadDetails } from "./call-payload-details"
 import { MarkIcon } from "@/components/shared/mark-icon"
 import { McpIcon } from "@/components/shared/mcp-icon"
-import { useScopeServicesQuery } from "@/features/agents/queries"
+import { useScopeServicesQuery, useScopesQuery } from "@/features/agents/queries"
 import { PanelCard } from "@/components/shared/panel-card"
 import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import {
@@ -142,6 +142,19 @@ export function GatewayView({
     }
   }, [defaultPort])
 
+  // What the running launch actually serves, from the status payload.
+  const servedScopeChips = useMemo(() => {
+    if (!status.data?.running) return []
+    const chips: string[] = []
+    if (status.data.scope === "store" || !status.data.scope) {
+      chips.push(t("gatewayScopeStore"))
+    } else if (status.data.scope.startsWith("agent:")) {
+      chips.push(status.data.scope.slice("agent:".length))
+    }
+    for (const agent of status.data.agent_scopes ?? []) chips.push(agent)
+    return chips
+  }, [status.data?.running, status.data?.scope, status.data?.agent_scopes, t])
+
   useEffect(() => {
     if (starting) {
       bootNoticePending.current = true
@@ -192,11 +205,12 @@ export function GatewayView({
     <>
       <WorkspacePageHeader
         title={<h1 className="text-lg font-semibold">{t("gatewayWorkspaceTitle")}</h1>}
-        subtitle={t("gatewayWorkspaceDescription", { count: wiredLabels.length })}
+        subtitle={t("gatewayWorkspaceDescription")}
       />
 
       <LaunchSettingsDialog
         busy={busy !== null || starting}
+        running={status.data?.running === true}
         onOpenChange={setSettingsOpen}
         onStart={handleStart}
         open={settingsOpen}
@@ -256,6 +270,18 @@ export function GatewayView({
                       ? t("gatewayBootFailed")
                       : t("gatewayStopped")}
               </span>
+              {status.data?.running ? (
+                <span className="flex min-w-0 flex-wrap items-center gap-1">
+                  {servedScopeChips.map((chip) => (
+                    <span
+                      key={chip}
+                      className="whitespace-nowrap rounded-full border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground"
+                    >
+                      {chip}
+                    </span>
+                  ))}
+                </span>
+              ) : null}
               <Button
                 aria-label={t("gatewaySettings")}
                 title={t("gatewaySettings")}
@@ -402,6 +428,7 @@ function GatewayBootProgress({ boot, failed }: { boot?: GatewayBoot | null; fail
 /** Launch settings form: transport/host/port/path/scope, with optional port saved as the next default. */
 function LaunchSettingsDialog({
   busy,
+  running,
   onOpenChange,
   onStart,
   open,
@@ -409,6 +436,7 @@ function LaunchSettingsDialog({
   setOptions,
 }: {
   busy: boolean
+  running: boolean
   onOpenChange: (open: boolean) => void
   onStart: (options: McpHubOptions, persistPort: boolean) => void
   open: boolean
@@ -416,6 +444,7 @@ function LaunchSettingsDialog({
   setOptions: (update: (prev: McpHubOptions) => McpHubOptions) => void
 }) {
   const { t } = useI18n()
+  const scopesQuery = useScopesQuery()
   const [persistPort, setPersistPort] = useState(true)
   const [activeTab, setActiveTab] = useState("preview")
   const isHttp = options.transport === "streamable-http"
@@ -443,7 +472,7 @@ function LaunchSettingsDialog({
         <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle className="truncate font-mono">{t("gatewaySettings")}</DialogTitle>
           <DialogDescription className="sr-only">
-            {t("gatewayWorkspaceDescription", { count: 0 })}
+            {t("gatewayWorkspaceDescription")}
           </DialogDescription>
         </DialogHeader>
 
@@ -532,35 +561,61 @@ function LaunchSettingsDialog({
                     </div>
 
                     <div className="flex flex-col gap-1.5">
-                      <Label>{t("gatewayScope")}</Label>
-                      <Select
-                        value={options.scope ?? "store"}
-                        onValueChange={(value) =>
-                          setOptions((prev) => ({ ...prev, scope: value as "store" | "agent" }))
-                        }
-                      >
-                        <SelectTrigger className="w-full">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="store">{t("gatewayScopeStore")}</SelectItem>
-                          <SelectItem value="agent">{t("gatewayScopeAgent")}</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    {options.scope === "agent" ? (
-                      <div className="flex flex-col gap-1.5">
-                        <Label>{t("gatewayAgentId")}</Label>
-                        <Input
-                          value={options.agentId ?? ""}
-                          onChange={(event) =>
-                            setOptions((prev) => ({ ...prev, agentId: event.target.value }))
+                      <Label>{t("gatewayScopeMultiple")}</Label>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            setOptions((prev) => ({
+                              ...prev,
+                              scope: "store",
+                            }))
                           }
-                          placeholder="agent-id"
-                        />
+                          className={cn(
+                            "rounded-full border px-3 py-1 text-xs transition-colors disabled:opacity-50",
+                            (options.scope ?? "store") === "store"
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "bg-background text-muted-foreground hover:bg-accent",
+                          )}
+                        >
+                          {t("gatewayScopeStore")}
+                        </button>
+                        {(scopesQuery.data ?? [])
+                          .filter((entry) => entry.scope.type === "agent")
+                          .map((entry) => {
+                            if (entry.scope.type !== "agent") return null
+                            const agentId = entry.scope.agent_id
+                            const selected = (options.agentScopes ?? []).includes(agentId)
+                            return (
+                              <button
+                                key={agentId}
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  setOptions((prev) => ({
+                                    ...prev,
+                                    agentScopes: selected
+                                      ? (prev.agentScopes ?? []).filter((id) => id !== agentId)
+                                      : [...(prev.agentScopes ?? []), agentId],
+                                  }))
+                                }
+                                className={cn(
+                                  "rounded-full border px-3 py-1 font-mono text-xs transition-colors disabled:opacity-50",
+                                  selected
+                                    ? "border-primary bg-primary text-primary-foreground"
+                                    : "bg-background text-muted-foreground hover:bg-accent",
+                                )}
+                              >
+                                {agentId}
+                              </button>
+                            )
+                          })}
                       </div>
-                    ) : null}
+                      <p className="text-xs text-muted-foreground">
+                        {running ? t("gatewayScopeRestartHint") : t("gatewayScopeMultipleHint")}
+                      </p>
+                    </div>
 
                     {isHttp ? (
                       <>

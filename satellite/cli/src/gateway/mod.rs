@@ -44,9 +44,15 @@ pub type BoxErr = Box<dyn std::error::Error>;
 
 /// Gateway exposure setup: which scope/instance is projected, where it binds (HTTP only),
 /// and which management tool families are visible.
+///
+/// `scope` is the generic mount's surface; `agent_scopes` are additional
+/// dedicated mounts at `/mcp/<agent_id>` (caller-less, so their FS catalog
+/// binding carries no client id). Both are part of launch identity: a runtime
+/// whose sets differ from a request is rebuilt in place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatewayOptions {
     pub scope: ScopeRef,
+    pub agent_scopes: Vec<String>,
     pub instance_id: Option<InstanceId>,
     pub host: String,
     pub port: u16,
@@ -62,10 +68,38 @@ pub struct GatewayOptions {
     pub expose_search_tools: bool,
 }
 
+impl GatewayOptions {
+    /// Does a mount of this launch already serve `scope`'s public surface?
+    pub fn covers(&self, scope: &ScopeRef) -> bool {
+        match scope {
+            ScopeRef::Store => matches!(self.scope, ScopeRef::Store),
+            ScopeRef::Agent { agent_id } => {
+                matches!(&self.scope, ScopeRef::Agent { agent_id: id } if id == agent_id)
+                    || self.agent_scopes.iter().any(|id| id == agent_id)
+            }
+        }
+    }
+
+    /// A copy of this launch with `scope`'s surface added (deduplicated).
+    pub fn with_scope(&self, scope: &ScopeRef) -> Self {
+        let mut next = self.clone();
+        match scope {
+            ScopeRef::Store => next.scope = ScopeRef::Store,
+            ScopeRef::Agent { agent_id } => {
+                if !next.covers(scope) {
+                    next.agent_scopes.push(agent_id.clone());
+                }
+            }
+        }
+        next
+    }
+}
+
 impl Default for GatewayOptions {
     fn default() -> Self {
         Self {
             scope: ScopeRef::Store,
+            agent_scopes: Vec::new(),
             instance_id: None,
             host: "127.0.0.1".to_string(),
             port: 1828,
@@ -410,6 +444,29 @@ impl GatewayCallLog {
 
     pub fn latest_seq(&self) -> u64 {
         self.latest.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only: durably write one terminal record through the history writer
+    /// so cross-module tests can seed the telemetry DB the way a real child
+    /// gateway would have.
+    #[cfg(test)]
+    pub(crate) fn seed_persisted_record(
+        path: &std::path::Path,
+        config: &GatewayCallsConfig,
+        caller: Option<&str>,
+        kind: GatewayCallKind,
+        name: &str,
+        service_name: &str,
+        seq: u64,
+    ) -> GatewayCallRecord {
+        let mut record = Self::new().new_record(caller, kind, name, None, service_name);
+        record.seq = seq;
+        record.phase = GatewayCallPhase::Succeeded;
+        record.success = true;
+        let (history, _) = history::GatewayCallHistory::open(path, config).unwrap();
+        history.save(record.clone());
+        history.flush();
+        record
     }
 
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {

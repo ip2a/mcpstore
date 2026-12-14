@@ -409,6 +409,7 @@ fn resource_routes(state: Arc<ApiState>) -> Router {
         .route("/gateway/frames/call/:id", get(telemetry::call_frames))
         .route("/gateway/frames/detail/:id", get(telemetry::frame_detail))
         .route("/gateway/start", post(client::gateway_start))
+        .route("/gateway/ensure", post(client::gateway_ensure))
         .route("/gateway/stop", post(client::gateway_stop))
         .route("/kv/health", get(kv::health))
         .route("/kv/inspect", get(kv::inspect))
