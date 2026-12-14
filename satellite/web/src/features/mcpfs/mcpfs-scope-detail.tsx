@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect } from "react"
 import {
   useIsMutating,
   useMutation,
@@ -11,23 +11,9 @@ import { toast } from "sonner"
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
 import { RefreshCwSpinIcon } from "@/components/shared/refresh-cw-spin-icon"
 import { appApi } from "@/lib/api/client"
-import {
-  DIALOG_SIZE,
-  DIALOG_DETAIL_GRID,
-  DIALOG_DETAIL_RAIL,
-  DIALOG_DETAIL_ASIDE,
-} from "@/components/shared/dialog-size"
-import { JsonBlock } from "@/components/shared/json-block"
+import { useEnsureGatewayMutation, useGatewayStatusQuery } from "@/features/clients/queries"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-  DialogFooter,
-} from "@/components/ui/dialog"
 import {
   AlertDialog,
   AlertDialogContent,
@@ -49,11 +35,7 @@ import {
   WORKSPACE_TOOLBAR_CLASSNAME,
 } from "@/components/shared/workspace-toolbar"
 import { useI18n } from "@/lib/i18n-context"
-
-/** Where the scope's default publish lands: ~/.mcpstore/mcpfs/<scope>. */
-function mcpfsScopeRoot(scopeId: string): string {
-  return `~/.mcpstore/mcpfs/${mcpfsScopeDirName(scopeId)}`
-}
+import { AnimatedTrashIcon } from "@/components/ui/animated-trash-icon"
 
 /** Default publish root for a scope: ~/.mcpstore/mcpfs/<scope>. */
 export function mcpfsScopeDirName(scopeId: string): string {
@@ -79,6 +61,20 @@ export function McpfsScopeDetailView({
   const { t } = useI18n()
   const scopeTitle = scopeId === "store" ? t("store") : scopeId
   const { status, busy, manage, published, path, generation } = useScopePublication(scopeId)
+  const gateway = useEnsureGatewayMutation()
+  const gatewayStatus = useGatewayStatusQuery()
+  // Browsing and refresh read the surface back from the gateway; resolve it
+  // automatically on entry instead of asking the user to start it first.
+  const ensureGatewayForScope = gateway.mutate
+  useEffect(() => {
+    ensureGatewayForScope(
+      scopeId === "store" ? { type: "store" } : { type: "agent", agent_id: scopeId },
+    )
+    // Only the entry identity may re-trigger the ensure; mutate is stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scopeId, ensureGatewayForScope])
+  const gatewayReady = gateway.isSuccess && gatewayStatus.data?.running === true
+  const gatewayFailed = gateway.isError
 
   return (
     <>
@@ -104,7 +100,18 @@ export function McpfsScopeDetailView({
           ) : (
             <span className="flex-1" />
           )}
-          <ScopeActions scopeId={scopeId} published={published} busy={busy} manage={manage} />
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <GatewayBadge
+              state={gatewayFailed ? "failed" : gatewayReady ? "ready" : "starting"}
+              error={gateway.isError ? gateway.error.message : undefined}
+              onRetry={() =>
+                gateway.mutate(
+                  scopeId === "store" ? { type: "store" } : { type: "agent", agent_id: scopeId },
+                )
+              }
+            />
+            <ScopeActions scopeId={scopeId} published={published} busy={busy} manage={manage} />
+          </div>
         </div>
         <div
           className={`flex min-h-0 flex-1 flex-col overflow-hidden ${WORKSPACE_LIST_INSET_CLASSNAME}`}
@@ -191,17 +198,59 @@ function useScopePublication(scopeId: string, onDeleted?: () => void) {
 
 type ManageMutation = UseMutationResult<unknown, Error, Action>
 
+/** Gateway readiness for one mcpfs surface: starting / ready / failed. */
+function GatewayBadge({
+  state,
+  error,
+  onRetry,
+}: {
+  state: "starting" | "ready" | "failed"
+  error?: string
+  onRetry: () => void
+}) {
+  const { t } = useI18n()
+  if (state === "failed") {
+    return (
+      <Button
+        size="sm"
+        variant="outline"
+        className="text-destructive"
+        title={error}
+        onClick={onRetry}
+      >
+        {t("mcpfsGatewayFailed")}
+      </Button>
+    )
+  }
+  return (
+    <span
+      role="status"
+      className="flex items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground"
+    >
+      {state === "starting" ? (
+        <Spinner className="size-3" />
+      ) : (
+        <span aria-hidden="true" className="size-1.5 rounded-full bg-emerald-500" />
+      )}
+      {state === "starting" ? t("mcpfsGatewayStarting") : t("mcpfsGatewayReady")}
+    </span>
+  )
+}
+
 /** Publish / refresh / reset / delete controls for one scope's snapshot. */
 function ScopeActions({
   scopeId,
   published,
   busy,
   manage,
+  compact,
 }: {
   scopeId: string
   published: boolean
   busy: boolean
   manage: ManageMutation
+  /** Show only the delete button (used in list rows). */
+  compact?: boolean
 }) {
   const { t } = useI18n()
   return (
@@ -209,20 +258,29 @@ function ScopeActions({
       {busy && <Spinner aria-label={t("loading")} />}
       {published ? (
         <>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => manage.mutate("refresh")}
-          >
-            <RefreshCwSpinIcon data-icon="inline-start" spinning={busy} />
-            {t("refresh")}
-          </Button>
-          {(["reset", "delete"] as const).map((action) => (
+          {!compact && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => manage.mutate("refresh")}
+            >
+              <RefreshCwSpinIcon data-icon="inline-start" spinning={busy} />
+              {t("refresh")}
+            </Button>
+          )}
+          {(compact ? (["delete"] as const) : (["reset", "delete"] as const)).map((action) => (
             <AlertDialog key={action}>
               <AlertDialogTrigger asChild>
-                <Button size="sm" variant="outline" disabled={busy}>
-                  {t(action)}
+                <Button
+                  size={compact ? "icon-sm" : "sm"}
+                  variant={compact ? "ghost" : "outline"}
+                  className={
+                    compact ? "group/delete text-destructive hover:text-destructive" : undefined
+                  }
+                  disabled={busy}
+                >
+                  {compact ? <AnimatedTrashIcon className="size-3.5" /> : t(action)}
                 </Button>
               </AlertDialogTrigger>
               <AlertDialogContent size="sm">
@@ -259,10 +317,7 @@ function ScopeActions({
 
 function ScopePublication({ scopeId, onOpen }: { scopeId: string; onOpen?: () => void }) {
   const { t } = useI18n()
-  const [viewOpen, setViewOpen] = useState(false)
-  const { status, busy, manage, published, path } = useScopePublication(scopeId, () =>
-    setViewOpen(false),
-  )
+  const { status, busy, manage, published, path } = useScopePublication(scopeId)
 
   if (status.isError) {
     return (
@@ -290,88 +345,33 @@ function ScopePublication({ scopeId, onOpen }: { scopeId: string; onOpen?: () =>
     )
   }
   const actions = (
-    <ScopeActions scopeId={scopeId} published={published} busy={busy} manage={manage} />
+    <ScopeActions scopeId={scopeId} published={published} busy={busy} manage={manage} compact />
   )
   return (
-    <>
-      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
-        <div className="min-w-0 flex-1 space-y-0.5">
-          <div className="text-sm leading-snug font-medium">
-            {t(published ? "mcpfsScopeRow" : "mcpfsUnpublishedLabel")}
-          </div>
-          <p className="text-xs leading-normal text-muted-foreground">
-            <span className="break-all font-mono">{path}</span>
-          </p>
+    <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="text-sm leading-snug font-medium">
+          {t(published ? "mcpfsScopeRow" : "mcpfsUnpublishedLabel")}
         </div>
-        {published ? (
+        <p className="text-xs leading-normal text-muted-foreground">
+          <span className="break-all font-mono">{path}</span>
+        </p>
+      </div>
+      {published ? (
+        <div className="flex shrink-0 items-center gap-2">
+          {actions}
           <button
             type="button"
             className="flex shrink-0 cursor-pointer items-center"
             disabled={busy}
-            onClick={() => setViewOpen(true)}
+            onClick={onOpen}
           >
             <ChevronRightIcon className="size-4 text-muted-foreground" />
           </button>
-        ) : (
-          actions
-        )}
-      </div>
-      {published && (
-        <Dialog open={viewOpen} onOpenChange={setViewOpen}>
-          <SnapshotDialog scopeId={scopeId} path={path ?? ""} onOpen={onOpen}>
-            {actions}
-          </SnapshotDialog>
-        </Dialog>
-      )}
-    </>
-  )
-}
-
-function SnapshotDialog({
-  scopeId,
-  path,
-  children,
-  onOpen,
-}: {
-  scopeId: string
-  path: string
-  children: React.ReactNode
-  onOpen?: () => void
-}) {
-  const { t } = useI18n()
-  return (
-    <DialogContent className={DIALOG_SIZE}>
-      <DialogHeader className="shrink-0 border-b px-4 py-4">
-        <DialogTitle>{scopeId === "store" ? t("store") : scopeId}</DialogTitle>
-        <DialogDescription>{t("mcpfsScopeDescription")}</DialogDescription>
-      </DialogHeader>
-      <div className={DIALOG_DETAIL_GRID}>
-        <div className={DIALOG_DETAIL_RAIL}>
-          <p className="m-auto break-all font-mono text-sm">{path}</p>
         </div>
-        <aside className={DIALOG_DETAIL_ASIDE}>
-          <SnapshotJson scopeId={scopeId} />
-        </aside>
-      </div>
-      <DialogFooter className="flex-wrap border-t px-4 py-3">
-        {children}
-        {onOpen && (
-          <Button size="sm" variant="outline" onClick={onOpen}>
-            {t("mcpfsOpenBrowser")}
-          </Button>
-        )}
-      </DialogFooter>
-    </DialogContent>
+      ) : (
+        actions
+      )}
+    </div>
   )
-}
-
-function SnapshotJson({ scopeId }: { scopeId: string }) {
-  const { t } = useI18n()
-  const listing = useQuery({
-    queryKey: ["mcpfs", "listing", scopeId, mcpfsScopeRoot(scopeId)],
-    queryFn: () => appApi(`/mcpfs/list?scope=${encodeURIComponent(scopeId)}`),
-  })
-  if (listing.isError) return <p role="alert">{listing.error.message}</p>
-  if (listing.isPending) return <Spinner aria-label={t("loading")} />
-  return <JsonBlock value={listing.data} className="h-full overflow-auto" />
 }

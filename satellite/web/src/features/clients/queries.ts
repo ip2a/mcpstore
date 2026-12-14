@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 
 import {
+  ensureGateway,
   getClientVersion,
   getGatewayProjection,
   getGatewayStatus,
@@ -9,8 +10,10 @@ import {
   unwireClient,
   wireClient,
   type ClientInventory,
+  type ScopeRef,
 } from "@/lib/api"
 import { uninstallClientPlugin } from "@/lib/api/plugins"
+import { getSelectedHost } from "@/lib/api/backend"
 import { queryKeys } from "@/lib/query-keys"
 import { toast } from "sonner"
 import { useI18n } from "@/lib/i18n-context"
@@ -42,6 +45,20 @@ export function useGatewayStatusQuery() {
     queryKey: queryKeys.gatewayStatus,
     queryFn: getGatewayStatus,
     refetchInterval: (query) => (query.state.data?.starting ? 500 : 5_000),
+  })
+}
+
+/**
+ * Resolve into a ready gateway serving `scope`. Runs automatically on mount
+ * (the mcpfs detail view cannot browse or refresh without it); the caller
+ * renders the state from the mutation itself.
+ */
+export function useEnsureGatewayMutation() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (scope: ScopeRef) => ensureGateway(scope),
+    onSettled: () =>
+      client.invalidateQueries({ queryKey: ["gateway", getSelectedHost(), "status"] }),
   })
 }
 

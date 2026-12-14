@@ -74,6 +74,12 @@ pub(super) async fn mcpfs_manage(
     axum::Json(request): axum::Json<ManagementRequest>,
 ) -> ApiResult {
     let scope = managed_scope(request.scope)?;
+    // refresh/reset/publish all read the surface back from the gateway's
+    // fs-catalog; make sure a gateway serving this scope is up first. delete
+    // is purely local and needs nothing.
+    if request.action != "delete" {
+        super::client::ensure_scope_gateway(&state, &scope).await?;
+    }
     let mount = if request.action == "publish" {
         let gateway = state
             .gateway
