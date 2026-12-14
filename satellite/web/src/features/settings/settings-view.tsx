@@ -22,6 +22,7 @@ import {
 import { WorkspaceTabsList } from "@/components/shared/workspace-tabs-list"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { PageError, PageSkeleton } from "@/components/shared/page-states"
+import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import { McpstoreAsciiBanner } from "@/components/shared/mcpstore-ascii-banner"
 import {
   CodeBlock,
@@ -114,7 +115,7 @@ export function SettingsView() {
   const [draft, setDraft] = useState<SettingsDraft | null>(null)
   const [configOpen, setConfigOpen] = useState(false)
   const metaQuery = useSettingsMetaQuery(true)
-  const daemonStatusQuery = useDaemonStatusQuery(activeTab === "daemon")
+  const daemonStatusQuery = useDaemonStatusQuery(activeTab === "advanced")
   const settingsMutation = useUpdateSettingsMutation()
   const {
     phase,
@@ -137,12 +138,7 @@ export function SettingsView() {
   const configFile = meta?.config_file
   const configContent = useMemo(() => configFile?.content || "", [configFile?.content])
 
-  const headerLine = useMemo(() => {
-    if (!draft) return t("settingsDescription")
-    const parts = [draft.hosts.active]
-    if (configFile?.path) parts.push(configFile.path)
-    return parts.join(" · ")
-  }, [configFile?.path, draft, t])
+  const headerLine = useMemo(() => t("settingsDescription"), [t])
 
   useEffect(() => {
     const settings = meta?.settings
@@ -218,12 +214,10 @@ export function SettingsView() {
 
   return (
     <>
-      <div className="min-w-0 shrink-0 pl-4">
-        <h1 className="text-lg font-semibold">{t("settings")}</h1>
-        <p className="mt-1 truncate font-mono text-sm text-muted-foreground" title={headerLine}>
-          {headerLine}
-        </p>
-      </div>
+      <WorkspacePageHeader
+        title={<h1 className="text-lg font-semibold">{t("settings")}</h1>}
+        subtitle={headerLine}
+      />
 
       <PanelCard className="@container flex h-full min-h-0 flex-1 flex-col gap-0 overflow-hidden p-0">
         {stateGuard ? (
@@ -293,7 +287,11 @@ export function SettingsView() {
                   <SettingsSection title={t("serviceTabsPrefsLabel")}>
                     <SettingsRow
                       title={t("serviceTabsSort")}
-                      description={t("serviceTabsSortDescription")}
+                      description={
+                        <p className="truncate" title={t("serviceTabsSortDescription")}>
+                          {t("serviceTabsSortDescription")}
+                        </p>
+                      }
                     >
                       <Select
                         value={draft.serviceTabs.sort}
@@ -381,8 +379,9 @@ export function SettingsView() {
             </TabsContent>
 
             {/*
-                Advanced: KV switch + placeholder for a future standalone
-                "mcpstore management MCP" (not a gateway feature).
+                Advanced: KV switch, plugin market, the standalone
+                "mcpstore management MCP" (not a gateway feature), and the
+                daemon section (auto start/stop, CLI status, diagnostics).
               */}
             <TabsContent
               value="advanced"
@@ -405,16 +404,7 @@ export function SettingsView() {
                       onCheckedChange={() => {}}
                     />
                   </SettingsSection>
-                </section>
-              </ScrollPane>
-            </TabsContent>
 
-            <TabsContent
-              value="daemon"
-              className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
-            >
-              <ScrollPane className="flex-1" innerClassName="px-4 py-4">
-                <section className="flex flex-col gap-6">
                   <SettingsSection title={t("daemon")}>
                     <ToggleField
                       title={t("daemonAutoRunOnStartup")}

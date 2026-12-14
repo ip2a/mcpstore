@@ -7,7 +7,7 @@ import {
 } from "@/features/mcp-registry/service-tabs-prefs"
 import type { I18nKey } from "@/lib/i18n-core"
 
-export type SectionId = "general" | "connection" | "diagnostics" | "advanced" | "daemon" | "about"
+export type SectionId = "general" | "connection" | "diagnostics" | "advanced" | "about"
 
 export type HostDraft = {
   name: string
@@ -136,7 +136,6 @@ export const sections: Array<{ id: SectionId; labelKey: I18nKey }> = [
   { id: "connection", labelKey: "access" },
   { id: "diagnostics", labelKey: "diagnostics" },
   { id: "advanced", labelKey: "advanced" },
-  { id: "daemon", labelKey: "daemon" },
   { id: "about", labelKey: "about" },
 ]
 
