@@ -237,7 +237,6 @@ export function App() {
                 ) : view.name === "scope" ? (
                   <ScopeView
                     onAddedAndConnecting={handleServiceAdded}
-                    agents={agents}
                     scopeId={view.scopeId}
                     onScopeIdChange={(scopeId) =>
                       setView(scopeId ? { name: "scope", scopeId } : { name: "scope" })

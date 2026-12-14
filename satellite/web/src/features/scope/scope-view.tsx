@@ -37,10 +37,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Field, FieldLabel } from "@/components/ui/field"
+import { Field } from "@/components/ui/field"
 import { Spinner } from "@/components/ui/spinner"
 import { useScopeServicesQuery, useScopesQuery } from "@/features/agents/queries"
-import { getAgentId } from "@/features/agents/model"
 import { McpfsScopeEntryRow } from "@/features/mcpfs/mcpfs-scope-detail"
 import { useGatewayStatusQuery, useWiredClientsQuery } from "@/features/clients/queries"
 import {
@@ -48,7 +47,7 @@ import {
   SettingsRow,
   SettingsSection,
 } from "@/features/settings/settings-section"
-import { AddServiceDialog } from "@/features/services/add-service-dialog"
+import { AgentAddServiceDialog } from "@/features/services/agent-add-service-dialog"
 import {
   deriveServiceDisplayStatus,
   type ServiceDisplayStatus,
@@ -57,7 +56,6 @@ import { ServicesFilterDialog } from "@/features/services/services-filter-dialog
 import { serviceListLiveQueryOptions } from "@/features/services/service-live-query"
 import {
   createAgentShell,
-  type AgentItem,
   type GatewayStatus,
   type ScopeSummary,
   type ScopeView as ApiScopeView,
@@ -129,7 +127,6 @@ function servicesForScope(services: ServiceInstance[], scope: ApiScopeView): Ser
 
 export function ScopeView(props: {
   onAddedAndConnecting?: (instanceId: string) => Promise<void>
-  agents?: AgentItem[]
   scopeId?: string
   onScopeIdChange?: (scopeId: string | null) => void
   onOpenService?: (service: ServiceInstance) => void
@@ -148,19 +145,7 @@ export function ScopeView(props: {
   const [searchQuery, setSearchQuery] = useState("")
   const [statusFilter, setStatusFilter] = useState<ServiceDisplayStatus[]>([])
   const [addScopeOpen, setAddScopeOpen] = useState(false)
-  const [addServiceOpen, setAddServiceOpen] = useState(false)
-  const existingAgentIds = useMemo(
-    () => [
-      ...new Set([
-        ...(props.agents || []).map(getAgentId).filter(Boolean),
-        ...scopes
-          .filter((summary) => summary.scope.type === "agent")
-          .map((summary) => (summary.scope.type === "agent" ? summary.scope.agent_id : ""))
-          .filter(Boolean),
-      ]),
-    ],
-    [props.agents, scopes],
-  )
+  const [agentAddServiceOpen, setAgentAddServiceOpen] = useState(false)
 
   const selectedScope: ApiScopeView | null = useMemo(
     () => (selectedScopeId ? scopeViewFromId(selectedScopeId) : null),
@@ -325,7 +310,10 @@ export function ScopeView(props: {
                         />
                       ))
                     )}
-                    <SettingsCardAddRow label={t("add")} onClick={() => setAddServiceOpen(true)} />
+                    <SettingsCardAddRow
+                      label={t("add")}
+                      onClick={() => setAgentAddServiceOpen(true)}
+                    />
                   </SettingsSection>
 
                   <SettingsSection title={t("mcpfs")}>
@@ -385,11 +373,10 @@ export function ScopeView(props: {
         </div>
       </PanelCard>
 
-      <AddServiceDialog
-        initialScope={selectedScope ?? undefined}
-        open={addServiceOpen}
-        showTrigger={false}
-        onOpenChange={setAddServiceOpen}
+      <AgentAddServiceDialog
+        agentId={selectedScope?.type === "agent" ? (selectedScope.agent_id ?? "") : ""}
+        open={agentAddServiceOpen}
+        onOpenChange={setAgentAddServiceOpen}
         onAdded={async (id) => {
           await Promise.all([
             id && props.onAddedAndConnecting?.(id),
@@ -399,7 +386,6 @@ export function ScopeView(props: {
         }}
       />
       <AddAgentShellDialog
-        agentIds={existingAgentIds}
         open={addScopeOpen}
         onOpenChange={setAddScopeOpen}
         onCreated={async (agentId) => {
@@ -435,12 +421,10 @@ function AddScopeCard({ onSelect }: { onSelect: () => void }) {
 }
 
 function AddAgentShellDialog({
-  agentIds,
   open,
   onOpenChange,
   onCreated,
 }: {
-  agentIds: string[]
   open: boolean
   onOpenChange: (open: boolean) => void
   onCreated: (agentId: string) => Promise<void>
@@ -483,14 +467,7 @@ function AddAgentShellDialog({
           </DialogHeader>
           <div className="grid gap-4 py-4">
             <Field>
-              <FieldLabel htmlFor="add-agent-shell-id">{t("agentId")}</FieldLabel>
-              <AgentIdPicker
-                id="add-agent-shell-id"
-                agentIds={agentIds}
-                value={agentId}
-                onChange={setAgentId}
-              />
-              <p className="mt-1 text-xs text-muted-foreground">{t("addAgentShellHint")}</p>
+              <AgentIdPicker id="add-agent-shell-id" value={agentId} onChange={setAgentId} />
             </Field>
           </div>
           <DialogFooter>

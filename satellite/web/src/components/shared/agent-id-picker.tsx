@@ -26,7 +26,7 @@ export function AgentIdPicker({
   required,
   value,
 }: {
-  agentIds: string[]
+  agentIds?: string[]
   className?: string
   disabled?: boolean
   id?: string
@@ -37,7 +37,7 @@ export function AgentIdPicker({
   value: string
 }) {
   const { t } = useI18n()
-  const suggestions = [...new Set(agentIds.filter(Boolean))]
+  const suggestions = [...new Set((agentIds ?? []).filter(Boolean))]
 
   return (
     <InputGroup className={cn("min-w-0 flex-1", disabled && "opacity-50", className)}>
