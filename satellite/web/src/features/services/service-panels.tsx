@@ -31,7 +31,7 @@ import {
   useServiceResourcesQuery,
   useServiceStatusQuery,
 } from "@/features/services/queries"
-import { ServiceAuthConnectionFields } from "@/features/services/service-auth-panel"
+import { ServiceAuthSection } from "@/features/services/service-auth-panel"
 import { ServiceConnectionButton } from "@/features/services/service-connection-button"
 import { useToolArgsForm } from "@/features/tools/use-tool-args-form"
 import { serializeToolArgs, type ToolSchema } from "@/lib/tool-args"
@@ -238,23 +238,16 @@ export function ServiceOverviewPane({
         <ServiceDetailField label={t("description")} value={description || null} mono={false} />
       </SettingsSection>
 
-      <ServiceAuthConnectionFields
-        service={service}
-        render={({ statusField, actions }) => (
-          <div className="flex flex-col gap-3">
-            <SettingsSection title={t("connection")}>
-              <ServiceDetailField
-                label={t("transport")}
-                value={configArgs ? `${transport} · ${configArgs}` : transport}
-              />
-              {statusField}
-              <ServiceDetailField label={t("endpoint")} value={endpoint} />
-              <ServiceDetailField label={t("launch")} value={launchLine} />
-            </SettingsSection>
-            {actions}
-          </div>
-        )}
-      />
+      <SettingsSection title={t("connection")}>
+        <ServiceDetailField
+          label={t("transport")}
+          value={configArgs ? `${transport} · ${configArgs}` : transport}
+        />
+        <ServiceDetailField label={t("endpoint")} value={endpoint} />
+        <ServiceDetailField label={t("launch")} value={launchLine} />
+      </SettingsSection>
+
+      <ServiceAuthSection service={service} />
 
       {service.mcp ? (
         <SettingsSection title={t("mcpServer")}>
