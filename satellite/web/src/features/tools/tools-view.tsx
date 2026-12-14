@@ -19,9 +19,11 @@ import {
 } from "@/components/shared/workspace-page-header"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
+import { PaginationControls } from "@/components/shared/pagination-controls"
 import { useServiceTabsPrefsMutation } from "@/features/mcp-registry/use-service-tabs-prefs-mutation"
 import { ToolsFilterDialog, type ToolSortBy } from "@/features/tools/tools-filter-dialog"
 import { useToolsRegistry } from "@/features/tools/use-tools-registry"
+import { usePagedList } from "@/hooks/use-pagination"
 import { useI18n } from "@/lib/i18n-context"
 import type { AgentItem, ServiceInstance, ToolInfo } from "@/lib/api"
 import { toolKey } from "@/lib/tool-info"
@@ -156,10 +158,7 @@ export function ToolsView(props: {
       <WorkspaceBreadcrumb
         ariaLabel={t("breadcrumb")}
         crumbs={listCrumbs}
-        subtitle={t("toolRegistryDescription", {
-          count: visibleTools.length,
-          scope: scopeLabel,
-        })}
+        subtitle={t("toolRegistryDescription")}
       />
 
       <PanelCard className="h-full min-h-0 flex-1 gap-0 p-0">
@@ -222,6 +221,7 @@ export function ToolsView(props: {
                   loading={loading}
                   loadTools={loadTools}
                   onOpenTool={props.onOpenTool}
+                  resetKeys={[query, sortBy, scopeKeys, visibilityFilter]}
                   tools={sortedTools}
                 />
               ) : null}
@@ -239,6 +239,7 @@ function ToolsTabContent({
   loadTools,
   loading,
   onOpenTool,
+  resetKeys,
   tools,
 }: {
   error: unknown
@@ -246,9 +247,11 @@ function ToolsTabContent({
   loadTools: () => void
   loading: boolean
   onOpenTool: (instanceId: string, toolName: string) => void
+  resetKeys: readonly unknown[]
   tools: Array<{ instance: ServiceInstance; tool: ToolInfo }>
 }) {
   const { t } = useI18n()
+  const { pageItems, pager } = usePagedList(tools, resetKeys)
 
   if (error) {
     return <PageError title={t("toolsFailedToLoad")} message={errorMessage} onRefresh={loadTools} />
@@ -263,20 +266,23 @@ function ToolsTabContent({
   }
 
   return (
-    <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
-      <FluidCardGrid>
-        {tools.map(({ instance, tool }) => {
-          const key = toolKey(instance.instance_id, tool)
-          return (
-            <ToolListCard
-              key={key}
-              instance={instance}
-              tool={tool}
-              onSelect={() => onOpenTool(instance.instance_id, tool.name)}
-            />
-          )
-        })}
-      </FluidCardGrid>
-    </ScrollPane>
+    <>
+      <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
+        <FluidCardGrid>
+          {pageItems.map(({ instance, tool }) => {
+            const key = toolKey(instance.instance_id, tool)
+            return (
+              <ToolListCard
+                key={key}
+                instance={instance}
+                tool={tool}
+                onSelect={() => onOpenTool(instance.instance_id, tool.name)}
+              />
+            )
+          })}
+        </FluidCardGrid>
+      </ScrollPane>
+      <PaginationControls {...pager} />
+    </>
   )
 }

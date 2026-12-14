@@ -19,12 +19,14 @@ import {
 } from "@/components/shared/workspace-page-header"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
+import { PaginationControls } from "@/components/shared/pagination-controls"
 import {
   McpRegistryFilterDialog,
   type RegistrySortBy,
 } from "@/features/mcp-registry/mcp-registry-filter-dialog"
 import { useServiceTabsPrefsMutation } from "@/features/mcp-registry/use-service-tabs-prefs-mutation"
 import { useResourcesRegistry } from "@/features/resources/use-resources-registry"
+import { usePagedList } from "@/hooks/use-pagination"
 import { useI18n } from "@/lib/i18n-context"
 import type { AgentItem, ResourceInfo, ServiceInstance } from "@/lib/api"
 
@@ -119,10 +121,7 @@ export function ResourcesView(props: {
       <WorkspaceBreadcrumb
         ariaLabel={t("breadcrumb")}
         crumbs={listCrumbs}
-        subtitle={t("resourceRegistryDescription", {
-          count: visibleResources.length,
-          scope: scopeLabel,
-        })}
+        subtitle={t("resourceRegistryDescription")}
       />
 
       <PanelCard className="h-full min-h-0 flex-1 gap-0 p-0">
@@ -173,6 +172,7 @@ export function ResourcesView(props: {
                   loading={loading}
                   loadResources={loadResources}
                   onOpenResource={props.onOpenResource}
+                  resetKeys={[query, sortBy, scopeKeys]}
                   resources={sortedResources}
                 />
               ) : null}
@@ -190,6 +190,7 @@ function ResourcesTabContent({
   loadResources,
   loading,
   onOpenResource,
+  resetKeys,
   resources,
 }: {
   error: unknown
@@ -197,9 +198,11 @@ function ResourcesTabContent({
   loadResources: () => void
   loading: boolean
   onOpenResource: (instanceId: string, resourceUri: string) => void
+  resetKeys: readonly unknown[]
   resources: Array<{ instance: ServiceInstance; resource: ResourceInfo }>
 }) {
   const { t } = useI18n()
+  const { pageItems, pager } = usePagedList(resources, resetKeys)
 
   if (error) {
     return (
@@ -220,17 +223,20 @@ function ResourcesTabContent({
   }
 
   return (
-    <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
-      <FluidCardGrid>
-        {resources.map(({ instance, resource }) => (
-          <ResourceListCard
-            key={`${instance.instance_id}:${resource.uri}`}
-            instance={instance}
-            resource={resource}
-            onSelect={() => onOpenResource(instance.instance_id, resource.uri)}
-          />
-        ))}
-      </FluidCardGrid>
-    </ScrollPane>
+    <>
+      <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
+        <FluidCardGrid>
+          {pageItems.map(({ instance, resource }) => (
+            <ResourceListCard
+              key={`${instance.instance_id}:${resource.uri}`}
+              instance={instance}
+              resource={resource}
+              onSelect={() => onOpenResource(instance.instance_id, resource.uri)}
+            />
+          ))}
+        </FluidCardGrid>
+      </ScrollPane>
+      <PaginationControls {...pager} />
+    </>
   )
 }

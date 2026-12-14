@@ -19,12 +19,14 @@ import {
 } from "@/components/shared/workspace-page-header"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
+import { PaginationControls } from "@/components/shared/pagination-controls"
 import {
   McpRegistryFilterDialog,
   type RegistrySortBy,
 } from "@/features/mcp-registry/mcp-registry-filter-dialog"
 import { useServiceTabsPrefsMutation } from "@/features/mcp-registry/use-service-tabs-prefs-mutation"
 import { usePromptsRegistry } from "@/features/prompts/use-prompts-registry"
+import { usePagedList } from "@/hooks/use-pagination"
 import { useI18n } from "@/lib/i18n-context"
 import type { AgentItem, PromptInfo, ServiceInstance } from "@/lib/api"
 
@@ -119,10 +121,7 @@ export function PromptsView(props: {
       <WorkspaceBreadcrumb
         ariaLabel={t("breadcrumb")}
         crumbs={listCrumbs}
-        subtitle={t("promptRegistryDescription", {
-          count: visiblePrompts.length,
-          scope: scopeLabel,
-        })}
+        subtitle={t("promptRegistryDescription")}
       />
 
       <PanelCard className="h-full min-h-0 flex-1 gap-0 p-0">
@@ -174,6 +173,7 @@ export function PromptsView(props: {
                   loadPrompts={loadPrompts}
                   onOpenPrompt={props.onOpenPrompt}
                   prompts={sortedPrompts}
+                  resetKeys={[query, sortBy, scopeKeys]}
                 />
               ) : null}
             </TabsContent>
@@ -191,6 +191,7 @@ function PromptsTabContent({
   loading,
   onOpenPrompt,
   prompts,
+  resetKeys,
 }: {
   error: unknown
   errorMessage: string
@@ -198,8 +199,10 @@ function PromptsTabContent({
   loading: boolean
   onOpenPrompt: (instanceId: string, promptName: string) => void
   prompts: Array<{ instance: ServiceInstance; prompt: PromptInfo }>
+  resetKeys: readonly unknown[]
 }) {
   const { t } = useI18n()
+  const { pageItems, pager } = usePagedList(prompts, resetKeys)
 
   if (error) {
     return (
@@ -216,17 +219,20 @@ function PromptsTabContent({
   }
 
   return (
-    <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
-      <FluidCardGrid>
-        {prompts.map(({ instance, prompt }) => (
-          <PromptListCard
-            key={`${instance.instance_id}:${prompt.name}`}
-            instance={instance}
-            prompt={prompt}
-            onSelect={() => onOpenPrompt(instance.instance_id, prompt.name)}
-          />
-        ))}
-      </FluidCardGrid>
-    </ScrollPane>
+    <>
+      <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
+        <FluidCardGrid>
+          {pageItems.map(({ instance, prompt }) => (
+            <PromptListCard
+              key={`${instance.instance_id}:${prompt.name}`}
+              instance={instance}
+              prompt={prompt}
+              onSelect={() => onOpenPrompt(instance.instance_id, prompt.name)}
+            />
+          ))}
+        </FluidCardGrid>
+      </ScrollPane>
+      <PaginationControls {...pager} />
+    </>
   )
 }
