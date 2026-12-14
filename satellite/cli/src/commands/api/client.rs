@@ -1060,13 +1060,18 @@ pub(super) async fn gateway_requests(
         // snapshots survive in the telemetry DB. Serve those so the panel
         // keeps showing the last known calls instead of an empty history.
         // The read is a blocking SQLite query, so it stays off the async worker.
+        // Honor the caller's `after` cursor: re-sending the full history on
+        // every poll would keep the page non-empty forever, and the panel's
+        // idle throttle only engages on empty pages.
+        let after = query.after.unwrap_or(0);
         let persisted_state = Arc::clone(&state);
-        let persisted =
-            tokio::task::spawn_blocking(move || persisted_gateway_calls(&persisted_state))
-                .await
-                .map_err(|error| {
-                    ApiError::internal(format!("Gateway call read task failed: {error}"))
-                })?;
+        let persisted = tokio::task::spawn_blocking(move || {
+            persisted_gateway_calls(&persisted_state, after)
+        })
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!("Gateway call read task failed: {error}"))
+        })?;
         let (latest_seq, records) = match persisted {
             Ok(Some((latest_seq, records))) => (latest_seq, records),
             // No DB yet, or an unreadable one: stay on the old empty response
@@ -1123,6 +1128,7 @@ pub(super) async fn gateway_requests(
 /// boundary, which `Box<dyn Error>` would not.
 fn persisted_gateway_calls(
     state: &ApiState,
+    after: u64,
 ) -> Result<
     Option<(u64, Vec<crate::gateway::GatewayCallRecord>)>,
     Box<dyn std::error::Error + Send + Sync>,
@@ -1138,7 +1144,7 @@ fn persisted_gateway_calls(
         return Ok(None);
     }
     Ok(Some(
-        crate::gateway::GatewayCallLog::load_persisted(&path, calls_config, 0)?,
+        crate::gateway::GatewayCallLog::load_persisted(&path, calls_config, after)?,
     ))
 }
 
