@@ -273,12 +273,12 @@ export function SettingsView() {
                     <ThemeSettingsRow />
                     <PaletteSettingsRow mode="light" />
                     <PaletteSettingsRow mode="dark" />
-                  <SettingsRow
-                    title={t("resetDefaultWindowSize")}
-                    description={t("resetDefaultWindowSizeDescription")}
-                  >
-                    <ResetWindowSizeButton />
-                  </SettingsRow>
+                    <SettingsRow
+                      title={t("resetDefaultWindowSize")}
+                      description={t("resetDefaultWindowSizeDescription")}
+                    >
+                      <ResetWindowSizeButton />
+                    </SettingsRow>
                   </SettingsSection>
 
                   <SettingsSection title={t("serviceTabsPrefsLabel")}>
