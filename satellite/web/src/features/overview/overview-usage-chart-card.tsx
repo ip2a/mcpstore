@@ -105,7 +105,7 @@ function densify(
 }
 
 export function OverviewUsageChartCard({ className }: { className?: string }) {
-  const [range, setRange] = useState<TimeRange>("24h")
+  const [range, setRange] = useState<TimeRange>("7d")
   const [split, setSplit] = useState<SplitDim>("primitive")
   const [kind, setKind] = useState<ChartKind>("bar")
 
@@ -195,7 +195,8 @@ export function OverviewUsageChartCard({ className }: { className?: string }) {
     return { series, rows: densify(points, keys, range) }
   }, [stats, serviceStats, methodStats, split, range])
 
-  const totalCalls = series.reduce((sum, s) => sum + s.total, 0)
+  const ranking = [...series].sort((a, b) => b.total - a.total)
+  const leadingTotal = ranking[0]?.total ?? 0
 
   // Safe data keys let the official ChartStyle component generate CSS color
   // variables even when service or method names contain spaces and slashes.
@@ -363,26 +364,35 @@ export function OverviewUsageChartCard({ className }: { className?: string }) {
           )}
         </ChartContainer>
 
-        <aside className="flex min-w-0 flex-col gap-4 overflow-y-auto border-t pt-4 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden @2xl:border-t-0 @2xl:border-l @2xl:pt-0 @2xl:pl-4">
-          {totalCalls === 0 ? (
-            <p className="text-sm leading-relaxed text-muted-foreground">
-              No activity in this period
-            </p>
+        <aside className="min-h-0 min-w-0 overflow-y-auto border-t pt-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden @2xl:border-t-0 @2xl:border-l @2xl:pt-0 @2xl:pl-4">
+          <div className="flex items-baseline justify-between gap-2 border-b pb-2">
+            <h3 className="text-sm font-semibold">
+              Top {split === "service" ? "services" : split === "method" ? "methods" : "primitives"}
+            </h3>
+            <span className="text-xs text-muted-foreground">
+              {split === "primitive" ? "Calls" : "Frames"}
+            </span>
+          </div>
+          {leadingTotal === 0 ? (
+            <p className="py-4 text-sm text-muted-foreground">No activity in this period</p>
           ) : (
-            series.map((s) => (
-              <div key={s.key} className="min-w-0 space-y-1">
-                <div className="flex items-center gap-2">
-                  <span className="size-2 shrink-0 rounded-full" style={{ background: s.color }} />
-                  <span className="truncate font-mono text-sm font-medium">{s.key}</span>
-                </div>
-                <div className="text-lg font-semibold tabular-nums tracking-tight">
-                  {formatCompact(s.total)}
-                </div>
-                <p className="text-xs leading-relaxed text-muted-foreground">
-                  {s.total} {split === "primitive" ? (s.total === 1 ? "call" : "calls") : "frames"}
-                </p>
-              </div>
-            ))
+            <ol className="divide-y divide-border/50">
+              {ranking.map((s) => (
+                <li key={s.key} className="flex min-h-16 items-center gap-3 py-4">
+                  <span
+                    aria-hidden="true"
+                    className="size-2 shrink-0 rounded-sm"
+                    style={{ backgroundColor: s.color }}
+                  />
+                  <span title={s.key} className="min-w-0 flex-1 truncate text-sm">
+                    {s.key}
+                  </span>
+                  <span className="text-sm font-medium tabular-nums">
+                    {s.total.toLocaleString()}
+                  </span>
+                </li>
+              ))}
+            </ol>
           )}
         </aside>
       </CardContent>

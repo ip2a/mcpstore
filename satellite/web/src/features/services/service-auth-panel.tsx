@@ -1,4 +1,12 @@
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react"
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react"
+import { createPortal } from "react-dom"
 import {
   CopyIcon,
   ExternalLinkIcon,
@@ -29,6 +37,7 @@ import { isSafeAuthUrl } from "@/lib/safe-auth-url"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { useServiceAuthQuery } from "@/features/services/queries"
+import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
 import { isDesktopShell } from "@/features/settings/updater"
 import {
   logoutInstanceAuthorization,
@@ -39,40 +48,65 @@ import {
   type AuthOperationResult,
   type AuthStatus,
   type AuthStatusView,
+  type AuthTraceStep,
   type ServiceInstance,
+  type ToolResultChallenge,
 } from "@/lib/api"
 import { getSelectedHost } from "@/lib/api/backend"
 import { queryKeys } from "@/lib/query-keys"
 import { useI18n } from "@/lib/i18n-context"
 import { hasExplicitCredentials } from "@/features/services/credential-headers"
 import { useQueryClient } from "@tanstack/react-query"
-import { isRecord } from "@/features/services/service-config-draft"
+import { FieldCollapsible } from "@/components/shared/field-collapsible"
+import { cn } from "@/lib/utils"
+import { authFailureHintKey, isAuthFailure } from "@/features/services/auth-failure-hint"
+import {
+  configToFields,
+  isRecord,
+  usesKeyring,
+  type KeyringCredential,
+} from "@/features/services/service-config-draft"
 
+import { translate } from "@/lib/i18n-core"
+
+const SessionCardContext = createContext(false)
 type Translate = ReturnType<typeof useI18n>["t"]
+const english: Translate = (key, vars) => translate("en", key, vars)
 
-/** The user's authentication method intent, derived from the effective
- * config (`auth_method` field + grant type). Mirrors the backend
- * `AuthMethod` enum; absent field = Auto. */
-export type EffectiveAuthMethod = "auto" | "none" | "bearer" | "oauth" | "client_credentials"
+import { effectiveAuthMethod } from "@/features/services/service-display-status"
 
-export function effectiveAuthMethod(effectiveConfig: unknown): EffectiveAuthMethod {
-  if (!isRecord(effectiveConfig)) return "auto"
-  const method = effectiveConfig.auth_method
-  if (
-    method === "none" ||
-    method === "bearer" ||
-    method === "oauth" ||
-    method === "client_credentials"
-  ) {
-    return method
-  }
-  const authType = isRecord(effectiveConfig.auth) ? effectiveConfig.auth.type : undefined
-  if (authType === "oauth_authorization_code") return "oauth"
-  if (authType === "oauth_client_credentials") return "client_credentials"
-  return "auto"
+const KEYRING_MISSING_KEYS: Record<KeyringCredential, string> = {
+  secret: "authChallengeKeyringSecretMissing",
+  privateKey: "authChallengeKeyringPrivateKeyMissing",
 }
 
-function authStatusLabel(status: AuthStatus, t: Translate) {
+/** The i18n key naming the keyring value a machine grant authenticates with
+ * but is known not to have; `null` for interactive grants, a stored value,
+ * or an unreadable keyring. The exchange cannot succeed without it, so the
+ * guidance points at the input instead of offering a login that fails. */
+function missingKeyringCredentialKey(
+  config: Record<string, unknown>,
+  auth: AuthStatusView | undefined,
+): string | null {
+  const used = usesKeyring(configToFields(config))
+  if (used.privateKey && auth?.private_key_stored === false) {
+    return KEYRING_MISSING_KEYS.privateKey
+  }
+  if (used.secret && auth?.client_secret_stored === false) {
+    return KEYRING_MISSING_KEYS.secret
+  }
+  return null
+}
+
+/** A non-interactive grant (client credentials, jwt-bearer) has no login:
+ * the status says the service is not authenticated instead of asking for a
+ * sign-in that does not exist. */
+const MACHINE_FLOWS: ReadonlySet<string> = new Set(["client_credentials", "jwt_bearer"])
+
+function authStatusLabel(status: AuthStatus, flow: string | undefined, t: Translate) {
+  if (status === "unauthenticated" && flow && MACHINE_FLOWS.has(flow)) {
+    return t("authStatusMachineUnauthenticated")
+  }
   const labels: Record<AuthStatus, string> = {
     not_required: t("authStatusNotRequired"),
     unauthenticated: t("authStatusUnauthenticated"),
@@ -192,15 +226,20 @@ function ServiceAuthStatusView({
   t,
   authQuery,
   auth,
+  compact = false,
 }: {
   service?: ServiceInstance
   t: Translate
   authQuery: ReturnType<typeof useServiceAuthQuery>
   auth: AuthStatusView | undefined
+  /** Inherit the settings-row subtitle size instead of body text. */
+  compact?: boolean
 }) {
+  const text = compact ? "" : "text-sm"
+
   if (authQuery.isLoading) {
     return (
-      <span className="inline-flex items-center gap-2 text-sm text-muted-foreground">
+      <span className={cn("inline-flex items-center gap-2 text-muted-foreground", text)}>
         <Spinner /> {t("loadingAuthenticationStatus")}
       </span>
     )
@@ -208,7 +247,7 @@ function ServiceAuthStatusView({
 
   if (authQuery.error || !auth) {
     return (
-      <span className="text-sm text-destructive">
+      <span className={cn("text-destructive", text)}>
         {authQuery.error instanceof Error
           ? authQuery.error.message
           : t("authenticationStatusUnavailable")}
@@ -216,14 +255,19 @@ function ServiceAuthStatusView({
     )
   }
 
-  // "not_required" lies for an endpoint that just answered 401 + Bearer
-  // challenge: the service is protected until the user logs in.
+  // "not_required" lies for an endpoint that answered a Bearer challenge —
+  // on the connection (401) or on a tool result: the service is protected
+  // until the user logs in.
   const challenged =
-    auth.status === "not_required" && service?.state?.failure?.code === "connection_auth_required"
+    auth.status === "not_required" &&
+    (service?.state?.failure?.code === "connection_auth_required" ||
+      auth.tool_result_challenge != null)
 
   return (
-    <span className="inline-flex flex-wrap items-center gap-2 text-sm">
-      <span>{challenged ? t("oauthLoginRequiredState") : authStatusLabel(auth.status, t)}</span>
+    <span className={cn("inline-flex flex-wrap items-center gap-2", text)}>
+      <span>
+        {challenged ? t("oauthLoginRequiredState") : authStatusLabel(auth.status, auth.flow, t)}
+      </span>
       {auth.flow ? (
         <span className="font-mono text-xs text-muted-foreground">{auth.flow}</span>
       ) : null}
@@ -231,19 +275,40 @@ function ServiceAuthStatusView({
   )
 }
 
+/** How the auth UI is framed: inside a settings card (rows only, the card
+ * provides the frame) or standalone (each block carries its own border). */
+type AuthSurface = "card" | "plain"
+
+/** One non-row-shaped block inside the auth card (guidance text, trace) with
+ * the same padding and divider rhythm as `SettingsRow`. */
+function AuthCardRow({ children }: { children: ReactNode }) {
+  return <div className="flex flex-col gap-2 px-4 py-3.5 text-sm">{children}</div>
+}
+
 function ServiceAuthHandoffError({
   controller,
+  surface,
 }: {
   controller: ReturnType<typeof useServiceAuthController>
+  surface: AuthSurface
 }) {
   const { t, handoffKey, handoff } = controller
   if (!handoff.error) return null
+  const hintKey = authFailureHintKey(handoff.error)
 
   return (
-    <div className="flex items-start justify-between gap-2 rounded-md border border-destructive/40 p-3 text-sm">
-      <p role="alert" className="break-words text-destructive">
-        {handoff.error}
-      </p>
+    <div
+      className={cn(
+        "flex items-start justify-between gap-2 text-sm",
+        surface === "card" ? "px-4 py-3.5" : "rounded-md border border-destructive/40 p-3",
+      )}
+    >
+      <div className="flex min-w-0 flex-col gap-1">
+        <p role="alert" className="break-words text-destructive">
+          {handoff.error}
+        </p>
+        {hintKey ? <p className="break-words text-muted-foreground">{t(hintKey)}</p> : null}
+      </div>
       <Button
         size="icon-xs"
         variant="ghost"
@@ -256,16 +321,55 @@ function ServiceAuthHandoffError({
   )
 }
 
+/** The failure of the last connection attempt, once it is an authentication
+ * matter: the message and, for a failure with a known next step, that step.
+ * A 401 challenge is left to the challenge guidance, which is more specific. */
+function ServiceAuthFailure({
+  service,
+  variant = "card",
+}: {
+  service: ServiceInstance
+  /** `row` sits inside a settings card: no nested frame, card padding instead. */
+  variant?: "card" | "row"
+}) {
+  const { t } = useI18n()
+  const failure = service.state?.failure
+  if (!failure || !isAuthFailure(service) || failure.code === "connection_auth_required") {
+    return null
+  }
+  const hintKey = authFailureHintKey(failure.message)
+  return (
+    <div
+      className={cn(
+        "flex flex-col gap-1 text-sm",
+        variant === "row" ? "px-4 py-3.5" : "rounded-md border border-destructive/40 p-3",
+      )}
+    >
+      <p role="alert" className="break-words text-destructive">
+        {failure.message}
+      </p>
+      {hintKey ? <p className="break-words text-muted-foreground">{t(hintKey)}</p> : null}
+    </div>
+  )
+}
+
 function ServiceAuthHandoffCard({
   controller,
+  surface,
 }: {
   controller: ReturnType<typeof useServiceAuthController>
+  surface: AuthSurface
 }) {
   const { t, auth, handoff, reopenHandoff, copyHandoffUrl } = controller
   if (!handoff.url || auth?.status !== "authorizing") return null
 
   return (
-    <div className="flex flex-col gap-2 rounded-md border p-3 text-sm">
+    <div
+      className={cn(
+        "flex flex-col gap-2 text-sm",
+        surface === "card" ? "px-4 py-3.5" : "rounded-md border p-3",
+      )}
+    >
       <p className="text-muted-foreground">{t("oauthHandoffHint")}</p>
       <p className="min-w-0 break-all font-mono text-xs">
         <a
@@ -300,9 +404,11 @@ function ServiceAuthHandoffCard({
 function ServiceAuthActionsView({
   service,
   controller,
+  surface,
 }: {
   service: ServiceInstance
   controller: ReturnType<typeof useServiceAuthController>
+  surface: AuthSurface
 }) {
   const { t, authQuery, auth, busy, run } = controller
 
@@ -310,15 +416,20 @@ function ServiceAuthActionsView({
     return null
   }
 
-  // The endpoint rejected the connection with a Bearer challenge but no auth
-  // is configured yet: surface the protected state with method-aware
-  // guidance (first-login entry lives there).
+  // The endpoint answered a Bearer challenge but no auth is configured
+  // yet: surface the protected state with method-aware guidance
+  // (first-login entry lives there).
   if (auth.status === "not_required") {
-    return <ProtectedServiceGuidance service={service} controller={controller} />
+    return <ProtectedServiceGuidance service={service} controller={controller} surface={surface} />
   }
 
   const pending = Boolean(busy) || auth.status === "authorizing" || auth.status === "refreshing"
-  const canLogin = auth.status === "unauthenticated" || auth.status === "error"
+  // Client credentials and jwt-bearer exchange a token without a browser.
+  const machine = auth.flow === "client_credentials" || auth.flow === "jwt_bearer"
+  const missingKeyring = machine
+    ? missingKeyringCredentialKey(service.effective_config, auth)
+    : null
+  const canLogin = (auth.status === "unauthenticated" || auth.status === "error") && !missingKeyring
   const canRefresh = auth.status === "authenticated"
   const canLogout = auth.status === "authenticated" || auth.status === "scope_upgrade_required"
   const canUpgrade = auth.status === "scope_upgrade_required" && Boolean(auth.required_scope)
@@ -333,12 +444,155 @@ function ServiceAuthActionsView({
     canReauthorize ||
     canRefresh ||
     canLogout ||
-    auth.status === "authorizing"
+    auth.status === "authorizing" ||
+    Boolean(missingKeyring)
 
   if (!hasMeta) return null
 
+  const actions = (
+    <div className={cn("flex flex-wrap gap-2", surface === "card" && "justify-end px-4 py-3.5")}>
+      {canLogin ? (
+        <Button
+          size="sm"
+          onClick={() => run("login", () => startInstanceAuthorization(service), true)}
+          disabled={pending}
+        >
+          {busy === "login" ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <LogInIcon data-icon="inline-start" />
+          )}
+          {t(machine ? "oauthLoginMachine" : "oauthLogin")}
+        </Button>
+      ) : null}
+      {canUpgrade ? (
+        <Button
+          size="sm"
+          onClick={() =>
+            run(
+              "scope",
+              () => upgradeInstanceAuthorizationScope(service, auth.required_scope!),
+              true,
+            )
+          }
+          disabled={pending}
+        >
+          {busy === "scope" ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <ExternalLinkIcon data-icon="inline-start" />
+          )}
+          {t("oauthUpgradeScope")}
+        </Button>
+      ) : null}
+      {canReauthorize ? (
+        <Button
+          size="sm"
+          onClick={() => run("reauthorize", () => startInstanceAuthorization(service), true)}
+          disabled={pending}
+        >
+          {busy === "reauthorize" ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <ExternalLinkIcon data-icon="inline-start" />
+          )}
+          {t("oauthReauthorize")}
+        </Button>
+      ) : null}
+      {canRefresh ? (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => run("refresh", () => refreshInstanceAuthorization(service))}
+          disabled={pending}
+        >
+          {busy === "refresh" ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <RefreshCwIcon data-icon="inline-start" />
+          )}
+          {t("refreshAuthorization")}
+        </Button>
+      ) : null}
+      {canLogout ? (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => run("logout", () => logoutInstanceAuthorization(service))}
+          disabled={pending}
+        >
+          {busy === "logout" ? (
+            <Spinner data-icon="inline-start" />
+          ) : (
+            <LogOutIcon data-icon="inline-start" />
+          )}
+          {t("oauthLogout")}
+        </Button>
+      ) : null}
+      {auth.status === "authorizing" ? (
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => authQuery.refetch()}
+          disabled={Boolean(busy)}
+        >
+          <RefreshCwSpinIcon data-icon="inline-start" spinning={authQuery.isFetching} />
+          {t("refreshAuthorizationStatus")}
+        </Button>
+      ) : null}
+    </div>
+  )
+
+  if (surface === "card") {
+    return (
+      <>
+        {missingKeyring ? (
+          <AuthCardRow>
+            <GuidanceLine icon={<KeyRoundIcon className="mt-0.5 size-4 shrink-0" />}>
+              {t(missingKeyring)}
+            </GuidanceLine>
+          </AuthCardRow>
+        ) : null}
+        {auth.scopes?.length ? (
+          <SettingsRow
+            title={t("oauthScopes")}
+            description={<span className="break-all font-mono">{auth.scopes.join(" ")}</span>}
+          />
+        ) : null}
+        {auth.required_scope ? (
+          <SettingsRow
+            title={t("oauthRequiredScope")}
+            description={<span className="break-all font-mono">{auth.required_scope}</span>}
+          />
+        ) : null}
+        {auth.last_identity_rejected && (canLogin || canReauthorize) ? (
+          <AuthCardRow>
+            <GuidanceLine
+              icon={<ShieldXIcon className="mt-0.5 size-4 shrink-0 text-destructive" />}
+            >
+              {t("oauthIdentityRejectedAfterLogin")}
+            </GuidanceLine>
+          </AuthCardRow>
+        ) : null}
+        {actions}
+        <ServiceAuthHandoffError controller={controller} surface="card" />
+        <ServiceAuthHandoffCard controller={controller} surface="card" />
+        {auth.trace?.length ? (
+          <AuthCardRow>
+            <AuthTraceList trace={auth.trace} />
+          </AuthCardRow>
+        ) : null}
+      </>
+    )
+  }
+
   return (
     <div className="flex flex-col gap-3">
+      {missingKeyring ? (
+        <GuidanceLine icon={<KeyRoundIcon className="mt-0.5 size-4 shrink-0" />}>
+          {t(missingKeyring)}
+        </GuidanceLine>
+      ) : null}
       {auth.scopes?.length ? (
         <p className="break-words text-sm text-muted-foreground">
           {t("oauthScopes")}: <span className="font-mono">{auth.scopes.join(" ")}</span>
@@ -355,100 +609,46 @@ function ServiceAuthActionsView({
           {t("oauthIdentityRejectedAfterLogin")}
         </p>
       ) : null}
-      <div className="flex flex-wrap gap-2">
-        {canLogin ? (
-          <Button
-            size="sm"
-            onClick={() => run("login", () => startInstanceAuthorization(service), true)}
-            disabled={pending}
-          >
-            {busy === "login" ? (
-              <Spinner data-icon="inline-start" />
-            ) : (
-              <LogInIcon data-icon="inline-start" />
-            )}
-            {t("oauthLogin")}
-          </Button>
-        ) : null}
-        {canUpgrade ? (
-          <Button
-            size="sm"
-            onClick={() =>
-              run(
-                "scope",
-                () => upgradeInstanceAuthorizationScope(service, auth.required_scope!),
-                true,
-              )
-            }
-            disabled={pending}
-          >
-            {busy === "scope" ? (
-              <Spinner data-icon="inline-start" />
-            ) : (
-              <ExternalLinkIcon data-icon="inline-start" />
-            )}
-            {t("oauthUpgradeScope")}
-          </Button>
-        ) : null}
-        {canReauthorize ? (
-          <Button
-            size="sm"
-            onClick={() => run("reauthorize", () => startInstanceAuthorization(service), true)}
-            disabled={pending}
-          >
-            {busy === "reauthorize" ? (
-              <Spinner data-icon="inline-start" />
-            ) : (
-              <ExternalLinkIcon data-icon="inline-start" />
-            )}
-            {t("oauthReauthorize")}
-          </Button>
-        ) : null}
-        {canRefresh ? (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => run("refresh", () => refreshInstanceAuthorization(service))}
-            disabled={pending}
-          >
-            {busy === "refresh" ? (
-              <Spinner data-icon="inline-start" />
-            ) : (
-              <RefreshCwIcon data-icon="inline-start" />
-            )}
-            {t("refreshAuthorization")}
-          </Button>
-        ) : null}
-        {canLogout ? (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => run("logout", () => logoutInstanceAuthorization(service))}
-            disabled={pending}
-          >
-            {busy === "logout" ? (
-              <Spinner data-icon="inline-start" />
-            ) : (
-              <LogOutIcon data-icon="inline-start" />
-            )}
-            {t("oauthLogout")}
-          </Button>
-        ) : null}
-        {auth.status === "authorizing" ? (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => authQuery.refetch()}
-            disabled={Boolean(busy)}
-          >
-            <RefreshCwSpinIcon data-icon="inline-start" spinning={authQuery.isFetching} />
-            {t("refreshAuthorizationStatus")}
-          </Button>
-        ) : null}
-      </div>
-      <ServiceAuthHandoffError controller={controller} />
-      <ServiceAuthHandoffCard controller={controller} />
+      {actions}
+      <ServiceAuthHandoffError controller={controller} surface="plain" />
+      <ServiceAuthHandoffCard controller={controller} surface="plain" />
+      {auth.trace?.length ? <AuthTraceList trace={auth.trace} /> : null}
     </div>
+  )
+}
+
+/** Diagnostic trace of the most recent auth operations, newest last.
+ * Endpoints and fixed outcome codes only — the backend never puts provider
+ * error text, tokens, or secrets into these steps. */
+function AuthTraceList({ trace }: { trace: AuthTraceStep[] }) {
+  const { t } = useI18n()
+  const formatTime = (tsUnixMs: number) =>
+    new Date(tsUnixMs).toLocaleTimeString(undefined, {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    })
+
+  return (
+    <FieldCollapsible title={t("oauthTraceTitle")} defaultOpen={false}>
+      <ol className="flex flex-col gap-1 font-mono text-xs text-muted-foreground">
+        {trace.map((step, index) => (
+          <li key={index} className="flex gap-2">
+            <span className="shrink-0 tabular-nums">{formatTime(step.ts_unix_ms)}</span>
+            <span className="shrink-0">{step.operation}</span>
+            <span
+              className={cn(
+                "shrink-0",
+                step.outcome === "error" ? "text-destructive" : "text-emerald-600",
+              )}
+            >
+              {step.outcome}
+            </span>
+            <span className="truncate">{[step.step, step.detail].filter(Boolean).join(" ")}</span>
+          </li>
+        ))}
+      </ol>
+    </FieldCollapsible>
   )
 }
 
@@ -461,62 +661,97 @@ function ServiceAuthActionsView({
 function ProtectedServiceGuidance({
   service,
   controller,
+  surface,
 }: {
   service: ServiceInstance
   controller: ReturnType<typeof useServiceAuthController>
+  surface: AuthSurface
 }) {
   const { t, auth, busy, run, handoff } = controller
   const queryClient = useQueryClient()
 
+  // A 401 on the connection, or a protected tool answering its result with
+  // `_meta["mcp/www_authenticate"]` (the session stays open).
   const failure = service.state?.failure
-  if (failure?.code !== "connection_auth_required") return null
+  if (failure?.code !== "connection_auth_required" && !auth?.tool_result_challenge) {
+    return null
+  }
+
+  // Inside the auth card each block is a row of that card; standalone keeps
+  // its own inner grouping.
+  const frame = (children: ReactNode) =>
+    surface === "card" ? (
+      <AuthCardRow>{children}</AuthCardRow>
+    ) : (
+      <div className="flex flex-col gap-3">{children}</div>
+    )
+  const actionRow = (children: ReactNode) =>
+    surface === "card" ? (
+      <div className="flex flex-wrap justify-end gap-2 px-4 py-3.5">{children}</div>
+    ) : (
+      <div className="flex flex-wrap gap-2">{children}</div>
+    )
 
   const method = effectiveAuthMethod(service.effective_config)
 
   if (method === "none") {
-    return (
-      <GuidanceLine icon={<ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />}>
-        {t("authChallengeNone")}
-      </GuidanceLine>
+    return frame(
+      <>
+        {/* A refused tool call, when that is what asked: the method itself
+            cannot sign in, so the guidance stays "switch the method". */}
+        {auth?.tool_result_challenge ? (
+          <SignInReason challenge={auth.tool_result_challenge} />
+        ) : null}
+        <GuidanceLine icon={<ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />}>
+          {t("authChallengeNone")}
+        </GuidanceLine>
+      </>,
     )
   }
 
-  if (method === "client_credentials") {
-    return (
+  if (method === "client_credentials" || method === "jwt_bearer") {
+    return frame(
       <GuidanceLine icon={<KeyRoundIcon className="mt-0.5 size-4 shrink-0" />}>
-        {t("authChallengeMachineCredentials")}
-      </GuidanceLine>
+        {t(
+          missingKeyringCredentialKey(service.effective_config, auth) ??
+            "authChallengeMachineCredentials",
+        )}
+      </GuidanceLine>,
     )
   }
 
   if (method === "bearer") {
-    return (
+    return frame(
       <GuidanceLine icon={<ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />}>
         {t("authChallengeBearer")}
-      </GuidanceLine>
+      </GuidanceLine>,
     )
   }
 
   if (method === "oauth") {
     const grant = isRecord(service.effective_config) ? service.effective_config.auth : undefined
     if (!isRecord(grant)) {
-      return (
+      return frame(
         <GuidanceLine icon={<ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />}>
           {t("authChallengeOauthNoGrant")}
-        </GuidanceLine>
+        </GuidanceLine>,
       )
     }
     return (
-      <div className="flex flex-col gap-3">
-        {auth?.last_identity_rejected ? (
-          <GuidanceLine icon={<ShieldXIcon className="mt-0.5 size-4 shrink-0 text-destructive" />}>
-            {t("oauthIdentityRejectedAfterLogin")}
-          </GuidanceLine>
-        ) : (
-          <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
+      <>
+        {frame(
+          auth?.last_identity_rejected ? (
+            <GuidanceLine
+              icon={<ShieldXIcon className="mt-0.5 size-4 shrink-0 text-destructive" />}
+            >
+              {t("oauthIdentityRejectedAfterLogin")}
+            </GuidanceLine>
+          ) : (
+            <SignInReason challenge={auth?.tool_result_challenge} />
+          ),
         )}
-        <ServiceAuthHandoffError controller={controller} />
-        <div className="flex flex-wrap gap-2">
+        <ServiceAuthHandoffError controller={controller} surface={surface} />
+        {actionRow(
           <Button
             size="sm"
             onClick={() =>
@@ -545,120 +780,125 @@ function ProtectedServiceGuidance({
               <LogInIcon data-icon="inline-start" />
             )}
             {t("oauthBrowserLogin")}
-          </Button>
-        </div>
-      </div>
+          </Button>,
+        )}
+      </>
     )
   }
 
   // Auto: sign-in is offered unless explicit credential headers were already
   // rejected (fix them instead) or the user dismissed the prompt.
   if (hasExplicitCredentials(service.effective_config) && busy !== "login" && !handoff.error) {
-    return (
+    return frame(
       <GuidanceLine icon={<ShieldAlertIcon className="mt-0.5 size-4 shrink-0" />}>
         {t("oauthStaticHeaderRejected")}
-      </GuidanceLine>
+      </GuidanceLine>,
     )
   }
 
-  if (handoff.dismissedAt) {
-    return (
-      <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-        <span>{t("authChallengeDismissed")}</span>
+  const loginActions = (
+    <LoginActions>
+      <Button
+        type="button"
+        variant={handoff.dismissedAt ? "outline" : "default"}
+        onClick={() =>
+          run(
+            "login",
+            async () => {
+              // The click is the opt-in: persist the Auto-resolved grant
+              // (pre-registered client when configured, else dynamic
+              // registration) via the auth-only scope patch — the method
+              // intent stays Auto — then start the browser login.
+              await patchServiceScopeAuth({
+                serviceName: service.service_name,
+                scope: service.scope,
+                auth:
+                  isRecord(service.effective_config) && isRecord(service.effective_config.auth)
+                    ? { ...service.effective_config.auth }
+                    : { type: "oauth_authorization_code" },
+                authMethod: "auto",
+              })
+              void queryClient.invalidateQueries({ queryKey: queryKeys.instance(service) })
+              return startInstanceAuthorization(service)
+            },
+            true,
+          )
+        }
+        disabled={Boolean(busy)}
+      >
+        {busy === "login" ? (
+          <Spinner data-icon="inline-start" />
+        ) : (
+          <LogInIcon data-icon="inline-start" />
+        )}
+        {t("oauthBrowserLogin")}
+      </Button>
+      {!handoff.dismissedAt && (
         <Button
-          size="sm"
-          variant="outline"
-          onClick={() =>
-            run(
-              "login",
-              async () => {
-                // The click is the opt-in: persist the Auto-resolved grant
-                // (pre-registered client when configured, else dynamic
-                // registration) via the auth-only scope patch — the method
-                // intent stays Auto — then start the browser login.
-                await patchServiceScopeAuth({
-                  serviceName: service.service_name,
-                  scope: service.scope,
-                  auth:
-                    isRecord(service.effective_config) && isRecord(service.effective_config.auth)
-                      ? { ...service.effective_config.auth }
-                      : { type: "oauth_authorization_code" },
-                  authMethod: "auto",
-                })
-                void queryClient.invalidateQueries({ queryKey: queryKeys.instance(service) })
-                return startInstanceAuthorization(service)
-              },
-              true,
-            )
-          }
+          type="button"
+          variant="ghost"
           disabled={Boolean(busy)}
+          onClick={() => dismissAuthHandoffPrompt(controller.handoffKey)}
         >
-          {busy === "login" ? (
-            <Spinner data-icon="inline-start" />
-          ) : (
-            <LogInIcon data-icon="inline-start" />
-          )}
-          {t("oauthBrowserLogin")}
+          {t("authChallengeNotNow")}
         </Button>
-      </div>
+      )}
+    </LoginActions>
+  )
+
+  if (handoff.dismissedAt) {
+    return frame(
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-muted-foreground">{t("authChallengeDismissed")}</span>
+        {loginActions}
+      </div>,
     )
   }
 
   return (
-    <div className="flex flex-col gap-3">
-      {auth?.last_identity_rejected ? (
-        <GuidanceLine icon={<ShieldXIcon className="mt-0.5 size-4 shrink-0 text-destructive" />}>
-          {t("oauthIdentityRejectedAfterLogin")}
-        </GuidanceLine>
-      ) : (
-        <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
+    <>
+      {frame(
+        auth?.last_identity_rejected ? (
+          <GuidanceLine icon={<ShieldXIcon className="mt-0.5 size-4 shrink-0 text-destructive" />}>
+            {t("oauthIdentityRejectedAfterLogin")}
+          </GuidanceLine>
+        ) : (
+          <SignInReason challenge={auth?.tool_result_challenge} />
+        ),
       )}
-      <ServiceAuthHandoffError controller={controller} />
-      <div className="flex flex-wrap gap-2">
-        <Button
-          size="sm"
-          onClick={() =>
-            run(
-              "login",
-              async () => {
-                // The click is the opt-in: persist the Auto-resolved grant
-                // (pre-registered client when configured, else dynamic
-                // registration) via the auth-only scope patch — the method
-                // intent stays Auto — then start the browser login.
-                await patchServiceScopeAuth({
-                  serviceName: service.service_name,
-                  scope: service.scope,
-                  auth:
-                    isRecord(service.effective_config) && isRecord(service.effective_config.auth)
-                      ? { ...service.effective_config.auth }
-                      : { type: "oauth_authorization_code" },
-                  authMethod: "auto",
-                })
-                void queryClient.invalidateQueries({ queryKey: queryKeys.instance(service) })
-                return startInstanceAuthorization(service)
-              },
-              true,
-            )
-          }
-          disabled={Boolean(busy)}
-        >
-          {busy === "login" ? (
-            <Spinner data-icon="inline-start" />
-          ) : (
-            <LogInIcon data-icon="inline-start" />
-          )}
-          {t("oauthBrowserLogin")}
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => dismissAuthHandoffPrompt(controller.handoffKey)}
-          disabled={Boolean(busy)}
-        >
-          {t("authChallengeNotNow")}
-        </Button>
-      </div>
-    </div>
+      <ServiceAuthHandoffError controller={controller} surface={surface} />
+      {actionRow(loginActions)}
+    </>
+  )
+}
+
+export const LoginActionsTarget = createContext<HTMLElement | null>(null)
+
+function LoginActions({ children }: { children: ReactNode }) {
+  const target = useContext(LoginActionsTarget)
+  return target ? (
+    createPortal(children, target)
+  ) : (
+    <div className="flex flex-wrap gap-2">{children}</div>
+  )
+}
+
+/** Why a sign-in is needed. For a challenge carried by a tool result (the
+ * session stays open): the call that was refused and the scope it needs — and
+ * that mcpstore does not replay the call, the user runs it again. Otherwise
+ * the endpoint refused the connection itself. */
+function SignInReason({ challenge }: { challenge: ToolResultChallenge | null | undefined }) {
+  const locale = useI18n()
+  const t = useContext(SessionCardContext) ? english : locale.t
+  if (!challenge) {
+    return <p className="text-sm text-muted-foreground">{t("oauthBrowserLoginRequired")}</p>
+  }
+  return (
+    <p className="break-words text-sm text-muted-foreground">
+      {challenge.scope
+        ? t("oauthToolResultChallengeScope", { tool: challenge.tool, scope: challenge.scope })
+        : t("oauthToolResultChallenge", { tool: challenge.tool })}
+    </p>
   )
 }
 
@@ -671,36 +911,54 @@ function GuidanceLine({ icon, children }: { icon: ReactNode; children: ReactNode
   )
 }
 
-export function ServiceAuthConnectionFields({
-  service,
-  render,
-}: {
-  service: ServiceInstance
-  render: (parts: { statusField: ReactNode; actions: ReactNode }) => ReactNode
-}) {
+/** The auth block as its own settings card — same section title + bordered
+ * row card as the neighboring sections, so authentication reads as a peer
+ * of Connection rather than a stray stack of bordered boxes. */
+export function ServiceAuthSection({ service }: { service: ServiceInstance }) {
   const controller = useServiceAuthController(service)
-  const { t } = controller
+  const { t, auth, authQuery } = controller
 
-  return render({
-    statusField: (
-      <div className="grid gap-1">
-        <dt className="font-mono text-xs uppercase text-muted-foreground">{t("authentication")}</dt>
-        <dd className="text-sm">
-          <ServiceAuthStatusView service={service} {...controller} />
-        </dd>
-      </div>
-    ),
-    actions: <ServiceAuthActionsView service={service} controller={controller} />,
-  })
+  // Nothing to act on: the endpoint never asked for auth and the last attempt
+  // did not fail on identity. A card whose only row says "not required" is noise.
+  const challenged =
+    service.state?.failure?.code === "connection_auth_required" ||
+    auth?.tool_result_challenge != null ||
+    isAuthFailure(service)
+  if (authQuery.isSuccess && auth?.status === "not_required" && !challenged) return null
+
+  return (
+    <SettingsSection title={t("authentication")}>
+      <SettingsRow
+        title={t("status")}
+        description={<ServiceAuthStatusView service={service} {...controller} compact />}
+      />
+      <ServiceAuthFailure service={service} variant="row" />
+      <ServiceAuthActionsView service={service} controller={controller} surface="card" />
+    </SettingsSection>
+  )
 }
 
-export function ServiceAuthPanel({ service }: { service: ServiceInstance }) {
+export function ServiceAuthPanel({
+  service,
+  sessionCard = false,
+}: {
+  service: ServiceInstance
+  sessionCard?: boolean
+}) {
   const controller = useServiceAuthController(service)
 
   return (
-    <div className="flex flex-col gap-3">
-      <ServiceAuthStatusView service={service} {...controller} />
-      <ServiceAuthActionsView service={service} controller={controller} />
-    </div>
+    <SessionCardContext.Provider value={sessionCard}>
+      <div className={sessionCard ? "flex flex-col gap-0.5 text-xs" : "flex flex-col gap-3"}>
+        <ServiceAuthStatusView
+          service={service}
+          {...controller}
+          compact={sessionCard}
+          t={sessionCard ? english : controller.t}
+        />
+        <ServiceAuthFailure service={service} />
+        <ServiceAuthActionsView service={service} controller={controller} surface="plain" />
+      </div>
+    </SessionCardContext.Provider>
   )
 }

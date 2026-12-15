@@ -79,6 +79,9 @@ jobs:
       - name: Lint web application
         run: npm run lint
 
+      - name: Check web authentication policies
+        run: npm run test
+
       - name: Build web application
         run: npm run build
 

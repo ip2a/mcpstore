@@ -279,6 +279,80 @@ async fn gateway_routes_report_http_configuration() {
     let _ = std::fs::remove_file(store_path);
 }
 
+/// While the gateway is stopped, /gateway/requests serves the persisted call
+/// log from the telemetry DB. It must honor the caller's `after` cursor: an
+/// uncapped full-history response would keep the panel's long-poll loop fed
+/// with a non-empty page on every iteration, defeating its 3s idle throttle
+/// and spinning the network tab at full speed.
+#[tokio::test]
+async fn gateway_requests_while_stopped_honor_the_after_cursor() {
+    let root = unique_temp_dir_path("gateway-requests-cursor");
+    std::fs::create_dir_all(&root).unwrap();
+    let store_path = root.join("mcp.json");
+    std::fs::write(&store_path, b"{}").unwrap();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(store_path.to_string_lossy().into_owned()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some(unique_namespace()),
+        diagnostics: None,
+        panel: mcpstore::PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let state = state_for_store(store);
+
+    // Seed the telemetry DB (beside the app config) with a completed call at
+    // seq 9 through the same history writer the gateway child uses.
+    let calls_config = mcpstore::config::GatewayCallsConfig::default();
+    let db_path = crate::telemetry::db_path(state.store.config_manager());
+    let saved = crate::gateway::GatewayCallLog::seed_persisted_record(
+        &db_path,
+        &calls_config,
+        None,
+        crate::gateway::GatewayCallKind::Tool,
+        "demo__ping",
+        "demo",
+        9,
+    );
+    assert_eq!(saved.seq, 9);
+
+    // The gateway is not running, so the handler falls through to the
+    // persisted-log read.
+    let first = requests_body(Arc::clone(&state), "after=0").await;
+    assert_eq!(first["data"]["running"], false);
+    assert_eq!(first["data"]["latest_seq"], 9);
+    assert_eq!(first["data"]["requests"].as_array().unwrap().len(), 1);
+
+    // Cursor at the latest seq: the next poll must come back empty, or the
+    // panel loop would never reach its idle throttle branch.
+    let second = requests_body(Arc::clone(&state), "after=9").await;
+    assert_eq!(second["data"]["running"], false);
+    assert_eq!(second["data"]["latest_seq"], 9);
+    assert_eq!(second["data"]["requests"].as_array().unwrap().len(), 0);
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+async fn requests_body(state: Arc<ApiState>, query: &str) -> Value {
+    use tower::ServiceExt;
+
+    let response = axum::Router::new()
+        .route("/gateway/requests", get(client::gateway_requests))
+        .with_state(state)
+        .oneshot(
+            axum::extract::Request::builder()
+                .method(Method::GET)
+                .uri(format!("/gateway/requests?{query}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
 /// Backend construction never changes the daemon's store and is reused across
 /// proxy launches. No child process is needed to verify this ownership boundary.
 #[tokio::test]
@@ -526,6 +600,10 @@ async fn oauth_routes_expose_lifecycle_without_echoing_callback_or_credentials()
         status_payload["data"]["auth"]["scopes"],
         json!(["tools.read"])
     );
+    // Keyring presence is a boolean or absent (keyring unreadable) — never
+    // the value.
+    let secret_presence = &status_payload["data"]["auth"]["client_secret_stored"];
+    assert!(secret_presence.is_null() || secret_presence.is_boolean());
 
     let callback = client
         .get(format!("{base_url}/services/demo/auth/callback"))
@@ -567,6 +645,23 @@ async fn oauth_routes_expose_lifecycle_without_echoing_callback_or_credentials()
     let key_body = empty_key.text().await.unwrap();
     assert!(key_body.contains("config_invalid"));
     assert!(!key_body.contains("private_key_pem"));
+
+    // Both keyring values can be removed, not only saved: an undeclared
+    // service reaches the DELETE handlers (404); a missing route would be 405.
+    for credential in ["client-secret", "private-key"] {
+        let removed = client
+            .delete(format!(
+                "{base_url}/services/undeclared/auth/{credential}?scope=store"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            removed.status(),
+            axum::http::StatusCode::NOT_FOUND,
+            "{credential}"
+        );
+    }
 
     handle.abort();
 }

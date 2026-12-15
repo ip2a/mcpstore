@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react"
 import { toast } from "sonner"
 
 import { JsonBlock } from "@/components/shared/json-block"
+import { DIALOG_FORM_SIZE } from "@/components/shared/dialog-size"
 import { SectionHeading } from "@/components/shared/section-heading"
 import { Button } from "@/components/ui/button"
 import {
@@ -23,6 +24,7 @@ import {
   type McpHubStatus,
   type ScopeRef,
 } from "@/lib/api"
+import { cn } from "@/lib/utils"
 
 function ConfigModule({
   children,
@@ -159,11 +161,16 @@ export function ClientConfigPanel({
               <span className="text-xs text-muted-foreground">Configure</span>
             </Button>
           </DialogTrigger>
-          <DialogContent className="max-h-[min(720px,calc(100vh-2rem))] overflow-y-auto sm:max-w-2xl">
+          <DialogContent
+            className={cn(
+              DIALOG_FORM_SIZE,
+              "gap-4 overflow-y-auto p-6 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+            )}
+          >
             <DialogHeader>
               <DialogTitle>Scope-aggregated MCP</DialogTitle>
             </DialogHeader>
-            <div className="grid gap-4 md:grid-cols-2">
+            <div className="grid gap-4 @min-[480px]:grid-cols-2">
               <div className="grid gap-2">
                 <Label>MCP Hub transport</Label>
                 <select

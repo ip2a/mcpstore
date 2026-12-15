@@ -466,7 +466,7 @@ pub(super) async fn tools_list(
                 "filter": tool_filter_label(filter),
                 "tools": page.entries,
                 "total": total,
-                "skipped_instances": page.skipped_instances,
+                "skipped_services": page.skipped_services,
             }),
         ));
     }
@@ -697,7 +697,7 @@ pub(super) async fn prompts_list(
             "scope": serde_json::to_value(view).unwrap_or(Value::Null),
             "prompts": page.entries,
             "total": total,
-            "skipped_instances": page.skipped_instances,
+            "skipped_services": page.skipped_services,
         }),
     ))
 }
@@ -721,7 +721,7 @@ pub(super) async fn resources_list(
             "scope": serde_json::to_value(view).unwrap_or(Value::Null),
             "resources": page.entries,
             "total": total,
-            "skipped_instances": page.skipped_instances,
+            "skipped_services": page.skipped_services,
         }),
     ))
 }

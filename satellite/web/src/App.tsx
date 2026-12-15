@@ -11,6 +11,7 @@ import { useI18n } from "@/lib/i18n-context"
 import { useAgentActions } from "@/features/agents/use-agent-actions"
 import { ClientsView } from "@/features/clients/clients-view"
 import { GatewayView } from "@/features/gateway/gateway-view"
+import { McpfsScopeDetailView } from "@/features/mcpfs/mcpfs-scope-detail"
 import { OverviewView } from "@/features/overview/overview-view"
 import { TraceSessionDetailView } from "@/features/traces/trace-session-detail-view"
 import { TracesView } from "@/features/traces/traces-view"
@@ -66,6 +67,14 @@ export function App() {
     },
     [setView, view],
   )
+  const handlePromptNameChange = useCallback(
+    (promptName: string) => {
+      if (view.name !== "prompt") return
+      if (view.promptName === promptName) return
+      setView({ name: "prompt", instanceId: view.instanceId, promptName }, { replace: true })
+    },
+    [setView, view],
+  )
   const { busy, runAction } = useAppActions(refresh)
   const {
     closeToolDetail,
@@ -100,7 +109,9 @@ export function App() {
     resetTarget,
     setDeleteTarget,
   } = useAppConfirmations({ refreshConfigQueries, runAction })
-  const handleServiceAdded = async () => {
+  const handleServiceAdded = async (connectedInstanceId?: string) => {
+    if (connectedInstanceId)
+      setView({ name: "services", cardInstanceId: connectedInstanceId, cardTab: "sessions" })
     await refresh()
     await refreshServiceRegistryQueries()
   }
@@ -222,14 +233,16 @@ export function App() {
                     promptName={view.promptName}
                     services={services}
                     onBack={goBack}
+                    onPromptNameChange={handlePromptNameChange}
                   />
                 ) : view.name === "scope" ? (
                   <ScopeView
-                    agents={agents}
+                    onAddedAndConnecting={handleServiceAdded}
                     scopeId={view.scopeId}
                     onScopeIdChange={(scopeId) =>
                       setView(scopeId ? { name: "scope", scopeId } : { name: "scope" })
                     }
+                    onOpenMcpfs={(scopeId) => setView({ name: "mcpfsScope", scopeId })}
                     onOpenService={(service) =>
                       setView({
                         name: "instance",
@@ -252,10 +265,50 @@ export function App() {
                   />
                 ) : view.name === "plugins" ? (
                   <PluginsView initialTab={view.tab} />
+                ) : view.name === "mcpfsScope" ? (
+                  <McpfsScopeDetailView
+                    scopeId={view.scopeId}
+                    onOpenScope={() => setView({ name: "scope", scopeId: view.scopeId })}
+                  />
                 ) : view.name === "gateway" ? (
                   <GatewayView
-                    onOpenAgents={() => setView({ name: "clients" })}
                     onOpenScope={(scopeId) => setView({ name: "scope", scopeId })}
+                    onOpenService={(serviceName) => {
+                      // The record only carries the service name; prefer the listed
+                      // instance when it exists so the scope matches the wired one.
+                      const listed = services.find(
+                        (service) => service.service_name === serviceName,
+                      )
+                      setView({
+                        name: "instance",
+                        addr: {
+                          service_name: serviceName,
+                          scope: listed?.scope ?? { type: "store" },
+                        },
+                      })
+                    }}
+                    onOpenPrimitive={(record) => {
+                      if (!record.instance_id) return
+                      if (record.kind === "tool") {
+                        setView({
+                          name: "tool",
+                          instanceId: record.instance_id,
+                          toolName: record.name,
+                        })
+                      } else if (record.kind === "prompt") {
+                        setView({
+                          name: "prompt",
+                          instanceId: record.instance_id,
+                          promptName: record.name,
+                        })
+                      } else {
+                        setView({
+                          name: "resource",
+                          instanceId: record.instance_id,
+                          resourceUri: record.name,
+                        })
+                      }
+                    }}
                   />
                 ) : view.name === "traces" ? (
                   <TracesView
@@ -304,7 +357,7 @@ export function App() {
                     }}
                     onCheck={checkAllServices}
                     onConnect={connectServiceEntry}
-                    onDelete={setDeleteTarget}
+                    onDelete={removeServiceEntry}
                     onDisconnect={disconnectServiceEntry}
                     onOpen={(service) => setView({ name: "instance", addr: service })}
                     onRefresh={refresh}

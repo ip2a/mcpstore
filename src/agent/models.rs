@@ -11,13 +11,23 @@ pub struct ScopedServiceEntry {
     pub state: ServiceState,
 }
 
-/// A scope-wide catalog page: entries plus how many instances were skipped
+/// A scope-wide catalog page: entries plus which instances were skipped
 /// (disconnected, auth pending…). A skipped instance never blanks the page —
-/// callers surface the count instead.
+/// callers surface the names instead.
 #[derive(Debug, Clone, Serialize)]
 pub struct ScopedCatalogPage<T> {
     pub entries: Vec<T>,
-    pub skipped_instances: usize,
+    /// Public service names whose listing failed, sorted and deduplicated.
+    pub skipped_services: Vec<String>,
+}
+
+impl<T> ScopedCatalogPage<T> {
+    pub fn complete(entries: Vec<T>) -> Self {
+        Self {
+            entries,
+            skipped_services: Vec::new(),
+        }
+    }
 }
 
 /// Stamp the owning instance identity onto a serialized catalog entry so

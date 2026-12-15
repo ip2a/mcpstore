@@ -23,6 +23,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from release_version import read_app_version
 
+# The Apache-2.0 code vendored from mcpfs, and the files that state its
+# terms and where it came from. They travel with every binary built from it.
+VENDORED = ROOT / "satellite" / "cli" / "src" / "commands" / "fs" / "upstream"
+VENDORED_NOTICES = ("LICENSE", "NOTICE", "UPSTREAM.md")
+
 
 def resolve_release_tag(app_version: str) -> str:
     """Archive names follow the exact tag, including any -rc.N suffix."""
@@ -58,18 +63,23 @@ def display_path(path: Path) -> Path:
         return path
 
 
+def common_files() -> list[tuple[Path, str]]:
+    """What every archive holds beside the binary: the README and the
+    project's license, then the license, the notice and the source record of
+    the vendored mcpfs code under `licenses/`."""
+    files = [(ROOT / name, name) for name in ("README.md", "LICENSE") if (ROOT / name).exists()]
+    files.extend((VENDORED / name, f"licenses/mcpfs-{name}") for name in VENDORED_NOTICES)
+    return files
+
+
 def add_common_files_tar(archive: tarfile.TarFile) -> None:
-    for name in ["README.md", "LICENSE"]:
-        path = ROOT / name
-        if path.exists():
-            archive.add(path, arcname=name)
+    for path, name in common_files():
+        archive.add(path, arcname=name)
 
 
 def add_common_files_zip(archive: zipfile.ZipFile) -> None:
-    for name in ["README.md", "LICENSE"]:
-        path = ROOT / name
-        if path.exists():
-            archive.write(path, arcname=name)
+    for path, name in common_files():
+        archive.write(path, arcname=name)
 
 
 def add_executable_tar(archive: tarfile.TarFile, source: Path, arcname: str) -> None:

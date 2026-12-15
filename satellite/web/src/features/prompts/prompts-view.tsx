@@ -19,12 +19,14 @@ import {
 } from "@/components/shared/workspace-page-header"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
+import { PaginationControls } from "@/components/shared/pagination-controls"
 import {
   McpRegistryFilterDialog,
   type RegistrySortBy,
 } from "@/features/mcp-registry/mcp-registry-filter-dialog"
 import { useServiceTabsPrefsMutation } from "@/features/mcp-registry/use-service-tabs-prefs-mutation"
 import { usePromptsRegistry } from "@/features/prompts/use-prompts-registry"
+import { usePagedList } from "@/hooks/use-pagination"
 import { useI18n } from "@/lib/i18n-context"
 import type { AgentItem, PromptInfo, ServiceInstance } from "@/lib/api"
 
@@ -38,7 +40,6 @@ export function PromptsView(props: {
   const { saveServiceTabsPrefs } = useServiceTabsPrefsMutation()
   const {
     activeFilterCount,
-    agentId,
     agentIds,
     error,
     errorMessage,
@@ -46,13 +47,12 @@ export function PromptsView(props: {
     loadPrompts,
     loading,
     query,
-    scope,
     scopeInstances,
+    scopeKeys,
     serviceTabsPrefs,
-    setAgentId,
     setInstanceId,
     setQuery,
-    setScope,
+    setScopeKeys,
     visiblePrompts,
   } = usePromptsRegistry({ agents: props.agents, services: props.services })
 
@@ -86,6 +86,14 @@ export function PromptsView(props: {
       serviceTabs.find((tab) => tab.id === instanceId)?.label ||
       t("filterAll"),
   )
+  const scopeLabel =
+    scopeKeys === null
+      ? t("allScopes")
+      : scopeKeys.length === 0
+        ? "—"
+        : scopeKeys
+            .map((key) => (key === "store" ? t("store") : `${t("agent")} · ${key.slice(6)}`))
+            .join(", ")
   const isAllServices = instanceId === "all"
   const listCrumbs = isAllServices
     ? [
@@ -100,7 +108,7 @@ export function PromptsView(props: {
                 store: t("store"),
                 all: t("filterAll"),
               })
-            : breadcrumbUppercase(scope === "agent" ? agentId || t("agent") : t("store")),
+            : breadcrumbUppercase(scopeLabel),
           onClick: () => setInstanceId("all"),
         },
         { label: serviceTabLabel },
@@ -113,11 +121,7 @@ export function PromptsView(props: {
       <WorkspaceBreadcrumb
         ariaLabel={t("breadcrumb")}
         crumbs={listCrumbs}
-        subtitle={t("promptRegistryDescription", {
-          count: visiblePrompts.length,
-          scope:
-            scope === "agent" ? t("agentScopeLabel", { agentId: agentId || "-" }) : t("storeScope"),
-        })}
+        subtitle={t("promptRegistryDescription")}
       />
 
       <PanelCard className="h-full min-h-0 flex-1 gap-0 p-0">
@@ -139,17 +143,16 @@ export function PromptsView(props: {
               />
               <McpRegistryFilterDialog
                 activeFilterCount={activeFilterCount}
-                agentId={agentId}
                 agentIds={agentIds}
                 hideServiceFilter
                 instanceId={instanceId}
-                onAgentIdChange={setAgentId}
+                noun={t("navPrompts")}
                 onInstanceIdChange={setInstanceId}
-                onScopeChange={setScope}
+                onScopeKeysChange={setScopeKeys}
                 onServiceTabsPrefsChange={(prefs) => void saveServiceTabsPrefs(prefs)}
                 onSort={setSortBy}
-                scope={scope}
                 scopeInstances={scopeInstances}
+                scopeKeys={scopeKeys}
                 serviceTabsPrefs={serviceTabsPrefs}
                 sortBy={sortBy}
               />
@@ -170,6 +173,7 @@ export function PromptsView(props: {
                   loadPrompts={loadPrompts}
                   onOpenPrompt={props.onOpenPrompt}
                   prompts={sortedPrompts}
+                  resetKeys={[query, sortBy, scopeKeys]}
                 />
               ) : null}
             </TabsContent>
@@ -187,6 +191,7 @@ function PromptsTabContent({
   loading,
   onOpenPrompt,
   prompts,
+  resetKeys,
 }: {
   error: unknown
   errorMessage: string
@@ -194,8 +199,10 @@ function PromptsTabContent({
   loading: boolean
   onOpenPrompt: (instanceId: string, promptName: string) => void
   prompts: Array<{ instance: ServiceInstance; prompt: PromptInfo }>
+  resetKeys: readonly unknown[]
 }) {
   const { t } = useI18n()
+  const { pageItems, pager } = usePagedList(prompts, resetKeys)
 
   if (error) {
     return (
@@ -208,27 +215,24 @@ function PromptsTabContent({
   }
 
   if (!prompts.length) {
-    return (
-      <PageEmpty
-        title={t("noPromptsFound")}
-        description={t("noPromptsScopeDescription")}
-        onRefresh={loadPrompts}
-      />
-    )
+    return <PageEmpty title={t("noPromptsFound")} />
   }
 
   return (
-    <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
-      <FluidCardGrid>
-        {prompts.map(({ instance, prompt }) => (
-          <PromptListCard
-            key={`${instance.instance_id}:${prompt.name}`}
-            instance={instance}
-            prompt={prompt}
-            onSelect={() => onOpenPrompt(instance.instance_id, prompt.name)}
-          />
-        ))}
-      </FluidCardGrid>
-    </ScrollPane>
+    <>
+      <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
+        <FluidCardGrid>
+          {pageItems.map(({ instance, prompt }) => (
+            <PromptListCard
+              key={`${instance.instance_id}:${prompt.name}`}
+              instance={instance}
+              prompt={prompt}
+              onSelect={() => onOpenPrompt(instance.instance_id, prompt.name)}
+            />
+          ))}
+        </FluidCardGrid>
+      </ScrollPane>
+      <PaginationControls {...pager} />
+    </>
   )
 }

@@ -269,8 +269,14 @@ export function CodeBlockString({ lines }: { lines: string[] }) {
   )
 }
 
-export function CodeBlockJson({ text }: { text: string }) {
-  return <>{highlightJson(text)}</>
+export function CodeBlockJson({
+  text,
+  theme = "light",
+}: {
+  text: string
+  theme?: "light" | "dark"
+}) {
+  return <>{highlightJson(text, theme)}</>
 }
 
 export function CodeBlockPlaceholder({ children }: { children: ReactNode }) {

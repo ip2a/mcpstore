@@ -222,6 +222,9 @@ pub struct CatalogListing {
     /// Live detection hit; `None` when the rules match nothing on this
     /// machine (including for installed entries whose agent is gone).
     pub detect: Option<DetectHit>,
+    /// Unexpanded discover template from the plugin rules (e.g. `~/.codex/config.toml`).
+    /// Used by the UI when `detect` is absent.
+    pub discover_path: Option<String>,
     /// Icon file name when the upstream ships one; served from disk once installed.
     pub icon: Option<String>,
     /// Absolute browse URL for the market icon (resolved from `icon_url` + base).
@@ -452,6 +455,10 @@ pub fn listings_from(catalog: &Catalog) -> Vec<CatalogListing> {
             .map(|installed| version_gt(&entry.plugin_version, installed))
             .unwrap_or(false);
         let detect = detect_entry(entry, &mut trace);
+        let discover_path = entry
+            .discover
+            .as_ref()
+            .and_then(|discover| discover.primary_template());
         let icon_url = entry
             .icon_url
             .as_deref()
@@ -464,6 +471,7 @@ pub fn listings_from(catalog: &Catalog) -> Vec<CatalogListing> {
             installed: on_disk,
             update_available,
             detect,
+            discover_path,
             icon: entry.icon.clone(),
             icon_url,
         });

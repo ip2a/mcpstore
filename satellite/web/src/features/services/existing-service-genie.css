@@ -1,0 +1,34 @@
+/* Card and item geometry from leibox-genie-menu-react, mirrored for a footer trigger. */
+.existing-service-genie {
+  z-index: 50;
+  width: min(248px, var(--radix-dropdown-menu-content-available-width));
+  max-height: var(--radix-dropdown-menu-content-available-height);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, .085), 0 4px 12px rgba(0, 0, 0, .04);
+  outline: none;
+  transform-origin: 14% 100%;
+}
+.existing-service-genie [role="menuitem"] {
+  min-height: 49px;
+  padding: 0 14px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.existing-service-genie [data-highlighted] { background: var(--accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .existing-service-genie[data-state="open"] { animation: service-genie-open 280ms cubic-bezier(.22, 1, .36, 1) both; }
+  .existing-service-genie[data-state="closed"] { animation: service-genie-close 175ms ease-in both; pointer-events: none; }
+}
+@keyframes service-genie-open {
+  from { opacity: 0; transform: perspective(600px) translateY(8px) rotateX(-48deg) scale(.26, .32); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes service-genie-close {
+  to { opacity: 0; transform: perspective(600px) translateY(8px) rotateX(-48deg) scale(.26, .32); }
+}

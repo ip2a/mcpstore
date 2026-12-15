@@ -38,7 +38,8 @@ pub use auth::{
     ClientCredentialsAuthMethod, ClientSecret, JwtSigningAlgorithm, KeyringClientSecretStore,
     KeyringCredentialStore, KeyringPrivateKeyStore, KeyringStateStore, LocalCallbackListener,
     OAuthAuthorizationCodeConfig, OAuthCallback, OAuthCallbackOutcome,
-    OAuthClientCredentialsConfig, PendingOAuthCallback, PrivateKey, DEFAULT_OAUTH_REDIRECT_URI,
+    OAuthClientCredentialsConfig, PendingOAuthCallback, PrivateKey, ToolResultChallenge,
+    DEFAULT_OAUTH_REDIRECT_URI,
 };
 pub use config::{
     AppConfig, ConfigManager, GatewayConfig, KvConfig, McpConfig, RouteConfig, RouteConfigError,

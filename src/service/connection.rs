@@ -423,7 +423,7 @@ impl MCPStore {
         self.kernel
             .execution
             .pool
-            .add(instance_id, transport_config)
+            .add(instance_id, &instance.service_name, transport_config)
             .await;
         let connect_result: Result<()> = match tokio::time::timeout(
             connect_timeout,
@@ -435,7 +435,8 @@ impl MCPStore {
             Err(_) => Err(Error::new(
                 FailureCode::ConnectionTimedOut,
                 format!(
-                    "service instance connection timed out: {instance_id}, timeout={}s",
+                    "connection to service {} timed out after {}s",
+                    instance.service_name,
                     connect_timeout.as_secs()
                 ),
             )),

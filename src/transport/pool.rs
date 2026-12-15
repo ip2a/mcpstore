@@ -60,6 +60,9 @@ pub struct ConnectionPool {
     /// Frame-telemetry sink. None until the host attaches one; read lazily at
     /// connect time so late attachment still covers the next connection.
     frame_telemetry: Arc<std::sync::OnceLock<Option<Arc<dyn crate::telemetry::FrameTelemetry>>>>,
+    /// Query-time CPU/RSS sampler for stdio service process trees. Shared by
+    /// clones so CPU deltas stay continuous across callers.
+    process_monitor: Arc<crate::health::process_monitor::ProcessResourceMonitor>,
 }
 
 impl Clone for ConnectionPool {
@@ -77,6 +80,7 @@ impl Clone for ConnectionPool {
             stdio_stderr: self.stdio_stderr.clone(),
             upstream_frames: self.upstream_frames.clone(),
             frame_telemetry: Arc::clone(&self.frame_telemetry),
+            process_monitor: Arc::clone(&self.process_monitor),
         }
     }
 }
@@ -103,6 +107,9 @@ impl ConnectionPool {
             stdio_stderr,
             upstream_frames,
             frame_telemetry: Arc::new(std::sync::OnceLock::new()),
+            process_monitor: Arc::new(
+                crate::health::process_monitor::ProcessResourceMonitor::default(),
+            ),
         }
     }
 
@@ -149,10 +156,12 @@ impl ConnectionPool {
         self.frame_telemetry.get().and_then(|slot| slot.clone())
     }
 
-    pub async fn add(&self, instance_id: InstanceId, config: ServerConfig) {
+    /// `service_name` labels the connection in logs, errors, events, and
+    /// frame telemetry, where an instance id means nothing to a reader.
+    pub async fn add(&self, instance_id: InstanceId, service_name: &str, config: ServerConfig) {
         let conn = McpConnection::new(
             instance_id,
-            instance_id.to_string(),
+            service_name.to_string(),
             config,
             self.auth_coordinator.clone(),
             self.registry.clone(),
@@ -477,6 +486,28 @@ impl ConnectionPool {
             return Ok(None);
         };
         let conn = conn.lock().await;
+        Self::connected_metadata(&conn)
+    }
+
+    /// Same, but never waits for the connection. A connect holds it for the
+    /// whole handshake, and a read view (the service list) must answer while
+    /// another instance is still connecting — or one hanging connect blanks
+    /// the panel for the whole connect timeout. `None` also while the
+    /// connection is busy; the read after the handshake carries the metadata.
+    pub async fn server_metadata_without_waiting(
+        &self,
+        instance_id: InstanceId,
+    ) -> Result<Option<McpServerMetadata>> {
+        let Some(conn) = self.connection_opt(instance_id).await else {
+            return Ok(None);
+        };
+        let Ok(conn) = conn.try_lock() else {
+            return Ok(None);
+        };
+        Self::connected_metadata(&conn)
+    }
+
+    fn connected_metadata(conn: &McpConnection) -> Result<Option<McpServerMetadata>> {
         if !conn.is_connected() {
             return Ok(None);
         }
@@ -547,6 +578,63 @@ impl ConnectionPool {
             Some(conn) => conn.lock().await.is_connected(),
             None => false,
         }
+    }
+
+    /// Live process-resource snapshot for one instance's stdio process tree.
+    /// `None` for HTTP instances, unknown instances, or a process that has
+    /// already exited (the PID comes from the live connection, so there is no
+    /// stale entry to clean up).
+    pub(crate) async fn process_resources(
+        &self,
+        instance_id: InstanceId,
+    ) -> Option<crate::health::process_monitor::ProcessResourceSample> {
+        let pid = self.stdio_pid(instance_id).await?;
+        let mut samples =
+            crate::health::process_monitor::ProcessResourceMonitor::sample_trees_detached(
+                Arc::clone(&self.process_monitor),
+                vec![pid],
+            )
+            .await;
+        samples.remove(&pid)
+    }
+
+    /// One sweep for many instances (service list rows). Instances without a
+    /// live stdio process are absent from the result.
+    pub(crate) async fn process_resources_many(
+        &self,
+        instance_ids: &[InstanceId],
+    ) -> HashMap<InstanceId, crate::health::process_monitor::ProcessResourceSample> {
+        let mut owner_of_pid: HashMap<u32, InstanceId> = HashMap::new();
+        for instance_id in instance_ids {
+            if let Some(pid) = self.stdio_pid(*instance_id).await {
+                owner_of_pid.insert(pid, *instance_id);
+            }
+        }
+        let roots: Vec<u32> = owner_of_pid.keys().copied().collect();
+        // The sweep is a synchronous full-process refresh (sysinfo over /proc
+        // or sysctl); run it on the blocking pool so the executor and every
+        // timer on it keep ticking while it walks.
+        crate::health::process_monitor::ProcessResourceMonitor::sample_trees_detached(
+            Arc::clone(&self.process_monitor),
+            roots,
+        )
+        .await
+        .into_iter()
+        .filter_map(|(pid, sample)| {
+            owner_of_pid
+                .remove(&pid)
+                .map(|instance_id| (instance_id, sample))
+        })
+        .collect()
+    }
+
+    async fn stdio_pid(&self, instance_id: InstanceId) -> Option<u32> {
+        let conn = self.connection_opt(instance_id).await?;
+        // The per-instance lock is held for the whole handshake; a connecting
+        // instance has no readable pid yet. Waiting here would stall every
+        // service-list row on one connecting instance.
+        let conn = conn.try_lock().ok()?;
+        conn.stdio_pid()
     }
 
     pub(crate) async fn observe_tool_task(

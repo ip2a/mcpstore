@@ -44,7 +44,7 @@ impl MCPStore {
     }
 
     /// Scope-view prompt catalog in one page. A failed instance (disconnected,
-    /// auth pending) is skipped — counted in `skipped_instances`, never blanks
+    /// auth pending) is skipped — named in `skipped_services`, never blanks
     /// the page; the per-instance route stays loud.
     pub async fn list_prompts_viewed(
         &self,
@@ -52,12 +52,12 @@ impl MCPStore {
     ) -> Result<ScopedCatalogPage<serde_json::Value>> {
         let instances = self.list_view_instances(view).await?;
         let mut entries = Vec::new();
-        let mut skipped_instances = 0usize;
+        let mut skipped_services = Vec::new();
         for instance in &instances {
             match self.list_prompts_for_instance(instance.instance_id).await {
                 Ok(instance_prompts) => entries.extend(instance_prompts),
                 Err(error) => {
-                    skipped_instances += 1;
+                    skipped_services.push(instance.service_name.clone());
                     tracing::warn!(
                         %error,
                         service = %instance.service_name,
@@ -82,7 +82,7 @@ impl MCPStore {
         });
         Ok(ScopedCatalogPage {
             entries,
-            skipped_instances,
+            skipped_services,
         })
     }
 

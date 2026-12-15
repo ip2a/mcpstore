@@ -175,6 +175,11 @@ npm_package = "{BIN_PKG}"
 npm_dir = "mcpstore-bin-test-x64"
 """
 
+# Where the Apache-2.0 code vendored from mcpfs lives, with the files that
+# state its terms; the fixture holds one line in each.
+VENDORED = "satellite/cli/src/commands/fs/upstream"
+VENDORED_NOTICES = ("LICENSE", "NOTICE", "UPSTREAM.md")
+
 
 def _write(root: Path, rel: str, content: str | dict) -> None:
     path = root / rel
@@ -204,6 +209,8 @@ def make_fixture(tmp: Path, bin_pkg_name: str = BIN_PKG) -> Path:
     _write(root, "satellite/npm/packages/mcpstore/package.json", main_pkg)
     _write(root, "satellite/npm/packages/mcpstore-bin-test-x64/package.json", {"name": bin_pkg_name, "version": BASE_APP})
     _write(root, "satellite/platforms.toml", PLATFORMS)
+    for name in VENDORED_NOTICES:
+        _write(root, f"{VENDORED}/{name}", f"vendored {name}\n")
     fixture_scripts = root / "scripts"
     fixture_scripts.mkdir()
     for name in ("release_version.py", "release_preflight.py", "prepare_github_release_assets.py", "sync_version.py"):
@@ -511,11 +518,55 @@ def test_assets_naming_follows_exact_tag(tmp: Path) -> None:
     assert archive.name in sums
     with archive.open("rb") as file, tarfile.open(fileobj=file) as tar:
         assert "mcpstore" in tar.getnames()
+        # The license, the notice and the source record of the vendored code
+        # travel with the binary that contains it.
+        assert [name for name in tar.getnames() if name.startswith("licenses/")] == [
+            f"licenses/mcpfs-{name}" for name in VENDORED_NOTICES
+        ]
+        assert tar.extractfile("licenses/mcpfs-NOTICE").read() == b"vendored NOTICE\n"
 
     # A tag that does not match the App canonical is rejected loudly.
     shutil.rmtree(root / "release-assets")
     with github_env(GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v9.9.9"):
         expect_exit(run_assets, "does not match App version")
+
+
+def test_archive_is_not_written_without_the_vendored_license(tmp: Path) -> None:
+    """A binary built from vendored mcpfs code never ships without the
+    files that state the code's terms."""
+    root = make_fixture(tmp)
+    (root / VENDORED / "NOTICE").unlink()
+    assets = load_module(root, "prepare_github_release_assets")
+    dist = root / "dist" / "darwin-arm64"
+    dist.mkdir(parents=True)
+    (dist / "mcpstore").write_bytes(b"fake-binary")
+    (dist / "SHA256SUMS").write_text("0" * 64 + "  mcpstore\n", encoding="utf-8")
+
+    with github_env(GITHUB_REF_TYPE=None, GITHUB_REF_NAME=None), argv("--dist-root", "dist", "--assets-dir", "release-assets"):
+        try:
+            assets.main()
+        except FileNotFoundError as error:
+            assert "NOTICE" in str(error)
+        else:
+            raise AssertionError("expected the missing NOTICE to stop the archive")
+
+
+def test_npm_entry_package_carries_the_vendored_license(tmp: Path) -> None:
+    """The npm entry package gets the vendored license, notice and source
+    record beside the platform binaries it loads."""
+    root = make_fixture(tmp)
+    shutil.copy(SCRIPTS_DIR / "assemble_npm_packages.py", root / "scripts")
+    dist = root / "dist" / "darwin-arm64"
+    dist.mkdir(parents=True)
+    (dist / "mcpstore").write_bytes(b"fake-binary")
+    assemble = load_module(root, "assemble_npm_packages")
+
+    with argv("--dist-root", "dist"):
+        assemble.main()
+
+    licenses = root / "satellite" / "npm" / "packages" / "mcpstore" / "licenses"
+    assert [path.name for path in sorted(licenses.iterdir())] == [f"mcpfs-{name}" for name in VENDORED_NOTICES]
+    assert (licenses / "mcpfs-NOTICE").read_text(encoding="utf-8") == "vendored NOTICE\n"
 
 
 def test_real_repo_smoke() -> None:
@@ -528,6 +579,10 @@ def test_real_repo_smoke() -> None:
     app = rv.read_app_version()
     assert re.fullmatch(r"\d+\.\d+\.\d+", sdk), sdk
     assert re.fullmatch(r"\d+\.\d+\.\d+", app), app
+    # What the npm entry package ships is named in its manifest; the files
+    # themselves are copied in at release time.
+    entry_files = json.loads((REPO_ROOT / "satellite" / "npm" / "packages" / "mcpstore" / "package.json").read_text(encoding="utf-8"))["files"]
+    assert "licenses" in entry_files, entry_files
 
     checks: list[tuple[list[str], dict[str, str], int]] = [
         (["scripts/release_preflight.py"], {}, 0),
@@ -595,6 +650,8 @@ TESTS = [
     test_tag_rules_per_domain,
     test_preflight_cli_guards,
     test_assets_naming_follows_exact_tag,
+    test_archive_is_not_written_without_the_vendored_license,
+    test_npm_entry_package_carries_the_vendored_license,
     test_real_repo_smoke,
 ]
 

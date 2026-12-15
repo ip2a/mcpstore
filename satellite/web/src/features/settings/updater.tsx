@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { check, type Update } from "@tauri-apps/plugin-updater"
 import { relaunch } from "@tauri-apps/plugin-process"
-import { DownloadIcon, RotateCwIcon } from "lucide-react"
+import { DownloadIcon, RotateCcwClockIcon, RotateCwIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { SIDEBAR_RESET_EVENT } from "@/components/layout/use-elastic-sidebar-width"
 import { Button } from "@/components/ui/button"
 import { useI18n } from "@/lib/i18n-context"
 
@@ -12,6 +13,7 @@ export const isDesktopShell = typeof window !== "undefined" && "__TAURI_INTERNAL
 
 export async function resetDefaultWindowSize() {
   await invoke("reset_default_window_size")
+  window.dispatchEvent(new CustomEvent(SIDEBAR_RESET_EVENT))
 }
 
 export function useAppVersionLabel() {
@@ -131,7 +133,7 @@ export function ResetWindowSizeButton() {
     <Button
       type="button"
       size="sm"
-      variant="outline"
+      variant="ghost"
       disabled={pending}
       title={t("resetDefaultWindowSizeDescription")}
       onClick={() => {
@@ -148,8 +150,10 @@ export function ResetWindowSizeButton() {
           .finally(() => setPending(false))
       }}
     >
-      {pending ? <RotateCwIcon data-icon="inline-start" className="animate-spin" /> : null}
-      {t("resetWindowSize")}
+      <RotateCcwClockIcon
+        data-icon="inline-start"
+        className={pending ? "animate-spin" : undefined}
+      />
     </Button>
   )
 }

@@ -25,6 +25,10 @@ pub(super) struct Change {
     value: Option<Value>,
     revision: String,
     entry_id: Option<String>,
+    /// Write section for a bare `add`: `user` (primary document) or
+    /// `project_shared` (the selected workspace file). Absent → primary.
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 // Agent documents can contain credentials and executable commands. Other
@@ -109,6 +113,7 @@ pub(super) async fn mutate<T: PanelCtx>(
             &change.revision,
             query.workspace.as_deref(),
             change.entry_id.as_deref(),
+            change.scope.as_deref(),
         )
     })
     .await

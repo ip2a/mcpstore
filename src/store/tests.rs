@@ -177,6 +177,7 @@ fn config_with_lifecycle(
             keep_alive: None,
         }),
         handshake_mode: None,
+        protocol_version: None,
         revision: 1,
         extra: Map::new(),
     });
@@ -916,6 +917,7 @@ fn agent_only_config(agent_id: &str) -> ServerConfig {
         },
         lifecycle: None,
         handshake_mode: None,
+        protocol_version: None,
         revision: 1,
         extra: Map::new(),
     });
@@ -995,6 +997,7 @@ async fn remove_service_clears_definition_and_all_instance_cache() {
         },
         lifecycle: None,
         handshake_mode: None,
+        protocol_version: None,
         revision: 1,
         extra: Map::new(),
     });
@@ -1662,6 +1665,7 @@ async fn openapi_import_rejects_existing_definition_without_mutating_sibling_sco
         },
         lifecycle: None,
         handshake_mode: None,
+        protocol_version: None,
         revision: 1,
         extra: Map::new(),
     });
@@ -5128,6 +5132,9 @@ async fn connect_service_failure_uses_default_no_restart_policy() {
     std::fs::remove_file(path).ok();
 }
 
+/// The connect timeout is enforced from outside the handshake, and the
+/// service list is a read view: it answers while the handshake is still
+/// pending instead of waiting for it.
 #[tokio::test]
 async fn connect_service_times_out_hanging_stdio_startup() {
     let fixture_dir =
@@ -5137,7 +5144,7 @@ async fn connect_service_times_out_hanging_stdio_startup() {
     let app_path = fixture_dir.join("config.toml");
     std::fs::write(
         &app_path,
-        "[health_check]\nstartup_timeout = 1\nstartup_hard_timeout = 1\n",
+        "[health_check]\nstartup_timeout = 2\nstartup_hard_timeout = 2\n",
     )
     .unwrap();
     let store = MCPStore::setup_with_options(StoreOptions {
@@ -5163,11 +5170,29 @@ async fn connect_service_times_out_hanging_stdio_startup() {
         .await
         .unwrap();
 
-    let err = store
-        .connect_service(store_instance_id("hanging"))
-        .await
-        .unwrap_err()
-        .to_string();
+    let connect = tokio::spawn({
+        let store = store.clone();
+        async move { store.connect_service(store_instance_id("hanging")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let services = tokio::time::timeout(
+        Duration::from_millis(500),
+        store.list_services_scoped(&ScopeRef::Store),
+    )
+    .await
+    .expect("the service list waited for the connecting instance")
+    .unwrap();
+    assert!(
+        !connect.is_finished(),
+        "the handshake ended before the list was read"
+    );
+    let hanging = services
+        .iter()
+        .find(|row| row["service_name"] == "hanging")
+        .unwrap();
+    assert!(hanging["mcp"].is_null(), "{hanging}");
+
+    let err = connect.await.unwrap().unwrap_err().to_string();
     let state = store
         .kernel
         .control
@@ -5178,7 +5203,7 @@ async fn connect_service_times_out_hanging_stdio_startup() {
         .unwrap();
 
     assert!(
-        err.contains("service instance connection timed out"),
+        err.contains("connection to service hanging timed out after 2s"),
         "{err}"
     );
     assert_eq!(state.phase, crate::state::RuntimePhase::Stopped);
@@ -5415,6 +5440,46 @@ async fn oauth_service_state_and_api_response_do_not_expose_secrets() {
     std::fs::remove_file(path).ok();
 }
 
+/// A connect failure reaches the reader through its message, so it has to
+/// name the service: the instance id means nothing in a service card. The
+/// grant makes the connect prepare OAuth first, and the credential that is
+/// not stored fails that preparation at once.
+#[tokio::test]
+async fn connect_failure_message_names_the_service_not_the_instance() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-connect-failure-name".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let mut config = oauth_http_config();
+    config.url = Some("http://127.0.0.1:1/protected".to_string());
+    config.auth = serde_json::from_value(serde_json::json!({
+        "type": "oauth_client_credentials",
+        "client_id": "client-1"
+    }))
+    .unwrap();
+    store.add_service("named", config).await.unwrap();
+    let instance_id = store_instance_id("named");
+
+    let err = store
+        .connect_service(instance_id)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        err.contains("OAuth preparation failed for service named:"),
+        "{err}"
+    );
+    assert!(!err.contains(&instance_id.to_string()), "{err}");
+
+    std::fs::remove_file(path).ok();
+}
+
 #[tokio::test]
 async fn authorization_callback_uri_only_exposes_authorization_code_redirect_uri() {
     let path = temp_config_path();
@@ -5550,6 +5615,46 @@ async fn insufficient_scope_does_not_enter_retry_or_circuit_breaker_state() {
             .as_deref(),
         Some("resources.read tools.call")
     );
+
+    std::fs::remove_file(path).ok();
+}
+
+#[tokio::test]
+async fn auth_status_view_reports_keyring_credentials_of_the_saved_grant() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-keyring-presence".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    store
+        .add_service("confidential", oauth_http_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("confidential");
+    let presence = || async {
+        let view = store.auth_status_view(instance_id).await.unwrap();
+        (view.client_secret_stored, view.private_key_stored)
+    };
+
+    assert_eq!(presence().await, (Some(false), Some(false)));
+
+    store
+        .save_oauth_client_secret(instance_id, "s3cret".to_string())
+        .await
+        .unwrap();
+    store
+        .save_oauth_private_key(instance_id, b"KEY".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(presence().await, (Some(true), Some(true)));
+
+    store.clear_oauth_client_secret(instance_id).await.unwrap();
+    store.clear_oauth_private_key(instance_id).await.unwrap();
+    assert_eq!(presence().await, (Some(false), Some(false)));
 
     std::fs::remove_file(path).ok();
 }
@@ -5692,6 +5797,100 @@ async fn db_load_does_not_rewrite_cached_agent_relations() {
     assert_eq!(relation_after, relation_before);
 
     std::fs::remove_file(source_path).ok();
+}
+
+#[tokio::test]
+async fn service_state_and_list_expose_stdio_process_resources() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some(format!("proc-res-{}", uuid::Uuid::new_v4())),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("satellite/cli/tests/fixtures/execution_mcp_server.py")
+        .canonicalize()
+        .unwrap();
+    let config = {
+        let mut config = stdio_config();
+        config.command = Some("python3".to_string());
+        config.args = vec![fixture.to_string_lossy().to_string()];
+        config
+    };
+    store.add_service("proc-res", config).await.unwrap();
+    let instance_id = store_instance_id("proc-res");
+    store.connect_service(instance_id).await.unwrap();
+
+    // State read: process block present, CPU window not yet established on
+    // the first-ever sample.
+    let state = store.service_state(instance_id).await.unwrap();
+    let process = state
+        .get("process")
+        .expect("stdio service_state must carry a process block");
+    assert!(process
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .is_some());
+    assert!(
+        process
+            .get("rss_bytes")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            > 0,
+        "RSS must be non-zero: {process}"
+    );
+    assert_eq!(
+        process
+            .get("cpu_percent")
+            .and_then(serde_json::Value::as_f64),
+        None,
+        "first sample has no CPU window yet"
+    );
+
+    // List rows carry the same enrichment.
+    let services = store.list_services().await.unwrap();
+    let row = services
+        .iter()
+        .find(|service| {
+            service
+                .get("service_name")
+                .and_then(serde_json::Value::as_str)
+                == Some("proc-res")
+        })
+        .expect("proc-res in list");
+    assert!(
+        row.get("process").is_some(),
+        "list row must carry process block"
+    );
+
+    // HTTP services never report a process block.
+    let http_config = ServerConfig {
+        url: Some("http://127.0.0.1:9/mcp".to_string()),
+        transport: Some("http".to_string()),
+        ..ServerConfig::default()
+    };
+    store.add_service("http-svc", http_config).await.unwrap();
+    let http_state = store
+        .service_state(store_instance_id("http-svc"))
+        .await
+        .unwrap();
+    assert!(
+        http_state.get("process").is_none(),
+        "HTTP service must not carry a process block"
+    );
+
+    // Disconnected stdio service: PID gone with the process.
+    store.disconnect_service(instance_id).await.unwrap();
+    let after = store.service_state(instance_id).await.unwrap();
+    assert!(
+        after.get("process").is_none(),
+        "process block must disappear after disconnect"
+    );
+
+    std::fs::remove_file(path).ok();
 }
 
 #[tokio::test]
@@ -5945,6 +6144,7 @@ mod scoped_contract {
                 scopes,
                 lifecycle: None,
                 handshake_mode: None,
+                protocol_version: None,
                 revision: 1,
                 extra: Map::new(),
             }),
@@ -6600,6 +6800,58 @@ mod scoped_contract {
         assert_eq!(instance.applied_config_revision, None);
 
         std::fs::remove_file(path).ok();
+    }
+
+    #[tokio::test]
+    async fn connected_scope_policy_edit_survives_hydration_without_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let store =
+            MCPStore::setup_with_options(store_options(Some(path.display().to_string()))).unwrap();
+        let mut config = stdio_config();
+        config.command = Some("python3".to_string());
+        config.args = vec![format!(
+            "{}/satellite/cli/tests/fixtures/execution_mcp_server.py",
+            env!("CARGO_MANIFEST_DIR")
+        )];
+        store.add_service("fixture", config).await.unwrap();
+        let scope = store_scope();
+        let id = instance_id("fixture", scope.clone());
+        store.connect_service(id).await.unwrap();
+        let before = store.find_instance(id).await.unwrap();
+        let state = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        let pid = store.service_state(id).await.unwrap()["process"]["pid"]
+            .as_u64()
+            .unwrap();
+
+        let mut edit = store.get_service_scope_descriptor("fixture", &scope).await.unwrap().unwrap();
+        let policy = json!({"startup_policy": "manual", "keep_alive": false});
+        edit.lifecycle = Some(serde_json::from_value(policy.clone()).unwrap());
+        store.declare_service_scope("fixture", &scope, edit).await.unwrap();
+        store.load_from_db().await.unwrap();
+
+        let after = store.find_instance(id).await.unwrap();
+        assert!(!after.restart_required());
+        assert_eq!(before.applied_config_revision, after.applied_config_revision);
+        let runtime = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        assert_eq!(runtime.desired, state.desired);
+        assert_eq!(runtime.phase, state.phase);
+        assert_eq!(runtime.recovery, state.recovery);
+        assert_eq!(runtime.tools, state.tools);
+        assert_eq!(runtime.readiness, state.readiness);
+        assert_eq!(
+            store.service_state(id).await.unwrap()["process"]["pid"],
+            pid
+        );
+        assert!(!store.call_tool(id, "noop", json!({})).await.unwrap().is_error);
+        let persisted: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["mcpServers"]["fixture"]["_mcpstore"]["scopes"]["store"]["lifecycle"],
+            policy
+        );
+        store.disconnect_service(id).await.unwrap();
+        let error = store.call_tool(id, "noop", json!({})).await.unwrap_err();
+        assert!(error.to_string().contains("startup_policy=manual"));
     }
 
     #[tokio::test]

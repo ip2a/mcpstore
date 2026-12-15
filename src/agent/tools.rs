@@ -75,7 +75,7 @@ impl MCPStore {
     /// Scope-view tool catalog in one page: a single batched read of every
     /// instance's route rules, then one concurrent fetch per instance (each
     /// on its own pooled connection). A failed instance (disconnected, auth
-    /// pending) is skipped — counted in `skipped_instances`, never blanks the
+    /// pending) is skipped — named in `skipped_services`, never blanks the
     /// page; the per-instance route stays loud.
     pub async fn list_tool_entries_viewed(
         &self,
@@ -101,12 +101,12 @@ impl MCPStore {
         }))
         .await;
         let mut entries = Vec::new();
-        let mut skipped_instances = 0usize;
+        let mut skipped_services = Vec::new();
         for (index, result) in results.into_iter().enumerate() {
             match result {
                 Ok(part) => entries.extend(part),
                 Err(error) => {
-                    skipped_instances += 1;
+                    skipped_services.push(instances[index].service_name.clone());
                     tracing::warn!(
                         %error,
                         service = %instances[index].service_name,
@@ -123,7 +123,7 @@ impl MCPStore {
         });
         Ok(ScopedCatalogPage {
             entries,
-            skipped_instances,
+            skipped_services,
         })
     }
 

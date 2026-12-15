@@ -99,6 +99,64 @@ mod tests {
         server.cancel().await.unwrap();
     }
 
+    /// A tool projection refresh landing while a native catalog list is in
+    /// flight (the watcher sees a service reach Running right after a client
+    /// starts listing) must not drop the completed page: nothing lists it
+    /// again, so its search helper would stay off for the whole session.
+    #[tokio::test]
+    async fn discovery_rows_survive_a_tool_projection_refresh() {
+        let store = MCPStore::setup_with_options(StoreOptions {
+            store: Some(JsonStoreConfig::memory()),
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        let catalog = GatewayCatalog::blank(Arc::clone(&store), ScopeRef::Store, None, None);
+        let capture = catalog.discovery_capture().await.unwrap();
+        catalog.refresh_projection().await;
+        catalog
+            .publish_discovery(capture, EntryKind::Resource, Vec::new().into())
+            .await;
+        let rows = catalog.search_rows();
+        assert!(rows.resources.is_some(), "the completed page was dropped");
+    }
+
+    /// Membership shapes the projection: a page captured before a service
+    /// was added is not the catalog of the mount that serves it.
+    #[tokio::test]
+    async fn discovery_rows_are_dropped_when_the_authority_moves() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let store_path = std::env::temp_dir().join(format!("gateway-discovery-{nanos}.json"));
+        std::fs::write(&store_path, b"{}").unwrap();
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(store_path.to_string_lossy().into_owned()),
+            store: Some(JsonStoreConfig::memory()),
+            namespace: Some(format!("gateway-discovery-{nanos}")),
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        let catalog = GatewayCatalog::blank(Arc::clone(&store), ScopeRef::Store, None, None);
+        let capture = catalog.discovery_capture().await.unwrap();
+        store
+            .add_service(
+                "late",
+                mcpstore::ServerConfig {
+                    command: Some("mcpstore-no-such-binary-xyz".to_string()),
+                    ..mcpstore::ServerConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+        catalog
+            .publish_discovery(capture, EntryKind::Resource, Vec::new().into())
+            .await;
+        let rows = catalog.search_rows();
+        assert!(rows.resources.is_none(), "a page of the previous membership was kept");
+        std::fs::remove_file(&store_path).ok();
+    }
+
     #[test]
     fn duplicate_prompt_names_are_stably_projected_and_routed() {
         let first = ServiceInstanceKey::new("first service", ScopeRef::Store).instance_id();
@@ -541,6 +599,61 @@ mod tests {
         std::fs::remove_file(path.with_extension("db-shm")).ok();
     }
 
+    /// Reading the durable log while the gateway is stopped must show an
+    /// interrupted call as failed, yet leave the stored snapshot and its seq
+    /// alone so the next boot still owns the real repair.
+    #[test]
+    fn stopped_read_reports_interrupted_call_failed_without_rewriting_it() {
+        let path = std::env::temp_dir().join(format!(
+            "mcpstore-gateway-stopped-read-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config = mcpstore::config::GatewayCallsConfig::default();
+        let seed = GatewayCallLog::new();
+        let mut saved = seed.new_record(None, GatewayCallKind::Tool, "demo__active", None, "");
+        saved.phase = GatewayCallPhase::CallingUpstream;
+        saved.seq = 7;
+        let call_id = saved.call_id.clone();
+        let (history, _) = super::super::history::GatewayCallHistory::open(&path, &config).unwrap();
+        history.save(saved);
+        history.flush();
+        drop(history);
+
+        let (latest, records) = GatewayCallLog::load_persisted(&path, &config, 0).unwrap();
+        assert_eq!(latest, 7);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].call_id, call_id);
+        assert_eq!(records[0].phase, GatewayCallPhase::Failed);
+        assert!(!records[0].success);
+        assert_eq!(
+            records[0].error.as_deref(),
+            Some("Gateway stopped before this call completed")
+        );
+        // The stored seq is untouched, so a later boot re-seqs from the same base.
+        assert_eq!(records[0].seq, 7);
+
+        let stored: String = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.query_row(
+                "SELECT record_json FROM gateway_calls WHERE call_id = ?1",
+                [&call_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let stored: GatewayCallRecord = serde_json::from_str(&stored).unwrap();
+        assert_eq!(stored.phase, GatewayCallPhase::CallingUpstream);
+        assert_eq!(stored.seq, 7);
+
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("db-wal")).ok();
+        std::fs::remove_file(path.with_extension("db-shm")).ok();
+    }
+
     #[test]
     fn disabled_call_capture_keeps_old_history_without_publishing_new_calls() {
         let path = std::env::temp_dir().join(format!(
@@ -815,6 +928,76 @@ mod tests {
         assert_ne!(single_data, multi_data);
         assert!(single_data["hint"].as_str().unwrap().contains("tools/list"));
         assert!(multi_data["hint"].as_str().unwrap().contains("down"));
+    }
+
+    /// A lazy sign-in refusal is a completed error result whose challenge
+    /// rides in `_meta`: the gateway answer keeps both, or the agent client
+    /// cannot see what the server asked for.
+    #[test]
+    fn gateway_keeps_a_tool_result_error_flag_and_meta() {
+        let refused: mcpstore::ToolCallResult = serde_json::from_value(serde_json::json!({
+            "content": [{"type": "text", "text": "Authentication required to call this tool."}],
+            "is_error": true,
+            "_meta": {
+                "mcp/www_authenticate": [
+                    "Bearer resource_metadata=\"https://example.com/.well-known/oauth-protected-resource\""
+                ]
+            }
+        }))
+        .unwrap();
+        let CallToolResponse::Complete(refused) =
+            super::super::handler::project_call_result(refused)
+        else {
+            panic!("expected complete response");
+        };
+        assert_eq!(refused.is_error, Some(true));
+        let challenges = refused
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.get("mcp/www_authenticate"))
+            .and_then(Value::as_array)
+            .map(Vec::len);
+        assert_eq!(challenges, Some(1));
+
+        // Nothing to carry: no `_meta` member in the answer at all.
+        let plain: mcpstore::ToolCallResult = serde_json::from_value(serde_json::json!({
+            "content": [{"type": "text", "text": "hello"}],
+            "is_error": false
+        }))
+        .unwrap();
+        let CallToolResponse::Complete(plain) = super::super::handler::project_call_result(plain)
+        else {
+            panic!("expected complete response");
+        };
+        assert_eq!(plain.is_error, Some(false));
+        assert!(plain.meta.is_none());
+        let wire = serde_json::to_value(&plain).unwrap();
+        assert!(wire.get("_meta").is_none());
+    }
+
+    /// The gateway's envelope for a call it stopped waiting for is told apart
+    /// from a tool's own error result: only the first leaves it open whether
+    /// the tool ran.
+    #[test]
+    fn only_the_gateways_timeout_envelope_leaves_a_call_pending() {
+        use mcpstore::error::FailureCode;
+
+        let envelope = |code| {
+            let result = super::super::handler::llm_error_result(&mcpstore::Error::new(code, "x"));
+            let CallToolResponse::Complete(result) = result else {
+                panic!("expected complete response");
+            };
+            serde_json::to_value(&result).unwrap()
+        };
+        assert!(call_left_pending(&envelope(FailureCode::CallTimedOut)));
+        assert!(!call_left_pending(&envelope(FailureCode::ToolFailed)));
+
+        // A tool's own result that spells the envelope's code is the tool's.
+        let tool = serde_json::json!({
+            "content": [{ "type": "text", "text": "{\"code\":\"call_timed_out\",\"message\":\"mine\"}" }],
+            "isError": true,
+        });
+        assert!(!call_left_pending(&tool));
     }
 
     /// The mount-lifetime invalidator: on a per-instance mount a local

@@ -26,6 +26,8 @@ pub(super) struct ClientConfigImportRequest {
 pub(super) struct GatewayLaunchQuery {
     scope: Option<String>,
     agent_id: Option<String>,
+    /// Extra dedicated agent mounts, comma-separated (`agent_scopes=a,b`).
+    agent_scopes: Option<String>,
     instance_id: Option<InstanceId>,
     session_key: Option<String>,
     host: Option<String>,
@@ -61,6 +63,33 @@ pub(super) async fn gateway_status(
     let descriptor = options.launch_descriptor();
     let (running, pid, summary, boot) = gateway_status_inner(&state)?;
     let starting = boot.as_ref().is_some_and(|boot| boot.phase.is_starting());
+    // The surfaces a running gateway actually serves (summary wins over the
+    // query's defaults when a launch is live).
+    let (served_scope, served_agents) = summary
+        .as_ref()
+        .and_then(|summary| {
+            summary.get("scope").and_then(Value::as_str).and_then(|scope| {
+                summary.get("agent_scopes").and_then(Value::as_array).map(
+                    |agents: &Vec<Value>| {
+                        (
+                            scope.to_string(),
+                            agents
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect::<Vec<String>>(),
+                        )
+                    },
+                )
+            })
+        })
+        .unwrap_or_else(|| {
+            let scope = match &options.scope {
+                ScopeRef::Store => "store".to_string(),
+                ScopeRef::Agent { agent_id } => format!("agent:{agent_id}"),
+            };
+            (scope, options.agent_scopes.clone())
+        });
     Ok(success(
         "Gateway status fetched successfully",
         json!({
@@ -73,6 +102,8 @@ pub(super) async fn gateway_status(
             "url": descriptor.url,
             "summary": summary,
             "boot": boot,
+            "scope": served_scope,
+            "agent_scopes": served_agents,
         }),
     ))
 }
@@ -89,35 +120,77 @@ pub(super) async fn gateway_start(
     let exe = std::env::current_exe().map_err(|error| {
         ApiError::internal(format!("Failed to locate the mcpstore executable: {error}"))
     })?;
-    {
+
+    // A live child is never replaced: the start resolves against its
+    // daemon-owned backend, hot-adding any requested scope the launch does
+    // not yet serve — no restart, no dropped connections. All of this runs
+    // without the launch's std lock held.
+    let live_child = {
         let mut process = state
             .gateway
             .lock()
             .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?;
-        if let Some(existing) = process.as_mut() {
-            match existing.child.try_wait() {
-                Ok(None) => {
-                    let boot = current_gateway_boot(&state)?;
-                    let running = boot
-                        .as_ref()
-                        .is_some_and(|boot| boot.phase == GatewayBootPhase::Ready);
-                    return Ok(success(
-                        if running {
-                            "Gateway is already running"
-                        } else {
-                            "Gateway is already starting"
-                        },
-                        gateway_payload(existing, running, boot),
-                    ));
-                }
-                Ok(Some(_)) => {}
-                Err(error) => {
-                    return Err(ApiError::internal(format!(
-                        "Failed to inspect gateway child process: {error}"
-                    )))
-                }
+        let live = match process.as_mut().map(|existing| existing.child.try_wait()) {
+            None => false,
+            Some(Ok(None)) => true,
+            Some(_) => false,
+        };
+        live.then(|| process.as_ref().map(|existing| existing.summary.clone())).flatten()
+    };
+    if let Some(summary_before) = live_child {
+        let boot = current_gateway_boot(&state)?;
+        let running = boot
+            .as_ref()
+            .is_some_and(|boot| boot.phase == GatewayBootPhase::Ready);
+        if !running {
+            let payload = state
+                .gateway
+                .lock()
+                .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?
+                .as_ref()
+                .map(|existing| gateway_payload(existing, false, boot))
+                .unwrap_or_else(|| json!({ "running": false }));
+            return Ok(success("Gateway is already starting", payload));
+        }
+        let changed = hot_ensure_scopes(&state, &options).await?;
+        if changed {
+            if let Some(existing) = state
+                .gateway
+                .lock()
+                .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?
+                .as_mut()
+            {
+                existing.summary = gateway_summary(&options);
             }
         }
+        let boot = current_gateway_boot(&state)?;
+        let payload = state
+            .gateway
+            .lock()
+            .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?
+            .as_ref()
+            .map(|existing| gateway_payload(existing, true, boot.clone()))
+            .unwrap_or_else(|| {
+                json!({
+                    "running": true,
+                    "pid": null,
+                    "url": descriptor.url,
+                    "summary": if changed {
+                        gateway_summary(&options)
+                    } else {
+                        summary_before
+                    },
+                    "boot": boot,
+                })
+            });
+        return Ok(success(
+            if changed {
+                "Gateway is running; requested scopes are served"
+            } else {
+                "Gateway is already running"
+            },
+            payload,
+        ));
     }
 
     let upstream_url = match gateway_upstream_url(&state) {
@@ -275,6 +348,304 @@ pub(super) async fn ensure_gateway_backend(
     Ok(runtime)
 }
 
+/// While a gateway runs, satisfy the request's scopes against its daemon
+/// backend without touching the proxy child: every scope it does not already
+/// serve is hot-added as a dedicated mount. Returns whether the launch's
+/// summary changed.
+async fn hot_ensure_scopes(state: &ApiState, options: &GatewayOptions) -> Result<bool, ApiError> {
+    let runtime = state
+        .gateway_backend
+        .lock()
+        .map_err(|_| ApiError::internal("Gateway backend unavailable"))?
+        .clone()
+        .ok_or_else(|| {
+            ApiError::invalid_request("Gateway backend is not running; start the gateway first")
+        })?;
+    // The generic mount's scope is fixed for the launch: a running proxy
+    // cannot swap it. Dedicated agent mounts below are hot-addable.
+    if runtime.generic_scope() != &options.scope {
+        return Err(ApiError::invalid_request(format!(
+            "Gateway is running with a different generic scope; stop it and start again"
+        )));
+    }
+    let mut changed = false;
+    for agent_id in &options.agent_scopes {
+        let scope = ScopeRef::Agent {
+            agent_id: agent_id.clone(),
+        };
+        if runtime.covers(&scope) {
+            continue;
+        }
+        runtime
+            .ensure_scope(&scope)
+            .await
+            .map_err(|error| ApiError::internal(format!("Failed to mount agent {agent_id}: {error}")))?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+/// Ensure a gateway serving `scope` is up and ready: start one when none
+/// runs, hot-add the scope's mount when a running gateway lacks it. Shared
+/// by /gateway/ensure and the mcpfs management actions.
+pub(crate) async fn ensure_scope_gateway(
+    state: &Arc<ApiState>,
+    scope: &ScopeRef,
+) -> Result<(), ApiError> {
+    let _launch = state.gateway_launch.lock().await;
+    ensure_scope_gateway_locked(state, scope).await
+}
+
+/// ensure_scope_gateway with the launch lock already held.
+async fn ensure_scope_gateway_locked(
+    state: &Arc<ApiState>,
+    scope: &ScopeRef,
+) -> Result<(), ApiError> {
+    // The generic mount stays store (fixed for a launch); an agent scope
+    // becomes a dedicated /mcp/<agent_id> mount that can hot-add.
+    let mut options = GatewayOptions::default();
+    if let ScopeRef::Agent { agent_id } = scope {
+        options.agent_scopes.push(agent_id.clone());
+    }
+    options.host = gateway_host(state)?;
+    options.port = gateway_port(state)?;
+    let already = {
+        let mut process = state
+            .gateway
+            .lock()
+            .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?;
+        process
+            .as_mut()
+            .is_some_and(|existing| existing.child.try_wait().is_ok_and(|s| s.is_none()))
+    };
+    if already {
+        let (running, _, _summary, _boot) = gateway_status_inner(state)?;
+        if !running {
+            // Starting right now: wait for readiness, then hot-add.
+            wait_for_ready_gateway(state).await?;
+        }
+        // The generic mount must be store: mcpfs surfaces always read through
+        // it or through dedicated agent mounts added by the ensure below.
+        if running {
+            hot_ensure_scopes(state, &options).await?;
+            if let Some(existing) = state
+                .gateway
+                .lock()
+                .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?
+                .as_mut()
+            {
+                existing.summary = gateway_summary(&options);
+            }
+            return Ok(());
+        }
+    }
+    start_gateway_locked(state, &options).await?;
+    wait_for_ready_gateway(state).await?;
+    Ok(())
+}
+
+/// The configured gateway bind host, without touching launch identity.
+fn gateway_host(state: &ApiState) -> Result<String, ApiError> {
+    let config = state
+        .store
+        .config_manager()
+        .load_app_config_or_default()
+        .map_err(|error| {
+            ApiError::invalid_request(format!("Failed to load app configuration: {error}"))
+        })?;
+    Ok(config.gateway.host.clone())
+}
+
+/// The configured gateway port, without touching launch identity.
+fn gateway_port(state: &ApiState) -> Result<u16, ApiError> {
+    let config = state
+        .store
+        .config_manager()
+        .load_app_config_or_default()
+        .map_err(|error| {
+            ApiError::invalid_request(format!("Failed to load app configuration: {error}"))
+        })?;
+    Ok(config.gateway.port)
+}
+
+/// POST /gateway/ensure — like /gateway/start, but resolves into a ready
+/// gateway serving `scope` before answering: start when none runs, hot-add
+/// the scope's mount when a running gateway lacks it.
+pub(super) async fn gateway_ensure(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<GatewayLaunchQuery>,
+) -> ApiResult {
+    let _launch = state.gateway_launch.lock().await;
+    let mut options = gateway_options(&state, &query)?;
+    // ensure targets one scope: the generic mount stays store (fixed for the
+    // launch), the requested agent joins the dedicated mounts.
+    match query.scope.as_deref().unwrap_or("store") {
+        "store" => options.agent_scopes.clear(),
+        "agent" => {
+            options.scope = ScopeRef::Store;
+            let agent_id = query
+                .agent_id
+                .clone()
+                .ok_or_else(|| ApiError::missing_parameter("agent_id"))?;
+            if !options.agent_scopes.iter().any(|id| id == &agent_id) {
+                options.agent_scopes.push(agent_id);
+            }
+        }
+        _ => {}
+    }
+
+    // Already up: satisfy the scope against the running backend.
+    let already = {
+        let mut process = state
+            .gateway
+            .lock()
+            .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?;
+        process.as_mut().is_some_and(|existing| {
+            existing.child.try_wait().is_ok_and(|status| status.is_none())
+        })
+    };
+    if already {
+        let boot = current_gateway_boot(&state)?;
+        let running = boot
+            .as_ref()
+            .is_some_and(|boot| boot.phase == GatewayBootPhase::Ready);
+        if running {
+            let changed = hot_ensure_scopes(&state, &options).await?;
+            if changed {
+                if let Some(existing) = state
+                    .gateway
+                    .lock()
+                    .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?
+                    .as_mut()
+                {
+                    existing.summary = gateway_summary(&options);
+                }
+            }
+            let payload = state
+                .gateway
+                .lock()
+                .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?
+                .as_ref()
+                .map(|existing| gateway_payload(existing, true, boot))
+                .unwrap_or_else(|| json!({ "running": true }));
+            return Ok(success("Gateway is ready", payload));
+        }
+        // Still starting: fall through to the idempotent-start path, which
+        // reports the boot in progress.
+        let process = state
+            .gateway
+            .lock()
+            .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?;
+        if let Some(existing) = process.as_ref() {
+            let boot = current_gateway_boot(&state)?;
+            return Ok(success(
+                "Gateway is starting",
+                gateway_payload(existing, false, boot),
+            ));
+        }
+    }
+
+    // Cold start: reuse the start machinery, then wait for readiness instead
+    // of answering early.
+    start_gateway_locked(&state, &options).await?;
+    wait_for_ready_gateway(&state).await?;
+    let boot = current_gateway_boot(&state)?;
+    let payload = state
+        .gateway
+        .lock()
+        .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?
+        .as_ref()
+        .map(|existing| gateway_payload(existing, true, boot))
+        .unwrap_or_else(|| json!({ "running": true }));
+    Ok(success("Gateway is ready", payload))
+}
+
+/// The spawn half of /gateway/start, callable while the launch lock is held.
+async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Result<(), ApiError> {
+    let exe = std::env::current_exe().map_err(|error| {
+        ApiError::internal(format!("Failed to locate the mcpstore executable: {error}"))
+    })?;
+    let upstream_url = gateway_upstream_url(state)?;
+    ensure_gateway_backend(state, options).await?;
+    set_gateway_boot(state, GatewayBoot::new(GatewayBootPhase::Spawning))?;
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .arg("gateway")
+        .args(["--host", &options.host])
+        .args(["--port", &options.port.to_string()])
+        .args(["--path", &options.path])
+        .args(["--upstream-url", &upstream_url])
+        .env("MCPSTORE_GATEWAY_TOKEN", state.gateway_token.as_str());
+    let mut child = command
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| {
+            let api_error = ApiError::invalid_request(format!(
+                "Failed to start gateway child process: {error}"
+            ));
+            let _ = set_gateway_boot(state, GatewayBoot::failed(api_error.message().to_string()));
+            api_error
+        })?;
+    let pid = child.id().unwrap_or_default();
+    let stderr = child.stderr.take();
+    let probe_host = match options.host.as_str() {
+        "0.0.0.0" => "127.0.0.1",
+        "::" => "::1",
+        value => value,
+    };
+    let calls_url = format!("http://{probe_host}:{}/calls", options.port);
+    let projection_url = format!("http://{probe_host}:{}/projection", options.port);
+    state
+        .gateway
+        .lock()
+        .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?
+        .replace(GatewayProcess {
+            pid,
+            calls_url,
+            projection_url,
+            descriptor: options.launch_descriptor(),
+            summary: gateway_summary(options),
+            child,
+        });
+    if let Some(stderr) = stderr {
+        spawn_gateway_stderr_reader(Arc::new(state.clone()), pid, stderr);
+    }
+    tokio::spawn(wait_for_gateway_ready(
+        Arc::new(state.clone()),
+        pid,
+        options.host.clone(),
+        options.port,
+    ));
+    Ok(())
+}
+
+/// Poll the boot state until the current gateway is ready, failed, or gone.
+async fn wait_for_ready_gateway(state: &ApiState) -> Result<(), ApiError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let (running, _, _, boot) = gateway_status_inner(state)?;
+        if running {
+            return Ok(());
+        }
+        let starting = boot.as_ref().is_some_and(|boot| boot.phase.is_starting());
+        if !starting {
+            let reason = boot
+                .and_then(|boot| boot.error)
+                .unwrap_or_else(|| "gateway exited during startup".to_string());
+            return Err(ApiError::invalid_request(format!(
+                "Gateway did not become ready: {reason}"
+            )));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ApiError::invalid_request(
+                "Gateway did not become ready within 30 seconds",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// The child reaches only this daemon's authenticated internal MCP face.
 fn gateway_upstream_url(state: &ApiState) -> Result<String, ApiError> {
     let config = state
@@ -380,6 +751,24 @@ fn gateway_options(
             ))
         }
     };
+    // Optional extra dedicated mounts: comma-separated agent ids served at
+    // /mcp/<agent_id> alongside the generic mount.
+    let mut agent_scopes = Vec::new();
+    for entry in query.agent_scopes.iter().flat_map(|s| s.split(',')) {
+        let agent_id = entry.trim();
+        if agent_id.is_empty() {
+            continue;
+        }
+        if agent_id == "store" {
+            return Err(ApiError::invalid_parameter(
+                "store is the generic mount; name only agent ids in agent_scopes",
+                Some("agent_scopes"),
+            ));
+        }
+        if !agent_scopes.iter().any(|id: &String| id == agent_id) {
+            agent_scopes.push(agent_id.to_string());
+        }
+    }
     let path = crate::gateway::normalize_http_path(query.path.as_deref().unwrap_or("/mcp"));
     if path.starts_with("/mcp/") {
         return Err(ApiError::invalid_parameter(
@@ -389,6 +778,7 @@ fn gateway_options(
     }
     Ok(GatewayOptions {
         scope,
+        agent_scopes,
         instance_id: query.instance_id,
         session_key: query.session_key.clone(),
         host: query.host.clone().unwrap_or_else(|| "127.0.0.1".into()),
@@ -413,6 +803,7 @@ fn gateway_summary(options: &GatewayOptions) -> Value {
     };
     json!({
         "scope": scope,
+        "agent_scopes": options.agent_scopes,
         "expose": {
             "session_state": options.expose_session_state_tools,
             "tool": options.expose_tool_route_tools,
@@ -665,9 +1056,43 @@ pub(super) async fn gateway_requests(
         None
     };
     let Some(calls_url) = calls_url else {
+        // The gateway child owns the live in-memory log, but its terminal
+        // snapshots survive in the telemetry DB. Serve those so the panel
+        // keeps showing the last known calls instead of an empty history.
+        // The read is a blocking SQLite query, so it stays off the async worker.
+        // Honor the caller's `after` cursor: re-sending the full history on
+        // every poll would keep the page non-empty forever, and the panel's
+        // idle throttle only engages on empty pages.
+        let after = query.after.unwrap_or(0);
+        let persisted_state = Arc::clone(&state);
+        let persisted = tokio::task::spawn_blocking(move || {
+            persisted_gateway_calls(&persisted_state, after)
+        })
+        .await
+        .map_err(|error| {
+            ApiError::internal(format!("Gateway call read task failed: {error}"))
+        })?;
+        let (latest_seq, records) = match persisted {
+            Ok(Some((latest_seq, records))) => (latest_seq, records),
+            // No DB yet, or an unreadable one: stay on the old empty response
+            // rather than failing the whole panel over diagnostics data.
+            Ok(None) => (0, Vec::new()),
+            Err(error) => {
+                tracing::warn!(%error, "persisted gateway calls read failed");
+                (0, Vec::new())
+            }
+        };
+        let requests: Vec<Value> = records
+            .iter()
+            .map(|record| serde_json::to_value(record).unwrap_or(Value::Null))
+            .collect();
         return Ok(success(
             "Gateway is not running",
-            json!({ "running": false, "requests": [], "latest_seq": 0 }),
+            json!({
+                "running": false,
+                "requests": requests,
+                "latest_seq": latest_seq,
+            }),
         ));
     };
     // Read the daemon-owned call log through the proxy, preserving the same
@@ -693,6 +1118,33 @@ pub(super) async fn gateway_requests(
     Ok(success(
         "Gateway request records fetched successfully",
         payload["data"].clone(),
+    ))
+}
+
+/// Durable call records for a stopped gateway. `Ok(None)` means the DB has no
+/// call log at all, which is distinct from "has one but it is empty".
+///
+/// The error stays concrete because the result crosses a `spawn_blocking`
+/// boundary, which `Box<dyn Error>` would not.
+fn persisted_gateway_calls(
+    state: &ApiState,
+    after: u64,
+) -> Result<
+    Option<(u64, Vec<crate::gateway::GatewayCallRecord>)>,
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let config_manager = state.store.config_manager();
+    let app_config = config_manager.load_app_config_or_default()?;
+    let calls_config = &app_config.diagnostics.gateway_calls;
+    if !calls_config.enabled {
+        return Ok(None);
+    }
+    let path = crate::telemetry::db_path(config_manager);
+    if !path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(
+        crate::gateway::GatewayCallLog::load_persisted(&path, calls_config, after)?,
     ))
 }
 
@@ -1049,6 +1501,9 @@ async fn import_into_local(
                 handshake_mode: previous
                     .as_ref()
                     .and_then(|extension| extension.handshake_mode),
+                protocol_version: previous
+                    .as_ref()
+                    .and_then(|extension| extension.protocol_version.clone()),
                 revision: previous
                     .as_ref()
                     .map(|extension| extension.revision)
@@ -1310,6 +1765,12 @@ fn client_inventory<T: PanelCtx>(
                 config.gateway.port,
                 &entry.client_id,
             )));
+            // Entry-shape rules from the plugin manifest: the panel renders its
+            // "add MCP" form from these instead of guessing field names.
+            value["entry_schema"] = setup
+                .entry_schema()
+                .and_then(|schema| serde_json::to_value(schema).ok())
+                .unwrap_or(Value::Null);
             Ok(value)
         })
         .collect()

@@ -4,6 +4,7 @@ type JsonTokenType = "key" | "string" | "number" | "boolean" | "null" | "punctua
 
 type JsonToken = { type: JsonTokenType; value: string }
 
+/** Token colors for light code backgrounds (the default `CodeBlock` response variant). */
 const tokenClassNames: Record<JsonTokenType, string> = {
   key: "text-foreground",
   string: "text-[#0077c2]",
@@ -11,6 +12,17 @@ const tokenClassNames: Record<JsonTokenType, string> = {
   boolean: "text-[#7b1fa2]",
   null: "text-muted-foreground",
   punctuation: "text-[#757575]",
+  whitespace: "",
+}
+
+/** Token colors for dark code backgrounds (`#1d1e22`-style previews). */
+const darkTokenClassNames: Record<JsonTokenType, string> = {
+  key: "text-[#9cdcfe]",
+  string: "text-[#ce9178]",
+  number: "text-[#b5cea8]",
+  boolean: "text-[#569cd6]",
+  null: "text-[#569cd6]",
+  punctuation: "text-[#d4d4d4]",
   whitespace: "",
 }
 
@@ -89,11 +101,12 @@ function tokenizeJson(text: string): JsonToken[] {
   return tokens
 }
 
-export function highlightJson(text: string): ReactNode {
+export function highlightJson(text: string, theme: "light" | "dark" = "light"): ReactNode {
   const tokens = tokenizeJson(text)
+  const classMap = theme === "dark" ? darkTokenClassNames : tokenClassNames
 
   return tokens.map((token, index) => {
-    const className = tokenClassNames[token.type]
+    const className = classMap[token.type]
     if (!className) return token.value
 
     return (

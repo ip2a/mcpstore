@@ -8,10 +8,21 @@ import {
 } from "react"
 
 const STORAGE_KEY = "mcpstore.sidebar.width"
-export const SIDEBAR_DEFAULT_PX = 192
+/** Fired by the settings "reset" button so the sidebar snaps back live. */
+export const SIDEBAR_RESET_EVENT = "mcpstore:sidebar-reset"
+/**
+ * Keep paired with the desktop window default in
+ * `satellite/desktop/tauri/src/lib.rs` (`DEFAULT_INNER_WIDTH`): the two must
+ * shrink/grow by the same amount so the three-column card grid keeps its
+ * content budget. Sidebar 160 + shell 24 + list px-4 32 + 3×256 + 2×16 gap
+ * = 1016.
+ */
+export const SIDEBAR_DEFAULT_PX = 160
 /** Icon rail — narrowest draggable width. */
 export const SIDEBAR_MIN_PX = 56
 export const SIDEBAR_MAX_PX = 240
+/** Below this, the bottom bar hides the "mcpstore" label and centers the logo alone. */
+export const SIDEBAR_LABEL_MIN_PX = 152
 
 type DragState = {
   id: number
@@ -59,7 +70,7 @@ function rubber(value: number) {
 }
 
 /**
- * Elastic right-edge resize for the left sidebar — physics from local/弹性面板缩放.html
+ * Elastic right-edge resize for the left sidebar — physics from elastic panel scaling demo
  * (rubber + spring). No visible handle glyph.
  */
 export function useElasticSidebarWidth() {
@@ -278,6 +289,19 @@ export function useElasticSidebarWidth() {
     },
     [release, setTarget],
   )
+
+  useEffect(() => {
+    function onReset() {
+      try {
+        localStorage.removeItem(STORAGE_KEY)
+      } catch {
+        /* ignore */
+      }
+      setTarget(SIDEBAR_DEFAULT_PX)
+    }
+    window.addEventListener(SIDEBAR_RESET_EVENT, onReset)
+    return () => window.removeEventListener(SIDEBAR_RESET_EVENT, onReset)
+  }, [setTarget])
 
   return {
     preferred,

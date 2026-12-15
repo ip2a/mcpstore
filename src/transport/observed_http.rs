@@ -44,13 +44,13 @@ const JSON_RPC_BODY_PREVIEW_LEN: usize = 256;
 /// Request-body socket writes are not observable through reqwest, so this client
 /// deliberately leaves `request_write_ms` unset.
 #[derive(Clone)]
-pub(super) struct ObservedHttpClient {
+pub(crate) struct ObservedHttpClient {
     client: reqwest::Client,
     instance_id: Arc<str>,
 }
 
 impl ObservedHttpClient {
-    pub(super) fn new(client: reqwest::Client, instance_id: InstanceId) -> Self {
+    pub(crate) fn new(client: reqwest::Client, instance_id: InstanceId) -> Self {
         Self {
             client,
             instance_id: Arc::from(instance_id.to_string()),

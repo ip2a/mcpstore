@@ -3,17 +3,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http::StatusCode;
+use rmcp::model::ClientJsonRpcMessage;
 use rmcp::transport::auth::{
-    CredentialStore, StateStore, StoredAuthorizationState, StoredCredentials,
+    AuthError as RmcpAuthError, CredentialStore, StateStore, StoredAuthorizationState,
+    StoredCredentials,
+};
+use rmcp::transport::streamable_http_client::{
+    StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
 };
 
 use super::*;
 use crate::identity::{ScopeRef, ServiceInstanceKey};
 use crate::state::{AuthState, DesiredState, ServiceState};
+use crate::transport::{McpStoreOAuthClient, ObservedHttpClient};
 
 use super::coordinator::test_state_manager;
 
-use super::test_support::test_keyring;
+use super::test_support::{
+    closed_keyring, spawn_token_server, test_keyring, TokenServer, TEST_RSA_PRIVATE_KEY,
+};
 
 fn instance_id(name: &str) -> crate::identity::InstanceId {
     ServiceInstanceKey::new(name, ScopeRef::Store).instance_id()
@@ -429,6 +437,10 @@ async fn insufficient_scope_status_preserves_required_scope_until_lifecycle_chan
             scopes: vec!["tools.read".to_string()],
             required_scope: Some("resources.read tools.call".to_string()),
             last_identity_rejected: false,
+            tool_result_challenge: None,
+            client_secret_stored: None,
+            private_key_stored: None,
+            trace: Vec::new(),
         }
     );
 
@@ -500,6 +512,116 @@ async fn authorization_code_without_credentials_returns_structured_auth_required
     assert_eq!(
         coordinator.status(instance_id).await,
         AuthStatus::Unauthenticated
+    );
+}
+
+#[tokio::test]
+async fn keyring_credentials_report_presence_per_grant_and_clear_individually() {
+    let instance_id = instance_id("keyring-presence");
+    let coordinator = AuthCoordinator::for_tests(test_keyring(), test_state_manager()).unwrap();
+    let base_url = "https://mcp.example/mcp";
+    let auth = authorization_code_config();
+    let scoped: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_authorization_code",
+        "client_id": "client-1",
+        "redirect_uri": "http://127.0.0.1:8787/oauth/callback",
+        "scopes": ["tools.read", "tools.call"]
+    }))
+    .unwrap();
+    let dynamic: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_authorization_code",
+        "client_registration": "dynamic"
+    }))
+    .unwrap();
+    let absent = KeyringCredentials {
+        client_secret: Some(false),
+        private_key: Some(false),
+    };
+    async fn stored(
+        coordinator: &AuthCoordinator,
+        instance_id: crate::identity::InstanceId,
+        auth: &AuthConfig,
+    ) -> KeyringCredentials {
+        coordinator
+            .stored_keyring_credentials(instance_id, "https://mcp.example/mcp", auth)
+            .await
+    }
+
+    // Grants without an explicit identity slot can hold no key material.
+    assert_eq!(
+        stored(&coordinator, instance_id, &AuthConfig::None).await,
+        KeyringCredentials::ABSENT
+    );
+    assert_eq!(
+        stored(&coordinator, instance_id, &dynamic).await,
+        KeyringCredentials::ABSENT
+    );
+    assert_eq!(stored(&coordinator, instance_id, &auth).await, absent);
+
+    coordinator
+        .save_client_secret(instance_id, base_url, &auth, ClientSecret::new("s3cret"))
+        .await
+        .unwrap();
+    coordinator
+        .save_private_key(
+            instance_id,
+            base_url,
+            &auth,
+            PrivateKey::new(b"KEY".to_vec()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(&coordinator, instance_id, &auth).await,
+        KeyringCredentials {
+            client_secret: Some(true),
+            private_key: Some(true)
+        }
+    );
+
+    // The slot is grant-exact: another scope set never sees this material.
+    assert_eq!(stored(&coordinator, instance_id, &scoped).await, absent);
+
+    coordinator
+        .clear_client_secret(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(&coordinator, instance_id, &auth).await,
+        KeyringCredentials {
+            client_secret: Some(false),
+            private_key: Some(true)
+        }
+    );
+    coordinator
+        .clear_private_key(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(stored(&coordinator, instance_id, &auth).await, absent);
+    // Removing an absent key is not an error.
+    coordinator
+        .clear_private_key(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unreadable_keyring_leaves_credential_presence_unknown() {
+    let instance_id = instance_id("keyring-closed");
+    let coordinator = AuthCoordinator::for_tests(closed_keyring(), test_state_manager()).unwrap();
+
+    assert_eq!(
+        coordinator
+            .stored_keyring_credentials(
+                instance_id,
+                "https://mcp.example/mcp",
+                &authorization_code_config()
+            )
+            .await,
+        KeyringCredentials {
+            client_secret: None,
+            private_key: None
+        }
     );
 }
 
@@ -740,9 +862,15 @@ struct DynamicRegOAuthClient {
     /// Authorization server issuer override; empty means the default
     /// `https://issuer.example` so existing fixtures need no setup.
     issuer: Mutex<String>,
+    /// Token lifetime advertised by the token endpoint; `None` means 3600s.
+    expires_in: Mutex<Option<u64>>,
+    /// `Some((status, error))` makes the token endpoint answer every
+    /// refresh-token grant with that OAuth error instead of a token.
+    refresh_grant_failure: Mutex<Option<(u16, &'static str)>>,
 }
 
 const DEFAULT_MOCK_ISSUER: &str = "https://issuer.example";
+const MOCK_BASE_URL: &str = "https://mcp.example/mcp";
 
 impl DynamicRegOAuthClient {
     fn register_call_count(&self) -> usize {
@@ -760,6 +888,14 @@ impl DynamicRegOAuthClient {
 
     fn set_issuer(&self, issuer: &str) {
         *self.issuer.lock().unwrap() = issuer.to_string();
+    }
+
+    fn set_expires_in(&self, seconds: u64) {
+        *self.expires_in.lock().unwrap() = Some(seconds);
+    }
+
+    fn fail_refresh_grants(&self, status: u16, error: &'static str) {
+        *self.refresh_grant_failure.lock().unwrap() = Some((status, error));
     }
 
     fn authorization_server_metadata(&self) -> serde_json::Value {
@@ -853,21 +989,33 @@ impl rmcp::transport::auth::OAuthHttpClient for DynamicRegOAuthClient {
                 .query_pairs()
                 .into_owned()
                 .collect::<HashMap<_, _>>();
-            self.token_forms.lock().unwrap().push(form);
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "access_token": "dyn-access-token",
-                        "token_type": "Bearer",
-                        "expires_in": 3600,
-                        "refresh_token": "dyn-refresh-token",
-                        "scope": "tools.read"
-                    }))
+            self.token_forms.lock().unwrap().push(form.clone());
+            let refresh_failure = (form.get("grant_type").map(String::as_str)
+                == Some("refresh_token"))
+            .then(|| *self.refresh_grant_failure.lock().unwrap())
+            .flatten();
+            let response = match refresh_failure {
+                Some((status, error)) => http::Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(serde_json::to_vec(&serde_json::json!({ "error": error })).unwrap())
                     .unwrap(),
-                )
-                .unwrap()
+                None => http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({
+                            "access_token": "dyn-access-token",
+                            "token_type": "Bearer",
+                            "expires_in": self.expires_in.lock().unwrap().unwrap_or(3600),
+                            "refresh_token": "dyn-refresh-token",
+                            "scope": "tools.read"
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            };
+            response
         } else {
             http::Response::builder()
                 .status(StatusCode::NOT_FOUND)
@@ -956,6 +1104,325 @@ async fn dynamic_registration_credentials_are_isolated_per_issuer() {
         Some("dyn-client-123")
     );
     assert_eq!(oauth_client.register_call_count(), 2);
+}
+
+/// rmcp stopped sending `scope` on refresh-token requests in 3.11 (RFC 6749 §6
+/// makes it optional). Providers that require the parameter reject such a
+/// refresh, so a manager restored from stored credentials must keep sending the
+/// granted scopes — on the explicit refresh path and on the connect path, which
+/// refreshes an expired token internally.
+#[tokio::test]
+async fn token_refresh_keeps_sending_the_granted_scopes() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        registration_endpoint: Some("https://issuer.example/register".to_string()),
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let keyring = test_keyring();
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "refresh-scope").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        keyring,
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let auth = dynamic_auth_config();
+    let base_url = "https://mcp.example/mcp";
+
+    let start = coordinator
+        .begin_authorization(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    let state = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>()
+        .remove("state")
+        .expect("csrf state in URL");
+    coordinator
+        .complete_authorization_callback(instance_id, "the-code", &state, None)
+        .await
+        .unwrap();
+
+    let last_refresh_form = || {
+        oauth_client
+            .token_forms
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|form| form.get("grant_type").map(String::as_str) == Some("refresh_token"))
+            .next_back()
+            .cloned()
+            .expect("a refresh-token request was recorded")
+    };
+
+    // Explicit refresh.
+    coordinator
+        .refresh(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        last_refresh_form().get("scope").map(String::as_str),
+        Some("tools.read")
+    );
+
+    // Connect path: the next refresh stores an already-expired token, so
+    // obtaining an access token has to refresh it again.
+    oauth_client.set_expires_in(0);
+    coordinator
+        .refresh(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    let manager = coordinator
+        .prepare_http_authorization(instance_id, base_url, &auth)
+        .await
+        .unwrap();
+    assert!(manager.get_access_token().await.is_ok());
+    assert_eq!(
+        last_refresh_form().get("scope").map(String::as_str),
+        Some("tools.read")
+    );
+}
+
+/// Completes the dynamic-registration login of `instance` against the mock
+/// authorization server.
+async fn dynamic_login(coordinator: &AuthCoordinator, instance_id: crate::identity::InstanceId) {
+    let start = coordinator
+        .begin_authorization(instance_id, MOCK_BASE_URL, &dynamic_auth_config())
+        .await
+        .unwrap();
+    let state = url::Url::parse(&start.authorization_url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect::<HashMap<_, _>>()
+        .remove("state")
+        .expect("csrf state in URL");
+    coordinator
+        .complete_authorization_callback(instance_id, "the-code", &state, None)
+        .await
+        .unwrap();
+}
+
+async fn identity_rejected(
+    coordinator: &AuthCoordinator,
+    instance_id: crate::identity::InstanceId,
+    auth: &AuthConfig,
+) -> bool {
+    coordinator
+        .status_view(instance_id, auth)
+        .await
+        .last_identity_rejected
+}
+
+/// A logged-in client, as `connect` builds it for a stored grant.
+async fn logged_in_client(
+    coordinator: &AuthCoordinator,
+    instance_id: crate::identity::InstanceId,
+) -> McpStoreOAuthClient {
+    dynamic_login(coordinator, instance_id).await;
+    let auth = dynamic_auth_config();
+    let manager = coordinator
+        .prepare_http_authorization(instance_id, MOCK_BASE_URL, &auth)
+        .await
+        .unwrap();
+    McpStoreOAuthClient::new(
+        ObservedHttpClient::new(reqwest::Client::new(), instance_id),
+        manager,
+        coordinator.clone(),
+        instance_id,
+        MOCK_BASE_URL,
+        auth,
+    )
+}
+
+async fn post_ping(
+    client: &McpStoreOAuthClient,
+    endpoint: Arc<str>,
+) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
+    let ping: ClientJsonRpcMessage = serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "ping", "params": null
+    }))
+    .unwrap();
+    client
+        .post_message(endpoint, ping, None, None, HashMap::new())
+        .await
+}
+
+/// `last_identity_rejected` tells the user a completed login was refused for
+/// good. Every failed refresh drops the stored grant, but only the
+/// authorization server's definitive `invalid_grant` is a refusal: a login
+/// that never happened or a provider outage must leave the flag alone.
+#[tokio::test]
+async fn identity_rejection_is_recorded_only_for_a_rejected_refresh_token() {
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        registration_endpoint: Some("https://issuer.example/register".to_string()),
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "identity-rejected").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let auth = dynamic_auth_config();
+    let refresh_failed = |result: Result<(), AuthError>| match result {
+        Err(AuthError::RefreshFailed) => {}
+        other => panic!("expected RefreshFailed, got {other:?}"),
+    };
+
+    // No login ever completed: nothing was rejected.
+    refresh_failed(coordinator.refresh(instance_id, MOCK_BASE_URL, &auth).await);
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+
+    // The provider is unavailable: the grant is dropped, not rejected.
+    oauth_client.fail_refresh_grants(503, "temporarily_unavailable");
+    dynamic_login(&coordinator, instance_id).await;
+    refresh_failed(coordinator.refresh(instance_id, MOCK_BASE_URL, &auth).await);
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Unauthenticated
+    );
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+
+    // `invalid_grant` (a revoked or expired refresh token) is definitive.
+    oauth_client.fail_refresh_grants(400, "invalid_grant");
+    dynamic_login(&coordinator, instance_id).await;
+    refresh_failed(coordinator.refresh(instance_id, MOCK_BASE_URL, &auth).await);
+    assert!(identity_rejected(&coordinator, instance_id, &auth).await);
+    let view = coordinator.status_view(instance_id, &auth).await;
+    assert_eq!(view.status, AuthStatus::Unauthenticated);
+    assert!(
+        view.trace.iter().any(|step| {
+            (
+                step.operation.as_str(),
+                step.step.as_str(),
+                step.outcome.as_str(),
+                step.detail.as_deref(),
+            ) == ("refresh", "token", "error", Some("invalid_grant"))
+        }),
+        "the trace must name the definitive rejection: {:?}",
+        view.trace
+    );
+    assert!(
+        matches!(
+            coordinator
+                .prepare_http_authorization(instance_id, MOCK_BASE_URL, &auth)
+                .await,
+            Err(AuthError::Required(_))
+        ),
+        "the rejected grant must not survive"
+    );
+
+    // Starting a login clears the flag; dropping statuses drops it with them.
+    async fn login_then_rejected_refresh(
+        coordinator: &AuthCoordinator,
+        instance_id: crate::identity::InstanceId,
+        auth: &AuthConfig,
+    ) {
+        dynamic_login(coordinator, instance_id).await;
+        assert!(!identity_rejected(coordinator, instance_id, auth).await);
+        assert!(coordinator
+            .refresh(instance_id, MOCK_BASE_URL, auth)
+            .await
+            .is_err());
+        assert!(identity_rejected(coordinator, instance_id, auth).await);
+    }
+    login_then_rejected_refresh(&coordinator, instance_id, &auth).await;
+    coordinator.remove_status(instance_id).await;
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+    login_then_rejected_refresh(&coordinator, instance_id, &auth).await;
+    coordinator
+        .retain_statuses(&std::collections::HashSet::new())
+        .await;
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+    login_then_rejected_refresh(&coordinator, instance_id, &auth).await;
+    coordinator.clear_statuses().await;
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+}
+
+/// The resource-server side of the same promise, through the real request
+/// path. The server below refuses every request, as one does when it will not
+/// accept this client's identity at all.
+#[tokio::test]
+async fn server_refusing_a_fresh_token_marks_the_identity_rejected() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = Arc::from(format!("http://{}/mcp", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0_u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut socket,
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\", resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        }
+    });
+    let oauth_client = Arc::new(DynamicRegOAuthClient {
+        registration_endpoint: Some("https://issuer.example/register".to_string()),
+        publish_discovery: true,
+        ..Default::default()
+    });
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "identity-rejected-on-request").await;
+    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        oauth_client.clone(),
+        state_manager,
+    )
+    .unwrap();
+    let auth = dynamic_auth_config();
+
+    // A valid token, refreshed on demand, is still refused.
+    let client = logged_in_client(&coordinator, instance_id).await;
+    let error = post_ping(&client, Arc::clone(&endpoint)).await.unwrap_err();
+    assert!(
+        matches!(error, StreamableHttpError::AuthRequired(_)),
+        "expected the server's challenge, got {error:?}"
+    );
+    assert!(identity_rejected(&coordinator, instance_id, &auth).await);
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Unauthenticated
+    );
+
+    // The provider is unavailable when an expired token needs a refresh: a
+    // failed refresh, not a refusal.
+    oauth_client.set_expires_in(0);
+    let client = logged_in_client(&coordinator, instance_id).await;
+    oauth_client.fail_refresh_grants(503, "temporarily_unavailable");
+    let error = post_ping(&client, Arc::clone(&endpoint)).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StreamableHttpError::Auth(RmcpAuthError::TokenRefreshFailed(_))
+        ),
+        "expected the transient refresh failure, got {error:?}"
+    );
+    assert!(!identity_rejected(&coordinator, instance_id, &auth).await);
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Unauthenticated
+    );
+
+    // Refused, and the authorization server rejects the refresh token.
+    oauth_client.set_expires_in(3600);
+    oauth_client.fail_refresh_grants(400, "invalid_grant");
+    let client = logged_in_client(&coordinator, instance_id).await;
+    let error = post_ping(&client, Arc::clone(&endpoint)).await.unwrap_err();
+    assert!(
+        matches!(error, StreamableHttpError::AuthRequired(_)),
+        "expected the server's challenge, got {error:?}"
+    );
+    assert!(identity_rejected(&coordinator, instance_id, &auth).await);
+
+    server.abort();
 }
 
 /// Discovery fixture that publishes OAuth metadata ONLY behind the
@@ -1824,144 +2291,269 @@ async fn connecting_with_dynamic_config_never_registers_without_user_login() {
         .unwrap_err();
     assert!(matches!(error, AuthError::RefreshFailed));
     assert_eq!(oauth_client.register_call_count(), 0);
+    assert!(
+        !coordinator
+            .status_view(instance_id, &auth)
+            .await
+            .last_identity_rejected,
+        "no login completed, so no identity was rejected"
+    );
 }
 
-const TEST_RSA_PRIVATE_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCJRLsJP9477ViY
-DNLZsxZImyGh8axjlvwhhNPuEfnQotshElqMYg3yVJUK01vwP3HAb43rfPNBi63M
-7zj8yvjF9OVaowmrVWvh1jY2PATToN2o8fjvE8DnXAiUrwTwLnj+7TA39BQB2z1r
-2BXNl2jL9Xdy25seOOu6xKtkRyRJ6GNtUuFC1JRTlnb9maHJd5XOY2k2DqgtD0zg
-9Yy9Sf8cFJIK2n54K4Iry3oqm23NVB7E/PIZmpg2O12XxIlYcz6lWAm/FPKDqD2R
-96W0NH34lVtq9HGJyl0huWeWKFryxuDGGl2Xg0Bn3tyOtS3b5/hEn60UVaTsJbnQ
-uU0Es1fnAgMBAAECggEAFHhXQLKxZD6+8p8dmxENq9J/36O9FqA6RZCxKV8CjIjv
-ZE1ViyVyOVGWD6Zjnv5ZwHNCTDxMFa8L7N7odiuZ5qy1voryqFtq5PjqCQjGmtKc
-oOhDZvpgpCqBgxQIiKgS1h1ZOUw2PEKitGA7JszDTYBztCv97rIEAUxOgiaTyaDc
-sWLGxsbt+x3P4+egHn86Y296FR/E+rrRdZU01W5V939/eTBsMqiahICPtIMmuo0F
-NV8o+Mv6WHapgzj2nwOi+K8rgYPqZdHlIh96yiP1voLj+otnj5pyOegCYp3Bu80+
-FDd/JGogYVo2ZXLGnxV1kKSLtaHZgz03aQsJyvam+QKBgQDBfnOCdRAV07YZyGMs
-VkUa4Z2JkiHEy4B0x0qhdAZv4yrDLfkUxhF/locSfkq4MsbdDwzkytBkgKnkBXPz
-c1ZTw3bLJHJY6pU7JAY5BcUY/wl25kithty9TQtzKgASGJ281zHndQqQEzTC0Cx8
-MgFcCVMocH719SeNJbgI5nLQqQKBgQC1nIynU0c49Qfpqf/Aazq7/cWp38hsV3li
-25VH0EFnze/vEodmSdCQ1QWRhmy/kLfUGYJyUoYaJk7KHgWjrZVS4dvTe4S+yre3
-HctvwYzjQfTrHvHQmhX7HfFbm1VuB2cs94heEsGyg511sLmhsXpBEsB1F+zdulI4
-DAMVB5zuDwKBgEkli3cq19zYfwO6LDuLlW43Ej36f0eNAs+is0Tbvr83amgEjh/b
-TKwl9IP6ODbwAxt4YBBx11vXA+KOaSoEVQMvZk4fRhb0/1svICcYVk0/xI0tOxZW
-YEYzxPtRSluM8Lx9wYDVTxvuFsj6t4ZvxPHNGKG1/Vjvx3blZm/+5jKZAoGAFGX2
-AmE/Ma2L6vnWKQWiPjU9u1vQRiL5Flp1hPBmOEOQPHkHTjziOTJEAtlnY4jcrO0E
-ktSkDVHaLad7mKvJhtqpdzJ7cXaRdfbZv76slWX2HWaHYJe9+kudrV1gFhCszQcs
-gOx4ZxWTXQGxh/DIO4DgrwY1652e2H645ebKAI8CgYEAuS1uLivMnMq/qZ7tZZcH
-1wNScMgC//FnLdDCym798kmcdV206cwFpNDjGVIoAzu6NLCP1ZXoIAV3tpy5xutX
-4aJhudwgENuY3/dA/Ctg/z+gdrTORZArJk/wPbaDZl50z2IAAZOKIsE4j2dMjhuv
-KQ5gIE4DfZfX//DZbSy2UiQ=
------END PRIVATE KEY-----"#;
-
-#[derive(Default)]
-struct PrivateKeyJwtOAuthClient {
-    token_form: Mutex<Option<HashMap<String, String>>>,
+/// Discovery-only OAuthHttpClient for the non-interactive grants: serves the
+/// resource challenge and the authorization-server document of a loopback
+/// origin. The token request itself goes over real HTTP to that origin's
+/// `/token`, never through this client.
+struct MachineFlowMetadataClient {
+    origin: String,
+    auth_methods: &'static [&'static str],
 }
 
-impl rmcp::transport::auth::OAuthHttpClient for PrivateKeyJwtOAuthClient {
+impl rmcp::transport::auth::OAuthHttpClient for MachineFlowMetadataClient {
     fn execute(
         &self,
         request: rmcp::transport::auth::OAuthHttpRequest,
     ) -> rmcp::transport::auth::OAuthHttpClientFuture<'_> {
-        let uri = request.request.uri().to_string();
-        let response = if uri == "https://mcp.example/mcp" {
+        let json_response = |status: StatusCode, body: serde_json::Value| {
             http::Response::builder()
+                .status(status)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(serde_json::to_vec(&body).unwrap())
+                .unwrap()
+        };
+        let uri = request.request.uri().to_string();
+        let mut metadata = serde_json::json!({
+            "issuer": self.origin,
+            "authorization_endpoint": format!("{}/authorize", self.origin),
+            "token_endpoint": format!("{}/token", self.origin),
+            "response_types_supported": ["code"]
+        });
+        if !self.auth_methods.is_empty() {
+            metadata["token_endpoint_auth_methods_supported"] =
+                serde_json::json!(self.auth_methods);
+        }
+        let response = match uri.as_str() {
+            _ if uri == format!("{}/mcp", self.origin) => http::Response::builder()
                 .status(StatusCode::UNAUTHORIZED)
                 .header(
                     http::header::WWW_AUTHENTICATE,
-                    r#"Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource""#,
+                    format!(
+                        r#"Bearer resource_metadata="{}/.well-known/oauth-protected-resource""#,
+                        self.origin
+                    ),
                 )
                 .body(Vec::new())
-                .unwrap()
-        } else if uri == "https://mcp.example/.well-known/oauth-protected-resource" {
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "resource": "https://mcp.example/mcp",
-                        "authorization_servers": ["https://issuer.example"]
-                    }))
-                    .unwrap(),
+                .unwrap(),
+            _ if uri == format!("{}/.well-known/oauth-protected-resource", self.origin) => {
+                json_response(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "resource": format!("{}/mcp", self.origin),
+                        "authorization_servers": [self.origin]
+                    }),
                 )
-                .unwrap()
-        } else if uri == "https://issuer.example/.well-known/oauth-authorization-server" {
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "issuer": "https://issuer.example",
-                        "authorization_endpoint": "https://issuer.example/authorize",
-                        "token_endpoint": "https://issuer.example/token",
-                        "response_types_supported": ["code"],
-                        "token_endpoint_auth_methods_supported": ["private_key_jwt"],
-                        "token_endpoint_auth_signing_alg_values_supported": ["RS256"]
-                    }))
-                    .unwrap(),
-                )
-                .unwrap()
-        } else if uri == "https://issuer.example/token" {
-            let request_url = reqwest::Url::parse(&format!(
-                "https://fixture.invalid/?{}",
-                String::from_utf8_lossy(request.request.body())
-            ))
-            .unwrap();
-            let form = request_url
-                .query_pairs()
-                .into_owned()
-                .collect::<HashMap<_, _>>();
-            *self.token_form.lock().unwrap() = Some(form);
-            http::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(
-                    serde_json::to_vec(&serde_json::json!({
-                        "access_token": "private-jwt-access-token",
-                        "token_type": "Bearer",
-                        "expires_in": 3600,
-                        "scope": "tools.call"
-                    }))
-                    .unwrap(),
-                )
-                .unwrap()
-        } else {
-            http::Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Vec::new())
-                .unwrap()
+            }
+            _ if uri == format!("{}/.well-known/oauth-authorization-server", self.origin) => {
+                json_response(StatusCode::OK, metadata)
+            }
+            _ => json_response(StatusCode::NOT_FOUND, serde_json::json!({})),
         };
         Box::pin(async move { Ok(response) })
     }
 }
 
-#[tokio::test]
-async fn private_key_jwt_uses_rmcp_official_client_credentials_flow() {
-    use base64::Engine;
+/// A coordinator whose service discovers the token server's authorization
+/// server. `auth_methods` is what that server advertises.
+fn machine_flow_coordinator(
+    server: &TokenServer,
+    state_manager: Arc<crate::state::ServiceStateManager>,
+    auth_methods: &'static [&'static str],
+) -> AuthCoordinator {
+    AuthCoordinator::for_tests_with_oauth_http_client(
+        test_keyring(),
+        Arc::new(MachineFlowMetadataClient {
+            origin: server.origin.clone(),
+            auth_methods,
+        }),
+        state_manager,
+    )
+    .unwrap()
+}
 
-    let oauth_client = Arc::new(PrivateKeyJwtOAuthClient::default());
-    let instance_id = instance_id("private-key-jwt");
+fn machine_token(access_token: &str) -> serde_json::Value {
+    serde_json::json!({
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": 3600
+    })
+}
+
+/// Client credentials with a stored secret, end to end over real HTTP: a
+/// missing secret fails before any request goes out, then the secret is
+/// posted to the discovered token endpoint and the returned token is served.
+#[tokio::test]
+async fn client_credentials_post_the_stored_secret_and_serve_the_token() {
+    let server = spawn_token_server(200, machine_token("client-credentials-token")).await;
     let state_manager = test_state_manager();
-    state_manager
-        .create(ServiceState::new(
+    let instance_id = seeded_instance(&state_manager, "client-credentials-secret").await;
+    let coordinator = machine_flow_coordinator(&server, state_manager, &["client_secret_post"]);
+    let mcp_url = format!("{}/mcp", server.origin);
+    let auth: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_client_credentials",
+        "client_id": "machine-client",
+        "scopes": ["tools.call"]
+    }))
+    .unwrap();
+
+    let error = coordinator
+        .prepare_http_authorization(instance_id, &mcp_url, &auth)
+        .await
+        .err()
+        .expect("no secret is stored yet");
+    assert!(
+        matches!(error, AuthError::MissingClientCredential),
+        "{error}"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "no request before the credential is read"
+    );
+
+    coordinator
+        .save_client_secret(
             instance_id,
-            "test".to_string(),
-            ScopeRef::Store,
-            DesiredState::Stopped,
-            AuthState::NotRequired,
-            0,
-        ))
+            &mcp_url,
+            &auth,
+            ClientSecret::new("post-s3cret"),
+        )
         .await
         .unwrap();
-    let coordinator = AuthCoordinator::for_tests_with_oauth_http_client(
-        test_keyring(),
-        oauth_client.clone(),
-        state_manager.clone(),
+    let manager = coordinator
+        .prepare_http_authorization(instance_id, &mcp_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.get_access_token().await.unwrap(),
+        "client-credentials-token"
+    );
+    assert_eq!(
+        coordinator.status(instance_id).await,
+        AuthStatus::Authenticated
+    );
+
+    let request = server.last();
+    assert_eq!(request.authorization, None);
+    assert_eq!(
+        request.form,
+        HashMap::from([
+            ("grant_type".to_string(), "client_credentials".to_string()),
+            ("scope".to_string(), "tools.call".to_string()),
+            ("resource".to_string(), mcp_url.clone()),
+            ("client_id".to_string(), "machine-client".to_string()),
+            ("client_secret".to_string(), "post-s3cret".to_string()),
+        ])
+    );
+    let view = coordinator.status_view(instance_id, &auth).await;
+    let step = view
+        .trace
+        .iter()
+        .find(|step| step.operation == "client_credentials")
+        .expect("the exchange is traced");
+    assert_eq!(
+        (
+            step.step.as_str(),
+            step.outcome.as_str(),
+            step.detail.as_deref()
+        ),
+        ("token", "ok", Some("127.0.0.1"))
+    );
+}
+
+/// A token-endpoint rejection is reported as what it is — the HTTP status and
+/// the RFC 6749 error code — and none of the provider's text is kept.
+#[tokio::test]
+async fn token_endpoint_rejection_keeps_status_and_error_code() {
+    let server = spawn_token_server(
+        401,
+        serde_json::json!({
+            "error": "invalid_client",
+            "error_description": "wrong-s3cret is not the secret of machine-client"
+        }),
     )
+    .await;
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "client-credentials-rejected").await;
+    let coordinator = machine_flow_coordinator(&server, state_manager, &["client_secret_post"]);
+    let mcp_url = format!("{}/mcp", server.origin);
+    let auth: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_client_credentials",
+        "client_id": "machine-client"
+    }))
     .unwrap();
-    let mcp_url = "https://mcp.example/mcp";
+    coordinator
+        .save_client_secret(
+            instance_id,
+            &mcp_url,
+            &auth,
+            ClientSecret::new("wrong-s3cret"),
+        )
+        .await
+        .unwrap();
+
+    let error = coordinator
+        .prepare_http_authorization(instance_id, &mcp_url, &auth)
+        .await
+        .err()
+        .expect("the token endpoint rejects the secret");
+    assert!(
+        matches!(
+            error,
+            AuthError::TokenRequestRejected {
+                status: 401,
+                ref code
+            } if code.as_deref() == Some("invalid_client")
+        ),
+        "{error}"
+    );
+    let store_error = crate::error::Error::from(error);
+    assert_eq!(store_error.code(), crate::error::FailureCode::AuthFailed);
+    assert_eq!(
+        store_error.message(),
+        "token request failed: HTTP 401 invalid_client"
+    );
+
+    let view = coordinator.status_view(instance_id, &auth).await;
+    let step = view
+        .trace
+        .iter()
+        .find(|step| step.operation == "client_credentials")
+        .expect("the rejected exchange is traced");
+    assert_eq!(
+        (
+            step.step.as_str(),
+            step.outcome.as_str(),
+            step.detail.as_deref()
+        ),
+        ("token", "error", Some("127.0.0.1 401 invalid_client"))
+    );
+    let view = serde_json::to_string(&view).unwrap();
+    assert!(
+        !view.contains("wrong-s3cret") && !view.contains("is not the secret"),
+        "{view}"
+    );
+}
+
+/// `private_key_jwt`: the stored key signs a client assertion that carries the
+/// client identity, so the request body has no `client_id`.
+#[tokio::test]
+async fn private_key_jwt_signs_the_client_assertion() {
+    use base64::Engine;
+
+    let server = spawn_token_server(200, machine_token("private-jwt-access-token")).await;
+    let state_manager = test_state_manager();
+    let instance_id = seeded_instance(&state_manager, "private-key-jwt").await;
+    let coordinator = machine_flow_coordinator(&server, state_manager, &["private_key_jwt"]);
+    let mcp_url = format!("{}/mcp", server.origin);
     let auth: AuthConfig = serde_json::from_value(serde_json::json!({
         "type": "oauth_client_credentials",
         "client_id": "machine-client",
@@ -1970,18 +2562,17 @@ async fn private_key_jwt_uses_rmcp_official_client_credentials_flow() {
         "jwt_signing_algorithm": "rs256"
     }))
     .unwrap();
-
     coordinator
         .save_private_key(
             instance_id,
-            mcp_url,
+            &mcp_url,
             &auth,
             PrivateKey::new(TEST_RSA_PRIVATE_KEY.as_bytes().to_vec()),
         )
         .await
         .unwrap();
     let manager = coordinator
-        .prepare_http_authorization(instance_id, mcp_url, &auth)
+        .prepare_http_authorization(instance_id, &mcp_url, &auth)
         .await
         .unwrap();
     assert_eq!(
@@ -1989,36 +2580,31 @@ async fn private_key_jwt_uses_rmcp_official_client_credentials_flow() {
         "private-jwt-access-token"
     );
 
-    let form = oauth_client.token_form.lock().unwrap().clone().unwrap();
+    let request = server.last();
+    assert_eq!(request.authorization, None);
     assert_eq!(
-        form.get("grant_type").map(String::as_str),
-        Some("client_credentials")
+        request.form["client_assertion_type"],
+        "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
     );
-    assert_eq!(
-        form.get("client_assertion_type").map(String::as_str),
-        Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
-    );
-    assert_eq!(form.get("resource").map(String::as_str), Some(mcp_url));
-    assert!(!form.contains_key("client_id"));
-
-    let assertion = form.get("client_assertion").unwrap();
-    let segments = assertion.split('.').collect::<Vec<_>>();
+    assert_eq!(request.form["resource"], mcp_url);
+    assert!(!request.form.contains_key("client_id"));
+    let segments = request.form["client_assertion"]
+        .split('.')
+        .collect::<Vec<_>>();
     assert_eq!(segments.len(), 3);
-    let header: serde_json::Value = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(segments[0])
-            .unwrap(),
-    )
-    .unwrap();
-    let claims: serde_json::Value = serde_json::from_slice(
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(segments[1])
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(header["alg"], "RS256");
+    let decode = |segment: &str| -> serde_json::Value {
+        serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(segment)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(decode(segments[0])["alg"], "RS256");
+    let claims = decode(segments[1]);
+    assert_eq!(claims["iss"], "machine-client");
     assert_eq!(claims["sub"], "machine-client");
-    assert_eq!(claims["aud"], "https://issuer.example");
+    assert_eq!(claims["aud"], server.origin);
 }
 
 async fn flow_test_coordinator(
@@ -2197,4 +2783,229 @@ async fn abandoned_scope_upgrade_restores_upgrade_required_with_scope() {
         coordinator.required_scope(instance_id).await,
         Some("tools.call".to_string())
     );
+}
+
+/// The jwt-bearer grant end to end: a locally minted ID-JAG is exchanged at
+/// the configured token endpoint over real HTTP, the returned token lands in
+/// the standard credential store, and the trace records assertion + token.
+#[tokio::test]
+async fn jwt_bearer_mints_and_exchanges_the_assertion_end_to_end() {
+    use base64::Engine;
+
+    let server = spawn_token_server(200, machine_token("jwt-bearer-access-token")).await;
+    let instance_id = instance_id("jwt-bearer");
+    let state_manager = test_state_manager();
+    state_manager
+        .create(ServiceState::new(
+            instance_id,
+            "test".to_string(),
+            ScopeRef::Store,
+            DesiredState::Stopped,
+            AuthState::NotRequired,
+            0,
+        ))
+        .await
+        .unwrap();
+    let coordinator = machine_flow_coordinator(&server, state_manager, &[]);
+    let mcp_url = format!("{}/mcp", server.origin);
+    let auth: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_jwt_bearer",
+        "client_id": "cross-app-client",
+        "subject": "alice@example",
+        "token_endpoint": server.endpoint,
+        "scopes": ["tools.call"],
+        "email": "alice@example"
+    }))
+    .unwrap();
+
+    coordinator
+        .save_private_key(
+            instance_id,
+            &mcp_url,
+            &auth,
+            PrivateKey::new(TEST_RSA_PRIVATE_KEY.as_bytes().to_vec()),
+        )
+        .await
+        .unwrap();
+    let manager = coordinator
+        .prepare_http_authorization(instance_id, &mcp_url, &auth)
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.get_access_token().await.unwrap(),
+        "jwt-bearer-access-token"
+    );
+
+    let request = server.last();
+    assert_eq!(request.authorization, None);
+    let form = request.form;
+    assert_eq!(
+        form.get("grant_type").map(String::as_str),
+        Some("urn:ietf:params:oauth:grant-type:jwt-bearer")
+    );
+    assert_eq!(
+        form.get("client_id").map(String::as_str),
+        Some("cross-app-client")
+    );
+    assert_eq!(form.get("scope").map(String::as_str), Some("tools.call"));
+    assert_eq!(
+        form.get("resource").map(String::as_str),
+        Some(mcp_url.as_str())
+    );
+    assert!(!form.contains_key("client_secret"));
+
+    let assertion = form.get("assertion").unwrap();
+    let segments = assertion.split('.').collect::<Vec<_>>();
+    assert_eq!(segments.len(), 3);
+    let decode = |segment: &str| -> serde_json::Value {
+        serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(segment)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let header = decode(segments[0]);
+    let claims = decode(segments[1]);
+    assert_eq!(header["typ"], "oauth-id-jag+jwt");
+    assert_eq!(header["alg"], "RS256");
+    assert_eq!(claims["iss"], "cross-app-client");
+    assert_eq!(claims["sub"], "alice@example");
+    assert_eq!(claims["aud"], server.origin);
+    assert_eq!(claims["client_id"], "cross-app-client");
+    assert_eq!(claims["email"], "alice@example");
+    assert_eq!(claims["resource"], mcp_url);
+    assert_eq!(claims["scope"], "tools.call");
+    assert!(claims["exp"].as_u64().unwrap() > claims["iat"].as_u64().unwrap());
+    assert!(!claims["jti"].as_str().unwrap().is_empty());
+
+    let view = coordinator.status_view(instance_id, &auth).await;
+    let steps: Vec<_> = view
+        .trace
+        .iter()
+        .filter(|step| step.operation == "jwt_bearer")
+        .map(|step| (step.step.as_str(), step.outcome.as_str()))
+        .collect();
+    assert_eq!(steps, vec![("assertion", "ok"), ("token", "ok")]);
+}
+
+/// The jwt-bearer request mirrors the MCPJam `buildJwtBearerRequest`:
+/// populated fields only, and under `client_secret_basic` the client identity
+/// moves to the header.
+#[test]
+fn jwt_bearer_request_follows_the_reference_shape() {
+    use base64::Engine;
+    let auth: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_jwt_bearer",
+        "client_id": "cross-app-client",
+        "subject": "alice@example",
+        "token_endpoint": "https://issuer.example/token"
+    }))
+    .unwrap();
+    let AuthConfig::OAuthJwtBearer(config) = &auth else {
+        panic!("expected the jwt-bearer grant");
+    };
+    fn pairs(request: &super::token_request::TokenRequest) -> Vec<(&str, &str)> {
+        request
+            .form
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect::<Vec<_>>()
+    }
+    let request =
+        super::jwt_bearer::token_request(config, &config.token_endpoint, "the.assertion", "", None)
+            .unwrap();
+    assert_eq!(request.basic_auth, None);
+    assert_eq!(
+        pairs(&request),
+        vec![
+            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            ("assertion", "the.assertion"),
+            ("client_id", "cross-app-client"),
+        ]
+    );
+
+    let confidential: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_jwt_bearer",
+        "client_id": "cross-app-client",
+        "subject": "alice@example",
+        "token_endpoint": "https://issuer.example/token",
+        "client_auth_method": "client_secret_basic"
+    }))
+    .unwrap();
+    let AuthConfig::OAuthJwtBearer(config) = &confidential else {
+        panic!("expected the jwt-bearer grant");
+    };
+    let error =
+        super::jwt_bearer::token_request(config, &config.token_endpoint, "the.assertion", "", None)
+            .err()
+            .expect("basic auth needs the stored secret");
+    assert!(
+        matches!(error, AuthError::MissingClientCredential),
+        "{error}"
+    );
+    let request = super::jwt_bearer::token_request(
+        config,
+        &config.token_endpoint,
+        "the.assertion",
+        "",
+        Some("pass/word"),
+    )
+    .unwrap();
+    assert_eq!(
+        request.basic_auth.as_deref(),
+        Some(
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode("cross-app-client:pass%2Fword")
+            )
+            .as_str()
+        )
+    );
+    let names: Vec<_> = request.form.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["grant_type", "assertion"]);
+}
+
+/// The configured token endpoint is mandatory, HTTPS-only (loopback HTTP
+/// excepted), and the grant round-trips through the scoped config.
+#[test]
+fn oauth_jwt_bearer_config_validates_the_token_endpoint() {
+    let good: AuthConfig = serde_json::from_value(serde_json::json!({
+        "type": "oauth_jwt_bearer",
+        "client_id": "cross-app-client",
+        "subject": "alice@example",
+        "token_endpoint": "http://127.0.0.1:9999/token",
+        "issuer": "https://idp.example",
+        "client_auth_method": "client_secret_basic",
+        "jwt_signing_algorithm": "es256"
+    }))
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&good).unwrap(),
+        serde_json::json!({
+            "type": "oauth_jwt_bearer",
+            "client_id": "cross-app-client",
+            "subject": "alice@example",
+            "token_endpoint": "http://127.0.0.1:9999/token",
+            "issuer": "https://idp.example",
+            "client_auth_method": "client_secret_basic",
+            "jwt_signing_algorithm": "es256"
+        })
+    );
+    for (endpoint, reason) in [
+        ("http://issuer.example/token", "plain HTTP off loopback"),
+        ("", "empty"),
+    ] {
+        let error = serde_json::from_value::<AuthConfig>(serde_json::json!({
+            "type": "oauth_jwt_bearer",
+            "client_id": "cross-app-client",
+            "subject": "alice@example",
+            "token_endpoint": endpoint
+        }))
+        .unwrap_err();
+        assert!(
+            format!("{error}").contains("token_endpoint"),
+            "{reason} should reject with a token_endpoint error, got: {error}"
+        );
+    }
 }

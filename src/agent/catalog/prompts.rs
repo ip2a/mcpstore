@@ -2,7 +2,7 @@ use crate::store::prelude::*;
 
 impl MCPStore {
     /// Scope-wide prompt catalog with skip accounting: a failed instance is
-    /// dropped (warned) but counted, so a caller that needs a complete page
+    /// dropped (warned) but named, so a caller that needs a complete page
     /// can refuse to publish a partial one.
     pub(crate) async fn collect_scope_prompts_scoped(
         &self,
@@ -10,7 +10,7 @@ impl MCPStore {
     ) -> Result<ScopedCatalogPage<serde_json::Value>> {
         let instances = self.list_scope_instances(scope).await?;
         let mut prompts = Vec::new();
-        let mut skipped_instances = 0usize;
+        let mut skipped_services = Vec::new();
         for instance in instances {
             // Same partial tolerance as tools: one unreachable instance must
             // not blank the whole scope catalog. The addressable per-instance
@@ -18,7 +18,7 @@ impl MCPStore {
             match self.list_prompts_for_instance(instance.instance_id).await {
                 Ok(instance_prompts) => prompts.extend(instance_prompts),
                 Err(error) => {
-                    skipped_instances += 1;
+                    skipped_services.push(instance.service_name.clone());
                     tracing::warn!(
                         %error,
                         service = %instance.service_name,
@@ -43,7 +43,7 @@ impl MCPStore {
         });
         Ok(ScopedCatalogPage {
             entries: prompts,
-            skipped_instances,
+            skipped_services,
         })
     }
 }

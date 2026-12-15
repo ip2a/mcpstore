@@ -2,6 +2,7 @@ import { useEffect } from "react"
 import { PlusIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
+import { DIALOG_COMPACT_SIZE } from "@/components/shared/dialog-size"
 import {
   Dialog,
   DialogContent,
@@ -61,7 +62,7 @@ export function AddScopeServiceDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className={DIALOG_COMPACT_SIZE}>
         <form onSubmit={onSubmit}>
           <DialogHeader>
             <DialogTitle>{t("assignService")}</DialogTitle>

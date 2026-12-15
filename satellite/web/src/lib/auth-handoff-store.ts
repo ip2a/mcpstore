@@ -65,6 +65,9 @@ export function dismissAuthHandoffPrompt(key: string) {
 }
 
 export function clearAuthHandoff(key: string) {
+  // Nothing was ever handed off under this key: no entry to reset, and no
+  // listener to wake.
+  if (!entries.has(key)) return
   // The entry (with settledAt) is kept: "signed in but still rejected"
   // detection needs the last successful login time even after the handoff
   // card is gone. Only the flow artifacts are reset; a fresh dismissal is

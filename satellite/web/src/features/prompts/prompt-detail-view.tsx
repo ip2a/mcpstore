@@ -30,6 +30,8 @@ export function PromptDetailView(props: {
   promptName: string
   services: ServiceInstance[]
   onBack: () => void
+  /** Follow the projected name after a display_name route edit. */
+  onPromptNameChange?: (promptName: string) => void
 }) {
   const { t } = useI18n()
   const instance = props.services.find((service) => service.instance_id === props.instanceId)
@@ -49,6 +51,12 @@ export function PromptDetailView(props: {
   useEffect(() => {
     setContent(null)
   }, [props.promptName, props.instanceId])
+
+  // After alias override, projected `name` changes — rewrite the route in place.
+  useEffect(() => {
+    if (!prompt || prompt.name === props.promptName) return
+    props.onPromptNameChange?.(prompt.name)
+  }, [prompt, props.promptName, props.onPromptNameChange])
 
   async function loadPrompts() {
     const results = await Promise.all(promptQueries.map((query) => query.refetch()))
@@ -187,7 +195,12 @@ export function PromptDetailView(props: {
             >
               <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
                 <ScrollPane className="min-h-0 flex-1">
-                  <PromptDetailDocHeader prompt={prompt} />
+                  <PromptDetailDocHeader
+                    prompt={prompt}
+                    serviceName={instance.service_name}
+                    scope={instance.scope}
+                    onDisplayNameApplied={props.onPromptNameChange}
+                  />
                   <PromptDetailDocBody
                     prompt={prompt}
                     promptArgs={promptArgs}

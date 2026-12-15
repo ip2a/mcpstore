@@ -1,6 +1,8 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
+use super::models::AuthError;
+
 /// Default OAuth redirect URI for browser login flows (CLI and API listener).
 pub const DEFAULT_OAUTH_REDIRECT_URI: &str = "http://127.0.0.1:8787/oauth/callback";
 
@@ -24,6 +26,8 @@ pub enum AuthConfig {
     OAuthAuthorizationCode(OAuthAuthorizationCodeConfig),
     #[serde(rename = "oauth_client_credentials")]
     OAuthClientCredentials(OAuthClientCredentialsConfig),
+    #[serde(rename = "oauth_jwt_bearer")]
+    OAuthJwtBearer(OAuthJwtBearerConfig),
 }
 
 #[derive(Deserialize)]
@@ -34,6 +38,8 @@ enum AuthConfigInput {
     OAuthAuthorizationCode(OAuthAuthorizationCodeConfig),
     #[serde(rename = "oauth_client_credentials")]
     OAuthClientCredentials(OAuthClientCredentialsConfig),
+    #[serde(rename = "oauth_jwt_bearer")]
+    OAuthJwtBearer(OAuthJwtBearerConfig),
 }
 
 impl<'de> Deserialize<'de> for AuthConfig {
@@ -48,6 +54,7 @@ impl<'de> Deserialize<'de> for AuthConfig {
                 Self::OAuthAuthorizationCode(config)
             }
             AuthConfigInput::OAuthClientCredentials(config) => Self::OAuthClientCredentials(config),
+            AuthConfigInput::OAuthJwtBearer(config) => Self::OAuthJwtBearer(config),
         };
         config.validate().map_err(serde::de::Error::custom)?;
         Ok(config)
@@ -64,6 +71,7 @@ impl AuthConfig {
             Self::None => &[],
             Self::OAuthAuthorizationCode(config) => &config.scopes,
             Self::OAuthClientCredentials(config) => &config.scopes,
+            Self::OAuthJwtBearer(config) => &config.scopes,
         }
     }
 
@@ -72,6 +80,7 @@ impl AuthConfig {
             Self::None => None,
             Self::OAuthAuthorizationCode(config) => config.resource.as_deref(),
             Self::OAuthClientCredentials(config) => config.resource.as_deref(),
+            Self::OAuthJwtBearer(config) => config.resource.as_deref(),
         }
     }
 
@@ -80,6 +89,7 @@ impl AuthConfig {
             Self::None => None,
             Self::OAuthAuthorizationCode(config) => config.audience.as_deref(),
             Self::OAuthClientCredentials(config) => config.audience.as_deref(),
+            Self::OAuthJwtBearer(config) => config.audience.as_deref(),
         }
     }
 
@@ -88,6 +98,7 @@ impl AuthConfig {
             Self::None => None,
             Self::OAuthAuthorizationCode(config) => config.credential_profile.as_deref(),
             Self::OAuthClientCredentials(config) => config.credential_profile.as_deref(),
+            Self::OAuthJwtBearer(config) => config.credential_profile.as_deref(),
         }
     }
 
@@ -167,6 +178,17 @@ impl AuthConfig {
                     config.credential_profile.as_deref(),
                 )
             }
+            Self::OAuthJwtBearer(config) => {
+                require_non_empty("auth.client_id", &config.client_id)?;
+                require_non_empty("auth.subject", &config.subject)?;
+                validate_token_endpoint(&config.token_endpoint)?;
+                validate_common_fields(
+                    &config.scopes,
+                    config.resource.as_deref(),
+                    config.audience.as_deref(),
+                    config.credential_profile.as_deref(),
+                )
+            }
         }
     }
 }
@@ -210,6 +232,24 @@ fn validate_client_metadata_url(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The jwt-bearer token endpoint carries the signed identity assertion, so it
+/// must be HTTPS — plain HTTP only for loopback, matching the registration
+/// endpoint rule.
+fn validate_token_endpoint(value: &str) -> Result<(), String> {
+    let url =
+        Url::parse(value).map_err(|_| "auth.token_endpoint must be a valid URL".to_string())?;
+    let loopback = matches!(
+        url.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("::1")
+    );
+    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+        return Err(format!(
+            "auth.token_endpoint must be HTTPS (plain HTTP only for loopback), got {value}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OAuthAuthorizationCodeConfig {
@@ -236,6 +276,14 @@ pub struct OAuthAuthorizationCodeConfig {
     pub credential_profile: Option<String>,
     #[serde(default)]
     pub client_auth_method: AuthorizationCodeClientAuthMethod,
+    /// Opt-in relaxation for multi-tenant, path-scoped authorization servers:
+    /// when strict RFC 8414 discovery rejects the metadata because the
+    /// advertised issuer is the origin root while the endpoints live under a
+    /// path, discovery is retried with the same-origin ancestor verdict and
+    /// credential-bearing endpoints pinned to the issuer origin. Off keeps
+    /// the strict issuer match.
+    #[serde(default)]
+    pub allow_path_scoped_issuer: bool,
 }
 
 impl OAuthAuthorizationCodeConfig {
@@ -273,6 +321,9 @@ pub enum AuthMethod {
     OAuth,
     /// Machine-to-machine OAuth (client credentials / private key JWT).
     ClientCredentials,
+    /// Cross-app access: exchange a locally signed ID-JAG (RFC 7523
+    /// jwt-bearer grant) for an access token at the resource's token endpoint.
+    JwtBearer,
 }
 
 impl AuthMethod {
@@ -287,6 +338,7 @@ impl AuthMethod {
             AuthConfig::None => Self::Auto,
             AuthConfig::OAuthAuthorizationCode(_) => Self::OAuth,
             AuthConfig::OAuthClientCredentials(_) => Self::ClientCredentials,
+            AuthConfig::OAuthJwtBearer(_) => Self::JwtBearer,
         }
     }
 }
@@ -298,6 +350,45 @@ pub enum AuthorizationCodeClientAuthMethod {
     None,
     ClientSecretBasic,
     ClientSecretPost,
+}
+
+/// Cross-app access (XAA): RFC 7523 jwt-bearer grant. mcpstore mints the
+/// ID-JAG identity assertion locally with a signing key from the system
+/// keyring (the same slot the private_key_jwt client auth uses) and exchanges
+/// it at the resource authorization server's token endpoint for a regular
+/// access token, which then flows through the standard stored-credential path.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthJwtBearerConfig {
+    pub client_id: String,
+    /// ID-JAG `sub` claim: the user the assertion represents.
+    pub subject: String,
+    /// Token endpoint of the resource authorization server that validates the
+    /// assertion. Required up front: the exchange never invents one.
+    pub token_endpoint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    /// ID-JAG `aud` claim override. Defaults to the issuer the authorization
+    /// server advertises in its metadata (falling back to the service URL),
+    /// matching the MCPJam behavior of pinning the audience to the AS issuer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+    /// ID-JAG `iss` claim. Defaults to `client_id` (the client-signed
+    /// assertion shape of RFC 7523).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Optional `email` claim carried on the assertion so the authorization
+    /// server can resolve or provision the subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_profile: Option<String>,
+    #[serde(default)]
+    pub client_auth_method: AuthorizationCodeClientAuthMethod,
+    #[serde(default)]
+    pub jwt_signing_algorithm: JwtSigningAlgorithm,
 }
 
 /// How the OAuth client identity for the Authorization Code flow is obtained.
@@ -367,4 +458,37 @@ pub enum JwtSigningAlgorithm {
     Rs512,
     Es256,
     Es384,
+}
+
+impl JwtSigningAlgorithm {
+    pub(crate) fn jsonwebtoken(&self) -> jsonwebtoken::Algorithm {
+        match self {
+            Self::Rs256 => jsonwebtoken::Algorithm::RS256,
+            Self::Rs384 => jsonwebtoken::Algorithm::RS384,
+            Self::Rs512 => jsonwebtoken::Algorithm::RS512,
+            Self::Es256 => jsonwebtoken::Algorithm::ES256,
+            Self::Es384 => jsonwebtoken::Algorithm::ES384,
+        }
+    }
+
+    /// The JOSE name an authorization server advertises in
+    /// `token_endpoint_auth_signing_alg_values_supported`.
+    pub(crate) fn jose_name(&self) -> &'static str {
+        match self {
+            Self::Rs256 => "RS256",
+            Self::Rs384 => "RS384",
+            Self::Rs512 => "RS512",
+            Self::Es256 => "ES256",
+            Self::Es384 => "ES384",
+        }
+    }
+}
+
+/// The signing key of a PEM file (RSA or EC), as `jsonwebtoken` encodes with it.
+pub(crate) fn encoding_key(pem: &[u8]) -> Result<jsonwebtoken::EncodingKey, AuthError> {
+    jsonwebtoken::EncodingKey::from_rsa_pem(pem)
+        .or_else(|_| jsonwebtoken::EncodingKey::from_ec_pem(pem))
+        .map_err(|_| {
+            AuthError::InvalidConfig("auth private key must be a PEM RSA or EC signing key".into())
+        })
 }

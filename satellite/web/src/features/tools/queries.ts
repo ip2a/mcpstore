@@ -3,8 +3,8 @@ import { useQuery, useQueries } from "@tanstack/react-query"
 import {
   listInstanceTools,
   listScopeTools,
+  type ScopeView,
   type ServiceInstance,
-  type ToolInfo,
   type ToolVisibilityFilter,
 } from "@/lib/api"
 import { queryKeys } from "@/lib/query-keys"
@@ -25,15 +25,11 @@ export function useInstanceToolsQueries(
 }
 
 /** One request for the whole scope's tool catalog; entries carry their instance. */
-export function useScopeToolsQuery(
-  scope: "store" | "agent",
-  agentId: string,
-  filter: ToolVisibilityFilter,
-) {
+export function useScopeToolsQuery(view: ScopeView, filter: ToolVisibilityFilter) {
   return useQuery({
-    enabled: scope !== "agent" || Boolean(agentId),
-    queryKey: queryKeys.scopeTools(scope, agentId, filter),
-    queryFn: () => listScopeTools(scope, agentId, filter),
+    enabled: view.type !== "agent" || Boolean(view.agent_id),
+    queryKey: queryKeys.scopeTools(view, filter),
+    queryFn: () => listScopeTools(view, filter),
     refetchInterval: 30_000,
     // The aggregate is KV-only on the backend — never connects — so default
     // retry/focus behavior cannot trigger connect storms.

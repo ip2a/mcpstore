@@ -170,6 +170,37 @@ pub(super) async fn daemon_meta(State(state): State<Arc<ApiState>>) -> ApiResult
     ))
 }
 
+pub(super) async fn daemon_status(State(state): State<Arc<ApiState>>) -> ApiResult {
+    let config = state
+        .store
+        .config_manager()
+        .load_app_config_or_default()
+        .map_err(config_api_error)?;
+
+    let (node_id, node_mode) = match state.store.panel_role() {
+        mcpstore::PanelRole::ControlPanel => (state.store.panel_id(), "control"),
+        mcpstore::PanelRole::DataPanel { panel_id } => (panel_id.clone(), "data"),
+    };
+
+    Ok(success(
+        "Daemon status fetched",
+        json!({
+            "running": true,
+            "uptime_s": 0,
+            "pid": std::process::id(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "node_id": node_id,
+            "node_mode": node_mode,
+            "namespace": state.store.namespace(),
+            "device_name": node_id.clone(),
+            "server_url": format!("http://{}:{}", config.api.host, config.api.port),
+            "cli_status": "installed",
+            "auto_start_on_open": true,
+            "auto_stop_on_exit": false,
+        }),
+    ))
+}
+
 pub(super) async fn meta<T: PanelCtx>(State(state): State<Arc<T>>) -> ApiResult {
     let payload = app_meta_payload(state.as_ref())?;
     Ok(success("App metadata fetched successfully", payload))

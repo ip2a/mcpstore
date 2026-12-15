@@ -259,6 +259,13 @@ impl MCPStore {
             .await
     }
 
+    pub async fn clear_oauth_private_key(&self, instance_id: InstanceId) -> Result<()> {
+        self.kernel
+            .control
+            .clear_oauth_private_key(self, instance_id)
+            .await
+    }
+
     pub async fn logout_authorization(&self, instance_id: InstanceId) -> Result<()> {
         self.kernel
             .control

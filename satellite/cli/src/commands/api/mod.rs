@@ -281,6 +281,7 @@ pub fn core_router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/health", get(app::health))
         .route("/v1/daemon/meta", get(app::daemon_meta))
+        .route("/v1/daemon/status", get(app::daemon_status))
         .with_state(state.clone())
         .merge(client::gateway_internal_router(Arc::clone(&state)))
         .merge(resource_routes(Arc::clone(&state)))
@@ -405,8 +406,10 @@ fn resource_routes(state: Arc<ApiState>) -> Router {
         .route("/gateway/frames/sessions", get(telemetry::frame_sessions))
         .route("/gateway/frames/history", get(telemetry::frame_history))
         .route("/gateway/frames/recent", get(telemetry::frame_recent))
+        .route("/gateway/frames/call/:id", get(telemetry::call_frames))
         .route("/gateway/frames/detail/:id", get(telemetry::frame_detail))
         .route("/gateway/start", post(client::gateway_start))
+        .route("/gateway/ensure", post(client::gateway_ensure))
         .route("/gateway/stop", post(client::gateway_stop))
         .route("/kv/health", get(kv::health))
         .route("/kv/inspect", get(kv::inspect))
@@ -420,6 +423,9 @@ fn resource_routes(state: Arc<ApiState>) -> Router {
 
 fn core_routes(state: Arc<ApiState>) -> Router {
     Router::new()
+        .route("/mcpfs/list", get(filesystem::mcpfs_list))
+        .route("/mcpfs/status", get(filesystem::mcpfs_status))
+        .route("/mcpfs/manage", post(filesystem::mcpfs_manage))
         // ===== agents / scopes =====
         .route("/agents/list", get(service::list_agents))
         .route("/agents/:agent_id", get(service::agent_info))
@@ -646,6 +652,10 @@ fn core_routes(state: Arc<ApiState>) -> Router {
         .route(
             "/services/:service_name/auth/private-key",
             post(auth::service_auth_save_private_key),
+        )
+        .route(
+            "/services/:service_name/auth/private-key",
+            delete(auth::service_auth_clear_private_key),
         )
         .route(
             "/services/:service_name/auth/scope-upgrade",

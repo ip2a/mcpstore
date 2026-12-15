@@ -1,13 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react"
 
-import {
-  ClipboardIcon,
-  EyeIcon,
-  LayoutTemplateIcon,
-  PanelRightCloseIcon,
-  PanelRightIcon,
-} from "lucide-react"
-import { toast } from "sonner"
+import { EyeIcon, LayoutTemplateIcon, PanelRightCloseIcon, PanelRightIcon } from "lucide-react"
 import { JsonBlock } from "@/components/shared/json-block"
 import { MetricGrid, MetricTile } from "@/components/shared/metric-grid"
 import { PageEmpty, PageError } from "@/components/shared/page-states"
@@ -28,7 +21,6 @@ import {
   ResourcePlaygroundAside,
 } from "@/components/shared/resource-detail-playground"
 import { toolDetailPlaygroundGrid } from "@/components/shared/tool-detail-section-layout"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -39,7 +31,7 @@ import {
   useServiceResourcesQuery,
   useServiceStatusQuery,
 } from "@/features/services/queries"
-import { ServiceAuthConnectionFields } from "@/features/services/service-auth-panel"
+import { ServiceAuthSection } from "@/features/services/service-auth-panel"
 import { ServiceConnectionButton } from "@/features/services/service-connection-button"
 import { useToolArgsForm } from "@/features/tools/use-tool-args-form"
 import { serializeToolArgs, type ToolSchema } from "@/lib/tool-args"
@@ -64,6 +56,7 @@ import { formatServiceLaunchLine } from "@/lib/service-info"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 import { RouteEditor } from "@/features/routes/route-editor"
+import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
 
 export type CatalogTab = "tools" | "resources" | "prompts"
 export type ServiceDetailTab = "service" | CatalogTab
@@ -91,10 +84,6 @@ export function ServicePreviewActions({
   resourceSubTab,
   loading,
   service,
-  selectedTool,
-  selectedResource,
-  selectedTemplate,
-  selectedPrompt,
   onRefresh,
   onConnect,
   onDisconnect,
@@ -114,10 +103,6 @@ export function ServicePreviewActions({
   resourceSubTab: ResourceSubTab
   loading: boolean
   service: ServiceInstance
-  selectedTool: ToolInfo | null
-  selectedResource: ResourceInfo | null
-  selectedTemplate: ResourceTemplateInfo | null
-  selectedPrompt: PromptInfo | null
   onRefresh: () => void
   onConnect: () => void
   onDisconnect: () => void
@@ -134,23 +119,6 @@ export function ServicePreviewActions({
   className?: string
 }) {
   const { t } = useI18n()
-
-  const copyPayload =
-    activeTab === "service"
-      ? service
-      : activeTab === "tools"
-        ? selectedTool
-        : activeTab === "resources"
-          ? resourceSubTab === "templates"
-            ? selectedTemplate
-            : selectedResource
-          : selectedPrompt
-
-  async function onCopy() {
-    if (!copyPayload) return
-    await navigator.clipboard.writeText(JSON.stringify(copyPayload, null, 2))
-    toast.success(t("copied"))
-  }
 
   return (
     <div className={cn("flex shrink-0 flex-wrap items-center justify-end gap-2", className)}>
@@ -175,25 +143,16 @@ export function ServicePreviewActions({
           {t("details")}
         </Button>
       ) : null}
-      {activeTab === "resources" &&
-      resourceSubTab === "items" &&
-      selectedResource &&
-      onReadResource ? (
+      {activeTab === "resources" && resourceSubTab === "items" && onReadResource ? (
         <Button size="sm" onClick={onReadResource} disabled={readingResource}>
           {readingResource ? <Spinner data-icon="inline-start" /> : null}
           {readingResource ? t("reading") : t("read")}
         </Button>
       ) : null}
-      {activeTab === "prompts" && selectedPrompt && onGetPrompt ? (
+      {activeTab === "prompts" && onGetPrompt ? (
         <Button size="sm" onClick={onGetPrompt} disabled={gettingPrompt}>
           {gettingPrompt ? <Spinner data-icon="inline-start" /> : null}
           {gettingPrompt ? t("executing") : t("get")}
-        </Button>
-      ) : null}
-      {activeTab === "service" && copyPayload ? (
-        <Button size="sm" variant="outline" onClick={onCopy}>
-          <ClipboardIcon data-icon="inline-start" />
-          {t("copy")}
         </Button>
       ) : null}
       <Button size="sm" variant="outline" onClick={onRefresh} disabled={loading}>
@@ -219,19 +178,25 @@ export function ServiceDetailField({
   label,
   value,
   mono = true,
-  span = false,
 }: {
   label: string
   value: ReactNode
   mono?: boolean
+  /** @deprecated kept for call-site compatibility; layout is always full-width now. */
   span?: boolean
+  /** @deprecated borders come from SettingsSection divide-y. */
+  last?: boolean
 }) {
-  return (
-    <div className={cn("grid gap-1", span && "@min-[32rem]:col-span-2")}>
-      <dt className="font-mono text-xs uppercase text-muted-foreground">{label}</dt>
-      <dd className={cn("break-words text-sm", mono && "font-mono")}>{value}</dd>
-    </div>
-  )
+  const empty = value == null || value === ""
+  const body = empty ? "—" : value
+  const description =
+    typeof body === "string" && !mono ? (
+      body
+    ) : (
+      <div className={cn("break-words", mono && !empty && "font-mono text-[13px]")}>{body}</div>
+    )
+
+  return <SettingsRow title={label} description={description} />
 }
 
 export function ServiceOverviewPane({
@@ -265,77 +230,51 @@ export function ServiceOverviewPane({
     service.scope.type === "store" ? t("store") : `${t("agent")} ${service.scope.agent_id}`
 
   return (
-    <div className="@container flex min-w-0 flex-col gap-5">
-      <section className="flex flex-col gap-3">
-        <SectionHeading title={t("serviceDetail")} titleAs="h2" className="border-b-0 pb-0" />
-        <dl className="grid gap-3 @min-[32rem]:grid-cols-2">
-          <ServiceDetailField label={t("name")} value={service.service_name} />
-          <ServiceDetailField label={t("agentScope")} value={scopeLabel} />
-          <ServiceDetailField label="Instance ID" value={service.instance_id} span />
-          {description ? (
-            <ServiceDetailField label={t("description")} value={description} mono={false} span />
-          ) : null}
-        </dl>
-      </section>
+    <div className="@container flex min-w-0 flex-col gap-6">
+      <SettingsSection title={t("serviceDetail")}>
+        <ServiceDetailField label={t("name")} value={service.service_name} />
+        <ServiceDetailField label={t("agentScope")} value={scopeLabel} mono={false} />
+        <ServiceDetailField label="Instance ID" value={service.instance_id} />
+        <ServiceDetailField label={t("description")} value={description || null} mono={false} />
+      </SettingsSection>
 
-      <section className="flex flex-col gap-3 border-t border-border/50 pt-5">
-        <SectionHeading title={t("connection")} titleAs="h2" className="border-b-0 pb-0" />
-        <ServiceAuthConnectionFields
-          service={service}
-          render={({ statusField, actions }) => (
-            <>
-              <dl className="grid gap-3 @min-[32rem]:grid-cols-2">
-                <ServiceDetailField
-                  label={t("transport")}
-                  value={configArgs ? `${transport} · ${configArgs}` : transport}
-                />
-                {statusField}
-                <ServiceDetailField label={t("endpoint")} value={endpoint} span />
-                <ServiceDetailField label={t("launch")} value={launchLine} span />
-              </dl>
-              {actions}
-            </>
-          )}
+      <SettingsSection title={t("connection")}>
+        <ServiceDetailField
+          label={t("transport")}
+          value={configArgs ? `${transport} · ${configArgs}` : transport}
         />
-      </section>
+        <ServiceDetailField label={t("endpoint")} value={endpoint} />
+        <ServiceDetailField label={t("launch")} value={launchLine} />
+      </SettingsSection>
+
+      <ServiceAuthSection service={service} />
 
       {service.mcp ? (
-        <section className="flex flex-col gap-3 border-t border-border/50 pt-5">
-          <SectionHeading title={t("mcpServer")} titleAs="h2" className="border-b-0 pb-0" />
-          <dl className="grid gap-3 @min-[32rem]:grid-cols-2">
+        <SettingsSection title={t("mcpServer")}>
+          <ServiceDetailField
+            label={t("serverImplementation")}
+            value={`${service.mcp.serverInfo.title || service.mcp.serverInfo.name} · ${service.mcp.serverInfo.version}`}
+          />
+          <ServiceDetailField label={t("protocolVersion")} value={service.mcp.protocolVersion} />
+          {capabilityLabels.length ? (
             <ServiceDetailField
-              label={t("serverImplementation")}
-              value={`${service.mcp.serverInfo.title || service.mcp.serverInfo.name} · ${service.mcp.serverInfo.version}`}
+              label={t("capabilities")}
+              value={capabilityLabels.join(" · ")}
+              mono={false}
             />
-            <ServiceDetailField label={t("protocolVersion")} value={service.mcp.protocolVersion} />
-            {capabilityLabels.length ? (
-              <div className="@min-[32rem]:col-span-2">
-                <dt className="font-mono text-xs uppercase text-muted-foreground">
-                  {t("capabilities")}
-                </dt>
-                <dd className="mt-1 flex flex-wrap gap-2">
-                  {capabilityLabels.map((label) => (
-                    <Badge key={label} variant="outline">
-                      {label}
-                    </Badge>
-                  ))}
-                </dd>
-              </div>
-            ) : null}
-            {service.mcp.instructions ? (
-              <ServiceDetailField
-                label={t("serverInstructions")}
-                value={
-                  <span className="whitespace-pre-wrap font-sans text-sm">
-                    {service.mcp.instructions}
-                  </span>
-                }
-                mono={false}
-                span
-              />
-            ) : null}
-          </dl>
-        </section>
+          ) : null}
+          {service.mcp.instructions ? (
+            <ServiceDetailField
+              label={t("serverInstructions")}
+              value={
+                <span className="whitespace-pre-wrap font-sans text-sm">
+                  {service.mcp.instructions}
+                </span>
+              }
+              mono={false}
+            />
+          ) : null}
+        </SettingsSection>
       ) : null}
     </div>
   )
@@ -360,7 +299,11 @@ export function ServiceResourceDetailPane({
     <div className={cn(toolDetailPlaygroundGrid, !playgroundOpen && "@min-[42rem]:grid-cols-1")}>
       <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
         <ScrollPane className="min-h-0 flex-1">
-          <ResourceDetailDocHeader resource={resource} />
+          <ResourceDetailDocHeader
+            resource={resource}
+            serviceName={service.service_name}
+            scope={service.scope}
+          />
           <ResourceDetailDocBody
             resource={resource}
             serviceName={service.service_name}
@@ -474,7 +417,11 @@ export function ServicePromptDetailPane({
     <div className={cn(toolDetailPlaygroundGrid, !playgroundOpen && "@min-[42rem]:grid-cols-1")}>
       <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
         <ScrollPane className="min-h-0 flex-1">
-          <PromptDetailDocHeader prompt={prompt} />
+          <PromptDetailDocHeader
+            prompt={prompt}
+            serviceName={service.service_name}
+            scope={service.scope}
+          />
           <PromptDetailDocBody
             prompt={prompt}
             promptArgs={promptArgs}

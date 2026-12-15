@@ -404,16 +404,26 @@ impl StdError for Error {
     }
 }
 
+/// The failure code of an authentication error. One mapping for every
+/// caller, whether it owns the error or only borrowed it.
+impl From<&crate::auth::AuthError> for FailureCode {
+    fn from(error: &crate::auth::AuthError) -> Self {
+        use crate::auth::AuthError;
+        match error {
+            AuthError::Required(_) => Self::ConnectionAuthRequired,
+            AuthError::SecureStorage { .. } => Self::SecureStorageUnavailable,
+            AuthError::InvalidConfig(_) => Self::ConfigInvalid,
+            AuthError::ProviderFailure | AuthError::AuthorizationStartFailed => {
+                Self::OauthProviderFailed
+            }
+            _ => Self::AuthFailed,
+        }
+    }
+}
+
 impl From<crate::auth::AuthError> for Error {
     fn from(error: crate::auth::AuthError) -> Self {
-        let code = match &error {
-            crate::auth::AuthError::Required(_) => FailureCode::ConnectionAuthRequired,
-            crate::auth::AuthError::SecureStorage { .. } => FailureCode::SecureStorageUnavailable,
-            crate::auth::AuthError::InvalidConfig(_) => FailureCode::ConfigInvalid,
-            crate::auth::AuthError::ProviderFailure
-            | crate::auth::AuthError::AuthorizationStartFailed => FailureCode::OauthProviderFailed,
-            _ => FailureCode::AuthFailed,
-        };
+        let code = FailureCode::from(&error);
         let context = if let crate::auth::AuthError::Required(required) = &error {
             Some(ErrorContext::Auth {
                 required: required.clone(),
@@ -481,6 +491,35 @@ mod tests {
             serde_json::from_str::<FailureCode>("\"future_failure\"").unwrap(),
             FailureCode::Internal
         );
+    }
+
+    /// Every authentication error keeps its own class, whether the caller owns
+    /// it or only borrowed it: a token-endpoint rejection and an unusable
+    /// config point at different fixes than a provider outage.
+    #[test]
+    fn auth_error_classes_survive_the_owned_and_borrowed_conversions() {
+        fn cases() -> Vec<(crate::auth::AuthError, FailureCode)> {
+            use crate::auth::AuthError;
+            vec![
+                (
+                    AuthError::TokenRequestRejected {
+                        status: 401,
+                        code: Some("invalid_client".to_string()),
+                    },
+                    FailureCode::AuthFailed,
+                ),
+                (
+                    AuthError::InvalidConfig("unsupported method".to_string()),
+                    FailureCode::ConfigInvalid,
+                ),
+                (AuthError::ProviderFailure, FailureCode::OauthProviderFailed),
+                (AuthError::MissingClientCredential, FailureCode::AuthFailed),
+            ]
+        }
+        for (error, code) in cases() {
+            assert_eq!(FailureCode::from(&error), code, "{error}");
+            assert_eq!(Error::from(error).code(), code);
+        }
     }
 
     #[test]

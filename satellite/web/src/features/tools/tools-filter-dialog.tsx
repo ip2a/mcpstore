@@ -1,20 +1,25 @@
 import { useState } from "react"
 import { FishingRodIcon } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
+import {
+  DIALOG_DETAIL_GRID,
+  DIALOG_DETAIL_RAIL,
+  DIALOG_DETAIL_ASIDE,
+  DIALOG_SIZE,
+} from "@/components/shared/dialog-size"
+import { SketchCheckbox } from "@/components/shared/sketch-checkbox"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
   DialogClose,
   DialogContent,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
-import { Label } from "@/components/ui/label"
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
 import {
   Select,
   SelectContent,
@@ -25,10 +30,8 @@ import {
 } from "@/components/ui/select"
 import {
   DEFAULT_SERVICE_TABS_PREFS,
-  type ServiceTabSort,
   type ServiceTabsPrefs,
 } from "@/features/mcp-registry/service-tabs-prefs"
-import { Switch } from "@/components/ui/switch"
 import { useI18n } from "@/lib/i18n-context"
 import type { ServiceInstance, ToolVisibilityFilter } from "@/lib/api"
 import { cn } from "@/lib/utils"
@@ -37,28 +40,33 @@ export type ToolSortBy = "name" | "service"
 
 export function ToolsFilterDialog(props: {
   activeFilterCount: number
-  agentId: string
   agentIds: string[]
   hideServiceFilter?: boolean
   instanceId: string
-  onAgentIdChange: (value: string) => void
   onClearPolicy?: () => void
   onInstanceIdChange: (value: string) => void
-  onScopeChange: (value: "store" | "agent") => void
   onServiceTabsPrefsChange?: (value: ServiceTabsPrefs) => void
   onSort?: (value: ToolSortBy) => void
-  onVisibilityFilterChange: (value: ToolVisibilityFilter) => void
-  scope: "store" | "agent"
+  onScopeKeysChange: (value: string[] | null) => void
+  onVisibilityFilterChange: (value: ToolVisibilityFilter | "none") => void
+  /** Registry noun shown as the sort-group heading. */
+  noun: string
+  scopeKeys: string[] | null
   scopeInstances: ServiceInstance[]
   serviceTabsPrefs?: ServiceTabsPrefs
   sortBy?: ToolSortBy | null
-  visibilityFilter: ToolVisibilityFilter
+  visibilityFilter: ToolVisibilityFilter | "none"
 }) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const [draftVisibility, setDraftVisibility] = useState(props.visibilityFilter)
-  const [draftScope, setDraftScope] = useState(props.scope)
-  const [draftAgentId, setDraftAgentId] = useState(props.agentId)
+  const [draftScopes, setDraftScopes] = useState(props.scopeKeys)
+  const scopeOptions = [
+    { key: "store", label: t("store") },
+    ...props.agentIds.map((id) => ({ key: `agent:${id}`, label: `${t("agent")} · ${id}` })),
+  ]
+  const scopeKeys = scopeOptions.map(({ key }) => key)
+  const selected = scopeKeys.filter((key) => draftScopes === null || draftScopes.includes(key))
   const [draftInstanceId, setDraftInstanceId] = useState(props.instanceId)
   const [pendingSort, setPendingSort] = useState<ToolSortBy | null>(null)
   const [draftServiceTabs, setDraftServiceTabs] = useState(
@@ -67,8 +75,7 @@ export function ToolsFilterDialog(props: {
 
   function beginDraft() {
     setDraftVisibility(props.visibilityFilter)
-    setDraftScope(props.scope)
-    setDraftAgentId(props.agentId)
+    setDraftScopes(props.scopeKeys)
     setDraftInstanceId(props.instanceId)
     setPendingSort(props.sortBy ?? null)
     setDraftServiceTabs(props.serviceTabsPrefs ?? DEFAULT_SERVICE_TABS_PREFS)
@@ -80,13 +87,8 @@ export function ToolsFilterDialog(props: {
   }
 
   function confirm() {
-    // Agent scope requires an id; fall back to first agent or store.
-    const nextAgentId =
-      draftScope === "agent" ? draftAgentId || props.agentIds[0] || "" : draftAgentId
-    const nextScope = draftScope === "agent" && !nextAgentId ? "store" : draftScope
     props.onVisibilityFilterChange(draftVisibility)
-    props.onScopeChange(nextScope)
-    props.onAgentIdChange(nextAgentId)
+    props.onScopeKeysChange(draftScopes)
     if (!props.hideServiceFilter) props.onInstanceIdChange(draftInstanceId)
     if (pendingSort) props.onSort?.(pendingSort)
     props.onServiceTabsPrefsChange?.(draftServiceTabs)
@@ -95,8 +97,7 @@ export function ToolsFilterDialog(props: {
 
   function resetDraft() {
     setDraftVisibility("available")
-    setDraftScope("store")
-    setDraftAgentId("")
+    setDraftScopes(null)
     setDraftInstanceId("all")
     setPendingSort(null)
     setDraftServiceTabs(DEFAULT_SERVICE_TABS_PREFS)
@@ -104,8 +105,7 @@ export function ToolsFilterDialog(props: {
 
   const draftFilterCount =
     (draftVisibility !== "available" ? 1 : 0) +
-    (draftScope !== "store" ? 1 : 0) +
-    (draftScope === "agent" && draftAgentId ? 1 : 0) +
+    (draftScopes !== null ? 1 : 0) +
     (!props.hideServiceFilter && draftInstanceId !== "all" ? 1 : 0)
 
   return (
@@ -124,181 +124,202 @@ export function ToolsFilterDialog(props: {
       <DialogContent
         className={cn(
           "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
+          DIALOG_SIZE,
         )}
       >
-        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
+        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle>{t("filter")}</DialogTitle>
-          <DialogDescription>{t("toolFilterDescription")}</DialogDescription>
         </DialogHeader>
 
-        <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 py-4 @min-[640px]:grid-cols-[auto_minmax(0,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:py-4">
-          <FieldGroup className="min-h-0 overflow-y-auto [scrollbar-width:none]">
-            <div className="grid grid-cols-1 gap-4 @min-[400px]:grid-cols-2">
-              <Field>
-                <FieldLabel>{t("availability")}</FieldLabel>
-                <Select
-                  value={draftVisibility}
-                  onValueChange={(value) => setDraftVisibility(value as ToolVisibilityFilter)}
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder={t("availability")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      <SelectItem value="available">{t("available")}</SelectItem>
-                      <SelectItem value="removed">{t("filterRemoved")}</SelectItem>
-                      <SelectItem value="all">{t("filterAll")}</SelectItem>
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-              </Field>
-              <Field>
-                <FieldLabel>{t("scope")}</FieldLabel>
-                <Select
-                  value={draftScope}
-                  onValueChange={(value) => {
-                    const next = value as "store" | "agent"
-                    setDraftScope(next)
-                    if (next !== "agent") setDraftAgentId("")
-                  }}
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder={t("scope")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      <SelectItem value="store">{t("store")}</SelectItem>
-                      <SelectItem value="agent">{t("agent")}</SelectItem>
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-              </Field>
-              <Field>
-                <FieldLabel>{t("agent")}</FieldLabel>
-                <Select
-                  value={draftAgentId || "none"}
-                  onValueChange={(value) => setDraftAgentId(value === "none" ? "" : value)}
-                  disabled={draftScope !== "agent"}
-                >
-                  <SelectTrigger className="w-full">
-                    <SelectValue placeholder={t("agent")} />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      <SelectItem value="none">{t("noAgent")}</SelectItem>
-                      {props.agentIds.map((id) => (
-                        <SelectItem key={id} value={id}>
-                          {id}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
-              </Field>
-              {props.hideServiceFilter ? null : (
-                <Field>
-                  <FieldLabel>{t("service")}</FieldLabel>
-                  <Select value={draftInstanceId} onValueChange={setDraftInstanceId}>
-                    <SelectTrigger className="w-full">
-                      <SelectValue placeholder={t("service")} />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectGroup>
-                        <SelectItem value="all">{t("allServices")}</SelectItem>
-                        {props.scopeInstances.map((service) => (
-                          <SelectItem key={service.instance_id} value={service.instance_id}>
-                            {service.scope.type === "store"
-                              ? `${service.service_name} · ${t("store")}`
-                              : `${service.service_name} · ${t("agent")} ${service.scope.agent_id}`}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                </Field>
-              )}
+        <div className={DIALOG_DETAIL_GRID}>
+          <div className={DIALOG_DETAIL_RAIL}>
+            <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3">
+              <span
+                aria-hidden
+                className="flex size-16 shrink-0 items-center justify-center text-muted-foreground"
+              >
+                <FishingRodIcon className="size-16" />
+              </span>
+              <div className="min-w-0 w-full text-center">
+                <p className="truncate font-mono text-base font-semibold">{t("filter")}</p>
+              </div>
             </div>
-            {props.onClearPolicy ? (
-              <Button variant="outline" className="w-full" onClick={props.onClearPolicy}>
-                {t("clearToolPolicy")}
-              </Button>
-            ) : null}
-          </FieldGroup>
+          </div>
+          <aside className={DIALOG_DETAIL_ASIDE}>
+            <Tabs
+              defaultValue="filter"
+              className="flex min-h-0 flex-1 flex-col gap-3 @min-[560px]:gap-4"
+            >
+              <TabsList
+                variant="line"
+                className="h-9 w-fit max-w-full shrink-0 justify-start overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+              >
+                <TabsTrigger value="filter">{t("filter")}</TabsTrigger>
+                {props.onSort || props.onServiceTabsPrefsChange ? (
+                  <TabsTrigger value="sort">{t("sortLabel")}</TabsTrigger>
+                ) : null}
+              </TabsList>
 
-          <aside className="flex h-full min-h-0 min-w-0 w-full flex-col max-h-[min(40dvh,20rem)] gap-4 overflow-y-auto [scrollbar-width:none] @min-[640px]:h-full @min-[640px]:max-h-none">
-            {props.onServiceTabsPrefsChange ? (
-              <div className="flex shrink-0 flex-col gap-3">
-                <FieldLabel className="shrink-0">{t("serviceTabsPrefsLabel")}</FieldLabel>
-                <RadioGroup
-                  value={draftServiceTabs.sort}
-                  onValueChange={(value) =>
-                    setDraftServiceTabs((current) => ({
-                      ...current,
-                      sort: value as ServiceTabSort,
-                    }))
-                  }
-                  className="flex flex-col gap-3"
+              <TabsContent
+                value="filter"
+                className="min-h-0 overflow-y-auto [scrollbar-width:none]"
+              >
+                <FieldGroup>
+                  <div className="flex flex-col gap-6">
+                    <fieldset className="min-w-0">
+                      <legend className="mb-2 text-sm font-medium">{t("availability")}</legend>
+                      <div className="flex flex-wrap gap-2">
+                        {(["available", "removed"] as const).map((status) => (
+                          <SketchCheckbox
+                            key={status}
+                            className="w-auto"
+                            checked={draftVisibility === "all" || draftVisibility === status}
+                            onCheckedChange={(checked) => {
+                              const other = status === "available" ? "removed" : "available"
+                              const hasOther =
+                                draftVisibility === other || draftVisibility === "all"
+                              setDraftVisibility(
+                                checked ? (hasOther ? "all" : status) : hasOther ? other : "none",
+                              )
+                            }}
+                          >
+                            <span title={t(status === "available" ? "available" : "filterRemoved")}>
+                              {t(status === "available" ? "available" : "filterRemoved")}
+                            </span>
+                          </SketchCheckbox>
+                        ))}
+                      </div>
+                    </fieldset>
+                    <fieldset className="min-w-0 border-t pt-3">
+                      <legend className="mb-2 text-sm font-medium">{t("scope")}</legend>
+                      <div className="flex flex-wrap gap-2">
+                        <SketchCheckbox
+                          className="w-auto"
+                          checked={selected.length === scopeKeys.length}
+                          onCheckedChange={(checked) => setDraftScopes(checked ? null : [])}
+                        >
+                          <span title={t("filterAll")}>{t("filterAll")}</span>
+                        </SketchCheckbox>
+                        {scopeOptions.map(({ key, label }) => (
+                          <SketchCheckbox
+                            key={key}
+                            className="w-auto"
+                            checked={selected.includes(key)}
+                            onCheckedChange={(checked) => {
+                              const next = checked
+                                ? [...selected, key]
+                                : selected.filter((item) => item !== key)
+                              setDraftScopes(next.length === scopeKeys.length ? null : next)
+                            }}
+                          >
+                            <span title={label}>{label}</span>
+                          </SketchCheckbox>
+                        ))}
+                      </div>
+                    </fieldset>
+                    {props.hideServiceFilter ? null : (
+                      <Field className="col-span-full">
+                        <FieldLabel>{t("service")}</FieldLabel>
+                        <Select value={draftInstanceId} onValueChange={setDraftInstanceId}>
+                          <SelectTrigger className="w-full">
+                            <SelectValue placeholder={t("service")} />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectGroup>
+                              <SelectItem value="all">{t("allServices")}</SelectItem>
+                              {props.scopeInstances.map((service) => (
+                                <SelectItem key={service.instance_id} value={service.instance_id}>
+                                  {service.scope.type === "store"
+                                    ? `${service.service_name} · ${t("store")}`
+                                    : `${service.service_name} · ${t("agent")} ${service.scope.agent_id}`}
+                                </SelectItem>
+                              ))}
+                            </SelectGroup>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+                    )}
+                  </div>
+                  {props.onClearPolicy ? (
+                    <Button variant="outline" className="w-full" onClick={props.onClearPolicy}>
+                      {t("clearToolPolicy")}
+                    </Button>
+                  ) : null}
+                </FieldGroup>
+              </TabsContent>
+
+              {props.onSort || props.onServiceTabsPrefsChange ? (
+                <TabsContent
+                  value="sort"
+                  className="min-h-0 overflow-y-auto [scrollbar-width:none]"
                 >
-                  <Field orientation="horizontal" className="items-center gap-2">
-                    <RadioGroupItem value="name" id="tool-service-tab-sort-name" />
-                    <Label htmlFor="tool-service-tab-sort-name" className="font-normal">
-                      {t("serviceTabsSortName")}
-                    </Label>
-                  </Field>
-                  <Field orientation="horizontal" className="items-center gap-2">
-                    <RadioGroupItem value="added_newest" id="tool-service-tab-sort-newest" />
-                    <Label htmlFor="tool-service-tab-sort-newest" className="font-normal">
-                      {t("serviceTabsSortAddedNewest")}
-                    </Label>
-                  </Field>
-                  <Field orientation="horizontal" className="items-center gap-2">
-                    <RadioGroupItem value="added_oldest" id="tool-service-tab-sort-oldest" />
-                    <Label htmlFor="tool-service-tab-sort-oldest" className="font-normal">
-                      {t("serviceTabsSortAddedOldest")}
-                    </Label>
-                  </Field>
-                </RadioGroup>
-                <Field orientation="horizontal" className="items-center justify-between gap-2">
-                  <Label htmlFor="tool-service-tab-show-disconnected" className="font-normal">
-                    {t("serviceTabsShowDisconnected")}
-                  </Label>
-                  <Switch
-                    id="tool-service-tab-show-disconnected"
-                    checked={draftServiceTabs.showDisconnected}
-                    onCheckedChange={(showDisconnected) =>
-                      setDraftServiceTabs((current) => ({ ...current, showDisconnected }))
-                    }
-                  />
-                </Field>
-              </div>
-            ) : null}
-            {props.onSort ? (
-              <div className="flex min-h-0 flex-1 flex-col gap-3">
-                <FieldLabel className="shrink-0">{t("sortLabel")}</FieldLabel>
-                <p className="text-sm text-muted-foreground">{t("sortHint")}</p>
-                <RadioGroup
-                  value={pendingSort ?? undefined}
-                  onValueChange={(value) => setPendingSort(value as ToolSortBy)}
-                  className="flex flex-col gap-3"
-                >
-                  <Field orientation="horizontal" className="items-center gap-2">
-                    <RadioGroupItem value="name" id="tool-sort-name" />
-                    <Label htmlFor="tool-sort-name" className="font-normal">
-                      {t("sortName")}
-                    </Label>
-                  </Field>
-                  <Field orientation="horizontal" className="items-center gap-2">
-                    <RadioGroupItem value="service" id="tool-sort-service" />
-                    <Label htmlFor="tool-sort-service" className="font-normal">
-                      {t("service")}
-                    </Label>
-                  </Field>
-                </RadioGroup>
-              </div>
-            ) : props.onServiceTabsPrefsChange ? null : (
-              <div className="text-sm text-muted-foreground">{t("toolFilterDescription")}</div>
-            )}
+                  <div className="flex flex-col gap-6">
+                    {props.onSort ? (
+                      <fieldset className="min-w-0">
+                        <legend className="mb-2 text-sm font-medium">{props.noun}</legend>
+                        <div className="flex flex-wrap gap-2">
+                          {(["name", "service"] as const).map((value) => (
+                            <SketchCheckbox
+                              key={value}
+                              className="w-auto"
+                              checked={pendingSort === value}
+                              onCheckedChange={(checked) => setPendingSort(checked ? value : null)}
+                            >
+                              <span title={t(value === "name" ? "sortName" : "service")}>
+                                {t(value === "name" ? "sortName" : "service")}
+                              </span>
+                            </SketchCheckbox>
+                          ))}
+                        </div>
+                      </fieldset>
+                    ) : null}
+
+                    {props.onServiceTabsPrefsChange ? (
+                      <fieldset className="min-w-0 border-t pt-3">
+                        <legend className="mb-2 text-sm font-medium">Tab</legend>
+                        <div className="flex flex-wrap gap-2">
+                          {(
+                            [
+                              ["name", "serviceTabsSortName"],
+                              ["added_newest", "serviceTabsSortAddedNewest"],
+                              ["added_oldest", "serviceTabsSortAddedOldest"],
+                            ] as const
+                          ).map(([value, labelKey]) => (
+                            <SketchCheckbox
+                              key={value}
+                              className="w-auto"
+                              checked={draftServiceTabs.sort === value}
+                              onCheckedChange={(checked) => {
+                                if (!checked) return
+                                setDraftServiceTabs((current) => ({ ...current, sort: value }))
+                              }}
+                            >
+                              <span title={t(labelKey)}>{t(labelKey)}</span>
+                            </SketchCheckbox>
+                          ))}
+                        </div>
+                      </fieldset>
+                    ) : null}
+
+                    {props.onServiceTabsPrefsChange ? (
+                      <fieldset className="min-w-0 border-t pt-3">
+                        <legend className="mb-2 text-sm font-medium">{t("serviceTabsMisc")}</legend>
+                        <SketchCheckbox
+                          checked={draftServiceTabs.showDisconnected}
+                          onCheckedChange={(showDisconnected) =>
+                            setDraftServiceTabs((current) => ({ ...current, showDisconnected }))
+                          }
+                        >
+                          <span className="truncate" title={t("serviceTabsShowDisconnected")}>
+                            {t("serviceTabsShowDisconnected")}
+                          </span>
+                        </SketchCheckbox>
+                      </fieldset>
+                    ) : null}
+                  </div>
+                </TabsContent>
+              ) : null}
+            </Tabs>
           </aside>
         </div>
 

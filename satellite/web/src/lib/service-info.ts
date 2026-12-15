@@ -1,7 +1,7 @@
 import type { ServiceInstance } from "@/lib/api"
 import { formatKvLines } from "@/lib/api"
 
-export function getServiceTransport(service: ServiceInstance) {
+export function getServiceTransport(service: Pick<ServiceInstance, "transport">) {
   return service.transport.trim().toLowerCase()
 }
 

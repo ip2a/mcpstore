@@ -1,6 +1,6 @@
 use super::catalog::{
-    apply_service_routes, project_catalog_uris, project_prompt_names,
-    resolve_projected_catalog_uri, resolve_projected_prompt, service_route_map,
+    apply_service_routes, resolve_projected_catalog_uri, resolve_projected_prompt,
+    resolve_template_instance, service_route_map, DiscoveryKind,
 };
 use super::search::{
     entries_from_prompts, entries_from_resources, entries_from_templates, parse_search_arguments,
@@ -159,18 +159,13 @@ impl GatewayServer {
             )
             .await;
 
-        let scope_label = match &scope {
-            ScopeRef::Store => "store".to_string(),
-            ScopeRef::Agent { agent_id } => format!("agent:{agent_id}"),
-        };
-        let scope_label = match instance_id {
-            Some(instance_id) => format!("{scope_label} instance:{instance_id}"),
-            None => scope_label,
-        };
-        let scope_label = match session_key.as_deref() {
-            Some(session_key) => format!("{scope_label} session:{session_key}"),
-            None => scope_label,
-        };
+        let mut scope_label = scope_label(&scope);
+        if let Some(instance_id) = instance_id {
+            scope_label.push_str(&format!(" instance:{instance_id}"));
+        }
+        if let Some(session_key) = session_key.as_deref() {
+            scope_label.push_str(&format!(" session:{session_key}"));
+        }
 
         Ok(Self {
             store,
@@ -183,6 +178,33 @@ impl GatewayServer {
             caller,
             call_log,
         })
+    }
+
+    /// Authority snapshot before a native catalog list; discovery rows
+    /// publish only when nothing moved during the read.
+    async fn discovery_capture(&self) -> Option<DiscoveryCapture> {
+        if self.catalog.search_allowed() {
+            self.catalog.discovery_capture().await.ok()
+        } else {
+            None
+        }
+    }
+
+    /// Publish one discovery column from a page just listed. Session and
+    /// instance views are complete by construction; a scope page that skipped
+    /// failed instances is partial and never publishes as the catalog.
+    async fn publish_discovery(
+        &self,
+        capture: Option<DiscoveryCapture>,
+        kind: DiscoveryKind,
+        skipped_instances: usize,
+        entries: Vec<Entry>,
+    ) {
+        if let Some(capture) = capture.filter(|_| skipped_instances == 0) {
+            self.catalog
+                .publish_discovery(capture, kind.entry_kind(), entries.into())
+                .await;
+        }
     }
 
     /// Latest projection issues (down/skipped/degraded) for the panel view.
@@ -392,51 +414,17 @@ impl ServerHandler for GatewayServer {
         _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListResourcesResult, ErrorData>> + '_ {
-        let store = Arc::clone(&self.store);
-        let scope = self.scope.clone();
-        let instance_id = self.instance_id;
-        let session_key = self.session_key.clone();
         async move {
-            // Discovery sampling: capture the authority state before the
-            // native catalog read so the rows publish only when nothing moved.
-            let capture = if self.catalog.search_allowed() {
-                self.catalog.discovery_capture().await.ok()
-            } else {
-                None
-            };
-            let (resources, skipped_instances) =
-                if let Some(session_key) = session_key.as_deref() {
-                    store
-                        .list_resources_in_session(session_key)
-                        .await
-                        .map(|entries| (entries, 0usize))
-                } else if let Some(instance_id) = instance_id {
-                    store
-                        .list_resources_for_instance(instance_id)
-                        .await
-                        .map(|entries| (entries, 0usize))
-                } else {
-                    store
-                        .list_resources_scoped_page(&scope)
-                        .await
-                        .map(|page| (page.entries, page.skipped_instances))
-                }
-                .map_err(map_store_error)?;
-            let resources = apply_service_routes(
-                resources,
-                &service_route_map(&store).await.map_err(map_store_error)?,
-            )?;
-            let resources = project_catalog_uris(resources, "uri", false)?;
-            let resources = deserialize_items::<Resource>(resources, "resource")?;
-            // Session/instance views fail loud (Ok = complete); a scope page
-            // with skipped instances is partial and never publishes as the
-            // catalog.
-            if let Some(capture) = capture.filter(|_| skipped_instances == 0) {
-                let entries = entries_from_resources(&resources);
-                self.catalog
-                    .publish_discovery(capture, EntryKind::Resource, entries.into())
-                    .await;
-            }
+            let capture = self.discovery_capture().await;
+            let page = DiscoveryKind::Resources.read(self).await?.project()?;
+            let resources = deserialize_items::<Resource>(page.payloads, "resource")?;
+            self.publish_discovery(
+                capture,
+                DiscoveryKind::Resources,
+                page.skipped_services.len(),
+                entries_from_resources(&resources),
+            )
+            .await;
             Ok(ListResourcesResult::with_all_items(resources))
         }
     }
@@ -447,46 +435,18 @@ impl ServerHandler for GatewayServer {
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListResourceTemplatesResult, ErrorData>> + '_
     {
-        let store = Arc::clone(&self.store);
-        let scope = self.scope.clone();
-        let instance_id = self.instance_id;
-        let session_key = self.session_key.clone();
         async move {
-            let capture = if self.catalog.search_allowed() {
-                self.catalog.discovery_capture().await.ok()
-            } else {
-                None
-            };
-            let (templates, skipped_instances) =
-                if let Some(session_key) = session_key.as_deref() {
-                    store
-                        .list_resource_templates_in_session(session_key)
-                        .await
-                        .map(|entries| (entries, 0usize))
-                } else if let Some(instance_id) = instance_id {
-                    store
-                        .list_resource_templates_for_instance(instance_id)
-                        .await
-                        .map(|entries| (entries, 0usize))
-                } else {
-                    store
-                        .list_resource_templates_scoped_page(&scope)
-                        .await
-                        .map(|page| (page.entries, page.skipped_instances))
-                }
-                .map_err(map_store_error)?;
-            let templates = apply_service_routes(
-                templates,
-                &service_route_map(&store).await.map_err(map_store_error)?,
-            )?;
-            let templates = project_catalog_uris(templates, "uriTemplate", true)?;
-            let templates = deserialize_items::<ResourceTemplate>(templates, "resource template")?;
-            if let Some(capture) = capture.filter(|_| skipped_instances == 0) {
-                let entries = entries_from_templates(&templates);
-                self.catalog
-                    .publish_discovery(capture, EntryKind::ResourceTemplate, entries.into())
-                    .await;
-            }
+            let capture = self.discovery_capture().await;
+            let page = DiscoveryKind::Templates.read(self).await?.project()?;
+            let templates =
+                deserialize_items::<ResourceTemplate>(page.payloads, "resource template")?;
+            self.publish_discovery(
+                capture,
+                DiscoveryKind::Templates,
+                page.skipped_services.len(),
+                entries_from_templates(&templates),
+            )
+            .await;
             Ok(ListResourceTemplatesResult::with_all_items(templates))
         }
     }
@@ -524,8 +484,28 @@ impl ServerHandler for GatewayServer {
                 resources,
                 &service_route_map(&store).await.map_err(map_store_error)?,
             )?;
-            let (instance_id, original_uri, service_name) =
-                resolve_projected_catalog_uri(&resources, "uri", false, &request.uri)?;
+            let listed = resolve_projected_catalog_uri(&resources, "uri", false, &request.uri);
+            let (instance_id, original_uri, service_name, uri_template) = match listed {
+                Ok((instance_id, original_uri, service_name)) => {
+                    (instance_id, original_uri, service_name, None)
+                }
+                // Not listed: a concrete URI of a template the mount lists.
+                Err(error) if error.code == rmcp::model::ErrorCode::INVALID_PARAMS => {
+                    let templates = DiscoveryKind::Templates.read(self).await?;
+                    let Some(instance) =
+                        resolve_template_instance(&templates.payloads, &request.uri)?
+                    else {
+                        return Err(error);
+                    };
+                    (
+                        instance.instance_id,
+                        instance.uri,
+                        instance.service_name,
+                        Some(instance.uri_template),
+                    )
+                }
+                Err(error) => return Err(error),
+            };
             call.record.instance_id = Some(instance_id);
             call.record.service_name = service_name.clone();
             call.record.upstream_name = Some(original_uri.clone());
@@ -533,13 +513,22 @@ impl ServerHandler for GatewayServer {
             call.record.routing_ms = Some(call.started.elapsed().as_millis() as u64);
             call.publish();
             call.set_phase(super::GatewayCallPhase::CallingUpstream);
-            let result = store
-                .read_resource_scoped_with_trace(
-                    instance_id,
-                    &original_uri,
-                    Arc::clone(&call.trace),
-                )
-                .await;
+            let trace = Arc::clone(&call.trace);
+            let result = match uri_template {
+                Some(template) => {
+                    store
+                        .read_resource_of_template_scoped_with_trace(
+                            instance_id,
+                            &template,
+                            &original_uri,
+                            trace,
+                        )
+                        .await
+                }
+                None => store
+                    .read_resource_scoped_with_trace(instance_id, &original_uri, trace)
+                    .await,
+            };
             let error = result.as_ref().err().map(ToString::to_string);
             call.finish(result.is_ok(), error);
             deserialize_item::<ReadResourceResult>(
@@ -555,45 +544,17 @@ impl ServerHandler for GatewayServer {
         _request: Option<PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListPromptsResult, ErrorData>> + '_ {
-        let store = Arc::clone(&self.store);
-        let scope = self.scope.clone();
-        let instance_id = self.instance_id;
-        let session_key = self.session_key.clone();
         async move {
-            let capture = if self.catalog.search_allowed() {
-                self.catalog.discovery_capture().await.ok()
-            } else {
-                None
-            };
-            let (prompts, skipped_instances) = if let Some(session_key) = session_key.as_deref() {
-                store
-                    .list_prompts_in_session(session_key)
-                    .await
-                    .map(|entries| (entries, 0usize))
-            } else if let Some(instance_id) = instance_id {
-                store
-                    .list_prompts_for_instance(instance_id)
-                    .await
-                    .map(|entries| (entries, 0usize))
-            } else {
-                store
-                    .list_prompts_scoped_page(&scope)
-                    .await
-                    .map(|page| (page.entries, page.skipped_instances))
-            }
-            .map_err(map_store_error)?;
-            let prompts = apply_service_routes(
-                prompts,
-                &service_route_map(&store).await.map_err(map_store_error)?,
-            )?;
-            let prompts = project_prompt_names(prompts)?;
-            let prompts = deserialize_items::<Prompt>(prompts, "prompt")?;
-            if let Some(capture) = capture.filter(|_| skipped_instances == 0) {
-                let entries = entries_from_prompts(&prompts);
-                self.catalog
-                    .publish_discovery(capture, EntryKind::Prompt, entries.into())
-                    .await;
-            }
+            let capture = self.discovery_capture().await;
+            let page = DiscoveryKind::Prompts.read(self).await?.project()?;
+            let prompts = deserialize_items::<Prompt>(page.payloads, "prompt")?;
+            self.publish_discovery(
+                capture,
+                DiscoveryKind::Prompts,
+                page.skipped_services.len(),
+                entries_from_prompts(&prompts),
+            )
+            .await;
             Ok(ListPromptsResult::with_all_items(prompts))
         }
     }
@@ -873,51 +834,7 @@ impl ServerHandler for GatewayServer {
                         Err(error) => return Ok(llm_error_result(&error)),
                     };
 
-                    let mut content = Vec::with_capacity(result.content.len());
-                    for item in result.content {
-                        match item {
-                            ContentItem::Text { text, .. } => {
-                                content.push(ContentBlock::text(text));
-                            }
-                            ContentItem::Image {
-                                data, mime_type, ..
-                            } => {
-                                content.push(ContentBlock::image(data, mime_type));
-                            }
-                            ContentItem::Audio {
-                                data, mime_type, ..
-                            } => {
-                                content.push(ContentBlock::audio(data, mime_type));
-                            }
-                            ContentItem::Resource { resource, .. } => {
-                                content.push(
-                                    match serde_json::from_value::<ResourceContents>(resource) {
-                                        Ok(resource) => ContentBlock::resource(resource),
-                                        Err(error) => ContentBlock::text(format!(
-                                            "Failed to decode resource content: {error}"
-                                        )),
-                                    },
-                                );
-                            }
-                            ContentItem::ResourceLink { resource, .. } => {
-                                content.push(match serde_json::from_value::<Resource>(resource) {
-                                    Ok(resource) => ContentBlock::resource_link(resource),
-                                    Err(error) => ContentBlock::text(format!(
-                                        "Failed to decode resource link: {error}"
-                                    )),
-                                });
-                            }
-                        }
-                    }
-
-                    let mut call_result = if result.is_error {
-                        CallToolResult::error(content)
-                    } else {
-                        CallToolResult::success(content)
-                    };
-                    call_result.structured_content = result.structured_content;
-
-                    Ok(CallToolResponse::Complete(call_result))
+                    Ok(project_call_result(result))
                 })
                 .await
                 .unwrap_or_else(|_| {
@@ -964,7 +881,8 @@ impl ServerHandler for GatewayServer {
     }
 }
 
-fn scope_label(scope: &mcpstore::ScopeRef) -> String {
+/// `store` or `agent:<id>`: the scope as the gateway labels it in telemetry.
+pub(super) fn scope_label(scope: &mcpstore::ScopeRef) -> String {
     match scope {
         mcpstore::ScopeRef::Store => "store".to_string(),
         mcpstore::ScopeRef::Agent { agent_id } => format!("agent:{agent_id}"),
@@ -1007,6 +925,55 @@ fn record_management_call(
     telemetry.record(record);
 }
 
+/// A completed tool call as the gateway answers it: the result as it came
+/// — content kinds, `isError`, structured content and `_meta` untouched, so a
+/// lazy sign-in refusal (`mcp/www_authenticate`) still reads as one.
+pub(super) fn project_call_result(result: mcpstore::ToolCallResult) -> CallToolResponse {
+    let mut content = Vec::with_capacity(result.content.len());
+    for item in result.content {
+        match item {
+            ContentItem::Text { text, .. } => {
+                content.push(ContentBlock::text(text));
+            }
+            ContentItem::Image {
+                data, mime_type, ..
+            } => {
+                content.push(ContentBlock::image(data, mime_type));
+            }
+            ContentItem::Audio {
+                data, mime_type, ..
+            } => {
+                content.push(ContentBlock::audio(data, mime_type));
+            }
+            ContentItem::Resource { resource, .. } => {
+                content.push(match serde_json::from_value::<ResourceContents>(resource) {
+                    Ok(resource) => ContentBlock::resource(resource),
+                    Err(error) => {
+                        ContentBlock::text(format!("Failed to decode resource content: {error}"))
+                    }
+                });
+            }
+            ContentItem::ResourceLink { resource, .. } => {
+                content.push(match serde_json::from_value::<Resource>(resource) {
+                    Ok(resource) => ContentBlock::resource_link(resource),
+                    Err(error) => {
+                        ContentBlock::text(format!("Failed to decode resource link: {error}"))
+                    }
+                });
+            }
+        }
+    }
+
+    let mut call_result = if result.is_error {
+        CallToolResult::error(content)
+    } else {
+        CallToolResult::success(content)
+    };
+    call_result.structured_content = result.structured_content;
+    call_result.meta = result.meta.map(rmcp::model::MetaObject);
+    CallToolResponse::Complete(call_result)
+}
+
 /// LLM-facing tool failure: `isError: true` plus one text block carrying the
 /// structured failure payload (code/message/hint/retryable).
 pub(super) fn llm_error_result(error: &mcpstore::Error) -> CallToolResponse {
@@ -1021,4 +988,22 @@ pub(super) fn llm_error_result(error: &mcpstore::Error) -> CallToolResponse {
     CallToolResponse::Complete(CallToolResult::error(vec![ContentBlock::text(
         Value::Object(payload).to_string(),
     )]))
+}
+
+/// Whether a tool's error result is the gateway's own envelope for a call it
+/// stopped waiting for (`CallTimedOut`): the tool may still be running, and
+/// nothing in the answer says whether it was carried out.
+pub(crate) fn call_left_pending(result: &Value) -> bool {
+    let Some([block]) = result["content"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    if result["isError"] != Value::Bool(true) || block["type"] != "text" {
+        return false;
+    }
+    match serde_json::from_str::<Value>(block["text"].as_str().unwrap_or_default()) {
+        Ok(envelope) if envelope["message"].is_string() && envelope["retryable"].is_boolean() => {
+            envelope["code"] == mcpstore::error::FailureCode::CallTimedOut.as_str()
+        }
+        _ => false,
+    }
 }

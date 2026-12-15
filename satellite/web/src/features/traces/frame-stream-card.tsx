@@ -142,7 +142,7 @@ export function FrameStreamCard(props: {
             ) : null}
             {props.historySlot ? (
               <TabsTrigger value="history" className="flex-none">
-                Log
+                {t("log")}
               </TabsTrigger>
             ) : null}
             {props.projectionSlot ? (
@@ -151,7 +151,7 @@ export function FrameStreamCard(props: {
               </TabsTrigger>
             ) : null}
             <TabsTrigger value="sessions" className="flex-none">
-              Sessions
+              {t("sessions")}
             </TabsTrigger>
           </WorkspaceTabsList>
           <div className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2">

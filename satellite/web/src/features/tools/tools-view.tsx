@@ -19,9 +19,11 @@ import {
 } from "@/components/shared/workspace-page-header"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
+import { PaginationControls } from "@/components/shared/pagination-controls"
 import { useServiceTabsPrefsMutation } from "@/features/mcp-registry/use-service-tabs-prefs-mutation"
 import { ToolsFilterDialog, type ToolSortBy } from "@/features/tools/tools-filter-dialog"
 import { useToolsRegistry } from "@/features/tools/use-tools-registry"
+import { usePagedList } from "@/hooks/use-pagination"
 import { useI18n } from "@/lib/i18n-context"
 import type { AgentItem, ServiceInstance, ToolInfo } from "@/lib/api"
 import { toolKey } from "@/lib/tool-info"
@@ -39,20 +41,20 @@ export function ToolsView(props: {
   const { saveServiceTabsPrefs } = useServiceTabsPrefsMutation()
   const {
     activeFilterCount,
-    agentId,
     agentIds,
+    allInstances,
+    scopedInstances,
     error,
     errorMessage,
     loadTools,
     loading,
     query,
-    scope,
+    scopeKeys,
     instanceId,
     scopeInstances,
     serviceTabsPrefs,
-    setAgentId,
     setQuery,
-    setScope,
+    setScopeKeys,
     setInstanceId,
     clearToolPolicy,
     setVisibilityFilter,
@@ -60,36 +62,35 @@ export function ToolsView(props: {
     visibleTools,
   } = useToolsRegistry({ agents: props.agents, services: props.services })
 
-  // Breadcrumb / deep-link: switch scope filter then land on the service tab once.
+  // Breadcrumb / deep-link: land on the service tab once it is visible.
   const focusInstanceId = props.focusInstanceId
   const onFocusConsumed = props.onFocusConsumed
   useEffect(() => {
     if (!focusInstanceId) return
-    const focused = props.services.find((service) => service.instance_id === focusInstanceId)
-    if (focused?.scope.type === "agent") {
-      if (scope !== "agent" || agentId !== focused.scope.agent_id) {
-        setScope("agent")
-        setAgentId(focused.scope.agent_id)
+    if (!scopeInstances.some((instance) => instance.instance_id === focusInstanceId)) {
+      if (loading || !allInstances.some((instance) => instance.instance_id === focusInstanceId))
         return
+      if (!scopedInstances.some((instance) => instance.instance_id === focusInstanceId)) {
+        setScopeKeys(null)
+      } else if (visibilityFilter !== "all") {
+        setVisibilityFilter("all")
       }
-    } else if (focused && scope !== "store") {
-      setScope("store")
       return
     }
-    if (!scopeInstances.some((instance) => instance.instance_id === focusInstanceId)) return
     if (instanceId !== focusInstanceId) setInstanceId(focusInstanceId)
     onFocusConsumed?.()
   }, [
-    agentId,
     focusInstanceId,
     instanceId,
     onFocusConsumed,
-    props.services,
-    scope,
     scopeInstances,
-    setAgentId,
+    loading,
+    allInstances,
+    scopedInstances,
+    visibilityFilter,
+    setVisibilityFilter,
     setInstanceId,
-    setScope,
+    setScopeKeys,
   ])
 
   const sortedTools = useMemo(() => {
@@ -122,6 +123,14 @@ export function ToolsView(props: {
       serviceTabs.find((tab) => tab.id === instanceId)?.label ||
       t("filterAll"),
   )
+  const scopeLabel =
+    scopeKeys === null
+      ? t("filterAll")
+      : scopeKeys.length === 0
+        ? "0"
+        : scopeKeys
+            .map((key) => (key === "store" ? t("store") : `${t("agent")} · ${key.slice(6)}`))
+            .join(", ")
   const isAllServices = instanceId === "all"
   const listCrumbs = isAllServices
     ? [
@@ -136,7 +145,7 @@ export function ToolsView(props: {
                 store: t("store"),
                 all: t("filterAll"),
               })
-            : breadcrumbUppercase(scope === "agent" ? agentId || t("agent") : t("store")),
+            : breadcrumbUppercase(scopeLabel),
           onClick: () => setInstanceId("all"),
         },
         { label: serviceTabLabel },
@@ -149,11 +158,7 @@ export function ToolsView(props: {
       <WorkspaceBreadcrumb
         ariaLabel={t("breadcrumb")}
         crumbs={listCrumbs}
-        subtitle={t("toolRegistryDescription", {
-          count: visibleTools.length,
-          scope:
-            scope === "agent" ? t("agentScopeLabel", { agentId: agentId || "-" }) : t("storeScope"),
-        })}
+        subtitle={t("toolRegistryDescription")}
       />
 
       <PanelCard className="h-full min-h-0 flex-1 gap-0 p-0">
@@ -175,11 +180,10 @@ export function ToolsView(props: {
               />
               <ToolsFilterDialog
                 activeFilterCount={activeFilterCount}
-                agentId={agentId}
                 agentIds={agentIds}
                 hideServiceFilter
                 instanceId={instanceId}
-                onAgentIdChange={setAgentId}
+                noun={t("navTools")}
                 onClearPolicy={
                   instanceId !== "all"
                     ? () => {
@@ -191,11 +195,11 @@ export function ToolsView(props: {
                     : undefined
                 }
                 onInstanceIdChange={setInstanceId}
-                onScopeChange={setScope}
+                onScopeKeysChange={setScopeKeys}
                 onServiceTabsPrefsChange={(prefs) => void saveServiceTabsPrefs(prefs)}
                 onSort={setSortBy}
                 onVisibilityFilterChange={setVisibilityFilter}
-                scope={scope}
+                scopeKeys={scopeKeys}
                 scopeInstances={scopeInstances}
                 serviceTabsPrefs={serviceTabsPrefs}
                 sortBy={sortBy}
@@ -217,6 +221,7 @@ export function ToolsView(props: {
                   loading={loading}
                   loadTools={loadTools}
                   onOpenTool={props.onOpenTool}
+                  resetKeys={[query, sortBy, scopeKeys, visibilityFilter]}
                   tools={sortedTools}
                 />
               ) : null}
@@ -234,6 +239,7 @@ function ToolsTabContent({
   loadTools,
   loading,
   onOpenTool,
+  resetKeys,
   tools,
 }: {
   error: unknown
@@ -241,9 +247,11 @@ function ToolsTabContent({
   loadTools: () => void
   loading: boolean
   onOpenTool: (instanceId: string, toolName: string) => void
+  resetKeys: readonly unknown[]
   tools: Array<{ instance: ServiceInstance; tool: ToolInfo }>
 }) {
   const { t } = useI18n()
+  const { pageItems, pager } = usePagedList(tools, resetKeys)
 
   if (error) {
     return <PageError title={t("toolsFailedToLoad")} message={errorMessage} onRefresh={loadTools} />
@@ -254,30 +262,27 @@ function ToolsTabContent({
   }
 
   if (!tools.length) {
-    return (
-      <PageEmpty
-        title={t("noTools")}
-        description={t("noToolsScopeDescription")}
-        onRefresh={loadTools}
-      />
-    )
+    return <PageEmpty title={t("noToolsFound")} />
   }
 
   return (
-    <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
-      <FluidCardGrid>
-        {tools.map(({ instance, tool }) => {
-          const key = toolKey(instance.instance_id, tool)
-          return (
-            <ToolListCard
-              key={key}
-              instance={instance}
-              tool={tool}
-              onSelect={() => onOpenTool(instance.instance_id, tool.name)}
-            />
-          )
-        })}
-      </FluidCardGrid>
-    </ScrollPane>
+    <>
+      <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-2">
+        <FluidCardGrid>
+          {pageItems.map(({ instance, tool }) => {
+            const key = toolKey(instance.instance_id, tool)
+            return (
+              <ToolListCard
+                key={key}
+                instance={instance}
+                tool={tool}
+                onSelect={() => onOpenTool(instance.instance_id, tool.name)}
+              />
+            )
+          })}
+        </FluidCardGrid>
+      </ScrollPane>
+      <PaginationControls {...pager} />
+    </>
   )
 }

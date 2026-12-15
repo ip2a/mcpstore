@@ -63,8 +63,27 @@ export async function addServiceFromConfig(input: {
   config: Record<string, unknown>
   lifecycle?: ServiceLifecycleConfig
   handshakeMode?: HandshakeMode
+  protocolVersion?: string
 }) {
+  const base = { ...input.config }
   const descriptor: ScopeDescriptor = {}
+  if ("auth" in base || "auth_method" in base) {
+    // Older definitions may already own a shared grant. Preserve that base
+    // exactly; the form describes authentication for the selected scope.
+    const native = await api<{ mcpServers: Record<string, Record<string, unknown>> }>(
+      "/config?format=native",
+    )
+    if (Object.prototype.hasOwnProperty.call(native.mcpServers, input.name)) {
+      const definition = native.mcpServers[input.name]
+      const scopeConfig: Record<string, unknown> = {}
+      for (const key of ["auth", "auth_method"]) {
+        if (key in base) scopeConfig[key] = base[key]
+        if (key in definition) base[key] = definition[key]
+        else delete base[key]
+      }
+      descriptor.config = scopeConfig
+    }
+  }
   const scopes =
     input.scope.type === "store"
       ? { store: descriptor }
@@ -74,13 +93,16 @@ export async function addServiceFromConfig(input: {
       ? (input.config._mcpstore as Record<string, unknown>)
       : {}
   const payload = {
-    ...input.config,
+    ...base,
     _mcpstore: {
       ...existing,
       scopes,
       ...(input.lifecycle ? { lifecycle: input.lifecycle } : {}),
       ...(input.handshakeMode && input.handshakeMode !== "auto"
         ? { handshake_mode: input.handshakeMode }
+        : {}),
+      ...(input.protocolVersion && input.protocolVersion !== "auto"
+        ? { protocol_version: input.protocolVersion }
         : {}),
     },
   }
@@ -118,6 +140,9 @@ export async function updateServiceScope(input: UpdateServiceScopeInput) {
     ...(input.lifecycle ? { lifecycle: input.lifecycle } : {}),
     ...(input.handshakeMode && input.handshakeMode !== "auto"
       ? { handshake_mode: input.handshakeMode }
+      : {}),
+    ...(input.protocolVersion && input.protocolVersion !== "auto"
+      ? { protocol_version: input.protocolVersion }
       : {}),
   }
   const path =
@@ -180,6 +205,34 @@ export async function clearServiceClientSecret(input: { serviceName: string; sco
       ? "scope=store"
       : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
   return api(`/services/${encodeURIComponent(input.serviceName)}/auth/client-secret?${query}`, {
+    method: "DELETE",
+  })
+}
+
+/** Saves a PEM private key into the system keyring: the `private_key_jwt`
+ * client key or the jwt-bearer signing key. */
+export async function saveServicePrivateKey(input: {
+  serviceName: string
+  scope: ScopeRef
+  privateKeyPem: string
+}) {
+  const query =
+    input.scope.type === "store"
+      ? "scope=store"
+      : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
+  return api(`/services/${encodeURIComponent(input.serviceName)}/auth/private-key?${query}`, {
+    method: "POST",
+    body: JSON.stringify({ private_key_pem: input.privateKeyPem }),
+  })
+}
+
+/** Removes a previously saved private key from the system keyring. */
+export async function clearServicePrivateKey(input: { serviceName: string; scope: ScopeRef }) {
+  const query =
+    input.scope.type === "store"
+      ? "scope=store"
+      : `scope=agent&agent_id=${encodeURIComponent(input.scope.agent_id)}`
+  return api(`/services/${encodeURIComponent(input.serviceName)}/auth/private-key?${query}`, {
     method: "DELETE",
   })
 }

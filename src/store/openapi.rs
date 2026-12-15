@@ -354,6 +354,7 @@ impl MCPStore {
             scopes: scopes.clone(),
             lifecycle: None,
             handshake_mode: None,
+            protocol_version: None,
             base_revision: 1,
             metadata: serde_json::Map::new(),
             added_time: now,

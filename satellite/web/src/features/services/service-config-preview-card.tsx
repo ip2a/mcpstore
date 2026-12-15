@@ -50,6 +50,9 @@ export function ServiceConfigPreviewCard({
   )
   const [previewText, setPreviewText] = useState(serialized)
   const [parseError, setParseError] = useState<string | null>(null)
+  /** True while the editor text is not derivable from the form fields (user
+   * typing or a parse failure); blocks form → text sync so it never clobbers
+   * in-progress edits. Cleared once the text parses cleanly. */
   const [previewDirty, setPreviewDirty] = useState(false)
 
   useEffect(() => {
@@ -63,21 +66,25 @@ export function ServiceConfigPreviewCard({
     }
   }, [previewDirty, serialized])
 
-  useEffect(() => {
-    setPreviewDirty(false)
-  }, [previewFormat])
-
   function onPreviewChange(text: string) {
     setPreviewText(text)
     setPreviewDirty(true)
     try {
       const imported = parseImportedServiceConfig(previewFormat, text)
-      onFieldsChange(configToFields(imported.config))
+      const nextFields = configToFields(imported.config)
+      onFieldsChange(nextFields)
       if (imported.name?.trim()) {
         onNameChange?.(imported.name.trim())
       }
+      const canonical = serializeConfigFields(nextFields, previewFormat)
       setParseError(null)
       setPreviewDirty(false)
+      // Show the normalized result instead of the raw paste: aliases resolved,
+      // unknown client fields folded in, consistent formatting. Skipped when
+      // identical so editing inside a valid document never moves the caret.
+      if (canonical !== text) {
+        setPreviewText(canonical)
+      }
     } catch (err) {
       setParseError(err instanceof Error ? err.message : "Invalid config")
     }
@@ -89,6 +96,10 @@ export function ServiceConfigPreviewCard({
       return
     }
     setCliOpen(false)
+    if ((value as ServiceConfigFormat) !== previewFormat) {
+      setParseError(null)
+      setPreviewDirty(false)
+    }
     onPreviewFormatChange(value as ServiceConfigFormat)
   }
 

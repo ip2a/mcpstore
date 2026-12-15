@@ -6,6 +6,7 @@ import { useNavigate } from "react-router-dom"
 import { toast } from "sonner"
 
 import { PathBrowser } from "@/components/shared/path-browser"
+import { DIALOG_CONTENT_SIZE } from "@/components/shared/dialog-size"
 import { UiverseSearchInput } from "@/components/shared/uiverse-search-input"
 import { PageError, PageSkeleton } from "@/components/shared/page-states"
 import { PanelCard } from "@/components/shared/panel-card"
@@ -32,7 +33,6 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { Switch } from "@/components/ui/switch"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   useClientPluginMarketQuery,
   useClientPluginsQuery,
@@ -40,8 +40,13 @@ import {
 import { writeClientsWorkspace } from "@/features/clients/clients-workspace-cache"
 import { useClientLifecycle, useClientsQuery } from "@/features/clients/queries"
 import { ClientMcpEntryDialog } from "@/features/clients/client-mcp-entry-dialog"
+import { ClientMcpAddDialog } from "@/features/clients/client-mcp-add-dialog"
 import { sourceLabel } from "@/features/clients/mcp-source"
-import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
+import {
+  SettingsActionRow,
+  SettingsRow,
+  SettingsSection,
+} from "@/features/settings/settings-section"
 import { useStickyListOrder } from "@/hooks/use-sticky-list-order"
 import { useI18n } from "@/lib/i18n-context"
 import {
@@ -141,6 +146,7 @@ export function ClientsView({
   const [showRemaining, setShowRemaining] = useState(false)
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null)
   const [addOpen, setAddOpen] = useState(false)
+  const [mcpAddScope, setMcpAddScope] = useState<"user" | "project_shared" | null>(null)
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false)
   const [clearingWorkspace, setClearingWorkspace] = useState(false)
   const [deletingClient, setDeletingClient] = useState<ClientInventory | null>(null)
@@ -292,7 +298,7 @@ export function ClientsView({
   const breadcrumb = selectedClient ? (
     <WorkspaceBreadcrumb
       ariaLabel={t("clientsWorkspaceTitle")}
-      subtitle={t("clientsMcpCount", { count: items.length })}
+      subtitle={t("clientsDetailDescription")}
       crumbs={[
         {
           label: t("clientsWorkspaceTitle"),
@@ -306,7 +312,7 @@ export function ClientsView({
   ) : (
     <WorkspacePageHeader
       title={<h1 className="text-lg font-semibold">{t("clientsWorkspaceTitle")}</h1>}
-      subtitle={t("clientsWorkspaceDescription", { count: filteredClients.length })}
+      subtitle={t("clientsWorkspaceDescription")}
     />
   )
 
@@ -343,7 +349,7 @@ export function ClientsView({
         ) : selectedClient ? (
           <ScrollPane className="min-h-0 flex-1" innerClassName="px-4 py-4">
             <section className="flex flex-col gap-6">
-              <SettingsSection title={t("clientsServersGlobal")}>
+              <SettingsSection title={`${t("clientsServersGlobal")} · ${globalItems.length}`}>
                 {documentQuery.isPending ? (
                   <div className="px-4 py-3.5">
                     <PageSkeleton />
@@ -376,12 +382,12 @@ export function ClientsView({
                     />
                   ))
                 )}
-                <SettingsCardAddRow />
+                <ClientMcpAddRow onAdd={() => setMcpAddScope("user")} />
               </SettingsSection>
 
               {workspace.trim() ? (
                 <SettingsSection
-                  title={workspaceLabel}
+                  title={`${workspaceLabel} · ${projectItems.length}`}
                   titleAction={
                     <Button
                       type="button"
@@ -428,19 +434,16 @@ export function ClientsView({
                       />
                     ))
                   )}
-                  <SettingsCardAddRow />
+                  <ClientMcpAddRow onAdd={() => setMcpAddScope("project_shared")} />
                 </SettingsSection>
               ) : null}
 
               <SettingsSection title={t("clientMcpSelectDirectory")}>
-                <SettingsRow
+                <SettingsActionRow
                   title={t("clientMcpSelectDirectory")}
                   description={t("clientMcpWorkspaceHint")}
-                >
-                  <Button size="sm" onClick={() => setWorkspacePickerOpen(true)}>
-                    {t("clientMcpSelectDirectory")}
-                  </Button>
-                </SettingsRow>
+                  onClick={() => setWorkspacePickerOpen(true)}
+                />
               </SettingsSection>
             </section>
           </ScrollPane>
@@ -509,17 +512,13 @@ export function ClientsView({
                 </SettingsSection>
               )}
               <SettingsSection title={t("clientsAddCardLabel")}>
-                <SettingsRow
+                <SettingsActionRow
                   title={t("clientsAddCardLabel")}
                   description={t("clientsDetectedNotInstalled", {
                     count: detectedNotInstalledCount,
                   })}
-                >
-                  <Button size="sm" onClick={() => setAddOpen(true)}>
-                    <PlusIcon data-icon="inline-start" />
-                    {t("clientsAddCardLabel")}
-                  </Button>
-                </SettingsRow>
+                  onClick={() => setAddOpen(true)}
+                />
               </SettingsSection>
             </section>
           </ScrollPane>
@@ -535,6 +534,17 @@ export function ClientsView({
           workspace={workspace}
           initialTab="edit"
           onClose={() => setEditingEntryId(null)}
+        />
+      ) : null}
+
+      {selectedClient && documentQuery.data && mcpAddScope ? (
+        <ClientMcpAddDialog
+          key={`${selectedClient.id}:add:${mcpAddScope}:${workspace}`}
+          client={selectedClient}
+          doc={documentQuery.data}
+          initialScope={mcpAddScope}
+          workspace={workspace}
+          onClose={() => setMcpAddScope(null)}
         />
       ) : null}
 
@@ -612,13 +622,15 @@ export function ClientsView({
   )
 }
 
-/** Footer row matching clients "Show remaining" height; action TBD. */
-function SettingsCardAddRow() {
+/** Footer "add MCP" row for one document section in an agent's config. */
+function ClientMcpAddRow({ onAdd }: { onAdd: () => void }) {
+  const { t } = useI18n()
   return (
     <button
       type="button"
       className="flex w-full items-center justify-center gap-1 px-4 py-3 text-sm text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
-      aria-label="Add"
+      aria-label={t("add")}
+      onClick={onAdd}
     >
       <PlusIcon className="size-4" />
     </button>
@@ -768,14 +780,14 @@ function WorkspacePathDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-3xl" aria-describedby={undefined}>
-        <DialogHeader>
+      <DialogContent className={DIALOG_CONTENT_SIZE} aria-describedby={undefined}>
+        <DialogHeader className="shrink-0 border-b px-6 py-4">
           <DialogTitle>{t("clientMcpWorkspaceDialogTitle")}</DialogTitle>
         </DialogHeader>
-        <div className="flex h-[min(60vh,28rem)] min-h-0 flex-col overflow-hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-6 py-4">
           <PathBrowser active={open} initialPath={path} onPathChange={setPath} />
         </div>
-        <DialogFooter>
+        <DialogFooter className="shrink-0 border-t px-6 py-3.5">
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             {t("cancel")}
           </Button>
@@ -805,9 +817,8 @@ function AddAgentDialog({
   onBrowseMarket: () => void
 }) {
   const { t } = useI18n()
-  const [tab, setTab] = useState<"path" | "market">("path")
   const [path, setPath] = useState<string | null>(null)
-  const canConfirm = tab === "path" && Boolean(path?.trim())
+  const canConfirm = Boolean(path?.trim())
 
   function handleConfirm() {
     if (!canConfirm) return
@@ -817,48 +828,25 @@ function AddAgentDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-3xl" aria-describedby={undefined}>
-        <DialogHeader>
+      <DialogContent className={DIALOG_CONTENT_SIZE} aria-describedby={undefined}>
+        <DialogHeader className="shrink-0 border-b px-6 py-4">
           <DialogTitle>{t("clientsAddTitle")}</DialogTitle>
         </DialogHeader>
-        <Tabs
-          value={tab}
-          onValueChange={(value) => setTab(value as "path" | "market")}
-          className="flex h-[min(60vh,28rem)] min-h-0 flex-col gap-2"
-        >
-          <TabsList variant="line" className="h-9 w-full shrink-0 justify-start">
-            <TabsTrigger value="path" className="flex-none">
-              {t("clientsAddTabPath")}
-            </TabsTrigger>
-            <TabsTrigger value="market" className="flex-none">
-              {t("clientsAddMarket")}
-            </TabsTrigger>
-          </TabsList>
-
-          <TabsContent value="path" className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
-            <PathBrowser
-              active={open && tab === "path"}
-              initialPath={path}
-              onPathChange={setPath}
-            />
-          </TabsContent>
-
-          <TabsContent
-            value="market"
-            className="mt-0 flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden"
-          >
-            <Button variant="outline" onClick={onBrowseMarket}>
-              {t("clientsAddMarketMore")}
+        <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden px-6 py-4">
+          <PathBrowser active={open} initialPath={path} onPathChange={setPath} />
+        </div>
+        <DialogFooter className="shrink-0 border-t px-6 py-3.5 sm:justify-between">
+          <Button variant="outline" onClick={onBrowseMarket}>
+            {t("clientsAddMarketMore")}
+          </Button>
+          <div className="flex flex-col-reverse gap-2 sm:flex-row">
+            <Button variant="outline" onClick={() => onOpenChange(false)}>
+              {t("cancel")}
             </Button>
-          </TabsContent>
-        </Tabs>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
-            {t("cancel")}
-          </Button>
-          <Button disabled={!canConfirm} onClick={handleConfirm}>
-            {t("confirm")}
-          </Button>
+            <Button disabled={!canConfirm} onClick={handleConfirm}>
+              {t("confirm")}
+            </Button>
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

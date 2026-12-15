@@ -66,11 +66,12 @@ impl McpConnection {
         Self {
             instance_id,
             name,
-            config,
+            config: config.clone(),
             client: None,
             stdio_process: None,
             auth_coordinator,
-            handler: McpStoreClientHandler::new(instance_id, registry, event_bus.clone()),
+            handler: McpStoreClientHandler::new(instance_id, registry, event_bus.clone())
+                .with_protocol_version(crate::transport::pinned_protocol_version(&config)),
             event_bus,
             subscription_task: None,
             frame_telemetry,
@@ -93,6 +94,12 @@ impl McpConnection {
                 .as_ref()
                 .map(StdioProcess::is_running)
                 .unwrap_or(true)
+    }
+
+    /// PID of the stdio service process, `None` for HTTP transports or when
+    /// not connected.
+    pub(in crate::transport) fn stdio_pid(&self) -> Option<u32> {
+        self.stdio_process.as_ref().and_then(StdioProcess::pid)
     }
 
     #[cfg(test)]
@@ -253,6 +260,11 @@ impl McpConnection {
         self.instance_id
     }
 
+    /// The service name every message of this connection is labelled with.
+    pub(in crate::transport) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(in crate::transport) fn open_elicitation_session(
         &self,
         options: crate::transport::McpElicitationSessionOptions,
@@ -278,6 +290,11 @@ impl McpConnection {
         &self,
     ) -> tokio::sync::broadcast::Receiver<rmcp::model::ProgressNotificationParam> {
         self.handler.subscribe_progress()
+    }
+
+    /// The resource URL a `WWW-Authenticate` challenge is keyed by.
+    pub(in crate::transport) fn resource_url(&self) -> Option<&str> {
+        self.config.url.as_deref()
     }
 
     pub(in crate::transport) fn execution_auth(
@@ -336,26 +353,18 @@ impl McpConnection {
             return fallback;
         }
         match self.auth_coordinator.status(self.instance_id).await {
-            AuthStatus::Unauthenticated => {
-                let required = self
-                    .auth_coordinator
-                    .auth_required(self.instance_id, &self.config.auth);
-                Error::new(FailureCode::ConnectionAuthRequired, required.to_string())
-                    .with_context(ErrorContext::Auth { required })
-            }
+            AuthStatus::Unauthenticated => crate::transport::auth_required_error(
+                &self.name,
+                self.auth_coordinator
+                    .auth_required(self.instance_id, &self.config.auth),
+            ),
             AuthStatus::ScopeUpgradeRequired => {
                 let required_scope = self.auth_coordinator.required_scope(self.instance_id).await;
-                Error::new(
-                    FailureCode::ConnectionScope,
-                    format!(
-                        "insufficient OAuth scope for service instance {}, required: {required_scope:?}",
-                        self.instance_id
-                    ),
-                )
-                .with_context(ErrorContext::Scope {
-                    instance_id: self.instance_id,
+                crate::transport::insufficient_scope_error(
+                    &self.name,
+                    self.instance_id,
                     required_scope,
-                })
+                )
             }
             _ => fallback,
         }

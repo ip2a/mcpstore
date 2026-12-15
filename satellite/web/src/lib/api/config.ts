@@ -52,6 +52,8 @@ import type { ExposeConfig, GatewayBoot } from "./clients"
 export type McpHubOptions = {
   scope?: "store" | "agent"
   agentId?: string
+  /** Extra dedicated agent mounts (`/mcp/<id>`), comma-joined into the query. */
+  agentScopes?: string[]
   transport: "stdio" | "streamable-http"
   host?: string
   port?: number
@@ -85,6 +87,7 @@ function mcpHubQuery(options: McpHubOptions) {
   return buildQuery({
     scope: options.scope,
     agent_id: options.agentId,
+    agent_scopes: options.agentScopes?.length ? options.agentScopes.join(",") : undefined,
     transport: options.transport,
     host: options.host,
     port: options.port,

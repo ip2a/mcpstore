@@ -22,12 +22,20 @@ export function EditServiceForm({
   service: ServiceInstance
 }) {
   const { t } = useI18n()
-  const { configFields, onSubmit, previewFormat, setConfigFields, setPreviewFormat, submitting } =
-    useEditServiceForm({
-      onCancel,
-      onUpdated,
-      service,
-    })
+  const {
+    configFields,
+    keyring,
+    onSubmit,
+    previewFormat,
+    policyProps,
+    setConfigFields,
+    setPreviewFormat,
+    submitting,
+  } = useEditServiceForm({
+    onCancel,
+    onUpdated,
+    service,
+  })
 
   const scopeLabel =
     service.scope.type === "store" ? t("store") : `${t("agent")} ${service.scope.agent_id}`
@@ -35,8 +43,8 @@ export function EditServiceForm({
 
   return (
     <form className={cn("@container flex min-h-0 flex-1 flex-col", className)} onSubmit={onSubmit}>
-      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 py-4 @min-[640px]:grid-cols-[minmax(0,25rem)_minmax(280px,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:py-4">
-        <ScrollPane className="min-h-0 @min-[640px]:min-h-0">
+      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 py-4 @min-[560px]:grid-cols-[minmax(0,25rem)_minmax(280px,1fr)] @min-[560px]:grid-rows-1 @min-[560px]:gap-5 @min-[560px]:px-5 @min-[560px]:py-4">
+        <ScrollPane className="min-h-0 @min-[560px]:min-h-0">
           <FieldGroup className="gap-5 pr-1">
             <div className="grid gap-4 sm:grid-cols-2">
               <Field>
@@ -54,13 +62,18 @@ export function EditServiceForm({
               <Input value={transportLabel} readOnly />
             </Field>
 
-            <ServiceConfigFormFields fields={configFields} onFieldsChange={setConfigFields} />
+            <ServiceConfigFormFields
+              fields={configFields}
+              keyring={keyring}
+              onFieldsChange={setConfigFields}
+            />
           </FieldGroup>
         </ScrollPane>
 
         <AddServicePlaygroundAside
+          {...policyProps}
           agentId={service.scope.type === "agent" ? service.scope.agent_id : ""}
-          className="min-h-0 max-h-[min(40dvh,20rem)] overflow-hidden @min-[640px]:h-full @min-[640px]:max-h-none"
+          className="min-h-0 max-h-[min(40dvh,20rem)] overflow-hidden @min-[560px]:max-h-none"
           fields={configFields}
           name={service.service_name}
           previewFormat={previewFormat}

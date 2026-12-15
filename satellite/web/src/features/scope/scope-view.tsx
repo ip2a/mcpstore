@@ -1,9 +1,17 @@
 import { useState, useMemo } from "react"
 import { useQueryClient } from "@tanstack/react-query"
-import { ChevronRightIcon, PlusIcon } from "lucide-react"
+import {
+  AlertCircleIcon,
+  ChevronRightIcon,
+  CircleCheckBigIcon,
+  LockKeyholeIcon,
+  Loader2Icon,
+  PlusIcon,
+} from "lucide-react"
 import { toast } from "sonner"
 
 import { AgentIdPicker } from "@/components/shared/agent-id-picker"
+import { DIALOG_COMPACT_SIZE } from "@/components/shared/dialog-size"
 import { UiverseSearchInput } from "@/components/shared/uiverse-search-input"
 import { PageEmpty, PageError, PageSkeleton } from "@/components/shared/page-states"
 import { PanelCard } from "@/components/shared/panel-card"
@@ -29,20 +37,25 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Field, FieldLabel } from "@/components/ui/field"
+import { Field } from "@/components/ui/field"
 import { Spinner } from "@/components/ui/spinner"
 import { useScopeServicesQuery, useScopesQuery } from "@/features/agents/queries"
-import { getAgentId } from "@/features/agents/model"
+import { McpfsScopeEntryRow } from "@/features/mcpfs/mcpfs-scope-detail"
 import { useGatewayStatusQuery, useWiredClientsQuery } from "@/features/clients/queries"
-import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
+import {
+  SettingsCardAddRow,
+  SettingsRow,
+  SettingsSection,
+} from "@/features/settings/settings-section"
+import { AgentAddServiceDialog } from "@/features/services/agent-add-service-dialog"
 import {
   deriveServiceDisplayStatus,
   type ServiceDisplayStatus,
 } from "@/features/services/service-display-status"
+import { ServicesFilterDialog } from "@/features/services/services-filter-dialog"
 import { serviceListLiveQueryOptions } from "@/features/services/service-live-query"
 import {
   createAgentShell,
-  type AgentItem,
   type GatewayStatus,
   type ScopeSummary,
   type ScopeView as ApiScopeView,
@@ -70,6 +83,7 @@ function scopeMcpUrl(
 const SCOPE_STATUS_ORDER: ServiceDisplayStatus[] = [
   "connected",
   "disconnected",
+  "auth_required",
   "error",
   "connecting",
 ]
@@ -78,6 +92,7 @@ const SCOPE_STATUS_COLOR: Record<ServiceDisplayStatus, string> = {
   connected: "text-emerald-500",
   connecting: "text-amber-500",
   disconnected: "text-muted-foreground",
+  auth_required: "text-amber-500",
   error: "text-destructive",
 }
 
@@ -111,10 +126,11 @@ function servicesForScope(services: ServiceInstance[], scope: ApiScopeView): Ser
 }
 
 export function ScopeView(props: {
-  agents?: AgentItem[]
+  onAddedAndConnecting?: (instanceId: string) => Promise<void>
   scopeId?: string
   onScopeIdChange?: (scopeId: string | null) => void
   onOpenService?: (service: ServiceInstance) => void
+  onOpenMcpfs?: (scopeId: string) => void
 }) {
   const { t } = useI18n()
   const client = useQueryClient()
@@ -127,19 +143,9 @@ export function ScopeView(props: {
   const selectedScopeId = props.onScopeIdChange ? (props.scopeId ?? null) : localScopeId
   const setSelectedScopeId = props.onScopeIdChange ?? setLocalScopeId
   const [searchQuery, setSearchQuery] = useState("")
+  const [statusFilter, setStatusFilter] = useState<ServiceDisplayStatus[]>([])
   const [addScopeOpen, setAddScopeOpen] = useState(false)
-  const existingAgentIds = useMemo(
-    () => [
-      ...new Set([
-        ...(props.agents || []).map(getAgentId).filter(Boolean),
-        ...scopes
-          .filter((summary) => summary.scope.type === "agent")
-          .map((summary) => (summary.scope.type === "agent" ? summary.scope.agent_id : ""))
-          .filter(Boolean),
-      ]),
-    ],
-    [props.agents, scopes],
-  )
+  const [agentAddServiceOpen, setAgentAddServiceOpen] = useState(false)
 
   const selectedScope: ApiScopeView | null = useMemo(
     () => (selectedScopeId ? scopeViewFromId(selectedScopeId) : null),
@@ -164,10 +170,16 @@ export function ScopeView(props: {
 
   // List payload already embeds tools[] — no per-service /tools/list fan-out.
   const filteredServices = useMemo(() => {
-    const needle = searchQuery.trim().toLowerCase()
-    if (!needle) return scopeServices
-
+    const statusSet = statusFilter.length > 0 ? new Set(statusFilter) : null
     return scopeServices.filter((service) => {
+      if (
+        statusSet &&
+        !statusSet.has(deriveServiceDisplayStatus(service.state, service.effective_config))
+      ) {
+        return false
+      }
+      const needle = searchQuery.trim().toLowerCase()
+      if (!needle) return true
       if (service.service_name.toLowerCase().includes(needle)) return true
       return (service.tools || []).some((tool) => {
         const displayName = tool.title?.trim() || tool.name
@@ -175,7 +187,7 @@ export function ScopeView(props: {
         return text.includes(needle)
       })
     })
-  }, [scopeServices, searchQuery])
+  }, [scopeServices, searchQuery, statusFilter])
 
   const selectedSummary = scopes.find((summary) => scopeIdFromSummary(summary) === selectedScopeId)
   const selectedScopeTitle = selectedSummary ? scopeTitleFromSummary(selectedSummary, t) : ""
@@ -235,6 +247,13 @@ export function ScopeView(props: {
                   onChange={setSearchQuery}
                 />
               ) : null}
+              {selectedScope ? (
+                <ServicesFilterDialog
+                  activeFilterCount={statusFilter.length}
+                  onStatusFilterChange={setStatusFilter}
+                  statusFilter={statusFilter}
+                />
+              ) : null}
               <Button size="sm" variant="outline" onClick={handleRefresh} disabled={loading}>
                 <RefreshCwSpinIcon data-icon="inline-start" spinning={loading} />
                 {t("refresh")}
@@ -291,6 +310,21 @@ export function ScopeView(props: {
                         />
                       ))
                     )}
+                    <SettingsCardAddRow
+                      label={t("add")}
+                      onClick={() => setAgentAddServiceOpen(true)}
+                    />
+                  </SettingsSection>
+
+                  <SettingsSection title={t("mcpfs")}>
+                    <McpfsScopeEntryRow
+                      scopeId={selectedScope.type === "agent" ? selectedScope.agent_id : "store"}
+                      onOpen={() =>
+                        props.onOpenMcpfs?.(
+                          selectedScope.type === "agent" ? selectedScope.agent_id : "store",
+                        )
+                      }
+                    />
                   </SettingsSection>
                 </section>
               )}
@@ -339,8 +373,19 @@ export function ScopeView(props: {
         </div>
       </PanelCard>
 
+      <AgentAddServiceDialog
+        agentId={selectedScope?.type === "agent" ? (selectedScope.agent_id ?? "") : ""}
+        open={agentAddServiceOpen}
+        onOpenChange={setAgentAddServiceOpen}
+        onAdded={async (id) => {
+          await Promise.all([
+            id && props.onAddedAndConnecting?.(id),
+            liveServicesQuery.refetch(),
+            client.invalidateQueries({ queryKey: queryKeys.scopes }),
+          ])
+        }}
+      />
       <AddAgentShellDialog
-        agentIds={existingAgentIds}
         open={addScopeOpen}
         onOpenChange={setAddScopeOpen}
         onCreated={async (agentId) => {
@@ -376,12 +421,10 @@ function AddScopeCard({ onSelect }: { onSelect: () => void }) {
 }
 
 function AddAgentShellDialog({
-  agentIds,
   open,
   onOpenChange,
   onCreated,
 }: {
-  agentIds: string[]
   open: boolean
   onOpenChange: (open: boolean) => void
   onCreated: (agentId: string) => Promise<void>
@@ -417,21 +460,14 @@ function AddAgentShellDialog({
         if (!next) setAgentId("")
       }}
     >
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className={DIALOG_COMPACT_SIZE}>
         <form onSubmit={(event) => void onSubmit(event)}>
           <DialogHeader>
             <DialogTitle>{t("addScope")}</DialogTitle>
           </DialogHeader>
           <div className="grid gap-4 py-4">
             <Field>
-              <FieldLabel htmlFor="add-agent-shell-id">{t("agentId")}</FieldLabel>
-              <AgentIdPicker
-                id="add-agent-shell-id"
-                agentIds={agentIds}
-                value={agentId}
-                onChange={setAgentId}
-              />
-              <p className="mt-1 text-xs text-muted-foreground">{t("addAgentShellHint")}</p>
+              <AgentIdPicker id="add-agent-shell-id" value={agentId} onChange={setAgentId} />
             </Field>
           </div>
           <DialogFooter>
@@ -463,20 +499,26 @@ function ScopeServiceRow({
   const { t } = useI18n()
   const title = service.display_name?.trim() || service.service_name
   const endpoint = getServiceEndpointLabel(service)
-  const blurb =
-    service.description?.trim() || String(service.effective_config?.description || "").trim() || ""
-  const configLine = blurb || endpoint || service.service_name
-  const status = deriveServiceDisplayStatus(service.state)
+  const configLine = endpoint || service.service_name
+  const status = deriveServiceDisplayStatus(service.state, service.effective_config)
   const toolCount = service.tool_count ?? service.tools?.length ?? 0
   const transport = getServiceTransport(service)
   const transportLabel =
     transport === "stdio" ? "stdio" : transport.includes("http") ? "http" : null
-  // Name → status meta → config/URL.
-  const statusParts = [
-    t(SERVICE_STATUS_LABEL_KEYS[status]),
-    transportLabel,
-    toolCount > 0 ? t("serviceRowToolCount", { count: toolCount }) : null,
-  ].filter(Boolean)
+  const statusIcon =
+    status === "connected" ? (
+      <CircleCheckBigIcon className="size-3.5 shrink-0 text-emerald-500" />
+    ) : status === "connecting" ? (
+      <Loader2Icon className="size-3.5 shrink-0 animate-spin text-amber-500" />
+    ) : status === "auth_required" ? (
+      <LockKeyholeIcon
+        aria-label={t("oauthLoginRequiredState")}
+        className="size-3.5 shrink-0 text-amber-500"
+      />
+    ) : status === "error" ? (
+      <AlertCircleIcon className="size-3.5 shrink-0 text-destructive" />
+    ) : null
+  const configPrefix = transportLabel ? `${transportLabel} · ` : ""
 
   return (
     <button
@@ -485,11 +527,17 @@ function ScopeServiceRow({
       onClick={onSelect}
     >
       <div className="min-w-0 flex-1 space-y-0.5">
-        <div className="truncate text-sm leading-snug font-medium">{title}</div>
-        <p className={cn("truncate text-xs leading-normal lowercase", SCOPE_STATUS_COLOR[status])}>
-          {statusParts.join(" · ")}
-        </p>
+        <div className="flex min-w-0 items-center gap-1">
+          <span className="truncate text-sm leading-snug font-medium">{title}</span>
+          {statusIcon}
+          {toolCount > 0 ? (
+            <span className="shrink-0 text-xs leading-normal lowercase text-muted-foreground">
+              · {t("serviceRowToolCount", { count: toolCount })}
+            </span>
+          ) : null}
+        </div>
         <p className="truncate text-xs leading-normal text-muted-foreground" title={configLine}>
+          {configPrefix}
           {configLine}
         </p>
       </div>
@@ -513,10 +561,11 @@ function ScopeListCard({
       connected: 0,
       connecting: 0,
       disconnected: 0,
+      auth_required: 0,
       error: 0,
     }
     for (const service of services) {
-      counts[deriveServiceDisplayStatus(service.state)] += 1
+      counts[deriveServiceDisplayStatus(service.state, service.effective_config)] += 1
     }
     return SCOPE_STATUS_ORDER.flatMap((status) => {
       const count = counts[status]

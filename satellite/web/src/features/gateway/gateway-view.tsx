@@ -1,16 +1,27 @@
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   AlertCircleIcon,
+  ArrowRightToLineIcon,
   CheckIcon,
+  CheckLineIcon,
   CircleIcon,
+  DnaIcon,
+  LampDeskIcon,
+  ScrollTextIcon,
   SettingsIcon,
+  StickyNotesIcon,
   TerminalIcon,
+  TreePineIcon,
+  WrenchIcon,
   XIcon,
 } from "lucide-react"
 import { toast } from "sonner"
 
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
+import { CallPayloadDetails } from "./call-payload-details"
 import { MarkIcon } from "@/components/shared/mark-icon"
+import { McpIcon } from "@/components/shared/mcp-icon"
+import { useScopeServicesQuery, useScopesQuery } from "@/features/agents/queries"
 import { PanelCard } from "@/components/shared/panel-card"
 import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import {
@@ -19,17 +30,23 @@ import {
   WORKSPACE_TABS_CLASSNAME,
   WORKSPACE_TOOLBAR_CLASSNAME,
 } from "@/components/shared/workspace-toolbar"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import {
+  CodeBlock,
+  CodeBlockActions,
+  CodeBlockBody,
+  CodeBlockCopyButton,
+  CodeBlockHeader,
+} from "@/components/ui/code-block"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
@@ -40,6 +57,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   useClientsQuery,
   useGatewayStatusQuery,
@@ -51,6 +69,8 @@ import {
   useGatewayRequestFlow,
 } from "@/features/gateway/use-gateway-request-flow"
 import { appApiUrl } from "@/lib/api/client"
+import { formatMessageParts, type I18nKey } from "@/lib/i18n-core"
+import type { ReactNode } from "react"
 import { useI18n } from "@/lib/i18n-context"
 import {
   startMcpHub,
@@ -58,8 +78,13 @@ import {
   type GatewayBoot,
   type GatewayRequestRecord,
   type McpHubOptions,
-  type WiredEntry,
 } from "@/lib/api"
+import {
+  DIALOG_DETAIL_ASIDE,
+  DIALOG_DETAIL_GRID,
+  DIALOG_DETAIL_RAIL,
+  DIALOG_SIZE,
+} from "@/components/shared/dialog-size"
 import { cn } from "@/lib/utils"
 
 const DEFAULT_LAUNCH_OPTIONS: McpHubOptions = {
@@ -70,11 +95,13 @@ const DEFAULT_LAUNCH_OPTIONS: McpHubOptions = {
 }
 
 export function GatewayView({
-  onOpenAgents,
   onOpenScope,
+  onOpenService,
+  onOpenPrimitive,
 }: {
-  onOpenAgents?: () => void
   onOpenScope?: (scopeId: string) => void
+  onOpenService?: (serviceName: string) => void
+  onOpenPrimitive?: (record: GatewayRequestRecord) => void
 } = {}) {
   const { t } = useI18n()
   const status = useGatewayStatusQuery()
@@ -97,10 +124,16 @@ export function GatewayView({
     .filter((client) => client.wired)
     .map((client) => client.label)
   const labelById = new Map((clients.data ?? []).map((client) => [client.id, client.label]))
-  const recent = [...records].slice(-5)
-  const selected =
-    (selectedCallId ? records.find((record) => record.call_id === selectedCallId) : null) ?? latest
-  const followingLatest = !selectedCallId || selected?.call_id === latest?.call_id
+  const scopeIdByCaller = new Map(
+    (wired.data ?? []).map((entry) => [
+      entry.client_id,
+      entry.scope.type === "store" ? "store" : entry.scope.agent_id,
+    ]),
+  )
+  const [pausedRecords, setPausedRecords] = useState<GatewayRequestRecord[] | null>(null)
+  const followingLatest = pausedRecords === null
+  const recent = pausedRecords ?? records
+  const selected = pausedRecords?.find((record) => record.call_id === selectedCallId) ?? latest
 
   const defaultPort = meta.data?.settings?.gateway?.port
   useEffect(() => {
@@ -108,6 +141,19 @@ export function GatewayView({
       setLaunchOptions((prev) => (prev.port ? prev : { ...prev, port: defaultPort }))
     }
   }, [defaultPort])
+
+  // What the running launch actually serves, from the status payload.
+  const servedScopeChips = useMemo(() => {
+    if (!status.data?.running) return []
+    const chips: string[] = []
+    if (status.data.scope === "store" || !status.data.scope) {
+      chips.push(t("gatewayScopeStore"))
+    } else if (status.data.scope.startsWith("agent:")) {
+      chips.push(status.data.scope.slice("agent:".length))
+    }
+    for (const agent of status.data.agent_scopes ?? []) chips.push(agent)
+    return chips
+  }, [status.data?.running, status.data?.scope, status.data?.agent_scopes, t])
 
   useEffect(() => {
     if (starting) {
@@ -159,11 +205,12 @@ export function GatewayView({
     <>
       <WorkspacePageHeader
         title={<h1 className="text-lg font-semibold">{t("gatewayWorkspaceTitle")}</h1>}
-        subtitle={t("gatewayWorkspaceDescription", { count: wiredLabels.length })}
+        subtitle={t("gatewayWorkspaceDescription")}
       />
 
       <LaunchSettingsDialog
         busy={busy !== null || starting}
+        running={status.data?.running === true}
         onOpenChange={setSettingsOpen}
         onStart={handleStart}
         open={settingsOpen}
@@ -174,27 +221,76 @@ export function GatewayView({
       <PanelCard className={WORKSPACE_PANEL_CLASSNAME}>
         <div className={WORKSPACE_TABS_CLASSNAME}>
           <div className={WORKSPACE_TOOLBAR_CLASSNAME}>
-            <p className="min-w-0 flex-1 text-sm text-muted-foreground">
-              {t("gatewayFlowOverviewBlurb")}
-            </p>
-            <div className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2">
-              {status.data?.running ? (
-                <Badge variant="default">{t("homeRunning")}</Badge>
-              ) : starting ? (
-                <Badge variant="secondary">{t("gatewayStarting")}</Badge>
+            <div className="min-w-0 flex-1">
+              {busy === "stop" ? (
+                <div
+                  role="status"
+                  className="flex items-center gap-2 text-sm text-muted-foreground"
+                >
+                  <Spinner />
+                  {t("gatewayStopping")}
+                </div>
+              ) : starting || failed || busy === "start" ? (
+                <GatewayBootProgress
+                  boot={busy === "start" && !starting ? null : boot}
+                  failed={failed && busy !== "start"}
+                />
               ) : (
-                <Badge variant="destructive">
-                  {failed ? t("gatewayBootFailed") : t("gatewayStopped")}
-                </Badge>
+                <p
+                  className="truncate text-sm text-muted-foreground"
+                  title={t("gatewayFlowOverviewBlurb")}
+                >
+                  {t("gatewayFlowOverviewBlurb")}
+                </p>
               )}
+            </div>
+            <div className="ml-auto flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2">
+              <span
+                role="status"
+                className="flex items-center gap-2 whitespace-nowrap text-sm text-muted-foreground"
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-2 rounded-full",
+                    status.data?.running
+                      ? "bg-emerald-500"
+                      : starting
+                        ? "bg-amber-500"
+                        : failed
+                          ? "bg-destructive"
+                          : "bg-muted-foreground",
+                  )}
+                />
+                {status.data?.running
+                  ? t("homeRunning")
+                  : starting
+                    ? t("gatewayStarting")
+                    : failed
+                      ? t("gatewayBootFailed")
+                      : t("gatewayStopped")}
+              </span>
+              {status.data?.running ? (
+                <span className="flex min-w-0 flex-wrap items-center gap-1">
+                  {servedScopeChips.map((chip) => (
+                    <span
+                      key={chip}
+                      className="whitespace-nowrap rounded-full border bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-muted-foreground"
+                    >
+                      {chip}
+                    </span>
+                  ))}
+                </span>
+              ) : null}
               <Button
+                aria-label={t("gatewaySettings")}
+                title={t("gatewaySettings")}
                 disabled={busy !== null || starting}
-                size="sm"
-                variant="outline"
+                size="icon-sm"
+                variant="ghost"
                 onClick={() => setSettingsOpen(true)}
               >
-                <SettingsIcon data-icon="inline-start" />
-                {t("gatewaySettings")}
+                <SettingsIcon />
               </Button>
               {status.data?.running || starting ? (
                 <Button disabled={busy !== null} size="sm" variant="outline" onClick={handleStop}>
@@ -214,8 +310,6 @@ export function GatewayView({
             </div>
           </div>
 
-          {starting || failed ? <GatewayBootProgress boot={boot} failed={failed} /> : null}
-
           <div
             className={cn(
               WORKSPACE_LIST_INSET_CLASSNAME,
@@ -225,13 +319,16 @@ export function GatewayView({
             <CallFlowDiagram
               followingLatest={followingLatest}
               labelById={labelById}
-              onOpenAgents={onOpenAgents}
-              onOpenScope={onOpenScope}
-              onSelectCall={(callId) => setSelectedCallId(callId)}
-              onSelectLatest={() => setSelectedCallId(null)}
+              onSelectCall={(callId) => {
+                setPausedRecords(recent)
+                setSelectedCallId(callId)
+              }}
+              onSelectLatest={() => {
+                setPausedRecords(null)
+                setSelectedCallId(null)
+              }}
               recent={recent}
               selectedCallId={selected?.call_id ?? null}
-              wired={wired.data ?? []}
             />
 
             <div className="shrink-0 border-t border-border/50" />
@@ -239,17 +336,16 @@ export function GatewayView({
             <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden py-1">
               <div className="shrink-0 space-y-0.5">
                 <h3 className="text-base font-semibold">{t("gatewayFlowLatestTitle")}</h3>
-                <p className="line-clamp-2 text-sm text-muted-foreground">
-                  {latestCallSubtitle(
-                    selected,
-                    selected?.caller ? labelById.get(selected.caller) : undefined,
-                    t,
-                  )}
-                </p>
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                 <LatestCallNarrative
                   callerLabel={selected?.caller ? labelById.get(selected.caller) : undefined}
+                  callerScopeId={
+                    selected?.caller ? scopeIdByCaller.get(selected.caller) : undefined
+                  }
+                  onOpenScope={onOpenScope}
+                  onOpenService={onOpenService}
+                  onOpenPrimitive={onOpenPrimitive}
                   record={selected}
                 />
               </div>
@@ -274,25 +370,17 @@ function GatewayBootProgress({ boot, failed }: { boot?: GatewayBoot | null; fail
   const { t } = useI18n()
   if (failed) {
     return (
-      <Alert
-        variant="destructive"
-        className="shrink-0 rounded-none border-x-0 border-t-0 px-4 py-2"
-      >
-        <AlertCircleIcon />
-        <AlertTitle>{t("gatewayBootFailed")}</AlertTitle>
-        <AlertDescription className="line-clamp-2">
-          {boot?.error || t("gatewayBootFailedDescription")}
-        </AlertDescription>
-      </Alert>
+      <div role="alert" className="flex items-center gap-2 text-xs text-destructive">
+        <AlertCircleIcon className="size-4 shrink-0" />
+        <span className="truncate" title={boot?.error || t("gatewayBootFailedDescription")}>
+          {t("gatewayBootFailed")}: {boot?.error || t("gatewayBootFailedDescription")}
+        </span>
+      </div>
     )
   }
   if (!boot) {
     return (
-      <div
-        role="status"
-        aria-live="polite"
-        className="flex shrink-0 items-center gap-2 border-b bg-muted/20 px-4 py-2 text-xs"
-      >
+      <div role="status" aria-live="polite" className="flex items-center gap-2 text-xs">
         <Spinner />
         {t("gatewayStarting")}
       </div>
@@ -303,13 +391,14 @@ function GatewayBootProgress({ boot, failed }: { boot?: GatewayBoot | null; fail
     <div
       role="status"
       aria-live="polite"
-      className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b bg-muted/20 px-4 py-2 text-xs"
+      className="@container/progress flex min-w-0 items-center gap-3 overflow-hidden whitespace-nowrap text-xs"
     >
       {BOOT_STEP_LABEL_KEYS.map((labelKey, index) => (
         <span
           key={labelKey}
           className={cn(
-            "flex items-center gap-2",
+            "items-center gap-2",
+            index === currentStep ? "flex" : "hidden @lg/progress:flex",
             index === currentStep
               ? "text-foreground"
               : index < currentStep
@@ -339,6 +428,7 @@ function GatewayBootProgress({ boot, failed }: { boot?: GatewayBoot | null; fail
 /** Launch settings form: transport/host/port/path/scope, with optional port saved as the next default. */
 function LaunchSettingsDialog({
   busy,
+  running,
   onOpenChange,
   onStart,
   open,
@@ -346,6 +436,7 @@ function LaunchSettingsDialog({
   setOptions,
 }: {
   busy: boolean
+  running: boolean
   onOpenChange: (open: boolean) => void
   onStart: (options: McpHubOptions, persistPort: boolean) => void
   open: boolean
@@ -353,169 +444,300 @@ function LaunchSettingsDialog({
   setOptions: (update: (prev: McpHubOptions) => McpHubOptions) => void
 }) {
   const { t } = useI18n()
+  const scopesQuery = useScopesQuery()
   const [persistPort, setPersistPort] = useState(true)
+  const [activeTab, setActiveTab] = useState("preview")
   const isHttp = options.transport === "streamable-http"
+
+  const previewText = useMemo(() => {
+    if (options.transport === "stdio") return JSON.stringify({ transport: "stdio" }, null, 2)
+    const host = options.host || "127.0.0.1"
+    const port = options.port ?? 1230
+    const path = options.path || "/mcp"
+    return JSON.stringify(
+      { transport: "streamable-http", url: `http://${host}:${port}${path}` },
+      null,
+      2,
+    )
+  }, [options.transport, options.host, options.port, options.path])
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[min(85vh,720px)] overflow-y-auto sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>{t("gatewaySettings")}</DialogTitle>
+      <DialogContent
+        className={cn(
+          "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
+          DIALOG_SIZE,
+        )}
+      >
+        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
+          <DialogTitle className="truncate font-mono">{t("gatewaySettings")}</DialogTitle>
+          <DialogDescription className="sr-only">
+            {t("gatewayWorkspaceDescription")}
+          </DialogDescription>
         </DialogHeader>
-        <div className="flex flex-col gap-4">
-          <div className="flex flex-col gap-1.5">
-            <Label>{t("gatewayTransport")}</Label>
-            <Select
-              value={options.transport}
-              onValueChange={(value) =>
-                setOptions((prev) => ({
-                  ...prev,
-                  transport: value as McpHubOptions["transport"],
-                }))
-              }
-            >
-              <SelectTrigger className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="streamable-http">streamable-http</SelectItem>
-                <SelectItem value="stdio">stdio</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
 
-          <div className="flex flex-col gap-1.5">
-            <Label>{t("gatewayScope")}</Label>
-            <Select
-              value={options.scope ?? "store"}
-              onValueChange={(value) =>
-                setOptions((prev) => ({ ...prev, scope: value as "store" | "agent" }))
-              }
-            >
-              <SelectTrigger className="w-full">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="store">{t("gatewayScopeStore")}</SelectItem>
-                <SelectItem value="agent">{t("gatewayScopeAgent")}</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-
-          {options.scope === "agent" ? (
-            <div className="flex flex-col gap-1.5">
-              <Label>{t("gatewayAgentId")}</Label>
-              <Input
-                value={options.agentId ?? ""}
-                onChange={(event) =>
-                  setOptions((prev) => ({ ...prev, agentId: event.target.value }))
-                }
-                placeholder="agent-id"
-              />
+        <div className={DIALOG_DETAIL_GRID}>
+          <div className={DIALOG_DETAIL_RAIL}>
+            <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 text-center">
+              <span aria-hidden className="flex size-16 shrink-0 items-center justify-center">
+                <MarkIcon className="size-16 text-foreground" />
+              </span>
+              <div className="min-w-0 w-full">
+                <p className="truncate font-mono text-base font-semibold">mcpstore</p>
+                <p className="mt-1 text-xs text-muted-foreground">{t("gatewaySettings")}</p>
+              </div>
             </div>
-          ) : null}
-
-          {isHttp ? (
-            <>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="flex flex-col gap-1.5">
-                  <Label>{t("gatewayHost")}</Label>
-                  <Input
-                    value={options.host ?? ""}
-                    onChange={(event) =>
-                      setOptions((prev) => ({ ...prev, host: event.target.value }))
-                    }
-                    placeholder="127.0.0.1"
-                  />
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <Label>{t("gatewayPort")}</Label>
-                  <Input
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={options.port ?? ""}
-                    onChange={(event) =>
-                      setOptions((prev) => ({
-                        ...prev,
-                        port: event.target.value ? Number(event.target.value) : undefined,
-                      }))
-                    }
-                    placeholder="1230"
-                  />
-                </div>
-              </div>
-              <div className="flex flex-col gap-1.5">
-                <Label>{t("gatewayPath")}</Label>
-                <Input
-                  value={options.path ?? ""}
-                  onChange={(event) =>
-                    setOptions((prev) => ({ ...prev, path: event.target.value }))
-                  }
-                  placeholder="/mcp"
-                />
-              </div>
-              <div className="flex items-center justify-between gap-2 rounded-md border border-dashed px-3 py-2">
-                <Label htmlFor="gateway-persist-port" className="text-sm font-normal">
-                  {t("gatewayPersistPort")}
-                </Label>
-                <Switch
-                  id="gateway-persist-port"
-                  checked={persistPort}
-                  onCheckedChange={setPersistPort}
-                />
-              </div>
-            </>
-          ) : null}
-
-          <div className="flex flex-col gap-1.5">
-            <Label>{t("gatewayInstanceId")}</Label>
-            <Input
-              value={options.instanceId ?? ""}
-              onChange={(event) =>
-                setOptions((prev) => ({ ...prev, instanceId: event.target.value || undefined }))
-              }
-              placeholder={t("gatewayInstanceIdPlaceholder")}
-            />
           </div>
 
-          <div className="flex flex-col gap-1.5">
-            <Label>{t("gatewaySessionKey")}</Label>
-            <Input
-              value={options.sessionKey ?? ""}
-              onChange={(event) =>
-                setOptions((prev) => ({ ...prev, sessionKey: event.target.value || undefined }))
-              }
-              placeholder={t("gatewaySessionKeyPlaceholder")}
-            />
-          </div>
+          <aside className={DIALOG_DETAIL_ASIDE}>
+            <Tabs
+              value={activeTab}
+              onValueChange={setActiveTab}
+              className="flex min-h-0 flex-1 flex-col gap-3 @min-[560px]:gap-4"
+            >
+              <TabsList
+                variant="line"
+                className="h-9 w-fit max-w-full shrink-0 justify-start overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+              >
+                <TabsTrigger value="preview" className="flex-none">
+                  {t("preview")}
+                </TabsTrigger>
+                <TabsTrigger value="edit" className="flex-none">
+                  {t("edit")}
+                </TabsTrigger>
+              </TabsList>
 
-          {/*
-            Management-tool expose toggles used to live here. That capability is NOT
-            part of the gateway: it belongs to a future standalone "mcpstore management
-            MCP" (Settings → Management MCP). Do not re-attach expose flags to hub start.
-          */}
+              <TabsContent value="preview" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <CodeBlock
+                  variant="response"
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border-0 bg-[#1d1e22] p-0.5 text-white shadow-[0_4px_30px_rgba(0,0,0,0.5)]"
+                >
+                  <CodeBlockHeader
+                    variant="response"
+                    className="shrink-0 border-0 bg-transparent px-2.5 py-2.5 text-[#d4d4d4]"
+                  >
+                    <CodeBlockActions>
+                      <CodeBlockCopyButton
+                        value={previewText}
+                        className="text-[#d4d4d4] hover:bg-[#6e7281] hover:text-white"
+                      />
+                    </CodeBlockActions>
+                  </CodeBlockHeader>
+                  <CodeBlockBody
+                    variant="response"
+                    fill
+                    bare
+                    className="bg-transparent p-0 text-white"
+                  >
+                    <div className="min-h-0 flex-1 overflow-auto px-2.5 pb-2.5 font-mono text-sm leading-relaxed text-[#b6cea8] whitespace-pre-wrap [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                      {previewText}
+                    </div>
+                  </CodeBlockBody>
+                </CodeBlock>
+              </TabsContent>
+
+              <TabsContent value="edit" className="min-h-0 flex-1 overflow-hidden">
+                <div className="flex h-full min-h-0 flex-col overflow-x-hidden overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="flex flex-col gap-4">
+                    <div className="flex flex-col gap-1.5">
+                      <Label>{t("gatewayTransport")}</Label>
+                      <Select
+                        value={options.transport}
+                        onValueChange={(value) =>
+                          setOptions((prev) => ({
+                            ...prev,
+                            transport: value as McpHubOptions["transport"],
+                          }))
+                        }
+                      >
+                        <SelectTrigger className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="streamable-http">streamable-http</SelectItem>
+                          <SelectItem value="stdio">stdio</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <Label>{t("gatewayScopeMultiple")}</Label>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            setOptions((prev) => ({
+                              ...prev,
+                              scope: "store",
+                            }))
+                          }
+                          className={cn(
+                            "rounded-full border px-3 py-1 text-xs transition-colors disabled:opacity-50",
+                            (options.scope ?? "store") === "store"
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "bg-background text-muted-foreground hover:bg-accent",
+                          )}
+                        >
+                          {t("gatewayScopeStore")}
+                        </button>
+                        {(scopesQuery.data ?? [])
+                          .filter((entry) => entry.scope.type === "agent")
+                          .map((entry) => {
+                            if (entry.scope.type !== "agent") return null
+                            const agentId = entry.scope.agent_id
+                            const selected = (options.agentScopes ?? []).includes(agentId)
+                            return (
+                              <button
+                                key={agentId}
+                                type="button"
+                                disabled={busy}
+                                onClick={() =>
+                                  setOptions((prev) => ({
+                                    ...prev,
+                                    agentScopes: selected
+                                      ? (prev.agentScopes ?? []).filter((id) => id !== agentId)
+                                      : [...(prev.agentScopes ?? []), agentId],
+                                  }))
+                                }
+                                className={cn(
+                                  "rounded-full border px-3 py-1 font-mono text-xs transition-colors disabled:opacity-50",
+                                  selected
+                                    ? "border-primary bg-primary text-primary-foreground"
+                                    : "bg-background text-muted-foreground hover:bg-accent",
+                                )}
+                              >
+                                {agentId}
+                              </button>
+                            )
+                          })}
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        {running ? t("gatewayScopeRestartHint") : t("gatewayScopeMultipleHint")}
+                      </p>
+                    </div>
+
+                    {isHttp ? (
+                      <>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div className="flex flex-col gap-1.5">
+                            <Label>{t("gatewayHost")}</Label>
+                            <Input
+                              value={options.host ?? ""}
+                              onChange={(event) =>
+                                setOptions((prev) => ({ ...prev, host: event.target.value }))
+                              }
+                              placeholder="127.0.0.1"
+                            />
+                          </div>
+                          <div className="flex flex-col gap-1.5">
+                            <Label>{t("gatewayPort")}</Label>
+                            <Input
+                              type="number"
+                              min={1}
+                              max={65535}
+                              value={options.port ?? ""}
+                              onChange={(event) =>
+                                setOptions((prev) => ({
+                                  ...prev,
+                                  port: event.target.value ? Number(event.target.value) : undefined,
+                                }))
+                              }
+                              placeholder="1230"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex flex-col gap-1.5">
+                          <Label>{t("gatewayPath")}</Label>
+                          <Input
+                            value={options.path ?? ""}
+                            onChange={(event) =>
+                              setOptions((prev) => ({ ...prev, path: event.target.value }))
+                            }
+                            placeholder="/mcp"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between gap-2 rounded-md border border-dashed px-3 py-2">
+                          <Label htmlFor="gateway-persist-port" className="text-sm font-normal">
+                            {t("gatewayPersistPort")}
+                          </Label>
+                          <Switch
+                            id="gateway-persist-port"
+                            checked={persistPort}
+                            onCheckedChange={setPersistPort}
+                          />
+                        </div>
+                      </>
+                    ) : null}
+
+                    <div className="flex flex-col gap-1.5">
+                      <Label>{t("gatewayInstanceId")}</Label>
+                      <Input
+                        value={options.instanceId ?? ""}
+                        onChange={(event) =>
+                          setOptions((prev) => ({
+                            ...prev,
+                            instanceId: event.target.value || undefined,
+                          }))
+                        }
+                        placeholder={t("gatewayInstanceIdPlaceholder")}
+                      />
+                    </div>
+
+                    <div className="flex flex-col gap-1.5">
+                      <Label>{t("gatewaySessionKey")}</Label>
+                      <Input
+                        value={options.sessionKey ?? ""}
+                        onChange={(event) =>
+                          setOptions((prev) => ({
+                            ...prev,
+                            sessionKey: event.target.value || undefined,
+                          }))
+                        }
+                        placeholder={t("gatewaySessionKeyPlaceholder")}
+                      />
+                    </div>
+
+                    {/*
+                      Management-tool expose toggles used to live here. That capability is NOT
+                      part of the gateway: it belongs to a future standalone "mcpstore management
+                      MCP" (Settings → Management MCP). Do not re-attach expose flags to hub start.
+                    */}
+                  </div>
+                </div>
+              </TabsContent>
+            </Tabs>
+          </aside>
         </div>
-        <DialogFooter>
-          <Button disabled={busy} onClick={() => onStart(options, isHttp && persistPort)}>
-            {busy ? <Spinner data-icon="inline-start" /> : null}
-            {busy ? t("gatewayStarting") : t("gatewayStart")}
-          </Button>
-        </DialogFooter>
+
+        <div className="shrink-0 border-t px-5 py-3.5">
+          <DialogFooter className="sm:justify-between">
+            <div className="flex flex-col-reverse gap-2 sm:flex-row">
+              <Button disabled={busy} onClick={() => onStart(options, isHttp && persistPort)}>
+                {busy ? <Spinner data-icon="inline-start" /> : null}
+                {busy ? t("gatewayStarting") : t("gatewayStart")}
+              </Button>
+            </div>
+          </DialogFooter>
+        </div>
       </DialogContent>
     </Dialog>
   )
 }
 
 /** Session-log line roles (prefix glyph + color only; copy unchanged). */
-type NarrativeKind = "muted" | "emphasis" | "ok" | "error" | "detail"
+type NarrativeKind = "muted" | "emphasis" | "ok" | "error" | "detail" | "mapping"
 
-const NARRATIVE_PREFIX: Record<NarrativeKind, { glyph: string; className: string }> = {
-  muted: { glyph: "·", className: "text-muted-foreground" },
+const NARRATIVE_PREFIX: Record<
+  NarrativeKind,
+  { glyph: string; className: string; icon?: React.ComponentType<{ className?: string }> }
+> = {
+  muted: { glyph: "", className: "text-muted-foreground", icon: LampDeskIcon },
   detail: { glyph: "│", className: "text-muted-foreground" },
-  emphasis: { glyph: "→", className: "text-sky-600 dark:text-sky-400" },
-  ok: { glyph: "✓", className: "text-emerald-600 dark:text-emerald-400" },
+  emphasis: { glyph: "", className: "text-sky-600 dark:text-sky-400", icon: ArrowRightToLineIcon },
+  ok: { glyph: "", className: "text-emerald-600 dark:text-emerald-400", icon: CheckLineIcon },
   error: { glyph: "✗", className: "text-destructive" },
+  mapping: { glyph: "", className: "text-pink-600 dark:text-pink-400", icon: DnaIcon },
 }
 
 function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
@@ -564,7 +786,7 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
   const hasTiming = done || points.some((point) => point.value != null)
 
   return (
-    <details className="group border-t border-border/60 pt-2 open:pb-0">
+    <details open className="group border-t border-border/60 pt-2 open:pb-0">
       <summary className="flex cursor-pointer list-none items-center gap-2 text-[11px] text-muted-foreground marker:content-none [&::-webkit-details-marker]:hidden">
         <span
           aria-hidden
@@ -638,62 +860,35 @@ function TimingBreakdown({ record }: { record: GatewayRequestRecord }) {
   )
 }
 
-const NARRATIVE_KIND_LABEL_KEYS = {
-  tool: "gatewayCallKindTool",
-  prompt: "gatewayCallKindPrompt",
-  resource: "gatewayCallKindResource",
+const NARRATIVE_PRIMITIVES = {
+  tool: {
+    labelKey: "gatewayCallKindTool",
+    icon: WrenchIcon,
+    methodKey: "gatewayFlowNarrativeToolCall" as const,
+  },
+  prompt: {
+    labelKey: "gatewayCallKindPrompt",
+    icon: ScrollTextIcon,
+    methodKey: "gatewayFlowNarrativePromptGet" as const,
+  },
+  resource: {
+    labelKey: "gatewayCallKindResource",
+    icon: StickyNotesIcon,
+    methodKey: "gatewayFlowNarrativeResourceRead" as const,
+  },
 } as const
 
-type TranslateFn = (
-  key: string,
-  vars?: Record<string, string | number | null | undefined>,
-) => string
-
-/** Subtitle mirrors the full narrative beats (request → route → mapping → result). */
-function latestCallSubtitle(
-  record: GatewayRequestRecord | null,
-  callerLabel: string | undefined,
-  t: TranslateFn,
-): string {
-  if (!record) return t("gatewayFlowLatestEmpty")
-  return buildNarrativeSteps(record, callerLabel, t)
-    .map((step) => step.text)
-    .join(" · ")
-}
+type NarrativeStep = { key: Extract<I18nKey, `gatewayFlowNarrative${string}`>; kind: NarrativeKind }
 
 function buildNarrativeSteps(
   record: GatewayRequestRecord,
-  callerLabel: string | undefined,
-  t: TranslateFn,
-): { key: string; kind: NarrativeKind; text: string }[] {
-  const caller = record.caller ? (callerLabel ?? record.caller) : t("gatewayCallDirect")
-  const steps: { key: string; kind: NarrativeKind; text: string }[] = [
-    {
-      key: "request",
-      kind: "muted",
-      text: t("gatewayFlowNarrativeRequest", {
-        caller,
-        kind: t(NARRATIVE_KIND_LABEL_KEYS[record.kind]),
-        name: record.name,
-      }),
-    },
-  ]
-
+  requestKey: NarrativeStep["key"],
+): NarrativeStep[] {
+  const steps: NarrativeStep[] = [{ key: requestKey, kind: "muted" }]
   if (record.phase === "routing") {
-    steps.push({
-      key: "route",
-      kind: "emphasis",
-      text: t("gatewayFlowNarrativeRouting", { name: record.name }),
-    })
+    steps.push({ key: "gatewayFlowNarrativeRouting", kind: "emphasis" })
   } else if (record.upstream_name !== null) {
-    steps.push({
-      key: "route",
-      kind: "emphasis",
-      text: t("gatewayFlowNarrativeRouted", {
-        service: record.service_name,
-        upstream: record.upstream_name,
-      }),
-    })
+    steps.push({ key: "gatewayFlowNarrativeRouted", kind: "emphasis" })
     const mappingKey = record.namespace_applied
       ? record.name_mapped
         ? "gatewayFlowNarrativeNamespaceAndMapping"
@@ -702,72 +897,156 @@ function buildNarrativeSteps(
         ? "gatewayFlowNarrativeNameMapped"
         : "gatewayFlowNarrativePassThrough"
     steps.push({
-      key: "mapping",
-      kind: record.namespace_applied || record.name_mapped ? "detail" : "muted",
-      text: t(mappingKey, { name: record.name, upstream: record.upstream_name }),
+      key: mappingKey,
+      kind: record.namespace_applied || record.name_mapped ? "mapping" : "muted",
     })
   } else {
-    steps.push({
-      key: "route",
-      kind: record.phase === "failed" ? "error" : "detail",
-      text: t(
-        record.phase === "failed"
-          ? "gatewayFlowNarrativeRouteFailed"
-          : "gatewayFlowNarrativeRouteMissing",
-      ),
-    })
+    steps.push(
+      record.phase === "failed"
+        ? { key: "gatewayFlowNarrativeRouteFailed", kind: "error" }
+        : { key: "gatewayFlowNarrativeRouteMissing", kind: "detail" },
+    )
   }
-
-  if (record.phase === "routing") {
-    steps.push({
-      key: "result",
-      kind: "muted",
-      text: t("gatewayFlowNarrativeCallWaiting"),
-    })
-  } else if (record.phase === "calling_upstream") {
-    steps.push({
-      key: "result",
-      kind: "emphasis",
-      text: t("gatewayFlowNarrativeCalling"),
-    })
-  } else if (record.phase === "succeeded") {
-    steps.push({
-      key: "result",
-      kind: "ok",
-      text: t("gatewayFlowNarrativeSucceeded", { ms: record.duration_ms }),
-    })
-  } else if (record.upstream_name === null) {
-    steps.push({
-      key: "result",
-      kind: "muted",
-      text: t("gatewayFlowNarrativeNotCalled"),
-    })
-  } else {
-    steps.push({
-      key: "result",
-      kind: "error",
-      text: t("gatewayFlowNarrativeFailed", { ms: record.duration_ms }),
-    })
+  switch (record.phase) {
+    case "routing":
+      steps.push({ key: "gatewayFlowNarrativeCallWaiting", kind: "muted" })
+      break
+    case "calling_upstream":
+      steps.push({ key: "gatewayFlowNarrativeCalling", kind: "emphasis" })
+      break
+    case "succeeded":
+      steps.push({ key: "gatewayFlowNarrativeSucceeded", kind: "ok" })
+      break
+    case "failed":
+      steps.push(
+        record.upstream_name === null
+          ? { key: "gatewayFlowNarrativeNotCalled", kind: "muted" }
+          : { key: "gatewayFlowNarrativeFailed", kind: "error" },
+      )
+      break
   }
-
   return steps
 }
 
+/** Narrative entity links; a slot becomes a link exactly when an on* handler is given. */
+type NarrativeLink = { label: string; onOpen?: () => void }
+
 function LatestCallNarrative({
   callerLabel,
+  callerScopeId,
+  onOpenScope,
+  onOpenService,
+  onOpenPrimitive,
   record,
 }: {
   callerLabel?: string
+  callerScopeId?: string
+  onOpenScope?: (scopeId: string) => void
+  onOpenService?: (serviceName: string) => void
+  onOpenPrimitive?: (record: GatewayRequestRecord) => void
   record: GatewayRequestRecord | null
 }) {
   const { t } = useI18n()
+  const services = useScopeServicesQuery({ type: "all" }, { enabled: Boolean(record?.instance_id) })
   if (!record) {
     return (
       <div className="flex h-full min-h-[7rem] items-center justify-center rounded-lg border border-dashed border-border bg-muted/30 px-4" />
     )
   }
 
-  const steps = buildNarrativeSteps(record, callerLabel, t)
+  const steps = buildNarrativeSteps(record, NARRATIVE_PRIMITIVES[record.kind].methodKey)
+  const service = services.data?.find((item) => item.instance_id === record.instance_id)
+  const { labelKey, icon: PrimitiveIcon } = NARRATIVE_PRIMITIVES[record.kind]
+  const values = {
+    caller: callerLabel ?? record.caller ?? t("gatewayCallDirect"),
+    brand: "mcpstore",
+    service: record.service_name,
+    upstream: record.upstream_name,
+    name: record.name,
+    kind: t(labelKey),
+    ms: record.duration_ms,
+    time: formatFlowClock(record.at_unix_ms),
+  }
+  function renderSlot(slot: string, label: string, offset: number): ReactNode {
+    let icon: ReactNode
+    const primitive = slot === "kind" || slot === "name" || slot === "upstream"
+    if (primitive) {
+      if (!label) return label
+      icon = slot === "kind" ? null : <PrimitiveIcon aria-hidden className="size-4 shrink-0" />
+    } else if (slot === "brand") icon = <MarkIcon />
+    else if (slot === "caller" && record?.caller)
+      icon = <CallerLogo key={record.caller} clientId={record.caller} label={label} />
+    else if (slot === "service" && label)
+      icon = (
+        <McpIcon
+          key={service?.instance_id}
+          icons={service?.mcp?.serverInfo?.icons}
+          fallback={<DefaultServiceIcon className="size-4" />}
+          className="size-4"
+        />
+      )
+    else return label
+    function narrativeLink(): NarrativeLink | null {
+      switch (slot) {
+        case "caller":
+          return onOpenScope && callerScopeId
+            ? {
+                label: t("gatewayFlowOpenCallerScope", { caller: label }),
+                onOpen: () => onOpenScope(callerScopeId),
+              }
+            : null
+        case "service":
+          return onOpenService && record?.service_name
+            ? {
+                label: t("gatewayFlowOpenService", { service: record.service_name }),
+                onOpen: () => onOpenService(record.service_name),
+              }
+            : null
+        case "name":
+        case "upstream":
+          return onOpenPrimitive && record?.instance_id
+            ? {
+                label: t("gatewayFlowOpenPrimitive", { name: label }),
+                onOpen: () => onOpenPrimitive(record),
+              }
+            : null
+        default:
+          return null
+      }
+    }
+    const className = cn(
+      // Icons are 16px boxes next to 12px/19.5px text: `align-middle` centers them
+      // on baseline + x-height/2, which lands ~0.7px low next to CJK glyphs, so
+      // nudge up to the visual center.
+      "font-semibold [&>*]:mr-1 [&>*]:inline-block [&>*]:size-[16px] [&>*]:shrink-0 [&>*]:relative [&>*]:align-middle [&>*]:-top-[0.75px]",
+      primitive
+        ? "text-pink-700 dark:text-pink-400"
+        : slot === "brand"
+          ? "text-amber-700 dark:text-amber-400"
+          : "text-blue-700 dark:text-blue-400",
+    )
+    const link = narrativeLink()
+    if (link?.onOpen) {
+      return (
+        <button
+          key={`${slot}-${offset}`}
+          type="button"
+          className={cn(className, "cursor-pointer rounded-sm hover:underline")}
+          title={link.label}
+          onClick={link.onOpen}
+        >
+          {icon}
+          {label}
+        </button>
+      )
+    }
+    return (
+      <span key={`${slot}-${offset}`} className={className}>
+        {icon}
+        {label}
+      </span>
+    )
+  }
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-muted/30 text-foreground">
@@ -775,13 +1054,17 @@ function LatestCallNarrative({
         <ul className="flex flex-col gap-1">
           {steps.map((step) => {
             const prefix = NARRATIVE_PREFIX[step.kind]
+            const PrefixIcon = prefix.icon
             return (
               <li key={step.key} className="flex items-start gap-2.5">
                 <span
                   aria-hidden
-                  className={cn("w-3 shrink-0 select-none text-center", prefix.className)}
+                  className={cn(
+                    "flex h-5 w-4 shrink-0 select-none items-center justify-center text-center",
+                    prefix.className,
+                  )}
                 >
-                  {prefix.glyph}
+                  {PrefixIcon ? <PrefixIcon className="size-3.5 shrink-0" /> : prefix.glyph}
                 </span>
                 <span
                   className={cn(
@@ -792,14 +1075,17 @@ function LatestCallNarrative({
                     step.kind === "muted" && "text-muted-foreground",
                   )}
                 >
-                  {step.text}
+                  {formatMessageParts(t(step.key), values, renderSlot)}
                 </span>
               </li>
             )
           })}
           {record.error ? (
             <li className="flex items-start gap-2.5">
-              <span aria-hidden className="w-3 shrink-0 select-none text-center text-destructive">
+              <span
+                aria-hidden
+                className="flex h-5 w-4 shrink-0 select-none items-center justify-center text-center text-destructive"
+              >
                 ✗
               </span>
               <span className="min-w-0 break-words text-destructive">{record.error}</span>
@@ -809,14 +1095,19 @@ function LatestCallNarrative({
 
         <div className="mt-3">
           <TimingBreakdown record={record} />
+          <CallPayloadDetails
+            key={record.call_id}
+            callId={record.call_id}
+            active={isGatewayRequestActive(record)}
+            targetName={record.name || record.upstream_name || t("unknown")}
+            targetKind={t(labelKey)}
+            targetIcon={<PrimitiveIcon aria-hidden className="size-16" />}
+            serviceName={record.service_name}
+          />
         </div>
       </div>
     </div>
   )
-}
-
-function scopeIdFromWired(entry: WiredEntry): string {
-  return entry.scope.type === "store" ? "store" : entry.scope.agent_id
 }
 
 function formatFlowClock(ms: number): string {
@@ -832,67 +1123,45 @@ function formatFlowClock(ms: number): string {
 function CallFlowDiagram({
   followingLatest,
   labelById,
-  onOpenAgents,
-  onOpenScope,
   onSelectCall,
   onSelectLatest,
-  recent,
+  recent: records,
   selectedCallId,
-  wired,
 }: {
   followingLatest: boolean
   labelById: Map<string, string>
-  onOpenAgents?: () => void
-  onOpenScope?: (scopeId: string) => void
   onSelectCall: (callId: string) => void
   onSelectLatest: () => void
   recent: GatewayRequestRecord[]
   selectedCallId: string | null
-  wired: WiredEntry[]
 }) {
   const { t } = useI18n()
 
+  const band = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(0)
+  const [hasEarlier, setHasEarlier] = useState(false)
+  const hasRecords = records.length > 0
+  useLayoutEffect(() => {
+    const el = band.current
+    if (!hasRecords || !el) return
+    const measure = () => setWidth(el.clientWidth)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [hasRecords])
+  const cardWidth = 188
+  const columns = Math.max(1, Math.floor(width / cardWidth))
+  const recent = records.slice(-2 * columns)
+  useLayoutEffect(() => {
+    const el = band.current
+    if (!el) return
+    if (followingLatest) el.scrollLeft = el.scrollWidth
+    setHasEarlier(el.scrollLeft > 1)
+  }, [followingLatest, records, width])
+
   return (
     <div className="flex w-full min-w-0 shrink-0 flex-col gap-3">
-      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
-        <span className="shrink-0 text-xs font-medium text-muted-foreground">
-          {t("gatewayWiredTitle")}
-          {wired.length > 0 ? ` (${wired.length})` : ""}
-        </span>
-        {wired.length === 0 ? (
-          <button
-            type="button"
-            className={cn(
-              "rounded-md border border-dashed border-border/70 px-2 py-0.5 text-xs text-muted-foreground",
-              onOpenAgents && "hover:bg-muted/40",
-            )}
-            onClick={onOpenAgents}
-          >
-            {t("gatewayFlowEmptyAgent")}
-          </button>
-        ) : (
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            {wired.map((entry) => {
-              const label = labelById.get(entry.client_id) ?? entry.client_id
-              return (
-                <button
-                  key={entry.client_id}
-                  type="button"
-                  className={cn(
-                    "inline-flex max-w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs font-medium",
-                    onOpenScope && "hover:bg-muted/50",
-                  )}
-                  onClick={onOpenScope ? () => onOpenScope(scopeIdFromWired(entry)) : undefined}
-                >
-                  <CallerLogo clientId={entry.client_id} label={label} />
-                  <span className="truncate">{label}</span>
-                </button>
-              )
-            })}
-          </div>
-        )}
-      </div>
-
       <div className="flex min-w-0 flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-sm font-semibold tracking-tight">{t("gatewayFlowRecentCalls")}</h3>
@@ -902,7 +1171,7 @@ function CallFlowDiagram({
               className="text-xs font-medium text-muted-foreground hover:text-foreground"
               onClick={onSelectLatest}
             >
-              {t("gatewayFlowLatestLink")} ↓
+              {t("gatewayFlowResume")} →
             </button>
           ) : (
             <span className="text-xs text-muted-foreground">{t("gatewayFlowLatestLink")} ↓</span>
@@ -914,142 +1183,132 @@ function CallFlowDiagram({
             {t("gatewayFlowWaitingFirst")}
           </div>
         ) : (
-          <div className="relative grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
-            <div
-              aria-hidden
-              className="pointer-events-none absolute top-[4.25rem] right-3 left-3 hidden h-px bg-border/70 lg:block"
-            />
-            {recent.map((record) => {
-              const selected = record.call_id === selectedCallId
-              const active = isGatewayRequestActive(record)
-              const callerLabel = record.caller
-                ? (labelById.get(record.caller) ?? record.caller)
-                : t("gatewayCallDirect")
-              const routedName = record.upstream_name || record.name
-              return (
-                <button
-                  key={record.call_id}
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => onSelectCall(record.call_id)}
-                  className={cn(
-                    "relative flex min-h-[11.5rem] min-w-0 flex-col gap-2 rounded-xl border bg-card p-2.5 text-left shadow-xs outline-none transition-colors",
-                    "focus-visible:ring-[3px] focus-visible:ring-ring/50",
-                    selected
-                      ? "border-foreground/40 bg-muted/40 ring-1 ring-foreground/15"
-                      : "border-border/70 hover:bg-muted/20",
-                    active && "ring-1 ring-orange-400/60",
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <time
-                      className="font-mono text-[11px] tabular-nums text-muted-foreground"
-                      dateTime={new Date(record.at_unix_ms).toISOString()}
-                    >
-                      {formatFlowClock(record.at_unix_ms)}
-                    </time>
-                    <span
-                      className={cn(
-                        "relative z-10 flex size-5 items-center justify-center rounded-full border bg-card",
-                        active
-                          ? "border-orange-400 text-orange-500"
-                          : record.success
-                            ? "border-emerald-500/40 text-emerald-600 dark:text-emerald-400"
-                            : "border-destructive/40 text-destructive",
-                      )}
-                    >
-                      {active ? (
-                        <CircleIcon className="size-2.5 fill-current" />
-                      ) : record.success ? (
-                        <CheckIcon className="size-3" />
-                      ) : (
-                        <XIcon className="size-3" />
-                      )}
-                    </span>
-                  </div>
-
-                  <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                    <FlowStage
-                      icon={<CallerLogo clientId={record.caller} label={callerLabel} />}
-                      title={callerLabel}
-                      detail={record.name}
-                      monoDetail
-                    />
-                    <FlowStageRail />
-                    <FlowStage
-                      icon={<MarkIcon className="size-5" />}
-                      title="mcpstore"
-                      detail={
-                        record.phase === "routing"
-                          ? t("gatewayFlowCalling")
-                          : record.upstream_name && record.upstream_name !== record.name
-                            ? `${record.name} → ${routedName}`
-                            : routedName
-                      }
-                      monoDetail
-                    />
-                    <FlowStageRail />
-                    <FlowStage
-                      icon={<DefaultServiceIcon className="size-5" />}
-                      title={record.service_name || t("gatewayFlowEmptyService")}
-                      detail={
-                        active
-                          ? t("gatewayFlowCalling")
-                          : `${record.success ? "✓" : "✗"} ${record.duration_ms} ms`
-                      }
-                      detailClassName={
-                        active
-                          ? "text-orange-600 dark:text-orange-400"
-                          : record.success
-                            ? "text-emerald-700 dark:text-emerald-400"
-                            : "text-destructive"
-                      }
-                    />
-                  </div>
-                </button>
+          <div
+            ref={band}
+            onScroll={({ currentTarget: el }) => {
+              setHasEarlier(el.scrollLeft > 1)
+              if (
+                followingLatest &&
+                selectedCallId &&
+                el.scrollWidth - el.clientWidth - el.scrollLeft > 1
               )
-            })}
+                onSelectCall(selectedCallId)
+            }}
+            className={cn(
+              "flex min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+              hasEarlier && "[mask-image:linear-gradient(to_right,transparent,black_14px)]",
+            )}
+          >
+            <div className="flex min-w-full">
+              {recent.map((record, index) => {
+                const selected = record.call_id === selectedCallId
+                const active = isGatewayRequestActive(record)
+                const serviceTitle = record.service_name || t("gatewayFlowEmptyService")
+                const lastVisible = index === recent.length - 1
+                const callerLabel = record.caller
+                  ? (labelById.get(record.caller) ?? record.caller)
+                  : null
+                return (
+                  <button
+                    key={record.call_id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => {
+                      if (record.call_id !== selectedCallId) onSelectCall(record.call_id)
+                    }}
+                    style={{ width: cardWidth }}
+                    className={cn(
+                      "relative flex shrink-0 flex-col items-stretch border-b-2 border-r border-border/60 px-2.5 pt-2.5 pb-2.5 text-left outline-none transition-colors",
+                      index === 0 && "border-l",
+                      selected
+                        ? "border-b-foreground/50 bg-muted/50"
+                        : "border-b-transparent hover:bg-muted/25",
+                      "focus-visible:ring-[3px] focus-visible:ring-ring/50",
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <time
+                        className={cn(
+                          "truncate font-mono text-[11px] tabular-nums",
+                          selected ? "text-foreground" : "text-muted-foreground",
+                        )}
+                        dateTime={new Date(record.at_unix_ms).toISOString()}
+                      >
+                        {formatFlowClock(record.at_unix_ms)}
+                      </time>
+                      {callerLabel ? (
+                        <CallerLogo clientId={record.caller} label={callerLabel} />
+                      ) : null}
+                    </div>
+
+                    <div aria-hidden className="relative -mx-2.5 my-2 flex h-4 items-center pl-2.5">
+                      <div
+                        className={cn(
+                          "absolute top-1/2 h-px bg-border",
+                          index === 0 ? "left-2.5" : "left-0",
+                          lastVisible ? "right-auto w-2.5" : "right-0",
+                        )}
+                      />
+                      <span
+                        className={cn(
+                          "relative z-10 flex size-4 shrink-0 items-center justify-center rounded-full border bg-card",
+                          active
+                            ? "border-orange-400 text-orange-500"
+                            : record.success
+                              ? "border-emerald-600/50 text-emerald-600 dark:text-emerald-400"
+                              : "border-destructive/50 text-destructive",
+                        )}
+                      >
+                        {active ? (
+                          <CircleIcon className="size-2 fill-current" />
+                        ) : record.success ? (
+                          <CheckIcon className="size-2.5" />
+                        ) : (
+                          <XIcon className="size-2.5" />
+                        )}
+                      </span>
+                    </div>
+
+                    <span
+                      className="truncate font-mono text-[13px] font-semibold tracking-tight"
+                      title={record.name}
+                    >
+                      {record.name}
+                    </span>
+                    <span className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+                      <DefaultServiceIcon className="size-3.5 shrink-0" />
+                      <span className="truncate" title={serviceTitle}>
+                        {serviceTitle}
+                      </span>
+                    </span>
+
+                    <span className="mt-auto flex items-baseline justify-between gap-x-1.5 pt-2.5 text-[11px]">
+                      <span
+                        className={cn(
+                          "truncate",
+                          active
+                            ? "text-orange-600 dark:text-orange-400"
+                            : record.success
+                              ? "text-muted-foreground"
+                              : "text-destructive",
+                        )}
+                      >
+                        {active
+                          ? t("gatewayFlowCalling")
+                          : record.success
+                            ? t("gatewayFlowSucceeded")
+                            : t("gatewayFlowFailed")}
+                      </span>
+                      <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
+                        {active ? "—" : `${record.duration_ms} ms`}
+                      </span>
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
           </div>
         )}
-      </div>
-    </div>
-  )
-}
-
-function FlowStageRail() {
-  return <div aria-hidden className="mx-2 h-2 w-px self-start bg-border/80" />
-}
-
-function FlowStage({
-  detail,
-  detailClassName,
-  icon,
-  monoDetail,
-  title,
-}: {
-  detail: string
-  detailClassName?: string
-  icon: ReactNode
-  monoDetail?: boolean
-  title: string
-}) {
-  return (
-    <div className="flex min-w-0 items-start gap-2">
-      <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-md bg-muted/40 text-muted-foreground">
-        {icon}
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-xs font-semibold leading-tight">{title}</div>
-        <div
-          className={cn(
-            "truncate text-[11px] leading-tight text-muted-foreground",
-            monoDetail && "font-mono",
-            detailClassName,
-          )}
-          title={detail}
-        >
-          {detail}
-        </div>
       </div>
     </div>
   )

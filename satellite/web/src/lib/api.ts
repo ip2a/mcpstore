@@ -81,7 +81,25 @@ export type AuthStatus =
   | "scope_upgrade_required"
   | "error"
 
-export type AuthFlow = "authorization_code" | "client_credentials"
+export type AuthFlow = "authorization_code" | "client_credentials" | "jwt_bearer"
+
+/** One recorded step of an OAuth operation (diagnostic only — no provider
+ * error text, tokens, or secrets). */
+export type AuthTraceStep = {
+  ts_unix_ms: number
+  operation: string
+  step: string
+  outcome: string
+  detail?: string
+}
+
+/** The sign-in challenge a completed tool result carried: the call that was
+ * refused and the scope the server asked for. The challenge's other
+ * parameters are server text and never reach the view. */
+export type ToolResultChallenge = {
+  tool: string
+  scope?: string
+}
 
 export type AuthStatusView = {
   instance_id: string
@@ -92,6 +110,21 @@ export type AuthStatusView = {
   /** A stored identity was rejected even after a refresh attempt: a login
    * had completed earlier, so a plain repeat is not the obvious fix. */
   last_identity_rejected?: boolean
+  /** A completed tool result carried a sign-in challenge
+   * (`_meta["mcp/www_authenticate"]`) while the service has no grant a
+   * sign-in could start from: the session is open, but protected tools need
+   * a login. Without a grant the status reads `not_required`. Absent once
+   * the same tool answers without a challenge or a grant exists. */
+  tool_result_challenge?: ToolResultChallenge | null
+  /** The system keyring holds a client secret for this exact grant (client
+   * identity, scopes, resource): `true` stored, `false` known absent, absent
+   * when the keyring could not be read. The value itself is never returned. */
+  client_secret_stored?: boolean
+  /** Same for the private key: the `private_key_jwt` client key or the
+   * jwt-bearer signing key. */
+  private_key_stored?: boolean
+  /** Ordered steps of the most recent auth operations, newest last. */
+  trace?: AuthTraceStep[]
 }
 
 export type AuthorizationStart = {
@@ -301,6 +334,14 @@ export type ServiceInstance = {
   icons?: unknown
   /** List enrichment: tools.len() — prefer over re-fetching /tools/list for counts. */
   tool_count?: number
+  /** List enrichment: live stdio process usage (absent for HTTP services and exited processes). */
+  process?: {
+    pid: number
+    cpu_percent: number | null
+    rss_bytes: number
+    uptime_secs: number
+    child_pids: number[]
+  } | null
 }
 
 export type AgentItem = {
@@ -410,6 +451,22 @@ export type ConfigFilePayload = {
   content?: string
 }
 
+export type DaemonStatusPayload = {
+  running: boolean
+  pid: number
+  version: string
+  uptime_s: number
+  node_id: string
+  node_mode: string
+  namespace: string
+  device_name: string
+  server_url: string
+  cli_status: "installed" | "missing"
+  auto_start_on_open: boolean
+  auto_stop_on_exit: boolean
+  [key: string]: unknown
+}
+
 export type MetaPayload = {
   version?: string
   node?: { id: string; mode: string }
@@ -467,6 +524,8 @@ export type ScopeDescriptor = {
   config?: Record<string, unknown>
   lifecycle?: ServiceLifecycleConfig
   handshake_mode?: HandshakeMode
+  /** Pinned MCP protocol version for the client handshake. */
+  protocol_version?: string
 }
 
 export type HandshakeMode = "auto" | "discover" | "initialize"
@@ -495,6 +554,7 @@ export type UpdateServiceScopeInput = {
   lifecycle?: ServiceLifecycleConfig
   config?: Record<string, unknown>
   handshakeMode?: HandshakeMode
+  protocolVersion?: string
 }
 
 export {
@@ -542,6 +602,7 @@ export {
   showConfig,
   showAgentConfig,
   getMeta,
+  getDaemonStatus,
   getHostStatus,
   type HostStatus,
   updateSettings,
@@ -557,6 +618,8 @@ export {
   patchServiceScopeAuth,
   saveServiceClientSecret,
   clearServiceClientSecret,
+  saveServicePrivateKey,
+  clearServicePrivateKey,
   removeServiceScope,
   updateServiceScope,
   parseKvLines,
@@ -571,11 +634,14 @@ export {
   saveClientDocument,
   type ClientDocument,
   type ClientDocumentChange,
+  type ClientDocumentSection,
   getGatewayStatus,
+  ensureGateway,
   getGatewayRequests,
   getGatewayProjection,
   getWiredClients,
   type ClientInventory,
+  type ClientEntrySchema,
   type ClientMcpItem,
   type DetectedBy,
   type ExposeConfig,

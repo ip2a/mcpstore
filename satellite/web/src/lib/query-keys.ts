@@ -37,12 +37,11 @@ export const queryKeys = {
   instancePrompts: (addr: ServiceAddress) => [...queryKeys.instance(addr), "prompts"] as const,
   // Scope-wide catalog pages (one request per scope). Nested under "scopes" so
   // the existing invalidateQueries({ queryKey: ["scopes"] }) covers them.
-  scopeTools: (scope: "store" | "agent", agentId: string, filter: string) =>
-    ["scopes", ...hostSeg(), "tools", scope, agentId, filter] as const,
-  scopePrompts: (scope: "store" | "agent", agentId: string) =>
-    ["scopes", ...hostSeg(), "prompts", scope, agentId] as const,
-  scopeResources: (scope: "store" | "agent", agentId: string) =>
-    ["scopes", ...hostSeg(), "resources", scope, agentId] as const,
+  scopeTools: (view: ScopeView, filter: string) =>
+    ["scopes", ...hostSeg(), "tools", ...viewSeg(view), filter] as const,
+  scopePrompts: (view: ScopeView) => ["scopes", ...hostSeg(), "prompts", ...viewSeg(view)] as const,
+  scopeResources: (view: ScopeView) =>
+    ["scopes", ...hostSeg(), "resources", ...viewSeg(view)] as const,
   get agents() {
     return ["agents", ...hostSeg()] as const
   },
@@ -59,6 +58,7 @@ export const queryKeys = {
     return ["kv", ...hostSeg(), "inspect"] as const
   },
   meta: ["meta"] as const,
+  daemonStatus: ["daemon", "status"] as const,
   settings: ["settings"] as const,
   routes: (kind: string) => ["routes", ...hostSeg(), kind] as const,
   serviceRoute: (serviceName: string, scope?: ScopeRef) =>
@@ -107,6 +107,7 @@ export const queryKeys = {
   },
   gatewayFrameSessionsPage: (face: string, limit: number, offset: number) =>
     ["gateway", ...hostSeg(), "frames-sessions", face, limit, offset] as const,
+  gatewayCallFrames: (callId: string) => ["gateway", ...hostSeg(), "call-frames", callId] as const,
   gatewayFrameHistory: (sessionId: string) =>
     ["gateway", ...hostSeg(), "frames-history", sessionId] as const,
   gatewayFramesRecent: (face: string, limit: number) =>

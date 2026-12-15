@@ -246,6 +246,16 @@ pub(crate) async fn execute(
                 .await?;
             Ok(json!({"stored": true}))
         }
+        KernelOperation::AuthClearClientSecret => {
+            let instance_id = instance_id(&payload)?;
+            store.clear_oauth_client_secret(instance_id).await?;
+            Ok(json!({"stored": false}))
+        }
+        KernelOperation::AuthClearPrivateKey => {
+            let instance_id = instance_id(&payload)?;
+            store.clear_oauth_private_key(instance_id).await?;
+            Ok(json!({"stored": false}))
+        }
         KernelOperation::ResourcesList => {
             let instance_id = instance_id(&payload)?;
             resolve_daemon_runtime(store, instance_id, &payload).await?;
@@ -450,6 +460,9 @@ pub(crate) async fn add_service(store: &MCPStore, payload: Value) -> Result<Valu
             handshake_mode: previous
                 .as_ref()
                 .and_then(|extension| extension.handshake_mode),
+            protocol_version: previous
+                .as_ref()
+                .and_then(|extension| extension.protocol_version.clone()),
             revision: previous
                 .as_ref()
                 .map(|extension| extension.revision)
@@ -498,7 +511,7 @@ async fn auth_begin(store: &MCPStore, payload: Value) -> Result<Value, Error> {
             let auth = store.auth_status_view(instance_id).await?;
             Ok(json!({"auth": auth, "authorization": authorization}))
         }
-        Some(AuthFlow::ClientCredentials) => {
+        Some(AuthFlow::ClientCredentials | AuthFlow::JwtBearer) => {
             store.refresh_authorization(instance_id).await?;
             reconnect_authorized_service(store, instance_id).await?;
             let auth = store.auth_status_view(instance_id).await?;

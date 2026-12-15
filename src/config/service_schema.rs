@@ -190,6 +190,66 @@ impl HandshakeMode {
     }
 }
 
+/// A pinned MCP protocol version for the client handshake. Absent = rmcp
+/// negotiates its latest version; present = every handshake request pins this
+/// exact version (validate it is one rmcp knows, so a typo fails at config
+/// parse time instead of surfacing as a connect failure).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolVersionPin(String);
+
+impl ProtocolVersionPin {
+    /// Protocol versions rmcp knows, newest first.
+    pub const KNOWN: &'static [&'static str] = &[
+        "2026-07-28",
+        "2025-11-25",
+        "2025-06-18",
+        "2025-03-26",
+        "2024-11-05",
+    ];
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether the pinned version still carries the legacy `initialize`
+    /// handshake. `2026-07-28` moved the lifecycle into per-request `_meta`
+    /// and cannot be paired with the Initialize handshake mode.
+    pub fn has_initialize(&self) -> bool {
+        self.0 != "2026-07-28"
+    }
+}
+
+impl std::fmt::Display for ProtocolVersionPin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl Serialize for ProtocolVersionPin {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProtocolVersionPin {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        if !Self::KNOWN.contains(&value.as_str()) {
+            return Err(serde::de::Error::custom(format!(
+                "unknown protocol_version '{value}'; known versions: {}",
+                Self::KNOWN.join(", ")
+            )));
+        }
+        Ok(Self(value))
+    }
+}
+
 /// Runtime selected for an MCP tool/resource execution.
 ///
 /// This is deliberately separate from node mode: a DataPlane may still execute
@@ -262,6 +322,10 @@ pub struct McpStoreExtension {
     /// Client lifecycle handshake mode. Defaults to `initialize` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handshake_mode: Option<HandshakeMode>,
+    /// Pinned MCP protocol version for the client handshake. Absent = rmcp
+    /// negotiates its latest supported version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<ProtocolVersionPin>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub revision: u64,
     #[serde(flatten)]
@@ -378,6 +442,13 @@ impl ServerConfig {
             .unwrap_or_default()
     }
 
+    /// Pinned MCP protocol version for the client handshake, if configured.
+    pub fn protocol_version(&self) -> Option<&ProtocolVersionPin> {
+        self.mcpstore
+            .as_ref()
+            .and_then(|extension| extension.protocol_version.as_ref())
+    }
+
     pub fn resolved_lifecycle(
         &self,
         defaults: &ServiceLifecycleDefaults,
@@ -479,6 +550,7 @@ impl ServerConfig {
                 scopes: ScopeDeclarations::store_only(),
                 lifecycle: None,
                 handshake_mode: None,
+                protocol_version: None,
                 revision: 1,
                 extra: Map::new(),
             });

@@ -1,4 +1,7 @@
-import { useMemo } from "react"
+import { useMemo, useState } from "react"
+import { DropdownMenu as MenuPrimitive } from "radix-ui"
+
+import "./existing-service-genie.css"
 
 import { useScopeServicesQuery, useScopesQuery } from "@/features/agents/queries"
 import { useAddServiceForm } from "@/features/services/use-add-service-form"
@@ -9,15 +12,12 @@ import {
   resolveHttpTransport,
   serviceInstanceToFields,
 } from "@/features/services/service-config-draft"
+import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
+import { McpIcon } from "@/components/shared/mcp-icon"
 import { DialogFormFooter } from "@/components/shared/dialog-form"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { Button } from "@/components/ui/button"
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
@@ -35,10 +35,11 @@ export function AddServiceForm({
 }: {
   className?: string
   initialScope?: ScopeView
-  onAdded: () => Promise<void>
+  onAdded: (connectedInstanceId?: string) => Promise<void>
   onCancel?: () => void
   showActions?: boolean
 }) {
+  const [menuBoundary, setMenuBoundary] = useState<HTMLFormElement | null>(null)
   const { t } = useI18n()
   const scopesQuery = useScopesQuery()
   const scopeOptions = useMemo(() => {
@@ -76,7 +77,6 @@ export function AddServiceForm({
   } = useAddServiceForm({
     initialScope,
     onAdded,
-    onBack: () => onCancel?.(),
   })
 
   const connectionMode = getUiTransportMode(configFields.transport)
@@ -101,7 +101,14 @@ export function AddServiceForm({
           {t("fillFromExistingService")}
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="max-h-72 min-w-48 overflow-y-auto">
+      <MenuPrimitive.Content
+        side="top"
+        align="start"
+        sideOffset={8}
+        collisionBoundary={menuBoundary}
+        collisionPadding={8}
+        className="existing-service-genie"
+      >
         {storeServicesQuery.isPending ? (
           <DropdownMenuItem disabled>{t("loading")}</DropdownMenuItem>
         ) : existingServices.length === 0 ? (
@@ -109,18 +116,33 @@ export function AddServiceForm({
         ) : (
           existingServices.map((service) => (
             <DropdownMenuItem key={service.instance_id} onClick={() => fillFromExisting(service)}>
-              {service.service_name}
+              <McpIcon
+                icons={service.icons ?? service.mcp?.serverInfo?.icons}
+                className="size-5 shrink-0"
+                fallback={<DefaultServiceIcon className="size-5 shrink-0 text-muted-foreground" />}
+              />
+              <span className="min-w-0 flex-1">{service.service_name}</span>
+              <span className="max-w-[45%] shrink-0 truncate text-right text-xs text-muted-foreground">
+                by{" "}
+                <span className="text-[#0077c2]">
+                  {service.scope.type === "store" ? "store" : service.scope.agent_id}
+                </span>
+              </span>
             </DropdownMenuItem>
           ))
         )}
-      </DropdownMenuContent>
+      </MenuPrimitive.Content>
     </DropdownMenu>
   )
 
   return (
-    <form className={cn("@container flex min-h-0 flex-1 flex-col", className)} onSubmit={onSubmit}>
-      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[640px]:grid-cols-[minmax(0,25rem)_minmax(280px,1fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:pb-4">
-        <ScrollPane className="min-h-0 pt-4 @min-[640px]:min-h-0">
+    <form
+      ref={setMenuBoundary}
+      className={cn("@container flex min-h-0 flex-1 flex-col", className)}
+      onSubmit={onSubmit}
+    >
+      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[560px]:grid-cols-[minmax(0,25rem)_minmax(280px,1fr)] @min-[560px]:grid-rows-1 @min-[560px]:gap-5 @min-[560px]:px-5 @min-[560px]:pb-4">
+        <ScrollPane className="min-h-0 pt-4 @min-[560px]:min-h-0">
           <FieldGroup className="gap-5 pr-1">
             <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
               <Field>
@@ -156,7 +178,7 @@ export function AddServiceForm({
 
         <AddServicePlaygroundAside
           agentId={agentId}
-          className="min-h-0 max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[640px]:h-full @min-[640px]:max-h-none"
+          className="min-h-0 max-h-[min(40dvh,20rem)] overflow-hidden pt-2 @min-[560px]:max-h-none"
           fields={configFields}
           name={serviceName}
           previewFormat={previewFormat}
@@ -177,12 +199,13 @@ export function AddServiceForm({
       </div>
 
       {showActions ? (
-        <div className="shrink-0 border-t px-5 py-3.5">
+        <div className="shrink-0 border-t px-4 py-3 sm:px-6">
           {onCancel ? (
             <DialogFormFooter
+              className="flex-row flex-wrap justify-end"
               start={fillFromExistingButton}
               onCancel={onCancel}
-              submitLabel={submittingIntent === "add" ? t("adding") : t("navAddService")}
+              submitLabel={submittingIntent === "add" ? t("adding") : t("addServiceOnly")}
               submitting={submittingIntent === "add"}
               submitDisabled={submitting}
               submitButtonProps={{
@@ -208,7 +231,7 @@ export function AddServiceForm({
                   disabled={submitting}
                 >
                   {submittingIntent === "add" ? <Spinner data-icon="inline-start" /> : null}
-                  {submittingIntent === "add" ? t("adding") : t("navAddService")}
+                  {submittingIntent === "add" ? t("adding") : t("addServiceOnly")}
                 </Button>
                 <Button type="submit" name="intent" value="add-connect" disabled={submitting}>
                   {submittingIntent === "add-connect" ? <Spinner data-icon="inline-start" /> : null}

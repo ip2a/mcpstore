@@ -35,6 +35,10 @@ pub use elicitation::{
 pub use execution::{
     McpExecutionOptions, McpExecutionProgress, McpExecutionUpdate, McpToolExecutionHandle,
 };
+#[cfg(test)]
+pub(crate) use oauth::McpStoreOAuthClient;
+#[cfg(test)]
+pub(crate) use observed_http::ObservedHttpClient;
 pub use protocol::{
     McpCompletion, McpCompletionReference, McpCompletionRequest, McpServerCapabilities,
     McpServerImplementation, McpServerMetadata,
@@ -45,22 +49,63 @@ pub use tasks::{McpTask, McpTaskStatus, McpToolExecution};
 
 use crate::config::HandshakeMode;
 
-/// Maps a configured [`HandshakeMode`] to the rmcp lifecycle mode used at the
-/// transport layer. Only `discover`/`initialize`/`auto` (2026-07-28 preferred)
-/// are produced here; no fallback is applied — the selected mode wins and a
-/// failure is surfaced as a normal connection error.
-pub(crate) fn client_lifecycle_mode(mode: HandshakeMode) -> rmcp::service::ClientLifecycleMode {
-    let preferred_versions = vec![rmcp::model::ProtocolVersion::V_2026_07_28];
+/// Maps a configured [`HandshakeMode`] plus an optional pinned protocol
+/// version to the rmcp lifecycle mode used at the transport layer. Only
+/// `discover`/`initialize`/`auto` are produced here; no fallback is applied —
+/// the selected mode wins and a failure is surfaced as a normal connection
+/// error. A pinned version replaces rmcp's hard-coded `2026-07-28`
+/// preference everywhere; pinning a version without the legacy `initialize`
+/// handshake (`2026-07-28`) together with the Initialize mode is a config
+/// error because that handshake does not exist in that protocol revision.
+pub(crate) fn client_lifecycle_mode(
+    mode: HandshakeMode,
+    protocol_version: Option<&crate::config::ProtocolVersionPin>,
+) -> Result<rmcp::service::ClientLifecycleMode, String> {
+    use rmcp::model::ProtocolVersion;
+    // rmcp keeps the version string private; deserialize through its serde
+    // impl (values are already validated by the config layer).
+    let parse = |pin: &crate::config::ProtocolVersionPin| -> ProtocolVersion {
+        serde_json::from_str::<ProtocolVersion>(&format!("\"{}\"", pin.as_str()))
+            .expect("config-validated protocol version must deserialize")
+    };
+    let pinned = protocol_version
+        .map(parse)
+        .unwrap_or(ProtocolVersion::V_2026_07_28);
+    let preferred_versions = vec![pinned];
     match mode {
-        HandshakeMode::Auto => rmcp::service::ClientLifecycleMode::Auto {
-            preferred_versions,
-            legacy_version: None,
-        },
-        HandshakeMode::Discover => {
-            rmcp::service::ClientLifecycleMode::Discover { preferred_versions }
+        HandshakeMode::Auto => {
+            let legacy_version = protocol_version
+                .filter(|pin| pin.has_initialize())
+                .map(parse);
+            Ok(rmcp::service::ClientLifecycleMode::Auto {
+                preferred_versions,
+                legacy_version,
+            })
         }
-        HandshakeMode::Initialize => rmcp::service::ClientLifecycleMode::Initialize,
+        HandshakeMode::Discover => {
+            Ok(rmcp::service::ClientLifecycleMode::Discover { preferred_versions })
+        }
+        HandshakeMode::Initialize => {
+            if let Some(pin) = protocol_version {
+                if !pin.has_initialize() {
+                    return Err(format!(
+                        "protocol_version {} has no initialize handshake; use handshake_mode auto or discover",
+                        pin.as_str()
+                    ));
+                }
+            }
+            Ok(rmcp::service::ClientLifecycleMode::Initialize)
+        }
     }
+}
+
+/// Parses the configured [`ProtocolVersionPin`] into an rmcp version. Config
+/// deserialization already rejected unknown versions, so this only converts.
+pub(crate) fn pinned_protocol_version(
+    server_config: &crate::config::ServerConfig,
+) -> Option<rmcp::model::ProtocolVersion> {
+    let pin = server_config.protocol_version()?;
+    serde_json::from_str::<rmcp::model::ProtocolVersion>(&format!("\"{}\"", pin.as_str())).ok()
 }
 
 /// Classifies a rmcp handshake failure into the unified error value.
@@ -157,6 +202,36 @@ pub(crate) fn handshake_error(
             received_id,
         })
         .with_source(error)
+}
+
+/// The login failure of a connect or a call, named after the service.
+pub(crate) fn auth_required_error(
+    service_name: &str,
+    required: crate::auth::AuthRequired,
+) -> crate::error::Error {
+    crate::error::Error::new(
+        crate::error::FailureCode::ConnectionAuthRequired,
+        format!("service {service_name}: {required}"),
+    )
+    .with_context(crate::error::ErrorContext::Auth { required })
+}
+
+/// Same for a call the server refused for a missing scope.
+pub(crate) fn insufficient_scope_error(
+    service_name: &str,
+    instance_id: crate::identity::InstanceId,
+    required_scope: Option<String>,
+) -> crate::error::Error {
+    crate::error::Error::new(
+        crate::error::FailureCode::ConnectionScope,
+        format!(
+            "insufficient OAuth scope for service {service_name}, required: {required_scope:?}"
+        ),
+    )
+    .with_context(crate::error::ErrorContext::Scope {
+        instance_id,
+        required_scope,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +346,10 @@ pub struct ToolCallResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<Value>,
     pub is_error: bool,
+    /// Protocol-level result metadata (`_meta`), passed through untouched —
+    /// a lazy sign-in refusal rides in `mcp/www_authenticate`.
+    #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -316,4 +395,95 @@ pub enum ContentItem {
         #[serde(skip_serializing_if = "Option::is_none")]
         annotations: Option<serde_json::Value>,
     },
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::config::{HandshakeMode, ProtocolVersionPin, ServerConfig};
+    use rmcp::service::ClientLifecycleMode;
+    use serde_json::json;
+
+    fn pin(version: &str) -> ProtocolVersionPin {
+        serde_json::from_value(json!(version)).unwrap()
+    }
+
+    #[test]
+    fn pinned_version_drives_auto_and_discover_modes() {
+        let pinned = pin("2025-11-25");
+        let parse =
+            |v: &str| serde_json::from_value::<rmcp::model::ProtocolVersion>(json!(v)).unwrap();
+        match client_lifecycle_mode(HandshakeMode::Auto, Some(&pinned)).unwrap() {
+            ClientLifecycleMode::Auto {
+                preferred_versions,
+                legacy_version,
+            } => {
+                assert_eq!(preferred_versions, vec![parse("2025-11-25")]);
+                assert_eq!(legacy_version, Some(parse("2025-11-25")));
+            }
+            other => panic!("unexpected lifecycle mode {other:?}"),
+        }
+        match client_lifecycle_mode(HandshakeMode::Discover, Some(&pinned)).unwrap() {
+            ClientLifecycleMode::Discover { preferred_versions } => {
+                assert_eq!(preferred_versions, vec![parse("2025-11-25")]);
+            }
+            other => panic!("unexpected lifecycle mode {other:?}"),
+        }
+    }
+
+    #[test]
+    fn discover_only_version_rejects_initialize_mode() {
+        let pinned = pin("2026-07-28");
+        let error = client_lifecycle_mode(HandshakeMode::Initialize, Some(&pinned)).unwrap_err();
+        assert!(error.contains("no initialize handshake"), "{error}");
+        match client_lifecycle_mode(HandshakeMode::Auto, Some(&pinned)).unwrap() {
+            ClientLifecycleMode::Auto { legacy_version, .. } => assert!(legacy_version.is_none()),
+            other => panic!("unexpected lifecycle mode {other:?}"),
+        }
+        assert!(client_lifecycle_mode(HandshakeMode::Initialize, None).is_ok());
+    }
+
+    #[test]
+    fn handler_protocol_version_matches_config_pin() {
+        let config: ServerConfig = serde_json::from_value(json!({
+            "url": "http://localhost:8080/mcp",
+            "_mcpstore": {"scopes": {}, "protocol_version": "2025-03-26"}
+        }))
+        .unwrap();
+        assert_eq!(
+            pinned_protocol_version(&config),
+            serde_json::from_value(json!("2025-03-26")).ok()
+        );
+        let unpinned: ServerConfig =
+            serde_json::from_value(json!({"url": "http://localhost:8080/mcp"})).unwrap();
+        assert!(pinned_protocol_version(&unpinned).is_none());
+    }
+
+    #[test]
+    fn auth_failures_name_the_service() {
+        use crate::auth::{AuthFlow, AuthRequired};
+        use crate::error::{ErrorContext, FailureCode};
+        use crate::identity::{ScopeRef, ServiceInstanceKey};
+
+        let instance_id = ServiceInstanceKey::new("github", ScopeRef::Store).instance_id();
+        let required = AuthRequired {
+            instance_id,
+            flow: AuthFlow::ClientCredentials,
+            scopes: vec!["mcp:tools".to_string()],
+        };
+        let error = auth_required_error("github", required.clone());
+        assert_eq!(error.code(), FailureCode::ConnectionAuthRequired);
+        assert_eq!(
+            error.message(),
+            "service github: requires authentication (flow: client_credentials; scopes: mcp:tools)"
+        );
+        assert_eq!(error.context(), &ErrorContext::Auth { required });
+
+        let error = insufficient_scope_error("github", instance_id, Some("mcp:admin".to_string()));
+        assert_eq!(error.code(), FailureCode::ConnectionScope);
+        assert_eq!(
+            error.message(),
+            "insufficient OAuth scope for service github, required: Some(\"mcp:admin\")"
+        );
+    }
 }

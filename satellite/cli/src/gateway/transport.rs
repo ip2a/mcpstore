@@ -3,6 +3,7 @@ use futures_util::StreamExt;
 use std::collections::HashMap;
 
 use super::catalog::{apply_service_routes, apply_tool_routes, service_route_map, tool_route_map};
+use super::fs_catalog::{fs_binding_guard, fs_catalog_path, fs_catalog_route};
 use super::tools::{read_required_instance_id, read_required_string};
 use super::*;
 use mcpstore::telemetry::FrameTelemetry;
@@ -131,6 +132,7 @@ pub(super) async fn build_tool_bindings(
             instance_id,
             tool_name: canonical_tool_name.clone(),
             service_name: record_service_name,
+            display_service_name: service_name,
             namespace_applied: false,
             name_mapped: exposed_name != canonical_tool_name,
             weight,
@@ -314,9 +316,12 @@ pub(super) fn classify_tool_payloads<'a>(
 pub(crate) fn streamable_http_router(server: GatewayServer, path: &str) -> axum::Router {
     let frame_sink = gateway_frame_sink(&server);
     let caller = server.caller.clone();
+    let binding = server.fs_binding();
+    let path = normalize_http_path(path);
+    let serving = server.clone();
     let service: StreamableHttpService<GatewayServer, LocalSessionManager> =
         StreamableHttpService::new(
-            move || Ok(server.clone()),
+            move || Ok(serving.clone()),
             Default::default(),
             // Inclusive gateway: every request is served statelessly, but the
             // per-request SEP-2575/SEP-2243 metadata stays optional — bare
@@ -328,7 +333,7 @@ pub(crate) fn streamable_http_router(server: GatewayServer, path: &str) -> axum:
                 .with_legacy_session_mode(false)
                 .with_json_response(true),
         );
-    let router = axum::Router::new().nest_service(&normalize_http_path(path), service);
+    let router = axum::Router::new().nest_service(&path, service);
     let router = if let Some(frame_sink) = frame_sink {
         router.layer(axum::middleware::from_fn(move |request, next| {
             record_gateway_frames(Some(frame_sink.clone()), caller.clone(), request, next)
@@ -336,7 +341,20 @@ pub(crate) fn streamable_http_router(server: GatewayServer, path: &str) -> axum:
     } else {
         router
     };
-    router.layer(axum::middleware::from_fn(relax_stateless_contract))
+    let router = router.layer(axum::middleware::from_fn(relax_stateless_contract));
+    // The FS catalog is not an MCP endpoint: it sits beside the streamable
+    // service, outside the JSON-RPC shims and frame recording.
+    let catalog = axum::Router::new()
+        .route(
+            &fs_catalog_path(&path),
+            axum::routing::post(fs_catalog_route),
+        )
+        .with_state(server);
+    router
+        .merge(catalog)
+        .layer(axum::middleware::from_fn(move |request, next| {
+            fs_binding_guard(binding.clone(), request, next)
+        }))
 }
 
 /// Body size cap for the inclusive-gateway shim; requests larger than this

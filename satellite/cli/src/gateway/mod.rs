@@ -3,7 +3,7 @@
 //! options, not MCP-serving boilerplate.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -44,9 +44,15 @@ pub type BoxErr = Box<dyn std::error::Error>;
 
 /// Gateway exposure setup: which scope/instance is projected, where it binds (HTTP only),
 /// and which management tool families are visible.
+///
+/// `scope` is the generic mount's surface; `agent_scopes` are additional
+/// dedicated mounts at `/mcp/<agent_id>` (caller-less, so their FS catalog
+/// binding carries no client id). Both are part of launch identity: a runtime
+/// whose sets differ from a request is rebuilt in place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GatewayOptions {
     pub scope: ScopeRef,
+    pub agent_scopes: Vec<String>,
     pub instance_id: Option<InstanceId>,
     pub host: String,
     pub port: u16,
@@ -62,10 +68,38 @@ pub struct GatewayOptions {
     pub expose_search_tools: bool,
 }
 
+impl GatewayOptions {
+    /// Does a mount of this launch already serve `scope`'s public surface?
+    pub fn covers(&self, scope: &ScopeRef) -> bool {
+        match scope {
+            ScopeRef::Store => matches!(self.scope, ScopeRef::Store),
+            ScopeRef::Agent { agent_id } => {
+                matches!(&self.scope, ScopeRef::Agent { agent_id: id } if id == agent_id)
+                    || self.agent_scopes.iter().any(|id| id == agent_id)
+            }
+        }
+    }
+
+    /// A copy of this launch with `scope`'s surface added (deduplicated).
+    pub fn with_scope(&self, scope: &ScopeRef) -> Self {
+        let mut next = self.clone();
+        match scope {
+            ScopeRef::Store => next.scope = ScopeRef::Store,
+            ScopeRef::Agent { agent_id } => {
+                if !next.covers(scope) {
+                    next.agent_scopes.push(agent_id.clone());
+                }
+            }
+        }
+        next
+    }
+}
+
 impl Default for GatewayOptions {
     fn default() -> Self {
         Self {
             scope: ScopeRef::Store,
+            agent_scopes: Vec::new(),
             instance_id: None,
             host: "127.0.0.1".to_string(),
             port: 1828,
@@ -412,6 +446,29 @@ impl GatewayCallLog {
         self.latest.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Test-only: durably write one terminal record through the history writer
+    /// so cross-module tests can seed the telemetry DB the way a real child
+    /// gateway would have.
+    #[cfg(test)]
+    pub(crate) fn seed_persisted_record(
+        path: &std::path::Path,
+        config: &GatewayCallsConfig,
+        caller: Option<&str>,
+        kind: GatewayCallKind,
+        name: &str,
+        service_name: &str,
+        seq: u64,
+    ) -> GatewayCallRecord {
+        let mut record = Self::new().new_record(caller, kind, name, None, service_name);
+        record.seq = seq;
+        record.phase = GatewayCallPhase::Succeeded;
+        record.success = true;
+        let (history, _) = history::GatewayCallHistory::open(path, config).unwrap();
+        history.save(record.clone());
+        history.flush();
+        record
+    }
+
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changed.subscribe()
     }
@@ -432,7 +489,48 @@ impl GatewayCallLog {
             .collect();
         (latest, page)
     }
+
+    /// Durable call log from the telemetry DB, for reads while no gateway child
+    /// owns the in-memory log. Returns `(latest_seq, records_after_after)`.
+    ///
+    /// Calls left mid-flight by a shutdown are reported as failed. The DB keeps
+    /// the untouched snapshot; only this view is adjusted, so the next boot's
+    /// [`Self::open`] remains the single authority on repairing and re-seq'ing
+    /// interrupted records.
+    pub fn load_persisted(
+        path: &std::path::Path,
+        config: &GatewayCallsConfig,
+        after: u64,
+    ) -> rusqlite::Result<(u64, Vec<GatewayCallRecord>)> {
+        let (latest, mut saved) = history::load_saved(path, config)?;
+        for record in &mut saved {
+            if !matches!(
+                record.phase,
+                GatewayCallPhase::Routing | GatewayCallPhase::CallingUpstream
+            ) {
+                continue;
+            }
+            record.phase = GatewayCallPhase::Failed;
+            record.success = false;
+            record.error = Some(STOPPED_BEFORE_COMPLETION.to_string());
+            record.duration_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .saturating_sub(record.at_unix_ms as u128) as u64;
+        }
+        let page = saved
+            .into_iter()
+            .filter(|record| record.seq > after)
+            .collect();
+        Ok((latest, page))
+    }
 }
+
+/// Shown for a call the gateway stopped on before it could finish. Distinct
+/// from [`Self::open`]'s restart wording, which describes the same record from
+/// the next boot's point of view.
+const STOPPED_BEFORE_COMPLETION: &str = "Gateway stopped before this call completed";
 
 /// Publishes a failed terminal snapshot if the handler future is cancelled or
 /// returns early. Successful completion disarms the guard exactly once.
@@ -552,7 +650,12 @@ use search::{
 struct ToolRouteCandidate {
     instance_id: InstanceId,
     tool_name: String,
+    /// Real service name for audit records; differs from the public one
+    /// under a display-name override.
     service_name: String,
+    /// Service name the mount shows for this route: an override's display
+    /// name when one applies, the real name otherwise.
+    display_service_name: String,
     namespace_applied: bool,
     name_mapped: bool,
     weight: i32,
@@ -586,6 +689,17 @@ impl ToolBinding {
         let index = rand::Rng::gen_range(&mut rand::thread_rng(), 0..top.len());
         top[index]
     }
+
+    /// Public service names serving this tool, sorted without duplicates.
+    fn display_services(&self) -> Vec<String> {
+        self.candidates
+            .iter()
+            .map(|candidate| candidate.display_service_name.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -597,6 +711,7 @@ mod tool_binding_tests {
             instance_id: "11111111-1111-1111-1111-111111111111".parse().unwrap(),
             tool_name: tool_name.into(),
             service_name: "svc".into(),
+            display_service_name: "svc".into(),
             namespace_applied: false,
             name_mapped: true,
             weight,
@@ -842,13 +957,11 @@ impl SearchState {
     }
 }
 
-/// Authority snapshot taken before a native catalog list: the catalog
-/// generation plus the deterministic fingerprint of membership and shaping
-/// routes. The list result may only publish when both still match at
-/// publish time.
+/// Authority snapshot taken before a native catalog list: the
+/// deterministic fingerprint of membership and shaping routes. The list
+/// result may only publish while it still matches.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DiscoveryCapture {
-    generation: u64,
     fingerprint: u64,
 }
 
@@ -1064,11 +1177,10 @@ impl GatewayCatalog {
         self.refresh_helpers(false);
     }
 
-    /// Authority snapshot to take before a native catalog list: generation
-    /// plus the deterministic fingerprint of membership and shaping routes.
+    /// Authority snapshot to take before a native catalog list: the
+    /// deterministic fingerprint of membership and shaping routes.
     async fn discovery_capture(&self) -> Result<DiscoveryCapture, BoxErr> {
         Ok(DiscoveryCapture {
-            generation: self.generation.load(Ordering::Acquire),
             fingerprint: self.discovery_fingerprint().await?,
         })
     }
@@ -1133,11 +1245,13 @@ impl GatewayCatalog {
     }
 
     /// Publish one discovery column captured from a completed native catalog
-    /// list. The capture's generation must still be current and the authority
-    /// fingerprint unchanged — stale captures are dropped, old generations
-    /// never resurrect entries. When the effective helper set moves, the
-    /// snapshot is swapped and listen tasks are poked to forward
-    /// tools list-changed.
+    /// list. The authority fingerprint must be unchanged — a capture taken
+    /// under another membership or route set is dropped. The tool projection
+    /// generation is no concern here: prompt and resource rows carry their
+    /// own validity, and a refresh landing mid-list (a service reaching
+    /// Running while a client is listing) must not lose the page — nothing
+    /// lists it again. When the effective helper set moves, the snapshot is
+    /// swapped and listen tasks are poked to forward tools list-changed.
     async fn publish_discovery(
         &self,
         capture: DiscoveryCapture,
@@ -1162,16 +1276,8 @@ impl GatewayCatalog {
             );
             return;
         }
-        if self.generation.load(Ordering::Acquire) != capture.generation {
-            tracing::debug!(
-                kind = kind.as_str(),
-                "catalog generation moved during the list; discovery rows dropped"
-            );
-            return;
-        }
         {
             let mut rows = self.search.rows.lock().unwrap();
-            rows.generation = capture.generation;
             match kind {
                 EntryKind::Prompt => {
                     rows.prompts = Some(entries);
@@ -1372,6 +1478,7 @@ impl GatewayCatalog {
 }
 
 mod catalog;
+mod fs_catalog;
 pub(crate) mod guards;
 mod handler;
 mod history;
@@ -1380,4 +1487,10 @@ mod tests;
 mod tools;
 mod transport;
 
+pub(crate) use catalog::project_template_instance;
+pub(crate) use fs_catalog::{
+    catalog_digest, encode_fs_binding, FsBinding, FsCatalog, FsItem, FsKind, FS_BINDING_HEADER,
+    FS_CATALOG_ROUTE,
+};
+pub(crate) use handler::call_left_pending;
 pub(crate) use transport::{normalize_http_path, streamable_http_router};

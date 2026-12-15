@@ -371,6 +371,7 @@ impl MCPStore {
             scopes: config.scopes(),
             lifecycle: extension.and_then(|value| value.lifecycle.clone()),
             handshake_mode: extension.and_then(|value| value.handshake_mode),
+            protocol_version: extension.and_then(|value| value.protocol_version.clone()),
             base_revision: config.definition_revision(),
             metadata: extension
                 .map(|value| value.extra.clone())
@@ -404,6 +405,7 @@ impl MCPStore {
             scopes: definition.scopes.clone(),
             lifecycle: definition.lifecycle.clone(),
             handshake_mode: definition.handshake_mode,
+            protocol_version: definition.protocol_version.clone(),
             revision: definition.base_revision,
             extra: definition.metadata.clone(),
         });

@@ -7,6 +7,7 @@ import {
 } from "@/features/services/service-lifecycle-fields"
 import {
   HANDSHAKE_MODES,
+  PROTOCOL_VERSIONS,
   type HandshakeMode,
   type ServiceConfigFields,
   type ServiceConfigFormat,
@@ -61,7 +62,7 @@ export function ServiceConfigPreviewPane({
   return (
     <div
       className={cn(
-        "flex min-h-0 flex-1 flex-col gap-3 overflow-hidden @min-[640px]:gap-4",
+        "flex min-h-0 flex-1 flex-col gap-3 overflow-hidden @min-[560px]:gap-4",
         className,
       )}
     >
@@ -142,6 +143,33 @@ export function ServiceConfigHandshakePane({
           `handshake${fields.handshakeMode.charAt(0).toUpperCase()}${fields.handshakeMode.slice(1)}Hint`,
         )}
       </span>
+      <Field
+        orientation="horizontal"
+        className="justify-between [&>[data-slot=field-label]]:flex-none"
+      >
+        <FieldLabel htmlFor="aside-config-protocol-version">
+          {t("handshakeProtocolVersion")}
+        </FieldLabel>
+        <Select
+          value={fields.protocolVersion}
+          onValueChange={(value) => onFieldsChange({ ...fields, protocolVersion: value })}
+        >
+          <SelectTrigger id="aside-config-protocol-version" className="w-52 max-w-[13rem]">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              <SelectItem value="auto">{t("handshakeProtocolVersionAuto")}</SelectItem>
+              {PROTOCOL_VERSIONS.map((version) => (
+                <SelectItem key={version} value={version}>
+                  {version}
+                </SelectItem>
+              ))}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      </Field>
+      <span className="text-xs text-muted-foreground">{t("handshakeProtocolVersionHint")}</span>
     </FieldGroup>
   )
 }
@@ -207,14 +235,14 @@ export function AddServicePlaygroundAside({
       <Tabs
         value={activeTab}
         onValueChange={(value) => setActiveTab(value as StoreAsideTab)}
-        className="flex min-h-0 flex-1 flex-col gap-3 @min-[640px]:gap-4"
+        className="flex min-h-0 flex-1 flex-col gap-3 @min-[560px]:gap-4"
       >
         <TabsList
           variant="line"
           className="h-9 w-fit max-w-full shrink-0 justify-start overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
         >
           <TabsTrigger value="preview" className="flex-none">
-            Preview
+            {t("preview")}
           </TabsTrigger>
           <TabsTrigger value="profile" className="flex-none">
             {t("profile")}
@@ -256,7 +284,7 @@ export function AddServicePlaygroundAside({
                       onAgentIdChange?.(value)
                     }}
                   >
-                    <SelectTrigger id="aside-add-service-scope" className="w-40 max-w-[10rem]">
+                    <SelectTrigger id="aside-add-service-scope" className="w-52 max-w-[13rem]">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>

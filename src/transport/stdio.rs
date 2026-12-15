@@ -121,12 +121,20 @@ impl<R: AsyncRead + Unpin> AsyncRead for ObservedStdout<R> {
 }
 
 pub(super) struct StdioProcess {
+    /// PID captured at spawn, before `child` moves into the wait task. None
+    /// only if the OS already reaped it before we read the id.
+    pid: Option<u32>,
     exited: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl StdioProcess {
+    /// PID of the spawned service process (resource sampling, diagnostics).
+    pub(super) fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
     pub(super) fn is_running(&self) -> bool {
         !self.exited.load(Ordering::Acquire)
     }
@@ -175,6 +183,7 @@ pub(super) async fn connect(
         )
         .with_source(err)
     })?;
+    let child_pid = child.id();
     let stdout = child.stdout.take().ok_or_else(|| {
         Error::new(
             FailureCode::ConnectionSpawnFailed,
@@ -289,10 +298,15 @@ pub(super) async fn connect(
         name.to_string(),
         "stdio",
     );
+    let lifecycle_mode =
+        crate::transport::client_lifecycle_mode(config.handshake_mode(), config.protocol_version())
+            .map_err(|message| {
+                crate::error::Error::new(crate::error::FailureCode::ConfigInvalid, message)
+            })?;
     let client = match rmcp::service::serve_client_with_lifecycle(
         handler,
         transport,
-        crate::transport::client_lifecycle_mode(config.handshake_mode()),
+        lifecycle_mode,
     )
     .await
     {
@@ -337,6 +351,7 @@ pub(super) async fn connect(
     Ok((
         client,
         StdioProcess {
+            pid: child_pid,
             exited,
             shutdown_requested,
             shutdown: Some(shutdown_sender),

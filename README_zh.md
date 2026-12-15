@@ -77,6 +77,15 @@ mcpstore web
 mcpstore api --host 127.0.0.1 --port 1820
 ```
 
+先启动一个网关挂载，再把一个 scope 发布成可执行工具的目录，供 Agent 用管道组合调用：
+
+```bash
+curl -X POST 'http://127.0.0.1:1820/gateway/start?port=1830&path=/mcp'
+mcpstore fs publish --scope store --mount http://127.0.0.1:1830/mcp --out ./store-fs
+```
+
+进入目录后，`./search` 查找工具，`./tools/<tool> --help` 打印工具手册，`./tools/<tool> --name value` 运行工具。`mcpstore fs --help` 给出 Bash 与 Windows PowerShell 各一组例子。详见 [docs/mcpstore-fs.md](docs/mcpstore-fs.md)。
+
 ## 桌面应用（Beta）
 
 图形界面即控制面：管理 MCP 服务与工具，可查看参数、试跑调用。当前为 Beta，可从 [GitHub Releases](https://github.com/ip2a/mcpstore/releases/latest) 下载。

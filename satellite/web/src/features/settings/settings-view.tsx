@@ -1,11 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 
 import { useQueryClient } from "@tanstack/react-query"
-import { ChevronRightIcon, DownloadIcon, PlusIcon, RotateCwIcon } from "lucide-react"
+import {
+  ChevronRightIcon,
+  DownloadIcon,
+  FileBracesCornerIcon,
+  PlusIcon,
+  RotateCwIcon,
+  ServerIcon,
+  TreePalmIcon,
+} from "lucide-react"
 import { useTheme } from "next-themes"
 import { toast } from "sonner"
 
 import { AsciiOceanBackground } from "@/components/shared/ascii-ocean-background"
+import {
+  DIALOG_DETAIL_ASIDE,
+  DIALOG_DETAIL_GRID,
+  DIALOG_DETAIL_RAIL,
+  DIALOG_SIZE,
+} from "@/components/shared/dialog-size"
 import { FocusThemeSwitch } from "@/components/shared/focus-switch"
 import { PanelCard } from "@/components/shared/panel-card"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
@@ -16,7 +30,9 @@ import {
 import { WorkspaceTabsList } from "@/components/shared/workspace-tabs-list"
 import { ScrollPane } from "@/components/shared/scroll-pane"
 import { PageError, PageSkeleton } from "@/components/shared/page-states"
+import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import { McpstoreAsciiBanner } from "@/components/shared/mcpstore-ascii-banner"
+import { CodeBlock, CodeBlockBody, CodeBlockHeader } from "@/components/ui/code-block"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -27,7 +43,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Tabs, TabsContent, TabsTrigger } from "@/components/ui/tabs"
-import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
+import {
+  InfoPanel,
+  InfoRow,
+  SettingsRow,
+  SettingsSection,
+} from "@/features/settings/settings-section"
 import { Label } from "@/components/ui/label"
 import { InputGroup, InputGroupInput, InputGroupTextarea } from "@/components/ui/input-group"
 import { Textarea } from "@/components/ui/textarea"
@@ -51,13 +72,16 @@ import {
 } from "@/features/settings/model"
 import {
   formatReleaseVersion,
-  isDesktopShell,
   ResetWindowSizeButton,
   useAppUpdater,
   useAppVersionLabel,
   type UpdaterPhase,
 } from "@/features/settings/updater"
-import { useSettingsMetaQuery, useUpdateSettingsMutation } from "@/features/settings/queries"
+import {
+  useDaemonStatusQuery,
+  useSettingsMetaQuery,
+  useUpdateSettingsMutation,
+} from "@/features/settings/queries"
 import { useKvHealthQuery } from "@/features/kv/queries"
 import { getHostStatus, type HostStatus as ApiHostStatus, type UiLanguage } from "@/lib/api"
 import { syncApiBaseFromHosts } from "@/lib/api/backend"
@@ -75,6 +99,18 @@ import {
 
 const compactInputGroupClass = "w-20 shrink-0"
 
+function formatUptime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "—"
+  const total = Math.floor(seconds)
+  const days = Math.floor(total / 86400)
+  const hours = Math.floor((total % 86400) / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  if (days > 0) return `${days}d ${hours}h ${minutes}m`
+  if (hours > 0) return `${hours}h ${minutes}m`
+  if (minutes > 0) return `${minutes}m`
+  return `${total}s`
+}
+
 export function SettingsView() {
   const { setLanguageOverride, t } = useI18n()
   const queryClient = useQueryClient()
@@ -82,6 +118,7 @@ export function SettingsView() {
   const [draft, setDraft] = useState<SettingsDraft | null>(null)
   const [configOpen, setConfigOpen] = useState(false)
   const metaQuery = useSettingsMetaQuery(true)
+  const daemonStatusQuery = useDaemonStatusQuery(activeTab === "advanced")
   const settingsMutation = useUpdateSettingsMutation()
   const {
     phase,
@@ -104,12 +141,7 @@ export function SettingsView() {
   const configFile = meta?.config_file
   const configContent = useMemo(() => configFile?.content || "", [configFile?.content])
 
-  const headerLine = useMemo(() => {
-    if (!draft) return t("settingsDescription")
-    const parts = [draft.hosts.active]
-    if (configFile?.path) parts.push(configFile.path)
-    return parts.join(" · ")
-  }, [configFile?.path, draft, t])
+  const headerLine = useMemo(() => t("settingsDescription"), [t])
 
   useEffect(() => {
     const settings = meta?.settings
@@ -185,12 +217,10 @@ export function SettingsView() {
 
   return (
     <>
-      <div className="min-w-0 shrink-0 pl-4">
-        <h1 className="text-lg font-semibold">{t("settings")}</h1>
-        <p className="mt-1 truncate font-mono text-sm text-muted-foreground" title={headerLine}>
-          {headerLine}
-        </p>
-      </div>
+      <WorkspacePageHeader
+        title={<h1 className="text-lg font-semibold">{t("settings")}</h1>}
+        subtitle={headerLine}
+      />
 
       <PanelCard className="@container flex h-full min-h-0 flex-1 flex-col gap-0 overflow-hidden p-0">
         {stateGuard ? (
@@ -247,20 +277,22 @@ export function SettingsView() {
                     <ThemeSettingsRow />
                     <PaletteSettingsRow mode="light" />
                     <PaletteSettingsRow mode="dark" />
-                    {isDesktopShell ? (
-                      <SettingsRow
-                        title={t("resetDefaultWindowSize")}
-                        description={t("resetDefaultWindowSizeDescription")}
-                      >
-                        <ResetWindowSizeButton />
-                      </SettingsRow>
-                    ) : null}
+                    <SettingsRow
+                      title={t("resetDefaultWindowSize")}
+                      description={t("resetDefaultWindowSizeDescription")}
+                    >
+                      <ResetWindowSizeButton />
+                    </SettingsRow>
                   </SettingsSection>
 
                   <SettingsSection title={t("serviceTabsPrefsLabel")}>
                     <SettingsRow
                       title={t("serviceTabsSort")}
-                      description={t("serviceTabsSortDescription")}
+                      description={
+                        <p className="truncate" title={t("serviceTabsSortDescription")}>
+                          {t("serviceTabsSortDescription")}
+                        </p>
+                      }
                     >
                       <Select
                         value={draft.serviceTabs.sort}
@@ -302,14 +334,21 @@ export function SettingsView() {
                   </SettingsSection>
 
                   <SettingsSection title={t("configFile")}>
-                    <SettingsRow
-                      title={t("settingsConfigExists")}
-                      description={configFile?.path || t("configFileMissing")}
+                    <button
+                      type="button"
+                      className="flex w-full cursor-pointer items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/40"
+                      onClick={() => setConfigOpen(true)}
                     >
-                      <Button size="sm" variant="outline" onClick={() => setConfigOpen(true)}>
-                        {t("view")}
-                      </Button>
-                    </SettingsRow>
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-sm leading-snug font-medium">
+                          {t("settingsConfigExists")}
+                        </div>
+                        <p className="text-xs leading-normal text-muted-foreground">
+                          {configFile?.path || t("configFileMissing")}
+                        </p>
+                      </div>
+                      <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
+                    </button>
                   </SettingsSection>
                 </section>
               </ScrollPane>
@@ -343,8 +382,9 @@ export function SettingsView() {
             </TabsContent>
 
             {/*
-                Advanced: KV switch + placeholder for a future standalone
-                "mcpstore management MCP" (not a gateway feature).
+                Advanced: KV switch, plugin market, the standalone
+                "mcpstore management MCP" (not a gateway feature), and the
+                daemon section (auto start/stop, CLI status, diagnostics).
               */}
             <TabsContent
               value="advanced"
@@ -367,6 +407,80 @@ export function SettingsView() {
                       onCheckedChange={() => {}}
                     />
                   </SettingsSection>
+
+                  <SettingsSection title={t("daemon")}>
+                    <ToggleField
+                      title={t("daemonAutoRunOnStartup")}
+                      description={t("daemonAutoRunOnStartupDescription")}
+                      checked={daemonStatusQuery.data?.auto_start_on_open ?? true}
+                      disabled
+                      onCheckedChange={() => {}}
+                    />
+                    <ToggleField
+                      title={t("daemonAutoStopOnExit")}
+                      description={t("daemonAutoStopOnExitDescription")}
+                      checked={daemonStatusQuery.data?.auto_stop_on_exit ?? false}
+                      disabled
+                      onCheckedChange={() => {}}
+                    />
+                    <SettingsRow
+                      title={t("daemonCliStatus")}
+                      description={t("daemonCliStatusDescription")}
+                    >
+                      <span className="text-sm">
+                        {daemonStatusQuery.data?.cli_status === "installed"
+                          ? t("daemonCliStatusInstalled")
+                          : t("daemonCliStatusMissing")}
+                      </span>
+                    </SettingsRow>
+                  </SettingsSection>
+
+                  <InfoPanel title={t("daemonDiagnostics")}>
+                    <InfoRow label={t("tableStatus")}>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span
+                          className={
+                            daemonStatusQuery.data?.running
+                              ? "size-2 rounded-full bg-emerald-500"
+                              : "size-2 rounded-full bg-muted-foreground"
+                          }
+                          aria-hidden
+                        />
+                        {daemonStatusQuery.data?.running ? t("daemonRunning") : t("daemonStopped")}
+                      </span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonVersion")}>
+                      <span className="font-mono">{daemonStatusQuery.data?.version || "—"}</span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonUptime")}>
+                      <span className="font-mono">
+                        {daemonStatusQuery.data?.running
+                          ? formatUptime(daemonStatusQuery.data.uptime_s)
+                          : "—"}
+                      </span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonPid")}>
+                      <span className="font-mono">
+                        {daemonStatusQuery.data?.pid?.toString() || "—"}
+                      </span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonId")}>
+                      <span className="font-mono text-xs break-all">
+                        {daemonStatusQuery.data?.node_id || "—"}
+                      </span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonProfile")}>
+                      <span className="font-mono">{daemonStatusQuery.data?.node_mode || "—"}</span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonServerUrl")}>
+                      <span className="font-mono break-all">
+                        {daemonStatusQuery.data?.server_url || "—"}
+                      </span>
+                    </InfoRow>
+                    <InfoRow label={t("daemonDeviceName")}>
+                      <span>{daemonStatusQuery.data?.device_name || "—"}</span>
+                    </InfoRow>
+                  </InfoPanel>
                 </section>
               </ScrollPane>
             </TabsContent>
@@ -375,7 +489,8 @@ export function SettingsView() {
               value="about"
               className="relative mt-0 flex min-h-0 flex-1 flex-col overflow-hidden bg-transparent"
             >
-              <AsciiOceanBackground />
+              {/* Ocean background effect — kept offline for now for performance reasons */}
+              {/* <AsciiOceanBackground /> */}
               <ScrollPane
                 className="relative z-10 min-h-0 flex-1 bg-transparent"
                 innerClassName="px-4 py-2"
@@ -421,25 +536,50 @@ export function SettingsView() {
       </PanelCard>
 
       <Dialog open={configOpen} onOpenChange={setConfigOpen}>
-        <DialogContent className="sm:max-w-3xl">
-          <DialogHeader>
-            <DialogTitle>{t("configFile")}</DialogTitle>
-            <DialogDescription className="font-mono text-xs">
+        <DialogContent className={DIALOG_SIZE}>
+          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
+            <DialogTitle className="truncate font-mono">{t("configFile")}</DialogTitle>
+            <DialogDescription className="sr-only">
               {configFile?.path || t("configFileMissing")}
             </DialogDescription>
           </DialogHeader>
-          <InputGroup>
-            <InputGroupTextarea
-              className="min-h-80 max-h-[60vh] font-mono text-xs"
-              readOnly
-              value={configContent}
-            />
-          </InputGroup>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setConfigOpen(false)}>
-              {t("close")}
-            </Button>
-          </DialogFooter>
+
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className={DIALOG_DETAIL_GRID}>
+              <div className={DIALOG_DETAIL_RAIL}>
+                <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 rounded-lg text-center">
+                  <FileBracesCornerIcon className="size-16 text-muted-foreground" aria-hidden />
+                  <div className="min-w-0 w-full">
+                    <p className="truncate font-mono text-base font-semibold">{t("configFile")}</p>
+                    <p className="mt-1 break-all text-xs text-muted-foreground">
+                      {configFile?.path || t("configFileMissing")}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <aside className={DIALOG_DETAIL_ASIDE}>
+                <CodeBlock className="flex min-h-0 flex-1 flex-col" variant="response">
+                  <CodeBlockHeader>
+                    <span className="font-mono text-xs">
+                      {configFile?.format ? configFile.format.toUpperCase() : "config"}
+                    </span>
+                  </CodeBlockHeader>
+                  <CodeBlockBody fill nativeScroll className="flex-1">
+                    {configContent || t("configFileMissing")}
+                  </CodeBlockBody>
+                </CodeBlock>
+              </aside>
+            </div>
+
+            <div className="shrink-0 border-t px-5 py-3.5">
+              <DialogFooter className="sm:justify-end">
+                <Button type="button" variant="outline" onClick={() => setConfigOpen(false)}>
+                  {t("close")}
+                </Button>
+              </DialogFooter>
+            </div>
+          </div>
         </DialogContent>
       </Dialog>
     </>
@@ -560,8 +700,6 @@ function ToggleField({
   )
 }
 
-type PluginMarketEditField = "marketUrls" | "proxy"
-
 function PluginMarketSettingsSection({
   draft,
   patchDraft,
@@ -570,153 +708,131 @@ function PluginMarketSettingsSection({
   patchDraft: (patch: Partial<SettingsDraft>) => void
 }) {
   const { t } = useI18n()
-  const [editing, setEditing] = useState<PluginMarketEditField | null>(null)
-  const [draftValue, setDraftValue] = useState("")
-
-  function openEdit(field: PluginMarketEditField) {
-    setDraftValue(
-      field === "marketUrls" ? draft.plugins.marketUrls.join("\n") : draft.plugins.proxy,
-    )
-    setEditing(field)
-  }
-
-  function closeEdit() {
-    setEditing(null)
-    setDraftValue("")
-  }
-
-  function saveEdit() {
-    if (editing === "marketUrls") {
-      const next = draftValue
-        .split("\n")
-        .map((url) => url.trim())
-        .filter(Boolean)
-      patchDraft({ plugins: { ...draft.plugins, marketUrls: next } })
-    } else if (editing === "proxy") {
-      patchDraft({ plugins: { ...draft.plugins, proxy: draftValue.trim() } })
-    }
-    closeEdit()
-  }
+  const [open, setOpen] = useState(false)
+  const [marketUrlsValue, setMarketUrlsValue] = useState("")
+  const [proxyValue, setProxyValue] = useState("")
 
   const proxyDisplay = draft.plugins.proxy.trim()
     ? draft.plugins.proxy.trim()
     : t("pluginMarketProxyDirect")
 
+  function openDialog() {
+    setMarketUrlsValue(draft.plugins.marketUrls.join("\n"))
+    setProxyValue(draft.plugins.proxy)
+    setOpen(true)
+  }
+
+  function closeDialog() {
+    setOpen(false)
+    setMarketUrlsValue("")
+    setProxyValue("")
+  }
+
+  function save() {
+    const next = marketUrlsValue
+      .split("\n")
+      .map((url) => url.trim())
+      .filter(Boolean)
+    patchDraft({ plugins: { ...draft.plugins, marketUrls: next, proxy: proxyValue.trim() } })
+    closeDialog()
+  }
+
   return (
     <>
-      <SettingsSection title={t("pluginMarket")} description={t("pluginMarketDescription")}>
-        <SettingsRow
-          title={t("pluginMarketSource")}
-          description={t("pluginMarketSourceDescription")}
+      <SettingsSection title={t("pluginMarket")}>
+        <button
+          type="button"
+          className="flex w-full cursor-pointer items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/40"
+          onClick={openDialog}
         >
-          <div className="flex max-w-[min(28rem,55vw)] items-center gap-2">
-            <span
-              className="min-w-0 truncate font-mono text-xs text-muted-foreground"
-              title={draft.plugins.marketUrls.join("\n")}
-            >
-              {draft.plugins.marketUrls.join("  ·  ")}
-            </span>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => openEdit("marketUrls")}
-            >
-              {t("edit")}
-            </Button>
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="text-sm leading-snug font-medium">{t("pluginMarketSource")}</div>
+            <p className="text-xs leading-normal text-muted-foreground">
+              {t("pluginMarketSourceDescription")}
+            </p>
           </div>
-        </SettingsRow>
-        <SettingsRow
-          title={t("pluginMarketProxyUrl")}
-          description={t("pluginMarketProxyUrlDescription")}
-        >
-          <div className="flex max-w-[min(28rem,55vw)] items-center gap-2">
-            <span
-              className={
-                draft.plugins.proxy.trim()
-                  ? "min-w-0 truncate font-mono text-xs text-muted-foreground"
-                  : "min-w-0 truncate text-xs text-muted-foreground"
-              }
-              title={proxyDisplay}
-            >
-              {proxyDisplay}
-            </span>
-            <Button type="button" size="sm" variant="outline" onClick={() => openEdit("proxy")}>
-              {t("edit")}
-            </Button>
-          </div>
-        </SettingsRow>
+          <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
+        </button>
       </SettingsSection>
 
       <Dialog
-        open={editing != null}
-        onOpenChange={(open) => {
-          if (!open) closeEdit()
+        open={open}
+        onOpenChange={(next) => {
+          if (!next) closeDialog()
         }}
       >
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>
-              {editing === "marketUrls"
-                ? t("pluginMarketSourceEditTitle")
-                : t("pluginMarketProxyEditTitle")}
+        <DialogContent className={DIALOG_SIZE}>
+          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
+            <DialogTitle className="truncate font-mono">
+              {t("pluginMarketSourceEditTitle")}
             </DialogTitle>
-            <DialogDescription>
-              {editing === "marketUrls"
-                ? t("pluginMarketSourceDescription")
-                : t("pluginMarketProxyUrlDescription")}
+            <DialogDescription className="sr-only">
+              {t("pluginMarketSourceDescription")}
             </DialogDescription>
           </DialogHeader>
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="plugin-market-edit-value">
-              {editing === "marketUrls" ? t("pluginMarketSource") : t("pluginMarketProxyUrl")}
-            </Label>
-            {editing === "marketUrls" ? (
-              <Textarea
-                id="plugin-market-edit-value"
-                autoFocus
-                rows={4}
-                value={draftValue}
-                placeholder={t("pluginMarketSourcePlaceholder")}
-                onChange={(event) => setDraftValue(event.target.value)}
-              />
-            ) : (
-              <InputGroup>
-                <InputGroupInput
-                  id="plugin-market-edit-value"
-                  type="url"
-                  autoFocus
-                  value={draftValue}
-                  placeholder={t("pluginMarketProxyPlaceholder")}
-                  onChange={(event) => setDraftValue(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault()
-                      saveEdit()
-                    }
-                  }}
-                />
-              </InputGroup>
-            )}
+
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className={DIALOG_DETAIL_GRID}>
+              <div className={DIALOG_DETAIL_RAIL}>
+                <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 rounded-lg text-center">
+                  <TreePalmIcon className="size-16 text-muted-foreground" aria-hidden />
+                  <div className="min-w-0 w-full">
+                    <p className="truncate font-mono text-base font-semibold">
+                      {t("pluginMarketSource")}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <aside className={DIALOG_DETAIL_ASIDE}>
+                <div className="flex flex-col gap-5 overflow-y-auto pt-2 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="plugin-market-urls">{t("pluginMarketSource")}</Label>
+                    <Textarea
+                      id="plugin-market-urls"
+                      autoFocus
+                      rows={4}
+                      value={marketUrlsValue}
+                      placeholder={t("pluginMarketSourcePlaceholder")}
+                      onChange={(event) => setMarketUrlsValue(event.target.value)}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="plugin-market-proxy">{t("pluginMarketProxyUrl")}</Label>
+                    <InputGroup>
+                      <InputGroupInput
+                        id="plugin-market-proxy"
+                        type="url"
+                        value={proxyValue}
+                        placeholder={t("pluginMarketProxyPlaceholder")}
+                        onChange={(event) => setProxyValue(event.target.value)}
+                      />
+                    </InputGroup>
+                    {proxyValue.trim() ? (
+                      <button
+                        type="button"
+                        className="w-fit text-xs text-muted-foreground underline-offset-2 hover:underline"
+                        onClick={() => setProxyValue("")}
+                      >
+                        {t("pluginMarketProxyClear")}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              </aside>
+            </div>
+
+            <div className="shrink-0 border-t px-5 py-3.5">
+              <DialogFooter className="sm:justify-between">
+                <Button type="button" variant="outline" onClick={closeDialog}>
+                  {t("cancel")}
+                </Button>
+                <Button type="button" onClick={save}>
+                  {t("save")}
+                </Button>
+              </DialogFooter>
+            </div>
           </div>
-          <DialogFooter className="gap-2 sm:gap-2">
-            {editing === "proxy" && draftValue.trim() ? (
-              <Button
-                type="button"
-                variant="ghost"
-                className="mr-auto"
-                onClick={() => setDraftValue("")}
-              >
-                {t("pluginMarketProxyClear")}
-              </Button>
-            ) : null}
-            <Button type="button" variant="outline" onClick={closeEdit}>
-              {t("cancel")}
-            </Button>
-            <Button type="button" onClick={saveEdit}>
-              {t("save")}
-            </Button>
-          </DialogFooter>
         </DialogContent>
       </Dialog>
     </>
@@ -1272,169 +1388,226 @@ function ConnectionSection({
         </Collapsible>
       </SettingsSection>
 
-      {editingHost ? (
-        <div className="rounded-lg border border-border/50 bg-card p-4">
-          <p className="mb-3 text-sm font-medium">{t("edit")}</p>
-          <div className="flex flex-col gap-3">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor={`host-name-${editingHost.name}`}>{t("host")}</Label>
-              <InputGroup>
-                <InputGroupInput
-                  id={`host-name-${editingHost.name}`}
-                  value={editName}
-                  onChange={(event) => setEditName(event.target.value)}
-                  placeholder={t("host")}
-                />
-              </InputGroup>
-            </div>
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-              <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                <Label htmlFor={`host-url-${editingHost.name}`}>{t("coreBackendUrlLabel")}</Label>
-                <InputGroup>
-                  <InputGroupTextarea
-                    id={`host-url-${editingHost.name}`}
-                    className="min-h-20 font-mono text-xs"
-                    value={editUrls}
-                    onChange={(event) => setEditUrls(event.target.value)}
-                    placeholder={t("coreBackendUrlPlaceholder")}
-                  />
-                </InputGroup>
-                <p className="text-xs text-muted-foreground">{t("coreBackendUrlHint")}</p>
-              </div>
-              <div className="flex gap-2">
-                <Button type="button" size="sm" onClick={saveEdit}>
-                  {t("save")}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setEditingName(null)}
-                >
-                  {t("cancel")}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      <Dialog open={addingOpen} onOpenChange={handleAddDialogOpenChange}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{t("addHost")}</DialogTitle>
-            <DialogDescription>{t("connectionDescription")}</DialogDescription>
+      <Dialog
+        open={editingHost != null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setEditingName(null)
+            setEditName("")
+            setEditUrls("")
+          }
+        }}
+      >
+        <DialogContent className={DIALOG_SIZE}>
+          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
+            <DialogTitle className="truncate font-mono">{t("edit")}</DialogTitle>
+            <DialogDescription className="sr-only">{editingHost?.name}</DialogDescription>
           </DialogHeader>
 
-          <div className="flex flex-col gap-4">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="pending-host-name">{t("host")}</Label>
-              <InputGroup>
-                <InputGroupInput
-                  id="pending-host-name"
-                  autoFocus
-                  value={pendingName}
-                  onChange={(event) => setPendingName(event.target.value)}
-                  placeholder={t("host")}
-                  className={cn(
-                    pendingName.trim() &&
-                      Object.hasOwn(draft.hosts.entries, pendingName.trim()) &&
-                      "border-destructive/50",
-                  )}
-                />
-              </InputGroup>
-            </div>
-
-            {pendingFullUrlMode ? (
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="connection-full-url">{t("fullUrl")}</Label>
-                <div className="flex items-center gap-2">
-                  <span className="shrink-0 font-mono text-sm text-muted-foreground">
-                    {pendingSecure ? "https://" : "http://"}
-                  </span>
-                  <InputGroup className="min-w-0 flex-1">
-                    <InputGroupInput
-                      id="connection-full-url"
-                      value={pendingFullUrlBody}
-                      onChange={(event) => {
-                        const next = parseFullUrlBodyInput(event.target.value)
-                        setPendingFullUrlBody(next.body)
-                        if (next.secure != null) setPendingSecure(next.secure)
-                      }}
-                      placeholder="127.0.0.1:1820/api"
-                      className={cn(
-                        pendingFullUrlBody.trim() && !parsedRawUrl && "border-destructive/50",
-                      )}
-                    />
-                  </InputGroup>
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className={DIALOG_DETAIL_GRID}>
+              <div className={DIALOG_DETAIL_RAIL}>
+                <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 rounded-lg text-center">
+                  <ServerIcon className="size-16 text-muted-foreground" aria-hidden />
+                  <div className="min-w-0 w-full">
+                    <p className="truncate font-mono text-base font-semibold">
+                      {editingHost?.name}
+                    </p>
+                  </div>
                 </div>
               </div>
-            ) : (
-              <div className="flex flex-col gap-4 sm:flex-row">
-                <div className="flex min-w-0 flex-1 flex-col gap-1.5">
-                  <Label htmlFor="connection-host">{t("coreBackendUrlLabel")}</Label>
-                  <div className="flex items-center gap-2">
-                    <span className="shrink-0 font-mono text-sm text-muted-foreground">
-                      {pendingSecure ? "https://" : "http://"}
-                    </span>
-                    <InputGroup className="min-w-0 flex-1">
+
+              <aside className={DIALOG_DETAIL_ASIDE}>
+                <div className="flex flex-col gap-4 pt-2">
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor={`dialog-host-name-${editingHost?.name}`}>{t("host")}</Label>
+                    <InputGroup>
                       <InputGroupInput
-                        id="connection-host"
-                        value={pendingHost}
-                        onChange={(event) => setPendingHost(event.target.value)}
-                        placeholder="127.0.0.1"
+                        id={`dialog-host-name-${editingHost?.name}`}
+                        value={editName}
+                        onChange={(event) => setEditName(event.target.value)}
+                        placeholder={t("host")}
                       />
                     </InputGroup>
                   </div>
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor={`dialog-host-url-${editingHost?.name}`}>
+                      {t("coreBackendUrlLabel")}
+                    </Label>
+                    <InputGroup>
+                      <InputGroupTextarea
+                        id={`dialog-host-url-${editingHost?.name}`}
+                        className="min-h-24 font-mono text-xs"
+                        value={editUrls}
+                        onChange={(event) => setEditUrls(event.target.value)}
+                        placeholder={t("coreBackendUrlPlaceholder")}
+                      />
+                    </InputGroup>
+                    <p className="text-xs text-muted-foreground">{t("coreBackendUrlHint")}</p>
+                  </div>
                 </div>
-                <div className="flex w-full flex-col gap-1.5 sm:w-32">
-                  <Label htmlFor="connection-port">{t("port")}</Label>
-                  <InputGroup>
-                    <InputGroupInput
-                      id="connection-port"
-                      inputMode="numeric"
-                      value={pendingPort}
-                      onChange={(event) => setPendingPort(event.target.value.replace(/\D/g, ""))}
-                      placeholder="1820"
-                    />
-                  </InputGroup>
-                </div>
-              </div>
-            )}
+              </aside>
+            </div>
 
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-              <div className="flex items-center gap-2 text-sm">
-                <Switch
-                  checked={pendingSecure}
-                  onCheckedChange={setPendingSecure}
-                  aria-label={t("useHttps")}
-                />
-                {t("useHttps")}
-              </div>
-              <div className="flex items-center gap-2 text-sm">
-                <Switch
-                  checked={pendingFullUrlMode}
-                  onCheckedChange={setFullUrlMode}
-                  aria-label={t("useFullUrl")}
-                />
-                {t("useFullUrl")}
-              </div>
+            <div className="shrink-0 border-t px-5 py-3.5">
+              <DialogFooter className="sm:justify-between">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setEditingName(null)
+                    setEditName("")
+                    setEditUrls("")
+                  }}
+                >
+                  {t("cancel")}
+                </Button>
+                <Button type="button" size="sm" onClick={saveEdit}>
+                  {t("save")}
+                </Button>
+              </DialogFooter>
             </div>
           </div>
+        </DialogContent>
+      </Dialog>
 
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => handleAddDialogOpenChange(false)}
-            >
-              {t("cancel")}
-            </Button>
-            <Button type="button" disabled={!pendingValid} onClick={addHost}>
-              <PlusIcon data-icon="inline-start" />
-              {t("addHost")}
-            </Button>
-          </DialogFooter>
+      <Dialog open={addingOpen} onOpenChange={handleAddDialogOpenChange}>
+        <DialogContent className={DIALOG_SIZE}>
+          <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
+            <DialogTitle className="truncate font-mono">{t("addHost")}</DialogTitle>
+            <DialogDescription className="sr-only">{t("connectionDescription")}</DialogDescription>
+          </DialogHeader>
+
+          <div className="flex min-h-0 flex-1 flex-col">
+            <div className={DIALOG_DETAIL_GRID}>
+              <div className={DIALOG_DETAIL_RAIL}>
+                <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 rounded-lg text-center">
+                  <ServerIcon className="size-16 text-muted-foreground" aria-hidden />
+                  <div className="min-w-0 w-full">
+                    <p className="truncate font-mono text-base font-semibold">
+                      {pendingName || t("host")}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <aside className={DIALOG_DETAIL_ASIDE}>
+                <div className="flex flex-col gap-4 overflow-y-auto pt-2 [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="pending-host-name">{t("host")}</Label>
+                    <InputGroup>
+                      <InputGroupInput
+                        id="pending-host-name"
+                        autoFocus
+                        value={pendingName}
+                        onChange={(event) => setPendingName(event.target.value)}
+                        placeholder={t("host")}
+                        className={cn(
+                          pendingName.trim() &&
+                            Object.hasOwn(draft.hosts.entries, pendingName.trim()) &&
+                            "border-destructive/50",
+                        )}
+                      />
+                    </InputGroup>
+                  </div>
+
+                  {pendingFullUrlMode ? (
+                    <div className="flex flex-col gap-1.5">
+                      <Label htmlFor="connection-full-url">{t("fullUrl")}</Label>
+                      <div className="flex items-center gap-2">
+                        <span className="shrink-0 font-mono text-sm text-muted-foreground">
+                          {pendingSecure ? "https://" : "http://"}
+                        </span>
+                        <InputGroup className="min-w-0 flex-1">
+                          <InputGroupInput
+                            id="connection-full-url"
+                            value={pendingFullUrlBody}
+                            onChange={(event) => {
+                              const next = parseFullUrlBodyInput(event.target.value)
+                              setPendingFullUrlBody(next.body)
+                              if (next.secure != null) setPendingSecure(next.secure)
+                            }}
+                            placeholder="127.0.0.1:1820/api"
+                            className={cn(
+                              pendingFullUrlBody.trim() && !parsedRawUrl && "border-destructive/50",
+                            )}
+                          />
+                        </InputGroup>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-4 sm:flex-row">
+                      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                        <Label htmlFor="connection-host">{t("coreBackendUrlLabel")}</Label>
+                        <div className="flex items-center gap-2">
+                          <span className="shrink-0 font-mono text-sm text-muted-foreground">
+                            {pendingSecure ? "https://" : "http://"}
+                          </span>
+                          <InputGroup className="min-w-0 flex-1">
+                            <InputGroupInput
+                              id="connection-host"
+                              value={pendingHost}
+                              onChange={(event) => setPendingHost(event.target.value)}
+                              placeholder="127.0.0.1"
+                            />
+                          </InputGroup>
+                        </div>
+                      </div>
+                      <div className="flex w-full flex-col gap-1.5 sm:w-32">
+                        <Label htmlFor="connection-port">{t("port")}</Label>
+                        <InputGroup>
+                          <InputGroupInput
+                            id="connection-port"
+                            inputMode="numeric"
+                            value={pendingPort}
+                            onChange={(event) =>
+                              setPendingPort(event.target.value.replace(/\D/g, ""))
+                            }
+                            placeholder="1820"
+                          />
+                        </InputGroup>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                    <div className="flex items-center gap-2 text-sm">
+                      <Switch
+                        checked={pendingSecure}
+                        onCheckedChange={setPendingSecure}
+                        aria-label={t("useHttps")}
+                      />
+                      {t("useHttps")}
+                    </div>
+                    <div className="flex items-center gap-2 text-sm">
+                      <Switch
+                        checked={pendingFullUrlMode}
+                        onCheckedChange={setFullUrlMode}
+                        aria-label={t("useFullUrl")}
+                      />
+                      {t("useFullUrl")}
+                    </div>
+                  </div>
+                </div>
+              </aside>
+            </div>
+
+            <div className="shrink-0 border-t px-5 py-3.5">
+              <DialogFooter className="sm:justify-between">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => handleAddDialogOpenChange(false)}
+                >
+                  {t("cancel")}
+                </Button>
+                <Button type="button" disabled={!pendingValid} onClick={addHost}>
+                  <PlusIcon data-icon="inline-start" />
+                  {t("addHost")}
+                </Button>
+              </DialogFooter>
+            </div>
+          </div>
         </DialogContent>
       </Dialog>
     </>

@@ -1,14 +1,26 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react"
-import type { LucideIcon } from "lucide-react"
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentType,
+  type CSSProperties,
+  type SVGProps,
+} from "react"
 
 import { type AppView, useNavSections } from "@/app/app-view"
 import { MarkIcon } from "@/components/shared/mark-icon"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 
-import { SIDEBAR_MIN_PX, useElasticSidebarWidth } from "./use-elastic-sidebar-width"
+import {
+  SIDEBAR_LABEL_MIN_PX,
+  SIDEBAR_MIN_PX,
+  useElasticSidebarWidth,
+} from "./use-elastic-sidebar-width"
 
 type SidebarMode = "full" | "rail"
+type SidebarIcon = ComponentType<SVGProps<SVGSVGElement>>
 
 function modeForWidth(width: number): SidebarMode {
   return width <= SIDEBAR_MIN_PX + 0.5 ? "rail" : "full"
@@ -26,7 +38,7 @@ function SidebarItem({
 }: {
   active: boolean
   ariaLabel?: string
-  icon: LucideIcon
+  icon: SidebarIcon
   label?: string
   mode: SidebarMode
   onSelect: () => void
@@ -160,6 +172,7 @@ export function AppSidebar({
   const width = displayWidth
   const mode = modeForWidth(width)
   const rail = mode === "rail"
+  const showLabel = !rail && width >= SIDEBAR_LABEL_MIN_PX
 
   useEffect(() => {
     if (!rail) {
@@ -196,19 +209,6 @@ export function AppSidebar({
       )}
       style={{ width }}
     >
-      <div
-        className={cn(
-          "flex shrink-0 items-center border-b border-border/40",
-          rail ? "h-12 justify-center" : "h-14 gap-[0.35em] px-3",
-        )}
-      >
-        <MarkIcon className={cn("shrink-0 text-foreground", rail ? "size-5" : "size-6")} />
-        {!rail ? (
-          <span className="min-w-0 truncate text-xl font-semibold tracking-tight text-muted-foreground">
-            mcpstore
-          </span>
-        ) : null}
-      </div>
       <nav
         className={cn(
           "flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden",
@@ -217,14 +217,14 @@ export function AppSidebar({
       >
         {sections.map((section, index) => (
           <div
-            key={section.labelKey}
+            key={index}
             className={cn("flex flex-col gap-0.5 pb-1", rail && "items-center pb-1.5")}
           >
-            {!rail ? (
+            {!rail && section.labelKey ? (
               <SidebarGroupLabel className={index === 0 ? "pt-0" : undefined}>
                 {t(section.labelKey)}
               </SidebarGroupLabel>
-            ) : index > 0 ? (
+            ) : rail && index > 0 ? (
               <div className="my-1 h-px w-6 bg-border/60" aria-hidden="true" />
             ) : null}
             {section.items.map((item) => {
@@ -248,6 +248,14 @@ export function AppSidebar({
           </div>
         ))}
       </nav>
+      <div className="flex h-14 shrink-0 items-center justify-center overflow-hidden border-t border-border/40">
+        <MarkIcon
+          className={cn(
+            "shrink-0 text-foreground",
+            rail ? "size-5" : showLabel ? "size-6" : "size-7",
+          )}
+        />
+      </div>
       {rail ? <FluidTooltip tip={fluidTip} visible={tipVisible} /> : null}
       <ElasticResizeHandle handleProps={handleProps} />
     </aside>

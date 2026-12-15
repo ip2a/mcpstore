@@ -12,7 +12,7 @@ use mcpstore::{MCPStore, ScopeRef};
 use crate::gateway::{
     normalize_http_path, report_gateway_boot, streamable_http_router, GatewayBoot,
     GatewayBootPhase, GatewayBootReporter, GatewayCallLog, GatewayCatalog, GatewayOptions,
-    GatewayServer,
+    GatewayServer, FS_CATALOG_ROUTE,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -273,6 +273,62 @@ impl GatewayRuntime {
         &self.options == options
     }
 
+    /// Does this runtime already serve `scope`'s public surface?
+    pub(crate) fn covers(&self, scope: &ScopeRef) -> bool {
+        self.options.covers(scope)
+    }
+
+    /// The generic mount's scope (fixed for the launch's lifetime).
+    pub(crate) fn generic_scope(&self) -> &ScopeRef {
+        &self.options.scope
+    }
+
+    /// Hot-add `scope` as a dedicated mount on the running runtime: the proxy
+    /// child and every existing mount keep serving untouched; the new path is
+    /// routable as soon as this returns. Errors leave the runtime unchanged.
+    pub(crate) async fn ensure_scope(
+        self: &Arc<Self>,
+        scope: &ScopeRef,
+    ) -> Result<(), BoxErr> {
+        let ScopeRef::Agent { agent_id } = scope else {
+            return Err(err(
+                "the generic mount's scope is fixed for the launch; restart the gateway",
+            ));
+        };
+        let path = agent_mount_path(agent_id);
+        {
+            let mounts = self.mounts.mounts.read().map_err(|_| {
+                err("gateway mount registry unavailable; cannot add the scope")
+            })?;
+            if mounts.contains_key(&path) {
+                return Ok(());
+            }
+        }
+        let _update = self.mounts.update.lock().await;
+        // Re-check under the update lock: another ensure may have won.
+        {
+            let mounts = self.mounts.mounts.read().map_err(|_| {
+                err("gateway mount registry unavailable; cannot add the scope")
+            })?;
+            if mounts.contains_key(&path) {
+                return Ok(());
+            }
+        }
+        let mount = build_scope_mount(
+            &self.mounts.store,
+            &self.options,
+            &self.mounts.call_log,
+            agent_id,
+        )
+        .await?;
+        if let Ok(mut map) = self.mounts.mounts.write() {
+            map.insert(path.clone(), mount);
+            eprintln!("[GATEWAY] mounted {path} (hot)");
+            publish_projections(&self.mounts.mounts, &self.mounts.projections);
+        }
+        Ok(())
+    }
+
     /// Reconcile the daemon's authoritative ledger before acknowledging a
     /// lifecycle change. The periodic reader shares this lock, so it cannot
     /// publish a stale mount after a successful deactivation.
@@ -417,7 +473,8 @@ async fn build_mounts(
     // Generic mount from the CLI options; its exposure is fixed for the
     // process lifetime, so reconciliation never removes it.
     let generic_path = normalize_http_path(&options.path);
-    let generic_server = build_server(Arc::clone(store), options.clone(), None, shared_log).await?;
+    let generic_server =
+        build_server(Arc::clone(store), options.clone(), None, Arc::clone(&shared_log)).await?;
     let generic_projection = MountProjection {
         caller: None,
         issues: generic_server.projection_handle(),
@@ -446,7 +503,71 @@ async fn build_mounts(
         },
     );
 
+    // Dedicated mounts for the launch's extra agent scopes. Their paths
+    // (`/mcp/<agent_id>`) share the generic mount's reserved client space, so
+    // a wired client carrying the same id would collide; ensure rebuilt mounts
+    // win over a stale wired one, and initial builds skip the collision.
+    for agent_id in &options.agent_scopes {
+        let path = agent_mount_path(agent_id);
+        if set.routers.contains_key(&path) {
+            eprintln!("[GATEWAY] skipping scope mount {path}: the path is already served");
+            continue;
+        }
+        match build_scope_mount(store, options, &shared_log, agent_id).await {
+            Ok(mount) => {
+                eprintln!("[GATEWAY] mounted {path}");
+                set.routers.insert(path, mount);
+            }
+            Err(error) => {
+                eprintln!("[GATEWAY] skipping scope mount for agent {agent_id}: {error}");
+            }
+        }
+    }
+
     Ok(set)
+}
+
+/// Mount path of a launch's dedicated agent-scope surface.
+fn agent_mount_path(agent_id: &str) -> String {
+    format!("{}/{}", normalize_http_path("/mcp"), agent_id)
+}
+
+/// Build the dedicated mount of one agent scope: caller-less, so its FS
+/// catalog binding carries no client id and `mcpstore fs publish` for that
+/// agent can assert against it.
+async fn build_scope_mount(
+    store: &Arc<MCPStore>,
+    options: &GatewayOptions,
+    shared_log: &Arc<GatewayCallLog>,
+    agent_id: &str,
+) -> Result<LiveMount, BoxErr> {
+    let scope_options = GatewayOptions {
+        scope: ScopeRef::Agent {
+            agent_id: agent_id.to_string(),
+        },
+        instance_id: None,
+        session_key: None,
+        ..options.clone()
+    };
+    let path = agent_mount_path(agent_id);
+    let server = build_server(Arc::clone(store), scope_options, None, Arc::clone(shared_log)).await?;
+    let projection = MountProjection {
+        caller: None,
+        issues: server.projection_handle(),
+    };
+    let catalog = server.catalog_handle();
+    let router = streamable_http_router(server, &path);
+    Ok(LiveMount {
+        fingerprint: MountFingerprint {
+            scope: ScopeRef::Agent {
+                agent_id: agent_id.to_string(),
+            },
+            expose: mcpstore::client_wire::ExposeConfig::default(),
+        },
+        router,
+        projection,
+        catalog,
+    })
 }
 
 /// Rebuild the shared projection list from every live mount (wired + generic).
@@ -538,11 +659,16 @@ async fn health_route(State(health): State<HealthState>) -> Response {
 }
 
 /// Only registered endpoints are routable, not children of the generic mount.
+/// The one child served is a mount's own FS catalog route.
 fn select_mount<'a>(
     path: &str,
     mounts: &'a std::collections::HashMap<String, LiveMount>,
 ) -> Option<&'a LiveMount> {
-    mounts.get(path.trim_end_matches('/'))
+    let path = path.trim_end_matches('/');
+    mounts.get(path).or_else(|| {
+        let mount = path.strip_suffix(FS_CATALOG_ROUTE)?.strip_suffix('/')?;
+        mounts.get(mount)
+    })
 }
 
 /// Dispatch a request onto its mount's router (wired `/mcp/<id>` or generic
@@ -933,6 +1059,14 @@ mod tests {
             assert_eq!(selected.projection.caller, None);
             assert!(select_mount("/mcp/inactive", &map).is_none());
             assert!(select_mount("/mcp/claude/other", &map).is_none());
+
+            // Each mount's FS catalog route selects that mount alone.
+            let selected = select_mount("/mcp/claude/fs-catalog", &map).expect("client catalog");
+            assert_eq!(selected.projection.caller.as_deref(), Some("claude"));
+            let selected = select_mount("/mcp/fs-catalog", &map).expect("generic catalog");
+            assert_eq!(selected.projection.caller, None);
+            assert!(select_mount("/mcp/inactive/fs-catalog", &map).is_none());
+            assert!(select_mount("/mcp/claude/fs-catalog/other", &map).is_none());
         }
 
         // Empty ledger must not prune the generic mount.

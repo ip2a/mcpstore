@@ -45,11 +45,13 @@ pub fn mutate_document(
     value: Option<Value>,
     revision: &str,
 ) -> Result<Value> {
-    mutate_document_in_workspace(client_id, url, action, name, value, revision, None, None)
+    mutate_document_in_workspace(client_id, url, action, name, value, revision, None, None, None)
 }
 
 /// Apply one entry mutation. With `entry_id`, write the source table that
-/// produced that row; otherwise `add` uses the primary document.
+/// produced that row; otherwise `add` lands on `scope`'s declared table
+/// (`user` → the primary document, `project_shared` → the workspace file),
+/// defaulting to the primary document.
 #[allow(clippy::too_many_arguments)]
 pub fn mutate_document_in_workspace(
     client_id: &str,
@@ -60,6 +62,7 @@ pub fn mutate_document_in_workspace(
     revision: &str,
     workspace: Option<&Path>,
     entry_id: Option<&str>,
+    scope: Option<&str>,
 ) -> Result<Value> {
     let workspace = workspace.map(sources::workspace_root).transpose()?;
     let setup = registered(client_id)?;
@@ -84,6 +87,10 @@ pub fn mutate_document_in_workspace(
                 target.create_container,
                 target.create_file,
             )
+        } else if let Some((path, address, format, container, file)) =
+            sources::add_target(setup.as_ref(), workspace.as_deref(), scope)?
+        {
+            (path, address, format, container, file)
         } else {
             let path = writable_target(setup.as_ref())?
                 .ok_or_else(|| no_writable_error(setup.as_ref()))?;
@@ -920,6 +927,7 @@ mod tests {
             view["revision"].as_str().unwrap(),
             Some(&a),
             Some(local["id"].as_str().unwrap()),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -994,6 +1002,7 @@ mod tests {
             shared_rev,
             Some(&a),
             Some(row("project_shared")["id"].as_str().unwrap()),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1014,6 +1023,7 @@ mod tests {
             view["revision"].as_str().unwrap(),
             Some(&a),
             Some(row("user")["id"].as_str().unwrap()),
+            None,
         )
         .unwrap();
         assert_eq!(edited["items"].as_array().unwrap().len(), 3);
@@ -1046,10 +1056,76 @@ mod tests {
         assert!(read_document_in_workspace("scoped", URL, Some(&marker)).is_err());
     }
 
+    #[test]
+    fn document_view_exposes_sections_and_add_targets_project_shared() {
+        use serde_json::json;
+        let home = home_guard("sections-add-target");
+        let project = home.root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        // `scoped` has a writable user table (~/scoped.json) plus a workspace
+        // document (`project_shared`, .mcp.json per workspace root). Neither
+        // locator allows file creation, so seed both files.
+        write_document(&home.scoped(), r#"{"mcpServers": {}}"#);
+        write_document(&project.join(".mcp.json"), r#"{"mcpServers": {}}"#);
+        let view = read_document_in_workspace("scoped", URL, Some(&project)).unwrap();
+        let sections = view["sections"].as_array().unwrap();
+        assert!(
+            sections.iter().any(|s| s["scope"] == "user"),
+            "user section exposed: {sections:?}"
+        );
+        let shared = sections
+            .iter()
+            .find(|s| s["scope"] == "project_shared")
+            .expect("project_shared section exposed");
+        assert_eq!(shared["format"], "json");
+        assert!(shared["revision"].as_str().unwrap().starts_with("blake3:"));
+
+        // A bare add with scope=project_shared lands in the workspace file,
+        // not the user document.
+        let shared_rev = shared["revision"].as_str().unwrap().to_string();
+        mutate_document_in_workspace(
+            "scoped",
+            URL,
+            "add",
+            "proj-only",
+            Some(json!({"command": "node"})),
+            &shared_rev,
+            Some(&project),
+            None,
+            Some("project_shared"),
+        )
+        .unwrap();
+        let workspace_file = project.join(".mcp.json");
+        let body: Value = serde_json::from_slice(&fs::read(&workspace_file).unwrap()).unwrap();
+        assert_eq!(body["mcpServers"]["proj-only"]["command"], "node");
+        // The user document was untouched.
+        let user_body: Value = serde_json::from_slice(&fs::read(home.scoped()).unwrap()).unwrap();
+        assert!(user_body["mcpServers"].get("proj-only").is_none());
+
+        // A bare add with no scope still lands on the primary (user) document.
+        // (The user table's own revision is hashed from its real bytes; the
+        // temp HOME lives under a symlinked /var on macOS, so recompute it
+        // rather than trusting the section snapshot.)
+        let user_rev = format!("blake3:{}", blake3::hash(&fs::read(home.scoped()).unwrap()).to_hex());
+        mutate_document_in_workspace(
+            "scoped",
+            URL,
+            "add",
+            "user-only",
+            Some(json!({"command": "node"})),
+            &user_rev,
+            Some(&project),
+            None,
+            None,
+        )
+        .unwrap();
+        let user_body: Value = serde_json::from_slice(&fs::read(home.scoped()).unwrap()).unwrap();
+        assert_eq!(user_body["mcpServers"]["user-only"]["command"], "node");
+    }
+
     #[cfg(unix)]
     #[test]
-    fn workspace_symlink_escape_is_diagnosed_without_losing_user_entries() {
-        let home = home_guard("workspace-escape");
+    fn workspace_symlink_escape_is_diagnosed_without_losing_user_entries() {        let home = home_guard("workspace-escape");
         let project = home.root.join("project");
         fs::create_dir(&project).unwrap();
         write_document(&home.scoped(), r#"{"mcpServers":{"legit":{}}}"#);

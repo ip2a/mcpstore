@@ -12,6 +12,7 @@ import type {
   ConfigFilePayload,
   ConfigReport,
   ConfigRevision,
+  DaemonStatusPayload,
   DesiredState,
   DiagnosticsSettingsPayload,
   FailureInfo,
@@ -93,6 +94,10 @@ export async function showAgentConfig(
 
 export async function getMeta(): Promise<MetaPayload> {
   return appApi<MetaPayload>("/v1/meta")
+}
+
+export async function getDaemonStatus(): Promise<DaemonStatusPayload> {
+  return appApi<DaemonStatusPayload>("/v1/daemon/status")
 }
 
 export async function updateSettings(payload: UpdateSettingsPayload): Promise<SettingsPayload> {

@@ -1,4 +1,4 @@
-import { FolderSearchIcon, RefreshCwIcon, ServerOffIcon } from "lucide-react"
+import { RefreshCwIcon, SaladIcon, ServerOffIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -31,11 +31,13 @@ export function PageSkeleton({ className }: { className?: string }) {
 export function PageEmpty({
   className,
   title,
+  titleClassName,
   description,
   onRefresh,
 }: {
   className?: string
   title: string
+  titleClassName?: string
   description?: string
   onRefresh?: () => void
 }) {
@@ -44,10 +46,10 @@ export function PageEmpty({
   return (
     <Empty className={cn("min-h-0 flex-1 border-0 bg-transparent", className)}>
       <EmptyHeader>
-        <EmptyMedia variant="icon">
-          <FolderSearchIcon />
+        <EmptyMedia variant="icon" className="bg-transparent">
+          <SaladIcon />
         </EmptyMedia>
-        <EmptyTitle>{title}</EmptyTitle>
+        <EmptyTitle className={titleClassName}>{title}</EmptyTitle>
         {description ? <EmptyDescription>{description}</EmptyDescription> : null}
       </EmptyHeader>
       {onRefresh ? (

@@ -221,7 +221,13 @@ pub(crate) async fn guard_chain(
     }
 
     let path = request.uri().path();
-    let is_mcp = path == generic_path.as_str() || path.starts_with("/mcp/");
+    // A mount at a custom path brings its `/fs-catalog` child under the same
+    // agent-only, POST-only rules as the mount itself.
+    let is_mcp = path == generic_path.as_str()
+        || path.starts_with("/mcp/")
+        || path
+            .strip_prefix(generic_path.as_str())
+            .is_some_and(|rest| rest.starts_with('/'));
     if !is_mcp {
         // management surface: loopback + Host already enforced above
         return next.run(request).await;
@@ -282,13 +288,21 @@ mod tests {
     );
 
     fn guarded_router() -> axum::Router {
+        guarded_router_at("/mcp")
+    }
+
+    /// `/mcp` mounts plus one at `generic_path`, each with an FS catalog child.
+    fn guarded_router_at(generic_path: &str) -> axum::Router {
+        let generic_path = generic_path.to_string();
         axum::Router::new()
             .route("/mcp/agent1", post(|| async { "mcp" }))
             .route("/mcp", post(|| async { "mcp" }))
+            .route("/custom", post(|| async { "mcp" }))
+            .route("/custom/fs-catalog", post(|| async { "catalog" }))
             .route("/projection", get(|| async { "proj" }))
             .layer(axum::middleware::from_fn(move |request, next| {
                 guard_chain(
-                    "/mcp".to_string(),
+                    generic_path.to_string(),
                     Arc::new(RateLimiter::new()),
                     request,
                     next,
@@ -425,6 +439,41 @@ mod tests {
             .insert(HOST, "attacker.example.com".parse().expect("static header"));
         let (status, _) = status_of(request).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn custom_path_mount_guards_its_catalog_child() {
+        // `/custom` launched as the generic mount: its `/fs-catalog` child is
+        // an agent-only, POST-only surface exactly like the mount itself.
+        let response = guarded_router_at("/custom")
+            .oneshot(request(Method::GET, "/custom/fs-catalog"))
+            .await
+            .expect("infallible");
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok()),
+            Some("POST")
+        );
+
+        let mut foreign = request(Method::POST, "/custom/fs-catalog");
+        foreign.headers_mut().insert(
+            ORIGIN,
+            "https://evil.example.com".parse().expect("static header"),
+        );
+        let response = guarded_router_at("/custom")
+            .oneshot(foreign)
+            .await
+            .expect("infallible");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = guarded_router_at("/custom")
+            .oneshot(request(Method::POST, "/custom/fs-catalog"))
+            .await
+            .expect("infallible");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

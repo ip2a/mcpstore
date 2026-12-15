@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query"
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
+import { DIALOG_SIZE } from "@/components/shared/dialog-size"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -361,10 +362,10 @@ function RequestDetailDialog({
       <DialogContent
         className={cn(
           "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
+          DIALOG_SIZE,
         )}
       >
-        <DialogHeader className="shrink-0 border-b px-4 py-4 pr-12 @min-[640px]:px-5 @min-[640px]:pr-12">
+        <DialogHeader className="shrink-0 border-b px-4 py-4 pr-12 @min-[560px]:px-5 @min-[560px]:pr-12">
           <DialogTitle className="truncate font-mono">
             {t("gatewayHistoryDialogTitle", {
               id: record ? targetLabel(record) : "",
@@ -373,7 +374,7 @@ function RequestDetailDialog({
           {subtitle ? <DialogDescription>{subtitle}</DialogDescription> : null}
         </DialogHeader>
         {record ? (
-          <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 py-4 @min-[640px]:grid-cols-[minmax(0,0.9fr)_minmax(0,1.4fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:py-4">
+          <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 py-4 @min-[560px]:grid-cols-[minmax(0,0.9fr)_minmax(0,1.4fr)] @min-[560px]:grid-rows-1 @min-[560px]:gap-5 @min-[560px]:px-5 @min-[560px]:py-4">
             <div className="flex min-h-0 flex-col overflow-x-hidden overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
               <div className="grid gap-1">
                 <div className="text-xs text-muted-foreground">{t("gatewayHistoryColTarget")}</div>
@@ -383,7 +384,7 @@ function RequestDetailDialog({
                 />
               </div>
             </div>
-            <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden max-h-[min(40dvh,20rem)] @min-[640px]:max-h-none">
+            <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden max-h-[min(40dvh,20rem)] @min-[560px]:max-h-none">
               <DetailPayloadTabs record={record} />
             </aside>
           </div>

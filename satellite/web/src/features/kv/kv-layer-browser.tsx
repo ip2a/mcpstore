@@ -34,6 +34,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { DIALOG_SIZE } from "@/components/shared/dialog-size"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { KvValueTree } from "@/features/kv/kv-value-tree"
 import {
@@ -163,10 +164,10 @@ function KvKeyDetailDialog({
       <DialogContent
         className={cn(
           "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          "h-[54.4dvh] w-[min(90vw,calc(54.4dvh*1.618))]",
+          DIALOG_SIZE,
         )}
       >
-        <DialogHeader className="shrink-0 border-b px-4 py-4 pr-12 @min-[640px]:px-5 @min-[640px]:pr-12">
+        <DialogHeader className="shrink-0 border-b px-4 py-4 pr-12 @min-[560px]:px-5 @min-[560px]:pr-12">
           <DialogTitle className="truncate font-mono" title={entry?.key}>
             {entry?.key}
           </DialogTitle>
@@ -175,7 +176,7 @@ function KvKeyDetailDialog({
           ) : null}
         </DialogHeader>
         {entry ? (
-          <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 py-4 @min-[640px]:grid-cols-[minmax(0,0.9fr)_minmax(0,1.4fr)] @min-[640px]:grid-rows-1 @min-[640px]:gap-5 @min-[640px]:px-5 @min-[640px]:py-4">
+          <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 py-4 @min-[560px]:grid-cols-[minmax(0,0.9fr)_minmax(0,1.4fr)] @min-[560px]:grid-rows-1 @min-[560px]:gap-5 @min-[560px]:px-5 @min-[560px]:py-4">
             <div className="flex min-h-0 flex-col gap-4 overflow-x-hidden overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
               <div className="grid gap-1">
                 <div className="text-xs text-muted-foreground">{t("kvKey")}</div>
@@ -206,7 +207,7 @@ function KvKeyDetailDialog({
                 <span className="font-mono text-xs tabular-nums">{fieldCount}</span>
               </div>
             </div>
-            <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden max-h-[min(40dvh,20rem)] @min-[640px]:max-h-none">
+            <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden max-h-[min(40dvh,20rem)] @min-[560px]:max-h-none">
               <Tabs
                 value={viewMode}
                 onValueChange={(value) => setViewMode(value as "tree" | "json")}

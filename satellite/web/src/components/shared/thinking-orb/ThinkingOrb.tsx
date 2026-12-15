@@ -5,7 +5,7 @@ import type { MotionController } from "./motion-runtime"
 
 export type { ThinkingOrbOptions }
 
-/** Dissolve Thinking Orb — 180-dot state morph (local/临时.md / dissolve.rselmi.com). */
+/** Dissolve Thinking Orb — 180-dot state morph. */
 export function ThinkingOrb({
   options,
   className,

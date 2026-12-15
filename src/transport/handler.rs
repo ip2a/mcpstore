@@ -44,6 +44,10 @@ pub(crate) struct McpStoreClientHandler {
     notification_work: Arc<Mutex<JoinSet<()>>>,
     progress_notifications: broadcast::Sender<ProgressNotificationParam>,
     elicitation: McpElicitationController,
+    /// Pinned MCP protocol version. Only consumed by `get_info` in the
+    /// legacy Initialize handshake mode (Auto/Discover carry the version in
+    /// their lifecycle mode instead).
+    protocol_version: Option<rmcp::model::ProtocolVersion>,
 }
 
 impl std::fmt::Debug for McpStoreClientHandler {
@@ -69,7 +73,19 @@ impl McpStoreClientHandler {
             notification_work: Arc::new(Mutex::new(JoinSet::new())),
             progress_notifications: broadcast::channel(128).0,
             elicitation: McpElicitationController::new(instance_id),
+            protocol_version: None,
         }
+    }
+
+    /// Pins the MCP protocol version the client requests during the legacy
+    /// `initialize` handshake. Values are config-validated; anything else is
+    /// rejected at config parse time.
+    pub(crate) fn with_protocol_version(
+        mut self,
+        protocol_version: Option<rmcp::model::ProtocolVersion>,
+    ) -> Self {
+        self.protocol_version = protocol_version;
+        self
     }
 
     pub(crate) fn open_elicitation_session(
@@ -458,13 +474,17 @@ impl ClientHandler for McpStoreClientHandler {
         let elicitation = ElicitationCapability::new()
             .with_form(FormElicitationCapability::new().with_schema_validation(true))
             .with_url(UrlElicitationCapability::new());
-        ClientConfig::new(
+        let config = ClientConfig::new(
             ClientCapabilities::builder()
                 .enable_elicitation_with(elicitation)
                 .enable_tasks()
                 .build(),
             Implementation::new("mcpstore", env!("CARGO_PKG_VERSION")),
-        )
+        );
+        match &self.protocol_version {
+            Some(version) => config.with_protocol_version(version.clone()),
+            None => config,
+        }
     }
 
     async fn create_elicitation(

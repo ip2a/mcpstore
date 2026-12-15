@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 
 import { useMcpRegistryEntries } from "@/features/mcp-registry/use-mcp-registry-entries"
 import { useScopeToolsQuery } from "@/features/tools/queries"
@@ -12,14 +12,8 @@ import {
   type ToolVisibilityFilter,
 } from "@/lib/api"
 
-function countActiveToolFilters(filters: {
-  scope: "store" | "agent"
-  visibilityFilter: ToolVisibilityFilter
-}) {
-  let count = 0
-  if (filters.scope !== "store") count++
-  if (filters.visibilityFilter !== "available") count++
-  return count
+function scopeKey({ scope }: ServiceInstance) {
+  return scope.type === "store" ? "store" : `agent:${scope.agent_id}`
 }
 
 export function useToolsRegistry({
@@ -29,17 +23,40 @@ export function useToolsRegistry({
   agents: AgentItem[]
   services: ServiceInstance[]
 }) {
-  const [visibilityFilter, setVisibilityFilter] = useState<ToolVisibilityFilter>("available")
-  const { reload, visibleEntries, ...registry } = useMcpRegistryEntries<
-    ToolInfo & { instance_id: string }
-  >({
+  const [scopeKeys, setScopeKeys] = useState<string[] | null>(null)
+  const [visibilityFilter, setVisibilityFilter] = useState<ToolVisibilityFilter | "none">(
+    "available",
+  )
+  // Keep the shared registry on All: one aggregate query covers any union of scopes.
+  const registry = useMcpRegistryEntries<ToolInfo & { instance_id: string }>({
     agents,
     services,
-    // biome-ignore lint/correctness/useHookAtTopLevel: invoked unconditionally at the top of useMcpRegistryEntries during render
-    useScopeQuery: (scope, agentId) => useScopeToolsQuery(scope, agentId, visibilityFilter),
+    useScopeQuery: (view) =>
+      // biome-ignore lint/correctness/useHookAtTopLevel: invoked unconditionally at the top of useMcpRegistryEntries during render
+      useScopeToolsQuery(view, visibilityFilter === "none" ? "available" : visibilityFilter),
     matchQuery: matchesToolQuery,
     noun: "tools",
   })
+  const scopedInstances = useMemo(() => {
+    if (scopeKeys === null) return registry.scopeInstances
+    const keys = new Set(scopeKeys)
+    return registry.scopeInstances.filter((instance) => keys.has(scopeKey(instance)))
+  }, [registry.scopeInstances, scopeKeys])
+  const scopeInstances = useMemo(() => {
+    if (visibilityFilter === "none") return []
+    if (visibilityFilter === "all") return scopedInstances
+    const withMatchingTools = new Set(registry.entries.map(({ instance }) => instance.instance_id))
+    return scopedInstances.filter((instance) => withMatchingTools.has(instance.instance_id))
+  }, [scopedInstances, visibilityFilter, registry.entries])
+  const visibleIds = useMemo(
+    () => new Set(scopeInstances.map((instance) => instance.instance_id)),
+    [scopeInstances],
+  )
+  const { instanceId, setInstanceId, reload } = registry
+  useEffect(() => {
+    if (!registry.loading && instanceId !== "all" && !visibleIds.has(instanceId))
+      setInstanceId("all")
+  }, [registry.loading, instanceId, visibleIds, setInstanceId])
 
   async function setToolAvailability(
     instance: ServiceInstance,
@@ -58,17 +75,30 @@ export function useToolsRegistry({
     await reload()
   }
 
-  const activeFilterCount = countActiveToolFilters({ scope: registry.scope, visibilityFilter })
-
   return {
-    ...registry,
-    activeFilterCount,
+    agentIds: registry.agentIds,
+    error: registry.error,
+    errorMessage: registry.errorMessage,
+    loading: registry.loading,
+    instanceId,
+    setInstanceId,
+    query: registry.query,
+    setQuery: registry.setQuery,
+    serviceTabsPrefs: registry.serviceTabsPrefs,
+    allInstances: registry.scopeInstances,
+    scopedInstances,
+    scopeInstances,
+    scopeKeys,
+    setScopeKeys,
+    activeFilterCount: Number(scopeKeys !== null) + Number(visibilityFilter !== "available"),
     clearToolPolicy,
     loadTools: reload,
     setToolAvailability,
     setVisibilityFilter,
     visibilityFilter,
-    visibleTools: visibleEntries.map(({ instance, entry }) => ({ instance, tool: entry })),
+    visibleTools: registry.visibleEntries
+      .filter(({ instance }) => visibleIds.has(instance.instance_id))
+      .map(({ instance, entry }) => ({ instance, tool: entry })),
   }
 }
 

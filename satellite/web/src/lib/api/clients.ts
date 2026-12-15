@@ -1,5 +1,5 @@
 // Panel-local client discovery and wiring stays on the App face.
-import { api, appApi, buildQuery } from "./client"
+import { api, appApi, buildQuery, scopeQuery } from "./client"
 export type DetectedBy = "config_file" | "config_dir" | "command"
 
 export type ClientMcpItem = {
@@ -15,6 +15,20 @@ export type ClientMcpItem = {
   revision?: string
 }
 
+export type ClientEntrySchema = {
+  supported_fields: string[]
+  /** "string" → command is one string; "array" → [exe, ...args]. */
+  command_shape: "string" | "array"
+  /** Key holding the env map (e.g. `env` or `environment`). */
+  env_key: string
+  /** Client type value → the field it requires: `command` or `url`. */
+  type_map: Record<string, string>
+  /** Fixed members a remote entry carries (e.g. `{ type: "remote", enabled: true }`). */
+  gateway_extra: Record<string, unknown>
+  /** Key holding the gateway URL in a remote entry; null = no remote support. */
+  gateway_url_key: string | null
+}
+
 export type ClientInventory = {
   id: string
   label: string
@@ -28,6 +42,8 @@ export type ClientInventory = {
   items: ClientMcpItem[]
   diagnostics: string[]
   unsupported_fields: string[]
+  /** Entry-shape rules from the plugin manifest; null when detect-only. */
+  entry_schema: ClientEntrySchema | null
   wired: boolean
   wired_url: string | null
 }
@@ -52,6 +68,10 @@ export type GatewayStatus = {
   url: string
   summary: unknown
   boot?: GatewayBoot | null
+  /** The generic mount's scope as currently served (`store` | `agent:<id>`). */
+  scope?: string
+  /** Dedicated agent mounts the running launch serves (`/mcp/<id>` each). */
+  agent_scopes?: string[]
 }
 
 export type GatewayRequestRecord = {
@@ -111,16 +131,33 @@ export type ClientDocument = {
   servers_key: string | null
   entries: Record<string, unknown>
   items: (ClientMcpItem & { value: unknown })[]
+  /** Declared write targets, one per document locator. */
+  sections: ClientDocumentSection[]
   diagnostics: string[]
   revision: string
   url: string
   recommended: Record<string, unknown> | null
 }
 
-export type ClientDocumentChange = { name: string; revision: string; entry_id?: string } & (
-  | { action: "add" | "edit"; value: Record<string, unknown> }
-  | { action: "delete" }
-)
+/** One declared MCP document the panel may add into. */
+export type ClientDocumentSection = {
+  scope: "user" | "project_shared"
+  project: string | null
+  path: string
+  format: "json" | "toml"
+  revision: string
+  writable: boolean
+  create_file: boolean
+  create_container: boolean
+}
+
+export type ClientDocumentChange = {
+  name: string
+  revision: string
+  entry_id?: string
+  /** Bare add target section; absent → the primary document. */
+  scope?: "user" | "project_shared"
+} & ({ action: "add" | "edit"; value: Record<string, unknown> } | { action: "delete" })
 
 export function listClients(workspace?: string): Promise<ClientInventory[]> {
   return appApi<{ clients: ClientInventory[] }>(`/clients${buildQuery({ workspace })}`).then(
@@ -161,6 +198,14 @@ export function unwireClient(client: string): Promise<WiredEntry> {
 
 export function getGatewayStatus(): Promise<GatewayStatus> {
   return api("/gateway/status")
+}
+
+/**
+ * Resolve into a ready gateway serving `scope` before answering: start one
+ * when none runs, hot-add the scope's mount when a running gateway lacks it.
+ */
+export function ensureGateway(scope: ScopeRef): Promise<GatewayStatus> {
+  return appApi<GatewayStatus>(`/gateway/ensure${scopeQuery(scope)}`, { method: "POST" })
 }
 
 /** wait_ms enables long polling (backend cap 25s). */

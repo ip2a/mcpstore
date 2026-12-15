@@ -1,4 +1,4 @@
-import { AlertCircleIcon, CircleCheckBigIcon, Loader2Icon } from "lucide-react"
+import { AlertCircleIcon, CircleCheckBigIcon, Loader2Icon, LockKeyholeIcon } from "lucide-react"
 
 import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
@@ -12,6 +12,17 @@ import { cn } from "@/lib/utils"
 
 function serviceToolCount(service: ServiceInstance) {
   return service.tool_count ?? service.tools?.length ?? 0
+}
+
+function serviceProcessLabel(service: ServiceInstance): string | null {
+  const process = service.process
+  if (!process) return null
+  const mb = Math.round(process.rss_bytes / (1024 * 1024))
+  const parts = [
+    process.cpu_percent != null ? `${process.cpu_percent.toFixed(1)}% cpu` : null,
+    `${mb} mb`,
+  ].filter((part): part is string => Boolean(part))
+  return parts.length ? parts.join(" · ") : null
 }
 
 export function ServiceListCard({
@@ -33,12 +44,12 @@ export function ServiceListCard({
     String(service.effective_config?.description || "").trim() ||
     endpoint
   const scopeLabel = service.scope.type === "store" ? "store" : service.scope.agent_id
-  const status = deriveServiceDisplayStatus(service.state)
+  const status = deriveServiceDisplayStatus(service.state, service.effective_config)
   const connected = status === "connected"
   const statusColorClass =
     status === "connected"
       ? "text-emerald-500"
-      : status === "connecting"
+      : status === "connecting" || status === "auth_required"
         ? "text-amber-500"
         : status === "error"
           ? "text-destructive"
@@ -50,6 +61,7 @@ export function ServiceListCard({
   const resolvedToolCount = toolCount ?? serviceToolCount(service)
   const metaParts = [
     resolvedToolCount > 0 ? t("serviceRowToolCount", { count: resolvedToolCount }) : null,
+    connected ? serviceProcessLabel(service) : null,
   ].filter((part): part is string => Boolean(part))
 
   const icons = service.icons ?? service.mcp?.serverInfo?.icons
@@ -72,6 +84,8 @@ export function ServiceListCard({
             <CircleCheckBigIcon className={cn("size-3.5 shrink-0", statusColorClass)} />
           ) : status === "connecting" ? (
             <Loader2Icon className={cn("size-3.5 shrink-0 animate-spin", statusColorClass)} />
+          ) : status === "auth_required" ? (
+            <LockKeyholeIcon className={cn("size-3.5 shrink-0", statusColorClass)} />
           ) : status === "error" ? (
             <AlertCircleIcon className={cn("size-3.5 shrink-0", statusColorClass)} />
           ) : null}

@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useState } from "react"
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { DownloadIcon, GlobeIcon, RefreshCwIcon } from "lucide-react"
+import {
+  BadgeCheckIcon,
+  CheckCheckIcon,
+  DownloadIcon,
+  GlobeIcon,
+  RefreshCwIcon,
+} from "lucide-react"
 import { toast } from "sonner"
 
 import { useScopeServicesQuery } from "@/features/agents/queries"
@@ -12,21 +18,12 @@ import { ScrollPane } from "@/components/shared/scroll-pane"
 import { PaginationControls } from "@/components/shared/pagination-controls"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
 import { Spinner } from "@/components/ui/spinner"
+import { ServiceMarketDetailDialog } from "@/features/plugins/service-market-detail-dialog"
 import {
   fillMarketServiceConfig,
   listFeaturedMarketServices,
   listRegistryMarketServices,
-  type MarketServiceInput,
   type MarketServiceItem,
 } from "@/lib/api/plugins"
 import { addServiceFromConfig } from "@/lib/api/service-config"
@@ -54,7 +51,7 @@ function useDebounced(value: string, ms: number) {
 export function ServicesMarketTab({ query }: { query: string }) {
   const { t } = useI18n()
   const queryClient = useQueryClient()
-  const [installing, setInstalling] = useState<MarketServiceItem | null>(null)
+  const [selected, setSelected] = useState<MarketServiceItem | null>(null)
   const pagination = usePagination(20)
 
   const normalizedQuery = useDebounced(query.trim().toLowerCase(), 500)
@@ -212,7 +209,8 @@ export function ServicesMarketTab({ query }: { query: string }) {
                   busy={installingBusy}
                   installed={installedNames.has(item.name.toLowerCase())}
                   item={item}
-                  onInstall={() => setInstalling(item)}
+                  onOpen={() => setSelected(item)}
+                  onInstall={() => setSelected(item)}
                 />
               )
             })}
@@ -244,20 +242,21 @@ export function ServicesMarketTab({ query }: { query: string }) {
             {t("serviceMarketEmpty")}
           </p>
         ) : null}
+      </ScrollPane>
 
-        <InstallServiceDialog
-          key={installing?.id ?? "idle"}
+      {selected ? (
+        <ServiceMarketDetailDialog
+          key={selected.id}
           busy={installingBusy}
-          item={installing}
-          onOpenChange={(open) => {
-            if (!open) setInstalling(null)
-          }}
-          onInstalled={async (item, values) => {
+          installed={installedNames.has(selected.name.toLowerCase())}
+          item={selected}
+          onClose={() => setSelected(null)}
+          onInstall={async (item, values) => {
             await installMutation.mutateAsync({ item, values })
-            setInstalling(null)
+            setSelected(null)
           }}
         />
-      </ScrollPane>
+      ) : null}
 
       {listTotal > 0 && (
         <PaginationControls
@@ -293,21 +292,24 @@ function ServiceMarketCard({
   installed,
   item,
   onInstall,
+  onOpen,
 }: {
   busy: boolean
   installed: boolean
   item: MarketServiceItem
   onInstall: () => void
+  onOpen: () => void
 }) {
   const { t } = useI18n()
   const [iconBroken, setIconBroken] = useState(false)
   // Market / MCP protocol icon when present; otherwise the panel's default MCP mark.
   const icon = item.icon?.trim() && !iconBroken ? item.icon.trim() : null
 
-  const statusText = installed ? t("clientPluginInstalled") : item.publisher?.trim() || item.id
+  const publisher = item.publisher?.trim() || item.id
 
   return (
     <BasicCard
+      onClick={onOpen}
       icon={
         icon ? (
           <img
@@ -325,25 +327,26 @@ function ServiceMarketCard({
       title={item.title}
       subtitle={
         <>
-          <span
-            className={cn(
-              "size-1.5 shrink-0 rounded-full",
-              installed ? "bg-emerald-500" : "bg-muted-foreground/40",
-            )}
-          />
-          <span className="truncate">{statusText}</span>
+          <BadgeCheckIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="truncate">{publisher}</span>
         </>
       }
       action={
         installed ? (
-          <Button size="sm" variant="outline" className="shrink-0" disabled>
-            {t("clientPluginInstalled")}
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            className="pointer-events-none shrink-0 text-muted-foreground hover:bg-transparent hover:text-muted-foreground"
+            tabIndex={-1}
+            aria-label={t("clientPluginInstalled")}
+          >
+            <CheckCheckIcon />
           </Button>
         ) : (
           <Button
             size="icon-sm"
             variant="ghost"
-            className="shrink-0 text-muted-foreground hover:bg-transparent hover:text-foreground"
+            className="shrink-0 cursor-pointer text-muted-foreground hover:bg-transparent hover:text-foreground hover:ring-[3px] hover:ring-ring/25 focus-visible:ring-[3px] focus-visible:ring-ring/30"
             disabled={busy}
             aria-label={t("clientPluginInstall")}
             onClick={onInstall}
@@ -366,100 +369,5 @@ function ServiceMarketCard({
         </div>
       }
     />
-  )
-}
-
-/** Collects the values an item's inputs need before its config is complete. */
-function InstallServiceDialog({
-  busy,
-  item,
-  onInstalled,
-  onOpenChange,
-}: {
-  busy: boolean
-  item: MarketServiceItem | null
-  onInstalled: (item: MarketServiceItem, values: Record<string, string>) => Promise<void>
-  onOpenChange: (open: boolean) => void
-}) {
-  const { t } = useI18n()
-  // Remounted per target item (keyed by the caller): state starts clean.
-  const [values, setValues] = useState<Record<string, string>>({})
-  const [submitting, setSubmitting] = useState(false)
-
-  const requiredInputs = item?.inputs.filter((input) => input.required) ?? []
-  const complete = requiredInputs.every((input) => (values[input.key] ?? "").trim() !== "")
-
-  async function submit() {
-    if (!item || !complete) return
-    setSubmitting(true)
-    try {
-      await onInstalled(item, values)
-    } finally {
-      setSubmitting(false)
-    }
-  }
-
-  return (
-    <Dialog open={item !== null} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>
-            {t("serviceMarketInstallSettings", { name: item?.title ?? "" })}
-          </DialogTitle>
-        </DialogHeader>
-        {item && item.inputs.length > 0 ? (
-          <div className="flex flex-col gap-3">
-            {item.inputs.map((input) => (
-              <MarketInputField
-                key={input.key}
-                input={input}
-                value={values[input.key] ?? ""}
-                onChange={(value) => setValues((prev) => ({ ...prev, [input.key]: value }))}
-              />
-            ))}
-          </div>
-        ) : (
-          <p className="text-sm text-muted-foreground">{t("serviceMarketInstallHint")}</p>
-        )}
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
-            {t("cancel")}
-          </Button>
-          <Button disabled={busy || submitting || !complete} onClick={() => void submit()}>
-            {submitting ? <Spinner className="size-4" /> : null}
-            {t("clientPluginInstall")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function MarketInputField({
-  input,
-  value,
-  onChange,
-}: {
-  input: MarketServiceInput
-  value: string
-  onChange: (value: string) => void
-}) {
-  return (
-    <div className="flex flex-col gap-1.5">
-      <Label htmlFor={`market-input-${input.key}`}>
-        {input.label}
-        {input.required ? <span className="ms-1 text-destructive">*</span> : null}
-      </Label>
-      <Input
-        id={`market-input-${input.key}`}
-        type={input.secret ? "password" : "text"}
-        placeholder={input.placeholder}
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-      />
-      {input.description ? (
-        <p className="text-xs text-muted-foreground">{input.description}</p>
-      ) : null}
-    </div>
   )
 }

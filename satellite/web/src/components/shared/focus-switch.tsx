@@ -17,7 +17,7 @@ declare global {
   }
 }
 
-/** Theme toggle built from local/参考项目/focus_switch.html (night = dark). */
+/** Theme toggle built from focus switch demo (night = dark). */
 export function FocusThemeSwitch({
   checked,
   onCheckedChange,

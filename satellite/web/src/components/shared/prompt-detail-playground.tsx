@@ -22,6 +22,8 @@ import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { TypographyH2, TypographyInlineCode, TypographyLead } from "@/components/ui/typography"
 import { RouteEditor } from "@/features/routes/route-editor"
+import { InlineRouteField } from "@/features/routes/inline-route-field"
+import { routeIconsText, useRouteInline } from "@/features/routes/use-route-inline"
 import { getInstancePrompt, type PromptInfo, type ScopeRef, type ServiceInstance } from "@/lib/api"
 import { useI18n } from "@/lib/i18n-context"
 import { parsePromptArgs, type PromptArgDef } from "@/lib/prompt-info"
@@ -46,23 +48,63 @@ export function buildPromptCliCommand(input: {
 export function PromptDetailDocHeader({
   prompt,
   className,
+  serviceName,
+  scope,
+  onDisplayNameApplied,
 }: {
   prompt: PromptInfo
   className?: string
+  serviceName?: string
+  scope?: ScopeRef
+  onDisplayNameApplied?: (projectedName: string) => void
 }) {
+  const { t } = useI18n()
+  const route = useRouteInline("prompt", serviceName, prompt.name, scope, {
+    onDisplayNameApplied,
+  })
   const title = prompt.title?.trim() || prompt.name
 
   return (
     <header className={cn("shrink-0 space-y-3 border-b pb-4", className)}>
       <TypographyH2 className="min-w-0 border-b-0 pb-0 break-words font-mono text-xl">
-        {title}
+        <InlineRouteField
+          value={prompt.name}
+          originalValue={route.originalName}
+          overridden={route.nameOverridden}
+          label={t("routeDisplayName")}
+          disabled={!route.enabled}
+          busy={route.busy}
+          enabledValue={route.enabled ? route.routeEnabled : undefined}
+          enabledSwitchLabel={t("routeEnabled")}
+          className="w-full"
+          textClassName="font-mono text-xl font-semibold tracking-tight"
+          onSave={route.saveDisplayName}
+        >
+          {title}
+        </InlineRouteField>
       </TypographyH2>
-      <ToolDescriptionBlock
-        description={prompt.description}
-        showLabel={false}
-        omitStructuredSections
-        className="text-foreground"
-      />
+      {route.enabled ? (
+        <InlineRouteField
+          value={prompt.description || ""}
+          originalValue={route.descriptionOverridden ? undefined : prompt.description || ""}
+          overridden={route.descriptionOverridden}
+          label={t("routeDescription")}
+          multiline
+          busy={route.busy}
+          className="w-full"
+          textClassName="break-words text-sm leading-relaxed"
+          onSave={route.saveDescription}
+        >
+          {prompt.description?.trim() || t("noDescription")}
+        </InlineRouteField>
+      ) : (
+        <ToolDescriptionBlock
+          description={prompt.description}
+          showLabel={false}
+          omitStructuredSections
+          className="text-foreground"
+        />
+      )}
     </header>
   )
 }
@@ -85,6 +127,8 @@ export function PromptDetailDocBody({
   const { t } = useI18n()
   const defs = parsePromptArgs(prompt)
   const meta = prompt._meta ?? null
+  const route = useRouteInline("prompt", serviceName, prompt.name, scope)
+  const iconsText = routeIconsText(prompt.icons)
   const fields: Array<{ label: string; value: string; mono?: boolean }> = [
     { label: t("name"), value: prompt.name, mono: true },
   ]
@@ -103,6 +147,28 @@ export function PromptDetailDocBody({
               <dd className={cn("break-all text-sm", field.mono && "font-mono")}>{field.value}</dd>
             </div>
           ))}
+          {serviceName && scope ? (
+            <div className="grid gap-1 border-b pb-4 last:border-b-0 last:pb-0">
+              <dt className="font-mono text-xs uppercase text-muted-foreground">
+                {t("routeIcons")}
+              </dt>
+              <dd className="break-all text-sm font-mono">
+                <InlineRouteField
+                  value={iconsText}
+                  originalValue={route.iconsOverridden ? undefined : iconsText}
+                  overridden={route.iconsOverridden}
+                  label={t("routeIcons")}
+                  emptyOriginalText="—"
+                  multiline
+                  busy={route.busy}
+                  textClassName="break-all"
+                  onSave={route.saveIcons}
+                >
+                  {iconsText || <span className="italic text-muted-foreground">—</span>}
+                </InlineRouteField>
+              </dd>
+            </div>
+          ) : null}
         </dl>
       </section>
 

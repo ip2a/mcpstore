@@ -149,12 +149,27 @@ pub struct GatewayProfile {
     pub extra: HashMap<String, Value>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CommandShape {
     #[default]
     String,
     Array,
+}
+
+/// Serialized entry-shape rules handed to the panel so it can render an add
+/// form that writes entries in this client's native schema.
+#[derive(Debug, Clone, Serialize)]
+pub struct EntrySchema {
+    pub supported_fields: Vec<String>,
+    pub command_shape: CommandShape,
+    pub env_key: String,
+    /// type value → `command` | `url`; empty when the client has no type map.
+    pub type_map: HashMap<String, String>,
+    /// Fixed members a gateway (remote) entry carries; empty when unsupported.
+    pub gateway_extra: HashMap<String, Value>,
+    /// Key holding the gateway URL in a remote entry (`None` = no remote support).
+    pub gateway_url_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -213,6 +228,26 @@ impl DiscoverSection {
             &self.config_dirs_linux,
             &self.config_dirs_windows,
         )
+    }
+
+    /// First discover template for this platform (path, then dir, then CLI).
+    /// Unexpanded (`~/.codex/config.toml`) — for UI when nothing is detected.
+    pub fn primary_template(&self) -> Option<String> {
+        ManifestSetup::platform_path_strings(
+            &self.config_paths,
+            &self.config_paths_macos,
+            &self.config_paths_linux,
+            &self.config_paths_windows,
+        )
+        .into_iter()
+        .chain(ManifestSetup::platform_path_strings(
+            &self.config_dirs,
+            &self.config_dirs_macos,
+            &self.config_dirs_linux,
+            &self.config_dirs_windows,
+        ))
+        .next()
+        .or_else(|| self.cli_commands.first().cloned())
     }
 }
 
@@ -488,12 +523,12 @@ impl ManifestSetup {
     }
 
     /// Paths for the current platform: the per-OS override list when set, else the base list.
-    fn platform_paths(
+    fn platform_path_strings(
         base: &[String],
         macos: &[String],
         linux: &[String],
         windows: &[String],
-    ) -> Vec<PathBuf> {
+    ) -> Vec<String> {
         let paths = if cfg!(target_os = "macos") && !macos.is_empty() {
             macos
         } else if cfg!(target_os = "linux") && !linux.is_empty() {
@@ -503,7 +538,19 @@ impl ManifestSetup {
         } else {
             base
         };
-        paths.iter().map(PathBuf::from).collect()
+        paths.to_vec()
+    }
+
+    fn platform_paths(
+        base: &[String],
+        macos: &[String],
+        linux: &[String],
+        windows: &[String],
+    ) -> Vec<PathBuf> {
+        Self::platform_path_strings(base, macos, linux, windows)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
     }
 
     fn string_parts(&self, value: Option<&Value>, name: &str, field: &str) -> Result<Vec<String>> {
@@ -604,6 +651,19 @@ impl ClientSetup for ManifestSetup {
 
     fn supported_fields(&self) -> &'static [&'static str] {
         self.supported_fields
+    }
+
+    fn entry_schema(&self) -> Option<EntrySchema> {
+        let profile = self.primary_import_profile()?;
+        let gateway = self.primary_gateway_profile();
+        Some(EntrySchema {
+            supported_fields: profile.supported_fields.clone(),
+            command_shape: profile.command_shape,
+            env_key: profile.env_key.clone().unwrap_or_else(|| "env".to_string()),
+            type_map: profile.type_map.clone().unwrap_or_default(),
+            gateway_extra: gateway.map(|p| p.extra.clone()).unwrap_or_default(),
+            gateway_url_key: gateway.map(|p| p.url_key.clone()),
+        })
     }
 
     fn entry_value(&self, url: &str) -> Result<Value> {
@@ -884,6 +944,27 @@ config_paths = ["~/.claude.json"]
             .import_service("a", &serde_json::json!({"command": "node"}))
             .is_err());
         assert!(gamma.entry_value("http://g/mcp").is_err());
+        // Detect-only: no import profile → no entry schema.
+        assert!(gamma.entry_schema().is_none());
+    }
+
+    #[test]
+    fn entry_schema_reports_manifest_shape_rules() {
+        // Alpha: plain string commands, url gateway, extra type member.
+        let alpha = ManifestSetup::from_toml(JSON_AGENT).unwrap();
+        let schema = alpha.entry_schema().expect("alpha declares an import profile");
+        assert_eq!(schema.command_shape, CommandShape::String);
+        assert_eq!(schema.env_key, "env");
+        assert_eq!(schema.gateway_url_key.as_deref(), Some("url"));
+        assert_eq!(
+            schema.gateway_extra.get("type").and_then(Value::as_str),
+            Some("http")
+        );
+        assert!(schema.type_map.is_empty());
+        // It round-trips to JSON for the panel.
+        let wire = serde_json::to_value(&schema).unwrap();
+        assert_eq!(wire["command_shape"], "string");
+        assert_eq!(wire["gateway_url_key"], "url");
     }
 
     #[test]

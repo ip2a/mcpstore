@@ -3,6 +3,7 @@ import { PlusIcon } from "lucide-react"
 
 import { AddServiceForm } from "@/features/services/add-service-form"
 import { Button } from "@/components/ui/button"
+import { DIALOG_SIZE } from "@/components/shared/dialog-size"
 import {
   Dialog,
   DialogContent,
@@ -17,7 +18,7 @@ import { cn } from "@/lib/utils"
 export function AddServiceDialog(props: {
   className?: string
   initialScope?: ScopeView
-  onAdded: () => Promise<void>
+  onAdded: (connectedInstanceId?: string) => Promise<void>
   onOpenChange?: (open: boolean) => void
   open?: boolean
   showTrigger?: boolean
@@ -37,9 +38,9 @@ export function AddServiceDialog(props: {
     if (next) setSession((value) => value + 1)
   }
 
-  async function handleAdded() {
-    await props.onAdded()
+  async function handleAdded(connectedInstanceId?: string) {
     onOpenChange(false)
+    await props.onAdded(connectedInstanceId)
   }
 
   return (
@@ -52,14 +53,8 @@ export function AddServiceDialog(props: {
           </Button>
         </DialogTrigger>
       ) : null}
-      <DialogContent
-        className={cn(
-          "@container flex max-h-none max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none",
-          // Same control as detail (height drives width); larger budget for the form.
-          "h-[78dvh] w-[min(90vw,calc(78dvh*1.618))]",
-        )}
-      >
-        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[640px]:px-5">
+      <DialogContent className={DIALOG_SIZE}>
+        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle>{t("navAddService")}</DialogTitle>
         </DialogHeader>
         <AddServiceForm

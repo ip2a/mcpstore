@@ -243,6 +243,7 @@ export function ToolDetailDocBody({
           serviceName={serviceName}
           componentKey={originalToolName || getOriginalToolName(tool)}
           scope={scope}
+          advancedOnly
         />
       ) : null}
     </div>

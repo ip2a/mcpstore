@@ -272,7 +272,7 @@ function PathBreadcrumbNav({
           <BreadcrumbLink asChild>
             <button
               type="button"
-              className="block max-w-full truncate"
+              className="block max-w-full cursor-pointer truncate transition-colors hover:text-blue-500 hover:underline"
               onClick={() => onNavigate(crumb.path)}
             >
               {crumb.label}
@@ -324,7 +324,7 @@ function PathBreadcrumbNav({
                   <DropdownMenuTrigger asChild>
                     <button
                       type="button"
-                      className="flex size-5 items-center justify-center rounded-md transition-colors hover:text-foreground"
+                      className="flex size-5 cursor-pointer items-center justify-center rounded-md transition-colors hover:text-blue-500"
                       aria-label={t("pathBrowserShowCollapsedSegments")}
                     >
                       <BreadcrumbEllipsis />

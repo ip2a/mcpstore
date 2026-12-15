@@ -184,6 +184,9 @@ pub async fn add(
             handshake_mode: previous
                 .as_ref()
                 .and_then(|extension| extension.handshake_mode),
+            protocol_version: previous
+                .as_ref()
+                .and_then(|extension| extension.protocol_version.clone()),
             revision: previous
                 .as_ref()
                 .map(|extension| extension.revision)
@@ -246,6 +249,9 @@ pub async fn add_json(
             handshake_mode: previous
                 .as_ref()
                 .and_then(|extension| extension.handshake_mode),
+            protocol_version: previous
+                .as_ref()
+                .and_then(|extension| extension.protocol_version.clone()),
             revision: previous
                 .as_ref()
                 .map(|extension| extension.revision)

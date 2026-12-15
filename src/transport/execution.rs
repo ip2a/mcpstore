@@ -1,9 +1,9 @@
 use std::time::Duration;
 
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CancelledNotificationParam, ClientRequest,
-    ElicitResult, GetExtensions, GetMeta, InputRequest, InputRequiredResult, InputResponses,
-    NumberOrString, ProgressNotificationParam, ServerRequest, ServerResult,
+    CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotificationParam,
+    ClientRequest, ElicitResult, GetExtensions, GetMeta, InputRequest, InputRequiredResult,
+    InputResponses, NumberOrString, ProgressNotificationParam, ServerRequest, ServerResult,
     DEFAULT_MRTR_MAX_ROUNDS,
 };
 use rmcp::service::{Peer, PeerRequestOptions, RequestContext, RequestHandle, RoleClient};
@@ -11,7 +11,9 @@ use rmcp::ClientHandler;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::auth::{AuthConfig, AuthCoordinator, AuthStatus};
+use crate::auth::{
+    is_bearer_challenge, AuthConfig, AuthCoordinator, AuthStatus, ToolResultChallenge,
+};
 use crate::error::Result;
 use crate::error::{Error, FailureCode};
 use crate::identity::InstanceId;
@@ -22,6 +24,11 @@ use crate::transport::handler::McpStoreClientHandler;
 use crate::transport::{McpTask, McpToolExecution, ToolCallResult};
 
 const EXECUTION_UPDATE_BUFFER: usize = 64;
+
+/// `_meta` key of a lazy sign-in refusal: the session is open, the tool needs
+/// a login, and the server says so on a completed error result instead of an
+/// HTTP 401.
+const TOOL_RESULT_CHALLENGE_META_KEY: &str = "mcp/www_authenticate";
 
 #[derive(Debug, Clone, Default)]
 pub struct McpExecutionOptions {
@@ -214,6 +221,8 @@ impl McpConnection {
         };
 
         let instance_id = self.instance_id();
+        let service_name = self.name().to_string();
+        let resource = self.resource_url().map(str::to_string);
         let request_id = request.id.clone();
         let progress_token = request.progress_token.clone();
         let request_id_value = request_id.clone().into_json_value();
@@ -226,6 +235,8 @@ impl McpConnection {
         tokio::spawn(async move {
             let result = drive_tool_request(
                 instance_id,
+                &service_name,
+                resource.as_deref(),
                 request,
                 retry_params,
                 options.clone(),
@@ -262,6 +273,8 @@ fn arguments_object(arguments: serde_json::Value) -> serde_json::Map<String, ser
 #[allow(clippy::too_many_arguments)]
 async fn drive_tool_request(
     instance_id: InstanceId,
+    service_name: &str,
+    resource: Option<&str>,
     mut request: RequestHandle<RoleClient>,
     mut params: CallToolRequestParams,
     options: McpExecutionOptions,
@@ -295,13 +308,29 @@ async fn drive_tool_request(
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                return Err(
-                    classify_auth_failure(instance_id, &auth_coordinator, &auth, error).await,
-                );
+                return Err(classify_auth_failure(
+                    service_name,
+                    instance_id,
+                    &auth_coordinator,
+                    &auth,
+                    error,
+                )
+                .await);
             }
         };
 
         let ServerResult::InputRequiredResult(input_required) = response else {
+            if let ServerResult::CallToolResult(result) = &response {
+                note_tool_result_challenges(
+                    instance_id,
+                    resource,
+                    &params.name,
+                    &auth_coordinator,
+                    &auth,
+                    &tool_result_challenges(result),
+                )
+                .await;
+            }
             return execution_from_response(response, accepts_task, operation);
         };
         if round + 1 == DEFAULT_MRTR_MAX_ROUNDS {
@@ -343,9 +372,14 @@ async fn drive_tool_request(
             Ok(request) => request,
             Err(error) => {
                 let fallback = map_service_error(instance_id, operation, error);
-                return Err(
-                    classify_auth_failure(instance_id, &auth_coordinator, &auth, fallback).await,
-                );
+                return Err(classify_auth_failure(
+                    service_name,
+                    instance_id,
+                    &auth_coordinator,
+                    &auth,
+                    fallback,
+                )
+                .await);
             }
         };
     }
@@ -558,6 +592,7 @@ fn execution_from_response(
                     content,
                     structured_content: result.structured_content,
                     is_error: result.is_error.unwrap_or(false),
+                    meta: result.meta.map(|meta| meta.0),
                 },
             })
         }
@@ -568,6 +603,140 @@ fn execution_from_response(
             FailureCode::ToolFailed,
             format!("{operation} returned an unexpected response"),
         )),
+    }
+}
+
+/// The Bearer challenges of a lazy sign-in refusal: `isError: true` plus one
+/// challenge or a list of them under [`TOOL_RESULT_CHALLENGE_META_KEY`]. Each
+/// entry is trimmed and unquoted; other schemes are not OAuth hints.
+fn tool_result_challenges(result: &CallToolResult) -> Vec<String> {
+    if result.is_error != Some(true) {
+        return Vec::new();
+    }
+    let entries = match result
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get(TOOL_RESULT_CHALLENGE_META_KEY))
+    {
+        Some(serde_json::Value::String(entry)) => vec![entry.as_str()],
+        Some(serde_json::Value::Array(entries)) => entries
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect(),
+        _ => Vec::new(),
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let trimmed = entry.trim();
+            let challenge = match trimmed
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+            {
+                Some(unquoted) if !unquoted.is_empty() => unquoted,
+                _ => trimmed,
+            };
+            is_bearer_challenge(challenge).then(|| challenge.to_string())
+        })
+        .collect()
+}
+
+/// The scope of an `insufficient_scope` entry, when there is one: a
+/// realm-only or `invalid_token` entry must not hide it.
+fn insufficient_scope(resource: Option<&str>, challenges: &[String]) -> Option<Option<String>> {
+    let base = resource.and_then(|resource| url::Url::parse(resource).ok())?;
+    challenges.iter().find_map(|challenge| {
+        let params = rmcp::transport::auth::WWWAuthenticateParams::parse(challenge, &base);
+        params.is_insufficient_scope().then_some(params.scope)
+    })
+}
+
+/// The challenge as the guidance shows it: the refused tool and the scope the
+/// server asked for — a scope refusal's own, else the first one named.
+fn tool_result_challenge(
+    tool: &str,
+    resource: Option<&str>,
+    challenges: &[String],
+) -> ToolResultChallenge {
+    // Server text headed for a status view: real scopes are short, anything
+    // longer is noise.
+    const MAX_SCOPE_CHARS: usize = 512;
+    let base = resource.and_then(|resource| url::Url::parse(resource).ok());
+    let scope = match insufficient_scope(resource, challenges) {
+        Some(scope) => scope,
+        None => base.as_ref().and_then(|base| {
+            challenges.iter().find_map(|challenge| {
+                rmcp::transport::auth::WWWAuthenticateParams::parse(challenge, base).scope
+            })
+        }),
+    };
+    ToolResultChallenge {
+        tool: tool.to_string(),
+        scope: scope.map(|scope| scope.chars().take(MAX_SCOPE_CHARS).collect()),
+    }
+}
+
+/// Turn a lazy sign-in refusal into auth state. The result itself still
+/// reaches the caller as it came.
+async fn note_tool_result_challenges(
+    instance_id: InstanceId,
+    resource: Option<&str>,
+    tool: &str,
+    auth_coordinator: &AuthCoordinator,
+    auth: &AuthConfig,
+    challenges: &[String],
+) {
+    if challenges.is_empty() {
+        auth_coordinator
+            .clear_tool_result_challenge(instance_id, tool)
+            .await;
+        return;
+    }
+    auth_coordinator
+        .trace(instance_id, "tool_call", "challenge", "rejected", None)
+        .await;
+    if auth.is_none() {
+        // No grant to sign in with, and a status that must keep reading
+        // `NotRequired`: the view carries the challenge instead.
+        auth_coordinator
+            .note_tool_result_challenge(
+                instance_id,
+                tool_result_challenge(tool, resource, challenges),
+            )
+            .await;
+    } else if let Some(scope) = insufficient_scope(resource, challenges) {
+        auth_coordinator
+            .mark_scope_upgrade_required(instance_id, scope.as_deref())
+            .await;
+    } else {
+        match auth_coordinator.status_lenient(instance_id).await {
+            // A login is in flight (or the record is gone): its outcome decides.
+            None
+            | Some(
+                AuthStatus::Unauthenticated | AuthStatus::Authorizing | AuthStatus::Refreshing,
+            ) => {}
+            // The server refused a token it was given: same as a 401 that
+            // outlived a refresh.
+            Some(AuthStatus::Authenticated) => {
+                if let Some(resource) = resource {
+                    auth_coordinator
+                        .invalidate_authorization(instance_id, resource, auth)
+                        .await;
+                    auth_coordinator.note_identity_rejected(instance_id).await;
+                }
+            }
+            Some(_) => {
+                auth_coordinator
+                    .set_status(instance_id, AuthStatus::Unauthenticated)
+                    .await;
+            }
+        }
+    }
+    if let Some(resource) = resource {
+        // Later metadata discovery follows the server's own pointer.
+        auth_coordinator
+            .remember_challenge(instance_id, resource, &challenges.join(", "))
+            .await;
     }
 }
 
@@ -624,6 +793,7 @@ pub(crate) fn map_service_error(
 }
 
 async fn classify_auth_failure(
+    service_name: &str,
     instance_id: InstanceId,
     auth_coordinator: &AuthCoordinator,
     auth: &AuthConfig,
@@ -640,23 +810,13 @@ async fn classify_auth_failure(
     // were recorded by a real challenge (connect discovery or a prior call)
     // and deserve their structured codes even when no auth is configured yet.
     match auth_coordinator.status_lenient(instance_id).await {
-        Some(AuthStatus::Unauthenticated) => {
-            let required = auth_coordinator.auth_required(instance_id, auth);
-            Error::new(FailureCode::ConnectionAuthRequired, required.to_string())
-                .with_context(crate::error::ErrorContext::Auth { required })
-        }
+        Some(AuthStatus::Unauthenticated) => crate::transport::auth_required_error(
+            service_name,
+            auth_coordinator.auth_required(instance_id, auth),
+        ),
         Some(AuthStatus::ScopeUpgradeRequired) => {
             let required_scope = auth_coordinator.required_scope(instance_id).await;
-            Error::new(
-                FailureCode::ConnectionScope,
-                format!(
-                    "insufficient OAuth scope for service instance {instance_id}, required: {required_scope:?}"
-                ),
-            )
-            .with_context(crate::error::ErrorContext::Scope {
-                instance_id,
-                required_scope,
-            })
+            crate::transport::insufficient_scope_error(service_name, instance_id, required_scope)
         }
         _ => fallback,
     }
@@ -805,6 +965,19 @@ mod tests {
                         ),
                     ])))
                 }
+                // A lazy sign-in refusal: an open session, one tool that
+                // needs a login.
+                "challenge" => Ok(CallToolResponse::Complete(
+                    CallToolResult::error(vec![rmcp::model::ContentBlock::text("sign in")])
+                        .with_meta(Some(
+                            serde_json::from_value(serde_json::json!({
+                                "mcp/www_authenticate": [
+                                    " 'Bearer resource_metadata=\"https://example.com/.well-known/oauth-protected-resource\"' "
+                                ]
+                            }))
+                            .unwrap(),
+                        )),
+                )),
                 _ => Ok(CallToolResponse::Complete(CallToolResult::success(
                     Vec::new(),
                 ))),
@@ -1105,5 +1278,322 @@ mod tests {
 
         connection.disconnect().await.unwrap();
         server.cancel().await.unwrap();
+    }
+
+    const SIGN_IN: &str =
+        "Bearer resource_metadata=\"https://example.com/.well-known/oauth-protected-resource\"";
+    const STEP_UP: &str = "Bearer error=\"insufficient_scope\", scope=\"admin:write\"";
+
+    fn challenge_result(value: serde_json::Value) -> CallToolResult {
+        CallToolResult::error(Vec::new()).with_meta(Some(
+            serde_json::from_value(serde_json::json!({ "mcp/www_authenticate": value })).unwrap(),
+        ))
+    }
+
+    async fn challenged_coordinator(name: &str, auth: AuthConfig) -> (AuthCoordinator, InstanceId) {
+        let instance_id = ServiceInstanceKey::new(name, ScopeRef::Store).instance_id();
+        let state_manager = crate::auth::test_state_manager();
+        state_manager
+            .create(crate::state::ServiceState::new(
+                instance_id,
+                name.to_string(),
+                ScopeRef::Store,
+                crate::state::DesiredState::Stopped,
+                crate::state::AuthState::NotRequired,
+                0,
+            ))
+            .await
+            .unwrap();
+        let coordinator =
+            AuthCoordinator::for_tests(crate::auth::test_support::test_keyring(), state_manager)
+                .unwrap();
+        coordinator
+            .initialize_status(instance_id, &auth, crate::auth::AuthMethod::OAuth)
+            .await;
+        (coordinator, instance_id)
+    }
+
+    #[test]
+    fn tool_result_challenge_needs_an_error_result_and_bearer_entries() {
+        // A successful result is never a challenge, whatever its _meta says.
+        assert!(
+            tool_result_challenges(
+                &CallToolResult::success(Vec::new()).with_meta(Some(
+                    serde_json::from_value(serde_json::json!({ "mcp/www_authenticate": SIGN_IN }))
+                        .unwrap()
+                ))
+            )
+            .is_empty()
+        );
+        assert!(tool_result_challenges(&CallToolResult::error(Vec::new())).is_empty());
+        assert!(
+            tool_result_challenges(&challenge_result(serde_json::json!({ "other": 1 }))).is_empty()
+        );
+        assert_eq!(
+            tool_result_challenges(&challenge_result(serde_json::json!(SIGN_IN))),
+            vec![SIGN_IN.to_string()]
+        );
+        // A list: entries are trimmed and unquoted, other schemes and blanks
+        // are dropped, non-strings ignored.
+        assert_eq!(
+            tool_result_challenges(&challenge_result(serde_json::json!([
+                format!(" '{STEP_UP}' "),
+                "Basic realm=\"x\"",
+                "  ",
+                7
+            ]))),
+            vec![STEP_UP.to_string()]
+        );
+    }
+
+    #[test]
+    fn insufficient_scope_entry_outranks_the_others() {
+        let realm_only = ["Bearer realm=\"x\"".to_string()];
+        assert_eq!(
+            insufficient_scope(Some("https://example.com/mcp"), &realm_only),
+            None
+        );
+        assert_eq!(insufficient_scope(None, &[STEP_UP.to_string()]), None);
+        assert_eq!(
+            insufficient_scope(
+                Some("https://example.com/mcp"),
+                &[realm_only[0].clone(), STEP_UP.to_string()]
+            ),
+            Some(Some("admin:write".to_string()))
+        );
+        assert_eq!(
+            insufficient_scope(
+                Some("https://example.com/mcp"),
+                &["Bearer error=\"insufficient_scope\"".to_string()]
+            ),
+            Some(None)
+        );
+    }
+
+    /// The tool answers a grant-less service without a challenge.
+    async fn answers(coordinator: &AuthCoordinator, instance_id: InstanceId, tool: &'static str) {
+        note_tool_result_challenges(
+            instance_id,
+            Some("https://example.com/mcp"),
+            tool,
+            coordinator,
+            &AuthConfig::None,
+            &[],
+        )
+        .await;
+    }
+
+    #[test]
+    fn tool_result_challenge_names_the_refused_tool_and_its_scope() {
+        const URL: &str = "https://example.com/mcp";
+        const READ: &str = "Bearer scope=\"files.read\"";
+        // A scope refusal's scope outranks any other named scope.
+        assert_eq!(
+            tool_result_challenge(
+                "protected",
+                Some(URL),
+                &[SIGN_IN.to_string(), READ.to_string(), STEP_UP.to_string()]
+            ),
+            ToolResultChallenge {
+                tool: "protected".to_string(),
+                scope: Some("admin:write".to_string())
+            }
+        );
+        assert_eq!(
+            tool_result_challenge(
+                "protected",
+                Some(URL),
+                &[SIGN_IN.to_string(), READ.to_string()]
+            )
+            .scope
+            .as_deref(),
+            Some("files.read")
+        );
+        // No scope named, or no resource URL to read the challenge against:
+        // the refused tool alone.
+        assert_eq!(
+            tool_result_challenge("protected", Some(URL), &[SIGN_IN.to_string()]).scope,
+            None
+        );
+        assert_eq!(
+            tool_result_challenge("protected", Some("not a url"), &[STEP_UP.to_string()]).scope,
+            None
+        );
+        // Server text is capped.
+        assert_eq!(
+            tool_result_challenge(
+                "protected",
+                Some(URL),
+                &[format!("Bearer scope=\"{}\"", "s".repeat(600))]
+            )
+            .scope
+            .map(|scope| scope.len()),
+            Some(512)
+        );
+    }
+
+    #[tokio::test]
+    async fn in_band_challenge_reaches_the_caller_unchanged() {
+        let (mut connection, server, _) = connect_fixture("execution-challenge", "challenge").await;
+        let execution = connection
+            .start_tool_call(
+                "challenge",
+                serde_json::json!({}),
+                None,
+                McpExecutionOptions::default(),
+            )
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        let McpToolExecution::Immediate { result } = execution else {
+            panic!("challenge must return an immediate result");
+        };
+        // Verbatim, quotes and padding included: only the auth state reads
+        // a normalized challenge.
+        assert!(result.is_error);
+        assert_eq!(
+            result
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get(TOOL_RESULT_CHALLENGE_META_KEY)),
+            Some(&serde_json::json!([format!(" '{SIGN_IN}' ")]))
+        );
+
+        connection.disconnect().await.unwrap();
+        server.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn in_band_challenge_becomes_auth_state() {
+        const URL: &str = "https://example.com/mcp";
+        let grant: AuthConfig = serde_json::from_value(serde_json::json!({
+            "type": "oauth_authorization_code",
+            "client_id": "client-1",
+            "scopes": ["tools.read"]
+        }))
+        .unwrap();
+
+        // Without a grant the status must keep reading `NotRequired`: the view
+        // says the server asked for a sign-in.
+        let (coordinator, instance_id) =
+            challenged_coordinator("challenge-anonymous", AuthConfig::None).await;
+        note_tool_result_challenges(
+            instance_id,
+            Some(URL),
+            "protected",
+            &coordinator,
+            &AuthConfig::None,
+            &[STEP_UP.to_string(), SIGN_IN.to_string()],
+        )
+        .await;
+        let view = coordinator
+            .status_view(instance_id, &AuthConfig::None)
+            .await;
+        assert_eq!(view.status, AuthStatus::NotRequired);
+        // The guidance can name the refused tool and what was asked for it.
+        let challenge = ToolResultChallenge {
+            tool: "protected".to_string(),
+            scope: Some("admin:write".to_string()),
+        };
+        assert_eq!(view.tool_result_challenge, Some(challenge.clone()));
+        // Kept for the next metadata discovery, as one header.
+        assert_eq!(
+            coordinator.remembered_challenge(instance_id, URL).await,
+            Some(format!("{STEP_UP}, {SIGN_IN}"))
+        );
+        // Another tool answering says nothing about it; the refused tool
+        // answering without a challenge ends the sign-in request.
+        answers(&coordinator, instance_id, "public").await;
+        assert_eq!(
+            coordinator
+                .status_view(instance_id, &AuthConfig::None)
+                .await
+                .tool_result_challenge,
+            Some(challenge)
+        );
+        answers(&coordinator, instance_id, "protected").await;
+        assert_eq!(
+            coordinator
+                .status_view(instance_id, &AuthConfig::None)
+                .await
+                .tool_result_challenge,
+            None
+        );
+        // Once a grant exists the status carries the fact instead.
+        note_tool_result_challenges(
+            instance_id,
+            Some(URL),
+            "protected",
+            &coordinator,
+            &AuthConfig::None,
+            &[SIGN_IN.to_string()],
+        )
+        .await;
+        assert_eq!(
+            coordinator
+                .status_view(instance_id, &AuthConfig::None)
+                .await
+                .tool_result_challenge,
+            Some(ToolResultChallenge {
+                tool: "protected".to_string(),
+                scope: None,
+            })
+        );
+        coordinator
+            .initialize_status(instance_id, &grant, crate::auth::AuthMethod::OAuth)
+            .await;
+        assert_eq!(
+            coordinator
+                .status_view(instance_id, &grant)
+                .await
+                .tool_result_challenge,
+            None
+        );
+
+        // A scope refusal is a step-up, with the scope the server named.
+        let (coordinator, instance_id) =
+            challenged_coordinator("challenge-scope", grant.clone()).await;
+        note_tool_result_challenges(
+            instance_id,
+            Some(URL),
+            "protected",
+            &coordinator,
+            &grant,
+            &[STEP_UP.to_string()],
+        )
+        .await;
+        assert_eq!(
+            coordinator.status(instance_id).await,
+            AuthStatus::ScopeUpgradeRequired
+        );
+        assert_eq!(
+            coordinator.required_scope(instance_id).await.as_deref(),
+            Some("admin:write")
+        );
+
+        // A sign-in refusal of a token the server was given drops the grant.
+        let (coordinator, instance_id) =
+            challenged_coordinator("challenge-rejected", grant.clone()).await;
+        coordinator
+            .set_status(instance_id, AuthStatus::Authenticated)
+            .await;
+        note_tool_result_challenges(
+            instance_id,
+            Some(URL),
+            "protected",
+            &coordinator,
+            &grant,
+            &[SIGN_IN.to_string()],
+        )
+        .await;
+        let view = coordinator.status_view(instance_id, &grant).await;
+        assert_eq!(view.status, AuthStatus::Unauthenticated);
+        assert!(view.last_identity_rejected);
+        assert!(view
+            .trace
+            .iter()
+            .any(|step| step.operation == "tool_call" && step.step == "challenge"));
     }
 }
