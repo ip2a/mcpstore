@@ -66,6 +66,7 @@ DOWNSTREAM_SDK_LOCK_TARGETS: list[tuple[Path, str]] = [
 APP_LOCK_TARGETS: list[tuple[Path, str]] = [
     (APP_LOCK_PATH, "mcpstore-cli"),
     (TAURI_LOCK_PATH, "mcpstore-cli"),
+    (TAURI_LOCK_PATH, "mcpstore-tauri"),
 ]
 
 
