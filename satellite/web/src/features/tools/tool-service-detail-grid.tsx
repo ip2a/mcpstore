@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils"
 
 function DetailValue({ children, mono = true }: { children: ReactNode; mono?: boolean }) {
   return (
-    <span className={cn("[overflow-wrap:anywhere]", mono && "font-mono text-sm")}>{children}</span>
+    <span className={cn("[overflow-wrap:anywhere]", mono && "font-mono")}>{children}</span>
   )
 }
 

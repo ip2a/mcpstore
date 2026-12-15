@@ -1,5 +1,5 @@
 import type { ReactNode } from "react"
-import { PlusIcon } from "lucide-react"
+import { ChevronRightIcon, PlusIcon } from "lucide-react"
 
 import { cn } from "@/lib/utils"
 
@@ -42,6 +42,22 @@ export function SettingsSection({
   )
 }
 
+/** Title + description block shared by the settings row variants. */
+function SettingsRowText({ title, description }: { title: string; description?: ReactNode }) {
+  return (
+    <div className="min-w-0 flex-1 space-y-0.5">
+      <div className="text-sm leading-snug font-medium">{title}</div>
+      {description ? (
+        typeof description === "string" ? (
+          <p className="text-xs leading-normal text-muted-foreground">{description}</p>
+        ) : (
+          <div className="text-xs leading-normal text-muted-foreground">{description}</div>
+        )
+      ) : null}
+    </div>
+  )
+}
+
 /** One settings row: title + description on the left, optional control on the right. */
 export function SettingsRow({
   title,
@@ -56,18 +72,37 @@ export function SettingsRow({
 }) {
   return (
     <div className={cn("flex items-center justify-between gap-4 px-4 py-3.5", className)}>
-      <div className="min-w-0 flex-1 space-y-0.5">
-        <div className="text-sm leading-snug font-medium">{title}</div>
-        {description ? (
-          typeof description === "string" ? (
-            <p className="text-xs leading-normal text-muted-foreground">{description}</p>
-          ) : (
-            <div className="text-xs leading-normal text-muted-foreground">{description}</div>
-          )
-        ) : null}
-      </div>
+      <SettingsRowText title={title} description={description} />
       {children != null ? <div className="flex shrink-0 items-center">{children}</div> : null}
     </div>
+  )
+}
+
+/** Settings row that opens something on click — the whole row is the target. */
+export function SettingsActionRow({
+  title,
+  description,
+  onClick,
+  className,
+}: {
+  title: string
+  description?: ReactNode
+  onClick: () => void
+  className?: string
+}) {
+  return (
+    <button
+      type="button"
+      className={cn(
+        "flex w-full cursor-pointer items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/40",
+        "outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50",
+        className,
+      )}
+      onClick={onClick}
+    >
+      <SettingsRowText title={title} description={description} />
+      <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+    </button>
   )
 }
 
@@ -109,7 +144,7 @@ export function InfoRow({
       )}
     >
       <dt className="text-sm text-muted-foreground">{label}</dt>
-      <dd className="min-w-0 text-base leading-6 [overflow-wrap:anywhere]">{children}</dd>
+      <dd className="min-w-0 text-sm leading-normal [overflow-wrap:anywhere]">{children}</dd>
     </div>
   )
 }

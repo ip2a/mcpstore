@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import { check, type Update } from "@tauri-apps/plugin-updater"
 import { relaunch } from "@tauri-apps/plugin-process"
-import { DownloadIcon, RotateCwIcon } from "lucide-react"
+import { DownloadIcon, RotateCcwClockIcon, RotateCwIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { SIDEBAR_RESET_EVENT } from "@/components/layout/use-elastic-sidebar-width"
@@ -133,7 +133,7 @@ export function ResetWindowSizeButton() {
     <Button
       type="button"
       size="sm"
-      variant="outline"
+      variant="ghost"
       disabled={pending}
       title={t("resetDefaultWindowSizeDescription")}
       onClick={() => {
@@ -150,8 +150,10 @@ export function ResetWindowSizeButton() {
           .finally(() => setPending(false))
       }}
     >
-      {pending ? <RotateCwIcon data-icon="inline-start" className="animate-spin" /> : null}
-      {t("resetWindowSize")}
+      <RotateCcwClockIcon
+        data-icon="inline-start"
+        className={pending ? "animate-spin" : undefined}
+      />
     </Button>
   )
 }

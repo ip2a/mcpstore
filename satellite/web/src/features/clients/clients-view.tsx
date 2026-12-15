@@ -42,7 +42,11 @@ import { useClientLifecycle, useClientsQuery } from "@/features/clients/queries"
 import { ClientMcpEntryDialog } from "@/features/clients/client-mcp-entry-dialog"
 import { ClientMcpAddDialog } from "@/features/clients/client-mcp-add-dialog"
 import { sourceLabel } from "@/features/clients/mcp-source"
-import { SettingsRow, SettingsSection } from "@/features/settings/settings-section"
+import {
+  SettingsActionRow,
+  SettingsRow,
+  SettingsSection,
+} from "@/features/settings/settings-section"
 import { useStickyListOrder } from "@/hooks/use-sticky-list-order"
 import { useI18n } from "@/lib/i18n-context"
 import {
@@ -435,14 +439,11 @@ export function ClientsView({
               ) : null}
 
               <SettingsSection title={t("clientMcpSelectDirectory")}>
-                <SettingsRow
+                <SettingsActionRow
                   title={t("clientMcpSelectDirectory")}
                   description={t("clientMcpWorkspaceHint")}
-                >
-                  <Button size="sm" onClick={() => setWorkspacePickerOpen(true)}>
-                    {t("clientMcpSelectDirectory")}
-                  </Button>
-                </SettingsRow>
+                  onClick={() => setWorkspacePickerOpen(true)}
+                />
               </SettingsSection>
             </section>
           </ScrollPane>
@@ -511,30 +512,13 @@ export function ClientsView({
                 </SettingsSection>
               )}
               <SettingsSection title={t("clientsAddCardLabel")}>
-                <div
-                  role="button"
-                  tabIndex={0}
-                  className="flex cursor-pointer items-center justify-between gap-4 px-4 py-3.5 text-left transition-colors hover:bg-muted/40"
+                <SettingsActionRow
+                  title={t("clientsAddCardLabel")}
+                  description={t("clientsDetectedNotInstalled", {
+                    count: detectedNotInstalledCount,
+                  })}
                   onClick={() => setAddOpen(true)}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault()
-                      setAddOpen(true)
-                    }
-                  }}
-                >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="text-sm leading-snug font-medium">
-                      {t("clientsAddCardLabel")}
-                    </div>
-                    <p className="text-xs leading-normal text-muted-foreground">
-                      {t("clientsDetectedNotInstalled", {
-                        count: detectedNotInstalledCount,
-                      })}
-                    </p>
-                  </div>
-                  <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-                </div>
+                />
               </SettingsSection>
             </section>
           </ScrollPane>

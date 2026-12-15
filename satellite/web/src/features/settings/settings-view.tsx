@@ -68,7 +68,6 @@ import {
 } from "@/features/settings/model"
 import {
   formatReleaseVersion,
-  isDesktopShell,
   ResetWindowSizeButton,
   useAppUpdater,
   useAppVersionLabel,
@@ -274,14 +273,12 @@ export function SettingsView() {
                     <ThemeSettingsRow />
                     <PaletteSettingsRow mode="light" />
                     <PaletteSettingsRow mode="dark" />
-                    {isDesktopShell ? (
-                      <SettingsRow
-                        title={t("resetDefaultWindowSize")}
-                        description={t("resetDefaultWindowSizeDescription")}
-                      >
-                        <ResetWindowSizeButton />
-                      </SettingsRow>
-                    ) : null}
+                  <SettingsRow
+                    title={t("resetDefaultWindowSize")}
+                    description={t("resetDefaultWindowSizeDescription")}
+                  >
+                    <ResetWindowSizeButton />
+                  </SettingsRow>
                   </SettingsSection>
 
                   <SettingsSection title={t("serviceTabsPrefsLabel")}>

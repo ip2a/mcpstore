@@ -1,21 +1,31 @@
-import { useMemo, useState, type FormEvent } from "react"
+import { useEffect, useMemo, useState, type FormEvent } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
-import { DIALOG_COMPACT_WIDE_SIZE } from "@/components/shared/dialog-size"
-import { Button } from "@/components/ui/button"
+import { DIALOG_SIZE } from "@/components/shared/dialog-size"
+import { DialogFormFooter } from "@/components/shared/dialog-form"
+import { FieldCollapsible } from "@/components/shared/field-collapsible"
+import { KeyValuePairsEditor } from "@/components/shared/key-value-pairs-editor"
+import { ScrollPane } from "@/components/shared/scroll-pane"
+import { Alert, AlertDescription } from "@/components/ui/alert"
+import {
+  CodeBlock,
+  CodeBlockActions,
+  CodeBlockBody,
+  CodeBlockCopyButton,
+  CodeBlockHeader,
+} from "@/components/ui/code-block"
 import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Field, FieldLabel } from "@/components/ui/field"
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { Textarea } from "@/components/ui/textarea"
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   draftToEntry,
   emptyMcpEntryDraft,
@@ -31,6 +41,12 @@ import {
 } from "@/lib/api"
 import { useI18n } from "@/lib/i18n-context"
 import { queryKeys } from "@/lib/query-keys"
+
+type PreviewFormat = "json" | "toml"
+type AsideTab = "preview" | "profile"
+
+const darkTabTrigger =
+  "text-[#d4d4d4] data-[state=active]:bg-white/10 data-[state=active]:text-white"
 
 /**
  * Add one MCP entry to an agent's own config document.
@@ -63,6 +79,10 @@ export function ClientMcpAddDialog({
   const [sectionScope, setSectionScope] = useState<ClientDocumentSection["scope"]>(
     initialScope ?? sections[0]?.scope ?? "user",
   )
+  const [asideTab, setAsideTab] = useState<AsideTab>("preview")
+  const [previewFormat, setPreviewFormat] = useState<PreviewFormat>(
+    doc.format === "toml" ? "toml" : "json",
+  )
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
 
@@ -73,12 +93,16 @@ export function ClientMcpAddDialog({
   const supportsStdio = schema ? schemaSupportsKind(schema, "stdio") : false
   const supportsHttp = schema ? schemaSupportsKind(schema, "http") : false
 
+  useEffect(() => {
+    setPreviewFormat(section?.format === "toml" ? "toml" : "json")
+  }, [section?.format])
+
   const preview = useMemo(() => {
     if (!schema) return ""
     const entry = draftToEntry(schema, kind, draft)
     const wrapped = { [name.trim() || "<name>"]: entry }
-    return section?.format === "toml" ? toToml(wrapped) : JSON.stringify(wrapped, null, 2)
-  }, [draft, kind, name, schema, section?.format])
+    return previewFormat === "toml" ? toToml(wrapped) : JSON.stringify(wrapped, null, 2)
+  }, [draft, kind, name, schema, previewFormat])
 
   const canSubmit =
     Boolean(schema) &&
@@ -126,131 +150,216 @@ export function ClientMcpAddDialog({
 
   return (
     <Dialog open onOpenChange={(open) => !open && !saving && onClose()}>
-      <DialogContent className={DIALOG_COMPACT_WIDE_SIZE}>
-        <DialogHeader>
+      <DialogContent className={DIALOG_SIZE}>
+        <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
           <DialogTitle>{t("clientMcpAddTitle", { client: client.label })}</DialogTitle>
-          <DialogDescription>{t("clientMcpAddDescription")}</DialogDescription>
+          <DialogDescription className="sr-only">{t("clientMcpAddDescription")}</DialogDescription>
         </DialogHeader>
 
         {!schema ? (
-          <p className="text-sm text-muted-foreground">{t("clientMcpAddNoSchema")}</p>
+          <div className="flex min-h-0 flex-1 items-center justify-center px-6 py-6 text-sm text-muted-foreground">
+            {t("clientMcpAddNoSchema")}
+          </div>
         ) : (
-          <form className="flex flex-col gap-4" onSubmit={onSubmit}>
-            {error ? <p className="text-sm text-destructive">{error}</p> : null}
+          <form className="@container flex min-h-0 flex-1 flex-col" onSubmit={onSubmit}>
+            <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)_auto] gap-4 overflow-hidden px-4 pb-4 pt-0 @min-[560px]:grid-cols-[minmax(0,25rem)_minmax(280px,1fr)] @min-[560px]:grid-rows-1 @min-[560px]:gap-5 @min-[560px]:px-5 @min-[560px]:pb-4">
+              <ScrollPane className="min-h-0 pt-4 @min-[560px]:min-h-0">
+                <FieldGroup className="gap-5 pr-1">
+                  <div className="grid gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+                    <Field>
+                      <FieldLabel htmlFor="client-mcp-add-name">{t("name")}</FieldLabel>
+                      <Input
+                        id="client-mcp-add-name"
+                        value={name}
+                        placeholder={t("clientMcpAddNamePlaceholder")}
+                        required
+                        autoFocus
+                        onChange={(event) => setName(event.target.value)}
+                      />
+                    </Field>
+                    <Field className="sm:min-w-[10rem]">
+                      <FieldLabel>{t("clientMcpAddKind")}</FieldLabel>
+                      <Tabs value={kind} onValueChange={(value) => setKind(value as McpEntryKind)}>
+                        <TabsList className="grid h-9 w-full grid-cols-2">
+                          <TabsTrigger value="stdio" disabled={!supportsStdio}>
+                            stdio
+                          </TabsTrigger>
+                          <TabsTrigger value="http" disabled={!supportsHttp}>
+                            http
+                          </TabsTrigger>
+                        </TabsList>
+                      </Tabs>
+                    </Field>
+                  </div>
 
-            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
-              <Field>
-                <FieldLabel htmlFor="client-mcp-add-name">{t("name")}</FieldLabel>
-                <Input
-                  id="client-mcp-add-name"
-                  value={name}
-                  placeholder={t("clientMcpAddNamePlaceholder")}
-                  autoFocus
-                  onChange={(event) => setName(event.target.value)}
-                />
-              </Field>
-              <Field className="sm:min-w-[9rem]">
-                <FieldLabel>{t("clientMcpAddKind")}</FieldLabel>
-                <Tabs value={kind} onValueChange={(value) => setKind(value as McpEntryKind)}>
-                  <TabsList className="grid h-9 w-full grid-cols-2">
-                    <TabsTrigger value="stdio" disabled={!supportsStdio}>
-                      stdio
+                  {kind === "stdio" ? (
+                    <Field>
+                      <FieldLabel htmlFor="client-mcp-add-command">
+                        {t("clientMcpAddCommand")}
+                      </FieldLabel>
+                      <Input
+                        id="client-mcp-add-command"
+                        value={draft.command}
+                        placeholder={t("clientMcpAddCommandPlaceholder")}
+                        onChange={(event) => update({ command: event.target.value })}
+                      />
+                    </Field>
+                  ) : (
+                    <Field>
+                      <FieldLabel htmlFor="client-mcp-add-url">{t("clientMcpAddUrl")}</FieldLabel>
+                      <InputGroup>
+                        <InputGroupAddon align="inline-start">url</InputGroupAddon>
+                        <InputGroupInput
+                          id="client-mcp-add-url"
+                          value={draft.url}
+                          placeholder="https://example.com/mcp"
+                          onChange={(event) => update({ url: event.target.value })}
+                        />
+                      </InputGroup>
+                    </Field>
+                  )}
+
+                  {kind === "stdio" ? (
+                    <FieldCollapsible title={t("envVars")} defaultOpen>
+                      <KeyValuePairsEditor
+                        idPrefix="client-mcp-add-env"
+                        defaultEmptyRow
+                        value={draft.envText}
+                        keyPlaceholder="TOKEN"
+                        valuePlaceholder="..."
+                        onChange={(envText) => update({ envText })}
+                      />
+                    </FieldCollapsible>
+                  ) : (
+                    <FieldCollapsible title={t("headers")}>
+                      <KeyValuePairsEditor
+                        idPrefix="client-mcp-add-headers"
+                        defaultEmptyRow
+                        valueField="textarea"
+                        value={draft.headersText}
+                        keyPlaceholder="Authorization"
+                        valuePlaceholder="Bearer ..."
+                        onChange={(headersText) => update({ headersText })}
+                      />
+                    </FieldCollapsible>
+                  )}
+                </FieldGroup>
+              </ScrollPane>
+
+              <aside className="flex h-full min-h-0 min-w-0 w-full flex-col overflow-hidden pt-2 max-h-[min(40dvh,20rem)] @min-[560px]:max-h-none">
+                <Tabs
+                  value={asideTab}
+                  onValueChange={(value) => setAsideTab(value as AsideTab)}
+                  className="flex min-h-0 flex-1 flex-col gap-3 @min-[560px]:gap-4"
+                >
+                  <TabsList
+                    variant="line"
+                    className="h-9 w-fit max-w-full shrink-0 justify-start overflow-x-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+                  >
+                    <TabsTrigger value="preview" className="flex-none">
+                      {t("preview")}
                     </TabsTrigger>
-                    <TabsTrigger value="http" disabled={!supportsHttp}>
-                      http
+                    <TabsTrigger value="profile" className="flex-none">
+                      {t("profile")}
                     </TabsTrigger>
                   </TabsList>
+
+                  {error ? (
+                    <Alert variant="destructive">
+                      <AlertDescription>{error}</AlertDescription>
+                    </Alert>
+                  ) : null}
+
+                  <TabsContent
+                    value="preview"
+                    className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
+                  >
+                    <CodeBlock
+                      variant="response"
+                      className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border-0 bg-[#1d1e22] p-0.5 text-white shadow-[0_4px_30px_rgba(0,0,0,0.5)]"
+                    >
+                      <CodeBlockHeader
+                        variant="response"
+                        className="shrink-0 border-0 bg-transparent px-2.5 py-2.5 text-[#d4d4d4]"
+                      >
+                        <Tabs
+                          value={previewFormat}
+                          onValueChange={(value) => setPreviewFormat(value as PreviewFormat)}
+                          className="gap-0"
+                        >
+                          <TabsList className="h-8 w-fit bg-white/5">
+                            <TabsTrigger value="json" className={darkTabTrigger}>
+                              JSON
+                            </TabsTrigger>
+                            <TabsTrigger value="toml" className={darkTabTrigger}>
+                              TOML
+                            </TabsTrigger>
+                          </TabsList>
+                        </Tabs>
+                        <CodeBlockActions>
+                          <CodeBlockCopyButton
+                            value={preview}
+                            className="text-[#d4d4d4] hover:bg-[#6e7281] hover:text-white"
+                          />
+                        </CodeBlockActions>
+                      </CodeBlockHeader>
+                      <CodeBlockBody
+                        variant="response"
+                        fill
+                        bare
+                        className="bg-transparent p-0 text-white"
+                      >
+                        <div className="min-h-0 flex-1 overflow-auto px-2.5 pb-2.5 font-mono text-sm leading-relaxed whitespace-pre-wrap text-[#b6cea8] [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                          {preview}
+                        </div>
+                      </CodeBlockBody>
+                    </CodeBlock>
+                  </TabsContent>
+
+                  <TabsContent value="profile" className="mt-0 min-h-0 flex-1 overflow-hidden">
+                    <div className="flex h-full min-h-0 flex-col gap-5 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                      {sections.length > 1 ? (
+                        <Field>
+                          <FieldLabel>{t("clientMcpAddSection")}</FieldLabel>
+                          <Tabs
+                            value={sectionScope}
+                            onValueChange={(value) =>
+                              setSectionScope(value as ClientDocumentSection["scope"])
+                            }
+                          >
+                            <TabsList className="grid h-9 w-full grid-cols-2">
+                              {sections.map((item) => (
+                                <TabsTrigger key={item.scope} value={item.scope}>
+                                  {t(item.scope === "user" ? "clientMcpUser" : "clientMcpProject")}
+                                </TabsTrigger>
+                              ))}
+                            </TabsList>
+                          </Tabs>
+                          <span className="text-xs text-muted-foreground">
+                            {t("clientMcpAddDescription")}
+                          </span>
+                        </Field>
+                      ) : (
+                        <p className="text-sm text-muted-foreground">
+                          {t("clientMcpAddDescription")}
+                        </p>
+                      )}
+                    </div>
+                  </TabsContent>
                 </Tabs>
-              </Field>
+              </aside>
             </div>
 
-            {sections.length > 1 ? (
-              <Field>
-                <FieldLabel>{t("clientMcpAddSection")}</FieldLabel>
-                <Tabs
-                  value={sectionScope}
-                  onValueChange={(value) =>
-                    setSectionScope(value as ClientDocumentSection["scope"])
-                  }
-                >
-                  <TabsList className="grid h-9 w-full grid-cols-2">
-                    {sections.map((item) => (
-                      <TabsTrigger key={item.scope} value={item.scope}>
-                        {t(item.scope === "user" ? "clientMcpUser" : "clientMcpProject")}
-                      </TabsTrigger>
-                    ))}
-                  </TabsList>
-                </Tabs>
-              </Field>
-            ) : null}
-
-            {kind === "stdio" ? (
-              <Field>
-                <FieldLabel htmlFor="client-mcp-add-command">{t("clientMcpAddCommand")}</FieldLabel>
-                <Input
-                  id="client-mcp-add-command"
-                  value={draft.command}
-                  placeholder={t("clientMcpAddCommandPlaceholder")}
-                  onChange={(event) => update({ command: event.target.value })}
-                />
-              </Field>
-            ) : (
-              <Field>
-                <FieldLabel htmlFor="client-mcp-add-url">{t("clientMcpAddUrl")}</FieldLabel>
-                <Input
-                  id="client-mcp-add-url"
-                  value={draft.url}
-                  placeholder="https://example.com/mcp"
-                  onChange={(event) => update({ url: event.target.value })}
-                />
-              </Field>
-            )}
-
-            <Field>
-              <FieldLabel htmlFor="client-mcp-add-env">{t("clientMcpAddEnv")}</FieldLabel>
-              <Textarea
-                id="client-mcp-add-env"
-                rows={2}
-                className="font-mono"
-                spellCheck={false}
-                value={draft.envText}
-                placeholder="TOKEN=..."
-                onChange={(event) => update({ envText: event.target.value })}
+            <div className="shrink-0 border-t px-4 py-3 sm:px-6">
+              <DialogFormFooter
+                className="flex-row flex-wrap justify-end"
+                onCancel={onClose}
+                cancelButtonProps={{ disabled: saving }}
+                submitLabel={saving ? t("saving") : t("clientMcpAddSubmit")}
+                submitting={saving}
+                submitDisabled={!canSubmit}
               />
-            </Field>
-
-            {kind === "http" ? (
-              <Field>
-                <FieldLabel htmlFor="client-mcp-add-headers">{t("clientMcpAddHeaders")}</FieldLabel>
-                <Textarea
-                  id="client-mcp-add-headers"
-                  rows={2}
-                  className="font-mono"
-                  spellCheck={false}
-                  value={draft.headersText}
-                  placeholder="Authorization: Bearer ..."
-                  onChange={(event) => update({ headersText: event.target.value })}
-                />
-              </Field>
-            ) : null}
-
-            <Field>
-              <FieldLabel>
-                {t("clientMcpAddPreview", { format: section?.format ?? "json" })}
-              </FieldLabel>
-              <pre className="max-h-56 overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs">
-                {preview}
-              </pre>
-            </Field>
-
-            <DialogFooter>
-              <Button type="button" variant="outline" disabled={saving} onClick={onClose}>
-                {t("cancel")}
-              </Button>
-              <Button type="submit" disabled={!canSubmit}>
-                {saving ? t("saving") : t("clientMcpAddSubmit")}
-              </Button>
-            </DialogFooter>
+            </div>
           </form>
         )}
       </DialogContent>
