@@ -589,7 +589,13 @@ impl ConnectionPool {
         instance_id: InstanceId,
     ) -> Option<crate::health::process_monitor::ProcessResourceSample> {
         let pid = self.stdio_pid(instance_id).await?;
-        self.process_monitor.sample_trees(&[pid]).remove(&pid)
+        let mut samples =
+            crate::health::process_monitor::ProcessResourceMonitor::sample_trees_detached(
+                Arc::clone(&self.process_monitor),
+                vec![pid],
+            )
+            .await;
+        samples.remove(&pid)
     }
 
     /// One sweep for many instances (service list rows). Instances without a
@@ -605,21 +611,30 @@ impl ConnectionPool {
             }
         }
         let roots: Vec<u32> = owner_of_pid.keys().copied().collect();
-        self.process_monitor
-            .sample_trees(&roots)
-            .into_iter()
-            .filter_map(|(pid, sample)| {
-                owner_of_pid
-                    .remove(&pid)
-                    .map(|instance_id| (instance_id, sample))
-            })
-            .collect()
+        // The sweep is a synchronous full-process refresh (sysinfo over /proc
+        // or sysctl); run it on the blocking pool so the executor and every
+        // timer on it keep ticking while it walks.
+        crate::health::process_monitor::ProcessResourceMonitor::sample_trees_detached(
+            Arc::clone(&self.process_monitor),
+            roots,
+        )
+        .await
+        .into_iter()
+        .filter_map(|(pid, sample)| {
+            owner_of_pid
+                .remove(&pid)
+                .map(|instance_id| (instance_id, sample))
+        })
+        .collect()
     }
 
     async fn stdio_pid(&self, instance_id: InstanceId) -> Option<u32> {
         let conn = self.connection_opt(instance_id).await?;
-        let pid = conn.lock().await.stdio_pid();
-        pid
+        // The per-instance lock is held for the whole handshake; a connecting
+        // instance has no readable pid yet. Waiting here would stall every
+        // service-list row on one connecting instance.
+        let conn = conn.try_lock().ok()?;
+        conn.stdio_pid()
     }
 
     pub(crate) async fn observe_tool_task(

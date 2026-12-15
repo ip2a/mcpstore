@@ -79,6 +79,21 @@ impl Default for ProcessResourceMonitor {
 }
 
 impl ProcessResourceMonitor {
+    /// Async wrapper for `sample_trees`: the sweep is a synchronous
+    /// full-process refresh (sysinfo walking every entry in /proc or sysctl),
+    /// so it must run on the blocking pool — inline it would stall the whole
+    /// executor, timers included, for the duration of the walk. An empty
+    /// result on join failure (runtime shutting down) is fine: samples are
+    /// advisory metadata.
+    pub(crate) async fn sample_trees_detached(
+        monitor: std::sync::Arc<Self>,
+        root_pids: Vec<u32>,
+    ) -> HashMap<u32, ProcessResourceSample> {
+        tokio::task::spawn_blocking(move || monitor.sample_trees(&root_pids))
+            .await
+            .unwrap_or_default()
+    }
+
     /// Snapshot the process trees rooted at `root_pids`. Roots whose process
     /// no longer exists are absent from the result; callers treat that as
     /// "no process info" (disconnected or exited).
