@@ -483,7 +483,7 @@ export function SettingsView() {
               value="about"
               className="relative mt-0 flex min-h-0 flex-1 flex-col overflow-hidden bg-transparent"
             >
-              {/* 鲨鱼游动效果 — 为了性能考虑，先不上线 */}
+              {/* Ocean background effect — kept offline for now for performance reasons */}
               {/* <AsciiOceanBackground /> */}
               <ScrollPane
                 className="relative z-10 min-h-0 flex-1 bg-transparent"
