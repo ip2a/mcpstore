@@ -1,7 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 
 import { useQueryClient } from "@tanstack/react-query"
-import { ChevronRightIcon, DownloadIcon, FileBracesCornerIcon, PlusIcon, RotateCwIcon, ServerIcon, TreePalmIcon } from "lucide-react"
+import {
+  ChevronRightIcon,
+  DownloadIcon,
+  FileBracesCornerIcon,
+  PlusIcon,
+  RotateCwIcon,
+  ServerIcon,
+  TreePalmIcon,
+} from "lucide-react"
 import { useTheme } from "next-themes"
 import { toast } from "sonner"
 
@@ -24,11 +32,7 @@ import { ScrollPane } from "@/components/shared/scroll-pane"
 import { PageError, PageSkeleton } from "@/components/shared/page-states"
 import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import { McpstoreAsciiBanner } from "@/components/shared/mcpstore-ascii-banner"
-import {
-  CodeBlock,
-  CodeBlockBody,
-  CodeBlockHeader,
-} from "@/components/ui/code-block"
+import { CodeBlock, CodeBlockBody, CodeBlockHeader } from "@/components/ui/code-block"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -336,7 +340,9 @@ export function SettingsView() {
                       onClick={() => setConfigOpen(true)}
                     >
                       <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="text-sm leading-snug font-medium">{t("settingsConfigExists")}</div>
+                        <div className="text-sm leading-snug font-medium">
+                          {t("settingsConfigExists")}
+                        </div>
                         <p className="text-xs leading-normal text-muted-foreground">
                           {configFile?.path || t("configFileMissing")}
                         </p>
@@ -544,9 +550,7 @@ export function SettingsView() {
                 <div className="m-auto flex w-full min-w-0 flex-col items-center gap-3 rounded-lg text-center">
                   <FileBracesCornerIcon className="size-16 text-muted-foreground" aria-hidden />
                   <div className="min-w-0 w-full">
-                    <p className="truncate font-mono text-base font-semibold">
-                      {t("configFile")}
-                    </p>
+                    <p className="truncate font-mono text-base font-semibold">{t("configFile")}</p>
                     <p className="mt-1 break-all text-xs text-muted-foreground">
                       {configFile?.path || t("configFileMissing")}
                     </p>
@@ -751,7 +755,12 @@ function PluginMarketSettingsSection({
         </button>
       </SettingsSection>
 
-      <Dialog open={open} onOpenChange={(next) => { if (!next) closeDialog() }}>
+      <Dialog
+        open={open}
+        onOpenChange={(next) => {
+          if (!next) closeDialog()
+        }}
+      >
         <DialogContent className={DIALOG_SIZE}>
           <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
             <DialogTitle className="truncate font-mono">
@@ -1392,9 +1401,7 @@ function ConnectionSection({
         <DialogContent className={DIALOG_SIZE}>
           <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
             <DialogTitle className="truncate font-mono">{t("edit")}</DialogTitle>
-            <DialogDescription className="sr-only">
-              {editingHost?.name}
-            </DialogDescription>
+            <DialogDescription className="sr-only">{editingHost?.name}</DialogDescription>
           </DialogHeader>
 
           <div className="flex min-h-0 flex-1 flex-col">
@@ -1468,9 +1475,7 @@ function ConnectionSection({
         <DialogContent className={DIALOG_SIZE}>
           <DialogHeader className="shrink-0 border-b px-4 py-4 @min-[560px]:px-5">
             <DialogTitle className="truncate font-mono">{t("addHost")}</DialogTitle>
-            <DialogDescription className="sr-only">
-              {t("connectionDescription")}
-            </DialogDescription>
+            <DialogDescription className="sr-only">{t("connectionDescription")}</DialogDescription>
           </DialogHeader>
 
           <div className="flex min-h-0 flex-1 flex-col">
@@ -1555,7 +1560,9 @@ function ConnectionSection({
                             id="connection-port"
                             inputMode="numeric"
                             value={pendingPort}
-                            onChange={(event) => setPendingPort(event.target.value.replace(/\D/g, ""))}
+                            onChange={(event) =>
+                              setPendingPort(event.target.value.replace(/\D/g, ""))
+                            }
                             placeholder="1820"
                           />
                         </InputGroup>

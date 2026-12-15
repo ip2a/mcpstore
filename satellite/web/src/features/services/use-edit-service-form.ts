@@ -43,7 +43,8 @@ export function useEditServiceForm({
   const descriptorKey = ["service-scope-descriptor", service.service_name, service.scope] as const
   const descriptorQuery = useQuery({
     queryKey: descriptorKey,
-    queryFn: () => getServiceScopeDescriptor({ serviceName: service.service_name, scope: service.scope }),
+    queryFn: () =>
+      getServiceScopeDescriptor({ serviceName: service.service_name, scope: service.scope }),
   })
   const [policyEdits, setPolicyEdits] = useState<ServiceLifecycleConfig>({})
   useEffect(() => setPolicyEdits({}), [service.instance_id])
@@ -85,12 +86,22 @@ export function useEditServiceForm({
         scope: service.scope,
         transport: configFields.transport,
         commandOrUrl: "",
-        config: descriptor && JSON.stringify(config) === JSON.stringify(fieldsToConfig(initialFields))
-          ? descriptor.config ?? {}
-          : config,
-        handshakeMode: configFields.handshakeMode === initialFields.handshakeMode && descriptor ? descriptor.handshake_mode : configFields.handshakeMode,
-        protocolVersion: configFields.protocolVersion === initialFields.protocolVersion && descriptor ? descriptor.protocol_version : configFields.protocolVersion,
-        lifecycle: descriptor?.lifecycle || Object.keys(policyEdits).length ? { ...descriptor?.lifecycle, ...policyEdits } : undefined,
+        config:
+          descriptor && JSON.stringify(config) === JSON.stringify(fieldsToConfig(initialFields))
+            ? (descriptor.config ?? {})
+            : config,
+        handshakeMode:
+          configFields.handshakeMode === initialFields.handshakeMode && descriptor
+            ? descriptor.handshake_mode
+            : configFields.handshakeMode,
+        protocolVersion:
+          configFields.protocolVersion === initialFields.protocolVersion && descriptor
+            ? descriptor.protocol_version
+            : configFields.protocolVersion,
+        lifecycle:
+          descriptor?.lifecycle || Object.keys(policyEdits).length
+            ? { ...descriptor?.lifecycle, ...policyEdits }
+            : undefined,
       })
       await queryClient.invalidateQueries({ queryKey: descriptorKey })
       setPolicyEdits({})
@@ -129,8 +140,12 @@ export function useEditServiceForm({
       showLifecycleTab: descriptorQuery.isSuccess,
       startupPolicy: lifecycle.startup_policy ?? "lazy",
       restartPolicy: lifecycle.restart_policy ?? "no",
-      onStartupPolicyChange: (startup_policy: NonNullable<ServiceLifecycleConfig["startup_policy"]>) => setPolicyEdits(prev => ({ ...prev, startup_policy })),
-      onRestartPolicyChange: (restart_policy: NonNullable<ServiceLifecycleConfig["restart_policy"]>) => setPolicyEdits(prev => ({ ...prev, restart_policy })),
+      onStartupPolicyChange: (
+        startup_policy: NonNullable<ServiceLifecycleConfig["startup_policy"]>,
+      ) => setPolicyEdits((prev) => ({ ...prev, startup_policy })),
+      onRestartPolicyChange: (
+        restart_policy: NonNullable<ServiceLifecycleConfig["restart_policy"]>,
+      ) => setPolicyEdits((prev) => ({ ...prev, restart_policy })),
     },
     discardPolicies: () => setPolicyEdits({}),
     configFields,

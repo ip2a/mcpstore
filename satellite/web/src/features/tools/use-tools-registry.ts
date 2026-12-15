@@ -16,15 +16,24 @@ function scopeKey({ scope }: ServiceInstance) {
   return scope.type === "store" ? "store" : `agent:${scope.agent_id}`
 }
 
-export function useToolsRegistry({ agents, services }: { agents: AgentItem[]; services: ServiceInstance[] }) {
+export function useToolsRegistry({
+  agents,
+  services,
+}: {
+  agents: AgentItem[]
+  services: ServiceInstance[]
+}) {
   const [scopeKeys, setScopeKeys] = useState<string[] | null>(null)
-  const [visibilityFilter, setVisibilityFilter] = useState<ToolVisibilityFilter | "none">("available")
+  const [visibilityFilter, setVisibilityFilter] = useState<ToolVisibilityFilter | "none">(
+    "available",
+  )
   // Keep the shared registry on All: one aggregate query covers any union of scopes.
   const registry = useMcpRegistryEntries<ToolInfo & { instance_id: string }>({
     agents,
     services,
-    // biome-ignore lint/correctness/useHookAtTopLevel: invoked unconditionally at the top of useMcpRegistryEntries during render
-    useScopeQuery: (view) => useScopeToolsQuery(view, visibilityFilter === "none" ? "available" : visibilityFilter),
+    useScopeQuery: (view) =>
+      // biome-ignore lint/correctness/useHookAtTopLevel: invoked unconditionally at the top of useMcpRegistryEntries during render
+      useScopeToolsQuery(view, visibilityFilter === "none" ? "available" : visibilityFilter),
     matchQuery: matchesToolQuery,
     noun: "tools",
   })
@@ -39,13 +48,21 @@ export function useToolsRegistry({ agents, services }: { agents: AgentItem[]; se
     const withMatchingTools = new Set(registry.entries.map(({ instance }) => instance.instance_id))
     return scopedInstances.filter((instance) => withMatchingTools.has(instance.instance_id))
   }, [scopedInstances, visibilityFilter, registry.entries])
-  const visibleIds = useMemo(() => new Set(scopeInstances.map((instance) => instance.instance_id)), [scopeInstances])
+  const visibleIds = useMemo(
+    () => new Set(scopeInstances.map((instance) => instance.instance_id)),
+    [scopeInstances],
+  )
   const { instanceId, setInstanceId, reload } = registry
   useEffect(() => {
-    if (!registry.loading && instanceId !== "all" && !visibleIds.has(instanceId)) setInstanceId("all")
+    if (!registry.loading && instanceId !== "all" && !visibleIds.has(instanceId))
+      setInstanceId("all")
   }, [registry.loading, instanceId, visibleIds, setInstanceId])
 
-  async function setToolAvailability(instance: ServiceInstance, tool: { name: string }, available: boolean) {
+  async function setToolAvailability(
+    instance: ServiceInstance,
+    tool: { name: string },
+    available: boolean,
+  ) {
     const current = await listInstanceTools(instance, "available")
     const names = current.map((candidate) => candidate.name).filter((name) => name !== tool.name)
     if (available) names.push(tool.name)
@@ -79,7 +96,9 @@ export function useToolsRegistry({ agents, services }: { agents: AgentItem[]; se
     setToolAvailability,
     setVisibilityFilter,
     visibilityFilter,
-    visibleTools: registry.visibleEntries.filter(({ instance }) => visibleIds.has(instance.instance_id)).map(({ instance, entry }) => ({ instance, tool: entry })),
+    visibleTools: registry.visibleEntries
+      .filter(({ instance }) => visibleIds.has(instance.instance_id))
+      .map(({ instance, entry }) => ({ instance, tool: entry })),
   }
 }
 
@@ -87,6 +106,7 @@ function matchesToolQuery(instance: ServiceInstance, tool: ToolInfo, query: stri
   const needle = query.trim().toLowerCase()
   if (!needle) return true
   const scopeLabel = instance.scope.type === "store" ? "store" : instance.scope.agent_id
-  const text = `${tool.name} ${tool.description} ${instance.service_name} ${scopeLabel}`.toLowerCase()
+  const text =
+    `${tool.name} ${tool.description} ${instance.service_name} ${scopeLabel}`.toLowerCase()
   return text.includes(needle)
 }

@@ -292,7 +292,11 @@ export function useElasticSidebarWidth() {
 
   useEffect(() => {
     function onReset() {
-      try { localStorage.removeItem(STORAGE_KEY) } catch { /* ignore */ }
+      try {
+        localStorage.removeItem(STORAGE_KEY)
+      } catch {
+        /* ignore */
+      }
       setTarget(SIDEBAR_DEFAULT_PX)
     }
     window.addEventListener(SIDEBAR_RESET_EVENT, onReset)

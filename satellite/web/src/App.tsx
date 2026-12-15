@@ -110,7 +110,8 @@ export function App() {
     setDeleteTarget,
   } = useAppConfirmations({ refreshConfigQueries, runAction })
   const handleServiceAdded = async (connectedInstanceId?: string) => {
-    if (connectedInstanceId) setView({ name: "services", cardInstanceId: connectedInstanceId, cardTab: "sessions" })
+    if (connectedInstanceId)
+      setView({ name: "services", cardInstanceId: connectedInstanceId, cardTab: "sessions" })
     await refresh()
     await refreshServiceRegistryQueries()
   }

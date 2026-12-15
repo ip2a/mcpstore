@@ -79,7 +79,8 @@ function compareBySort(
     }
     return (
       statusRank(spec.priority, deriveServiceDisplayStatus(a.state, a.effective_config)) -
-        statusRank(spec.priority, deriveServiceDisplayStatus(b.state, b.effective_config)) || compareName(a, b)
+        statusRank(spec.priority, deriveServiceDisplayStatus(b.state, b.effective_config)) ||
+      compareName(a, b)
     )
   }
 }
@@ -167,7 +168,11 @@ export function useServicesList(services: ServiceInstance[]) {
         if (agentFilter && service.scope.agent_id !== agentFilter) return false
       }
 
-      if (statusSet && !statusSet.has(deriveServiceDisplayStatus(service.state, service.effective_config))) return false
+      if (
+        statusSet &&
+        !statusSet.has(deriveServiceDisplayStatus(service.state, service.effective_config))
+      )
+        return false
       return true
     })
   }, [agentFilter, orderedServices, query, scopeFilter, statusFilter])

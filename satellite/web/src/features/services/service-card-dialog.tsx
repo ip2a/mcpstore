@@ -46,7 +46,10 @@ import {
   ServiceConnectionButton,
 } from "@/features/services/service-connection-button"
 import { deriveServiceDisplayStatus } from "@/features/services/service-display-status"
-import { ServiceRestartPolicySelect, ServiceStartupPolicySelect } from "@/features/services/service-lifecycle-fields"
+import {
+  ServiceRestartPolicySelect,
+  ServiceStartupPolicySelect,
+} from "@/features/services/service-lifecycle-fields"
 import { useEditServiceForm } from "@/features/services/use-edit-service-form"
 import { useServiceCardSessionFrames } from "@/features/services/use-service-card-session-frames"
 import { FrameDetailPane } from "@/features/traces/frame-session-panes"
@@ -329,7 +332,12 @@ function ServiceCardDialogBody({
           onSubmit={(event) => void onFormSubmit(event)}
         >
           <div className={DIALOG_DETAIL_GRID}>
-            <QuietScroll className={cn(DIALOG_DETAIL_RAIL, isSessionsTab && authPanel && "flex max-h-48 @min-[560px]:max-h-none")}>
+            <QuietScroll
+              className={cn(
+                DIALOG_DETAIL_RAIL,
+                isSessionsTab && authPanel && "flex max-h-48 @min-[560px]:max-h-none",
+              )}
+            >
               {isSessionsTab ? (
                 <div className="flex h-full min-h-0 w-full flex-col gap-1">
                   {sessionFrames.loading ? (
@@ -353,7 +361,9 @@ function ServiceCardDialogBody({
                         key={frame.id}
                         frame={frame}
                         methods={sessionMethods}
-                        selected={!(authSelected && authPanel) && frame.id === sessionFrames.selectedId}
+                        selected={
+                          !(authSelected && authPanel) && frame.id === sessionFrames.selectedId
+                        }
                         onSelect={() => {
                           setAuthSelected(false)
                           sessionFrames.setSelectedId(frame.id)
@@ -362,13 +372,27 @@ function ServiceCardDialogBody({
                     ))
                   )}
                   {authPanel && (
-                    <button type="button" lang="en" aria-pressed={authSelected} onClick={() => setAuthSelected(true)}
-                      className={cn("flex w-full min-w-0 shrink-0 flex-col gap-0.5 rounded-md border px-2.5 py-2 text-left", authSelected ? "border-border bg-secondary" : "border-border/60 hover:bg-muted/40")}>
+                    <button
+                      type="button"
+                      lang="en"
+                      aria-pressed={authSelected}
+                      onClick={() => setAuthSelected(true)}
+                      className={cn(
+                        "flex w-full min-w-0 shrink-0 flex-col gap-0.5 rounded-md border px-2.5 py-2 text-left",
+                        authSelected
+                          ? "border-border bg-secondary"
+                          : "border-border/60 hover:bg-muted/40",
+                      )}
+                    >
                       <span className="flex min-w-0 items-center gap-1.5">
                         <LockKeyholeIcon aria-hidden className="size-3 shrink-0 text-amber-500" />
-                        <span className="truncate font-mono text-xs font-medium">{status === "auth_required" ? "Sign-in required" : "Authentication"}</span>
+                        <span className="truncate font-mono text-xs font-medium">
+                          {status === "auth_required" ? "Sign-in required" : "Authentication"}
+                        </span>
                       </span>
-                      <span className="truncate pl-[1.125rem] text-[10px] text-muted-foreground">{status === "auth_required" ? "Browser login" : "View auth details"}</span>
+                      <span className="truncate pl-[1.125rem] text-[10px] text-muted-foreground">
+                        {status === "auth_required" ? "Browser login" : "View auth details"}
+                      </span>
                     </button>
                   )}
                 </div>
@@ -480,10 +504,18 @@ function ServiceCardDialogBody({
                           readOnly
                         />
                       </Field>
-                      {policyProps.showLifecycleTab && <>
-                        <ServiceStartupPolicySelect value={policyProps.startupPolicy} onChange={policyProps.onStartupPolicyChange} />
-                        <ServiceRestartPolicySelect value={policyProps.restartPolicy} onChange={policyProps.onRestartPolicyChange} />
-                      </>}
+                      {policyProps.showLifecycleTab && (
+                        <>
+                          <ServiceStartupPolicySelect
+                            value={policyProps.startupPolicy}
+                            onChange={policyProps.onStartupPolicyChange}
+                          />
+                          <ServiceRestartPolicySelect
+                            value={policyProps.restartPolicy}
+                            onChange={policyProps.onRestartPolicyChange}
+                          />
+                        </>
+                      )}
                       <ServiceConfigHandshakePane
                         fields={configFields}
                         onFieldsChange={setConfigFields}
