@@ -17,6 +17,8 @@
 !satellite/**
 !plugins/
 !plugins/**
+!release/
+!release/desktop-notes.json
 !scripts/
 !scripts/**
 

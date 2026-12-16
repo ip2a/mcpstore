@@ -1,0 +1,15 @@
+{
+  "version": "2.3.4",
+  "zh": [
+    "检查、下载和安装现在分开进行。下载可以取消，安装前会再次确认。",
+    "可在设置中开启后台自动下载。下载完成后会验证签名，网络中断后可重试。",
+    "修复 Windows 安装和运行时弹出控制台窗口的问题。",
+    "从旧版 Windows 客户端升级前请先保存工作，旧版更新器可能直接退出应用。"
+  ],
+  "en": [
+    "Check, download and install separately. Cancel a download or wait to confirm installation when ready.",
+    "Enable background downloads in Settings. Packages are verified after download, and interrupted downloads can be retried.",
+    "Fix console windows appearing during installation and startup on Windows.",
+    "Save your work before updating from an older Windows client. Its updater may exit the app immediately."
+  ]
+}

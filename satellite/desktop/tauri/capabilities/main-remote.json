@@ -8,8 +8,7 @@
   },
   "permissions": [
     "core:default",
-    "updater:default",
-    "process:allow-restart",
+    "allow-desktop-update",
     "opener:default",
     "allow-reset-default-window-size"
   ]

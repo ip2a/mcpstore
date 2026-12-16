@@ -52,7 +52,12 @@ jobs:
           python-version: "3.11"
 
       - name: Validate release metadata
-        run: python scripts/release_preflight.py --domain app --require-tag --allow-prerelease-tag
+        run: |
+          python scripts/release_preflight.py --domain app --require-tag --allow-prerelease-tag
+          case "$GITHUB_REF_NAME" in
+            *-*) echo "Prerelease build: public updater notes and latest.json are not used" ;;
+            *) python scripts/desktop_update_manifest.py --check-notes "$GITHUB_REF_NAME" ;;
+          esac
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -132,6 +137,7 @@ jobs:
           path: dist
 
       - name: Validate assets and generate latest.json
+        if: ${{ !contains(github.ref_name, '-') }}
         run: python3 scripts/desktop_update_manifest.py dist "$GITHUB_REF_NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
 
       - name: Upload assets to GitHub Release

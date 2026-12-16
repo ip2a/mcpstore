@@ -1,10 +1,10 @@
 {
   "name": "mcpstore-web",
-  "version": "2.3.3",
+  "version": "2.3.4",
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "npm run check:auth-policy && node scripts/check-auth-handoff-store.mjs && node scripts/check-auth-plan.mjs",
+    "test": "npm run check:auth-policy && node scripts/check-auth-handoff-store.mjs && node scripts/check-auth-plan.mjs && node scripts/check-desktop-update.mjs",
     "check:auth-policy": "node scripts/check-credential-header-policy.mjs",
     "generate:i18n": "node scripts/generate-i18n.mjs",
     "dev": "npm run generate:i18n && vite --host 127.0.0.1",
@@ -21,8 +21,6 @@
     "@tailwindcss/vite": "4.3.2",
     "@tanstack/react-query": "^5.101.2",
     "@tauri-apps/api": "^2.11.1",
-    "@tauri-apps/plugin-process": "^2.3.1",
-    "@tauri-apps/plugin-updater": "^2.10.1",
     "@vitejs/plugin-react": "6.0.3",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",

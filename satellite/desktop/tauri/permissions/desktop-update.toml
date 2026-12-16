@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop-update"
+description = "Reads the desktop update state and requests managed update actions."
+commands.allow = ["update_snapshot", "update_action"]

@@ -90,7 +90,11 @@ mcpstore fs publish --scope store --mount http://127.0.0.1:1830/mcp --out ./stor
 
 图形界面即控制面：管理 MCP 服务与工具，可查看参数、试跑调用。当前为 Beta，可从 [GitHub Releases](https://github.com/ip2a/mcpstore/releases/latest) 下载。
 
-桌面端是 CLI 同一个 `mcpstore` daemon 之上的薄壳：启动时先附着本机已有 daemon，没有就用 App 内置的 daemon 二进制拉起一个，然后加载 daemon 的 Web 面。全部业务状态（配置、遥测、网关、插件）都在唯一 daemon 的 `~/.mcpstore` 里。
+桌面应用会连接本机已运行的后台服务和 Web 面板，缺少时使用内置程序启动。
+
+**桌面更新：** 在已分开检查、下载和安装的版本中，打开「设置 → 关于」或托盘的「应用更新」。手动检查不会下载。下载中断后可在更新详情中重试。关闭弹窗不会跳过版本，选择「跳过此版本」才会停止提醒。隐藏窗口后下载继续，完全退出后需重新下载。确认安装前请保存工作，重启可能中断本地连接。如果独立启动的后台服务或面板阻止更新，请从原终端或服务管理器停止它们，再重新打开桌面应用。手动更新请选择与现有安装格式相同的官方安装包。
+
+**Windows 2.3.3 用户注意：** 请先保存工作再点「检查更新」，旧版可能会直接安装并退出。
 
 <p align="center">
   <img src="./docs/assets/images/app-tools.png" width="100%" alt="mcpstore 工具面板">
