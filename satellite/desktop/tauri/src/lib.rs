@@ -169,6 +169,14 @@ fn spawn_sidecar(
     // Re-assert on the child even though the parent already primed env: some
     // launch paths (Finder vs terminal) inherit different proxy settings.
     apply_loopback_no_proxy_to_command(&mut command);
+    // The sidecars are console-subsystem binaries; without CREATE_NO_WINDOW
+    // each spawn opens a visible terminal window on Windows.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     Ok(command
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
