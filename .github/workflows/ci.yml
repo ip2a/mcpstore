@@ -104,6 +104,7 @@ jobs:
           python scripts/test_release_domains.py
           python scripts/test_wait_release_run.py
           python scripts/test_desktop_update_manifest.py
+          python scripts/test_sync_desktop_downloads.py
 
       - name: Validate npm package manifests
         run: |

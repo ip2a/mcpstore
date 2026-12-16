@@ -1,3 +1,5 @@
+mod updates;
+
 use anyhow::{anyhow, Result};
 use reqwest::Client;
 use std::collections::HashSet;
@@ -6,13 +8,16 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
+use tauri::Emitter;
 use tauri::{
     menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
     tray::TrayIconBuilder,
     AppHandle, LogicalSize, Manager, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     WindowEvent,
 };
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+use updates::UpdateManager;
 
 // Mirrors `web/src/App.tsx` shell: max-w-[1200px] + px-3 (12*2).
 const WEB_CONTENT_MAX_WIDTH: f64 = 1200.0;
@@ -89,11 +94,20 @@ fn ensure_services_started(app: &AppHandle) {
 }
 
 async fn ensure_backend_ready(app: &AppHandle) -> Result<String> {
+    let children = app.state::<OwnedChildren>();
+    let _gate = children.lifecycle.lock().await;
+    if app.state::<UpdateManager>().installing() {
+        return Err(anyhow!("installation in progress"));
+    }
     if !mcpstore_cli::daemon::ensure::is_daemon_ready().await {
         start_daemon(app)?;
         mcpstore_cli::daemon::ensure::wait_daemon_ready(Duration::from_secs(30)).await?;
     }
 
+    ensure_panel_ready(app).await
+}
+
+fn panel_base() -> Result<String> {
     // Same precedence as the panel itself: config.toml [web], default port.
     // run_debug.sh overrides the port via MCPSTORE_PANEL_PORT when it starts
     // the panel itself (desktop dev mode), so honor it here too.
@@ -105,20 +119,36 @@ async fn ensure_backend_ready(app: &AppHandle) -> Result<String> {
         .ok()
         .and_then(|raw| raw.trim().parse::<u16>().ok())
         .unwrap_or(web.port);
-    let url = format!("http://127.0.0.1:{port}");
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+async fn ensure_panel_ready(app: &AppHandle) -> Result<String> {
+    let url = panel_base()?;
     // Health checks are loopback-only; never send them through a user proxy.
     let client = Client::builder()
+        .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .map_err(|error| anyhow!("failed to build panel probe client: {error}"))?;
-    if client.get(format!("{url}/api/health")).send().await.is_ok() {
+    if client
+        .get(format!("{url}/api/health"))
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+    {
         return Ok(url);
     }
     start_panel(app)?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if client.get(format!("{url}/api/health")).send().await.is_ok() {
+        if client
+            .get(format!("{url}/api/health"))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
             return Ok(url);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -147,7 +177,7 @@ fn sidecar_binary() -> Result<std::path::PathBuf> {
 }
 
 fn spawn_sidecar(
-    app: &AppHandle,
+    _app: &AppHandle,
     arg: &'static str,
     log_name: &str,
     current_dir: Option<std::path::PathBuf>,
@@ -184,17 +214,35 @@ fn spawn_sidecar(
         .spawn()?)
 }
 
-fn start_daemon(app: &AppHandle) -> Result<Child> {
+fn start_daemon(app: &AppHandle) -> Result<()> {
     // Plugins are not bundled with the app; the daemon bootstraps them from
     // the market on start. No special cwd needed.
-    spawn_sidecar(app, "start", "desktop-daemon.out", None)
+    let children = app.state::<OwnedChildren>();
+    if active_child(&children.daemon)?.is_none() {
+        let child = spawn_sidecar(app, "start", "desktop-daemon.out", None)?;
+        *children.daemon.lock().unwrap() = Some(child);
+    }
+    Ok(())
 }
 
-/// Panel process we spawned ourselves. Stopping services must never pkill by
-/// name — that kills a user's standalone panel too — so only this retained
-/// handle is ever killed.
 #[derive(Default)]
-struct OwnedPanelChild(Mutex<Option<Child>>);
+struct OwnedChildren {
+    lifecycle: tokio::sync::Mutex<()>,
+    daemon: Mutex<Option<Child>>,
+    panel: Mutex<Option<Child>>,
+}
+
+// A successful spawn is not proof of ownership: a competing start can win.
+fn active_child(slot: &Mutex<Option<Child>>) -> std::io::Result<Option<u32>> {
+    let mut guard = slot.lock().unwrap();
+    if let Some(child) = guard.as_mut() {
+        if child.try_wait()?.is_none() {
+            return Ok(Some(child.id()));
+        }
+        *guard = None;
+    }
+    Ok(None)
+}
 
 /// Lightweight mode: no UI at all. The main window is destroyed and the panel
 /// process we own is stopped; the daemon keeps running. The only way back is
@@ -210,16 +258,10 @@ fn lightweight_active(app: &AppHandle) -> bool {
 }
 
 fn start_panel(app: &AppHandle) -> Result<()> {
-    let child = spawn_sidecar(app, "web", "desktop-panel.out", None)?;
-    if let Some(mut previous) = app
-        .state::<OwnedPanelChild>()
-        .0
-        .lock()
-        .expect("panel child lock")
-        .replace(child)
-    {
-        // A panel we spawned earlier must not survive as a second instance.
-        let _ = previous.kill();
+    let children = app.state::<OwnedChildren>();
+    if active_child(&children.panel)?.is_none() {
+        let child = spawn_sidecar(app, "web", "desktop-panel.out", None)?;
+        *children.panel.lock().unwrap() = Some(child);
     }
     Ok(())
 }
@@ -316,12 +358,10 @@ fn sanitize_restored_window(window: &WebviewWindow) {
     };
 
     // --- anomaly 1: size exceeds every monitor --------------------------
-    let size_too_large = monitors
-        .iter()
-        .all(|m| {
-            let area = m.size();
-            outer_size.width > area.width || outer_size.height > area.height
-        });
+    let size_too_large = monitors.iter().all(|m| {
+        let area = m.size();
+        outer_size.width > area.width || outer_size.height > area.height
+    });
 
     // --- anomaly 2 / 3: position check ----------------------------------
     let (position_offscreen, position_mostly_hidden) = {
@@ -334,10 +374,7 @@ fn sanitize_restored_window(window: &WebviewWindow) {
             let a_bottom = a.y + m.size().height as i32;
             // Overlap on both axes (strict inequality – touching edge
             // doesn't count as visible).
-            outer_pos.x < a_right
-                && right > a.x
-                && outer_pos.y < a_bottom
-                && bottom > a.y
+            outer_pos.x < a_right && right > a.x && outer_pos.y < a_bottom && bottom > a.y
         });
 
         let visible_width: i32 = monitors
@@ -390,9 +427,7 @@ fn sanitize_restored_window(window: &WebviewWindow) {
     let _ = window.center();
 
     // Persist the corrected state so the bad values don't survive.
-    let _ = window
-        .app_handle()
-        .save_window_state(StateFlags::all());
+    let _ = window.app_handle().save_window_state(StateFlags::all());
 
     SANITIZING.store(false, Ordering::Release);
 }
@@ -540,6 +575,8 @@ fn window_url(app: &AppHandle, path: &str) -> Result<String> {
         Ok(dev) if !dev.trim().is_empty() => dev.trim().trim_end_matches('/').to_string(),
         _ => panel,
     };
+    let origin = tauri::Url::parse(&base)?.origin().ascii_serialization();
+    *app.state::<UpdateManager>().origin.lock().unwrap() = origin;
     Ok(format!("{base}{path}"))
 }
 
@@ -660,14 +697,15 @@ fn open_settings(app: &AppHandle) {
 
 /// Kill only the panel process we spawned, if any.
 fn kill_owned_panel(app: &AppHandle) {
-    if let Some(mut child) = app
-        .state::<OwnedPanelChild>()
-        .0
-        .lock()
-        .expect("panel child lock")
-        .take()
-    {
-        let _ = child.kill();
+    let children = app.state::<OwnedChildren>();
+    let mut guard = children.panel.lock().unwrap();
+    if let Some(child) = guard.as_mut() {
+        if child.kill().is_ok() {
+            let mut child = guard.take().unwrap();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
     }
 }
 
@@ -675,6 +713,11 @@ fn stop_services(app: &AppHandle) {
     std::thread::spawn({
         let app = app.clone();
         move || {
+            let children = app.state::<OwnedChildren>();
+            let _gate = children.lifecycle.blocking_lock();
+            if app.state::<UpdateManager>().installing() {
+                return;
+            }
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -785,6 +828,14 @@ fn build_tray(app: &AppHandle) -> Result<()> {
     let labels = tray_labels();
     let open = MenuItem::with_id(app, "tray-open", labels.open, true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "tray-settings", labels.settings, true, None::<&str>)?;
+    let update = MenuItem::with_id(
+        app,
+        "tray-update",
+        app.state::<UpdateManager>().tray_title(),
+        true,
+        None::<&str>,
+    )?;
+    app.manage(updates::UpdateMenu(update.clone()));
     let lightweight = CheckMenuItem::with_id(
         app,
         "tray-lightweight",
@@ -802,6 +853,7 @@ fn build_tray(app: &AppHandle) -> Result<()> {
         &[
             &open,
             &settings,
+            &update,
             &PredefinedMenuItem::separator(app)?,
             &lightweight,
             &PredefinedMenuItem::separator(app)?,
@@ -811,7 +863,7 @@ fn build_tray(app: &AppHandle) -> Result<()> {
         ],
     )?;
 
-    let mut tray = TrayIconBuilder::with_id("main")
+    let tray = TrayIconBuilder::with_id("main")
         .tooltip("mcpstore")
         .menu(&menu)
         // Baseline mark (satellite/web/src/assets/mark.svg) rendered on a
@@ -819,30 +871,51 @@ fn build_tray(app: &AppHandle) -> Result<()> {
         // menu bar recolor it for light/dark appearance.
         .icon(tauri::include_image!("icons/tray.png"))
         .icon_as_template(true)
-        .on_menu_event(move |app, event| match event.id().as_ref() {
-            // While lightweight mode is active the item is disabled and its
-            // label explains why; this guard is just defense in depth.
-            "tray-open" => {
-                if !lightweight_active(app) {
-                    show_main_window(app);
+        .on_menu_event(move |app, event| {
+            if app.state::<UpdateManager>().installing() {
+                let _ = lightweight.set_checked(lightweight_active(app));
+                return;
+            }
+            match event.id().as_ref() {
+                // While lightweight mode is active the item is disabled and its
+                // label explains why; this guard is just defense in depth.
+                "tray-open" => {
+                    if !lightweight_active(app) {
+                        show_main_window(app);
+                    }
                 }
-            }
-            // Settings implicitly exits lightweight mode (user contract).
-            "tray-settings" => {
-                set_lightweight(app, false, &open, &lightweight);
-                open_settings(app);
-            }
-            "tray-lightweight" => {
-                let enabled = lightweight.is_checked().unwrap_or(false);
-                set_lightweight(app, enabled, &open, &lightweight);
-                if !enabled {
-                    show_main_window(app);
+                // Settings implicitly exits lightweight mode (user contract).
+                "tray-settings" => {
+                    set_lightweight(app, false, &open, &lightweight);
+                    open_settings(app);
                 }
+                "tray-update" => {
+                    set_lightweight(app, false, &open, &lightweight);
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                        let _ = window.emit("desktop-update-open", ());
+                    } else {
+                        spawn_open_main_window(app, "/settings?desktopUpdate=1");
+                    }
+                }
+                "tray-lightweight" => {
+                    let children = app.state::<OwnedChildren>();
+                    let Ok(_gate) = children.lifecycle.try_lock() else {
+                        let _ = lightweight.set_checked(lightweight_active(app));
+                        return;
+                    };
+                    let enabled = lightweight.is_checked().unwrap_or(false);
+                    set_lightweight(app, enabled, &open, &lightweight);
+                    if !enabled {
+                        show_main_window(app);
+                    }
+                }
+                "tray-start" => ensure_services_started(app),
+                "tray-stop" => stop_services(app),
+                "tray-quit" => app.exit(0),
+                _ => {}
             }
-            "tray-start" => ensure_services_started(app),
-            "tray-stop" => stop_services(app),
-            "tray-quit" => app.exit(0),
-            _ => {}
         });
     tray.build(app)?;
     Ok(())
@@ -857,26 +930,41 @@ pub fn run() {
         // state applies to the window created below.
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![reset_default_window_size])
+        .invoke_handler(tauri::generate_handler![reset_default_window_size, updates::update_snapshot, updates::update_action])
         .setup(|app| {
             prime_desktop_environment();
             if let Some(home) = dirs::home_dir() {
                 let _ = std::env::set_current_dir(home);
             }
 
-            app.manage(OwnedPanelChild::default());
+            app.manage(OwnedChildren::default());
+            app.manage(UpdateManager::new(app.handle())?);
             app.manage(LightweightMode::default());
             build_tray(app.handle())?;
             // Cold start: blocking here while daemon/panel warm up is expected.
-            let url = window_url(app.handle(), "/")?;
-            build_main_window(app.handle(), url)?;
+            if let Err(error) = window_url(app.handle(), "/").and_then(|url| build_main_window(app.handle(), url)) {
+                    eprintln!("desktop startup: {error}");
+                    app.dialog().message(if updates::chinese() {
+                        "无法打开本地面板，请从托盘重试或查看桌面日志。"
+                    } else {
+                        "MCPStore could not open the local panel. Retry from the tray or check desktop logs."
+                    }).show(|_| {});
+            }
+            updates::start_scheduler(app.handle().clone());
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running mcpstore tauri app");
+        .build(tauri::generate_context!())
+        .expect("error while building mcpstore tauri app")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event {
+                if lightweight_active(app) || app.state::<UpdateManager>().installing() {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

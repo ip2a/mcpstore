@@ -19,7 +19,7 @@ import { ServiceDetailView } from "@/features/services/service-detail-view"
 import { ServicesView } from "@/features/services/services-view"
 import { useServiceActions } from "@/features/services/use-service-actions"
 import { SettingsView } from "@/features/settings/settings-view"
-import { UpdateBanner } from "@/features/settings/update-banner"
+import { DesktopUpdateDialog, DesktopUpdateProvider } from "@/features/settings/desktop-update"
 import { ToolDetailView } from "@/features/tools/tool-detail-view"
 import { PromptDetailView } from "@/features/prompts/prompt-detail-view"
 import { PromptsView } from "@/features/prompts/prompts-view"
@@ -37,6 +37,14 @@ import { useDashboard } from "@/hooks/use-dashboard"
 import { useUiStore } from "@/stores/ui-store"
 
 export function App() {
+  return (
+    <DesktopUpdateProvider>
+      <AppContent />
+    </DesktopUpdateProvider>
+  )
+}
+
+function AppContent() {
   const { t } = useI18n()
   const { services, agents, kvStore, loading, error: dashboardError, refresh } = useDashboard()
   // Remount resource views when the selected daemon changes: queries rebuild
@@ -395,7 +403,7 @@ export function App() {
         onToolResultOpenChange={closeToolResult}
       />
       <Toaster />
-      <UpdateBanner />
+      <DesktopUpdateDialog />
     </TooltipProvider>
   )
 }

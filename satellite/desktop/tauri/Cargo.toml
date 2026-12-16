@@ -22,10 +22,13 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 # Required by the tauri::generate_context! macro expansion, not by hand-written code.
 serde_json = "1"
 tauri-plugin-opener = "2"
-tauri-plugin-process = "2"
+serde = { version = "1", features = ["derive"] }
+semver = "1"
+tempfile = "3"
+tauri-plugin-dialog = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-window-state = "2"
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

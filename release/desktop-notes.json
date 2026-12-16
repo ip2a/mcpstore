@@ -1,0 +1,13 @@
+{
+  "version": "2.3.3",
+  "zh": [
+    "修复连接实例时服务列表卡住的问题，避免标准输入输出握手阻塞后台执行。",
+    "完善客户端配置导入、鉴权和文件系统服务管理。",
+    "Windows 旧版用户请先保存工作再检查更新；旧版安装流程可能直接退出应用。"
+  ],
+  "en": [
+    "Fix service-list stalls while connecting instances and waiting for stdio process handshakes.",
+    "Improve client configuration import, authentication, and filesystem service management.",
+    "Windows users on older versions: save your work before checking for updates; the legacy installer may exit the app."
+  ]
+}

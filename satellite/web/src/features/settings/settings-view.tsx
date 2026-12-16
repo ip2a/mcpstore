@@ -3,10 +3,8 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import {
   ChevronRightIcon,
-  DownloadIcon,
   FileBracesCornerIcon,
   PlusIcon,
-  RotateCwIcon,
   ServerIcon,
   TreePalmIcon,
 } from "lucide-react"
@@ -70,13 +68,8 @@ import {
   type SectionId,
   type SettingsDraft,
 } from "@/features/settings/model"
-import {
-  formatReleaseVersion,
-  ResetWindowSizeButton,
-  useAppUpdater,
-  useAppVersionLabel,
-  type UpdaterPhase,
-} from "@/features/settings/updater"
+import { DesktopUpdateSettings } from "@/features/settings/desktop-update"
+import { ResetWindowSizeButton } from "@/features/settings/updater"
 import {
   useDaemonStatusQuery,
   useSettingsMetaQuery,
@@ -120,14 +113,6 @@ export function SettingsView() {
   const metaQuery = useSettingsMetaQuery(true)
   const daemonStatusQuery = useDaemonStatusQuery(activeTab === "advanced")
   const settingsMutation = useUpdateSettingsMutation()
-  const {
-    phase,
-    progress,
-    version: updateAvailable,
-    checkForUpdate,
-    restartToUpdate,
-  } = useAppUpdater()
-  const appVersion = useAppVersionLabel()
   const meta = metaQuery.data
   const loading = metaQuery.isFetching && !draft
   const error = metaQuery.error
@@ -501,14 +486,7 @@ export function SettingsView() {
                     <div className="px-0.5">
                       <h3 className="text-sm font-medium text-foreground">{t("aboutMcpstore")}</h3>
                     </div>
-                    <AboutVersionCard
-                      version={appVersion}
-                      phase={phase}
-                      progress={progress}
-                      updateAvailable={updateAvailable}
-                      onCheck={() => void checkForUpdate()}
-                      onRestart={restartToUpdate}
-                    />
+                    <DesktopUpdateSettings />
                   </div>
                 </section>
               </ScrollPane>
@@ -836,79 +814,6 @@ function PluginMarketSettingsSection({
         </DialogContent>
       </Dialog>
     </>
-  )
-}
-
-function AboutVersionCard({
-  version,
-  phase,
-  progress,
-  updateAvailable,
-  onCheck,
-  onRestart,
-}: {
-  version: string | null
-  phase: UpdaterPhase
-  progress: number
-  updateAvailable: string | null
-  onCheck: () => void
-  onRestart: () => void
-}) {
-  const { t } = useI18n()
-  const busy = phase === "checking" || phase === "downloading"
-  const ready = phase === "ready"
-  const latest = phase === "latest"
-
-  const statusText =
-    phase === "checking"
-      ? t("checkingForUpdates")
-      : phase === "downloading"
-        ? t("downloadingUpdate", { progress: `${progress}%` })
-        : ready
-          ? t("updateReadyNotice")
-          : latest
-            ? t("upToDate")
-            : updateAvailable
-              ? t("updateAvailable", { version: formatReleaseVersion(updateAvailable) })
-              : null
-
-  const buttonLabel = ready
-    ? t("updateNow")
-    : phase === "downloading"
-      ? t("downloadingUpdate", { progress: `${progress}%` })
-      : phase === "checking"
-        ? t("checkingForUpdates")
-        : latest
-          ? t("updateLatest")
-          : t("checkUpdates")
-
-  return (
-    <div className="flex items-center justify-between gap-4 rounded-xl border border-border/60 bg-card px-8 py-3.5 shadow-xs">
-      <div className="flex min-w-0 items-center gap-4">
-        <img src="/logo.png" alt="" className="size-10 shrink-0 rounded-lg" draggable={false} />
-        <div className="min-w-0 space-y-1">
-          <div className="truncate text-sm font-semibold text-foreground">mcpstore</div>
-          <p className="truncate text-xs text-muted-foreground">
-            {t("currentVersion", { version: formatReleaseVersion(version) })}
-          </p>
-        </div>
-      </div>
-      <div className="flex shrink-0 items-center gap-3">
-        {statusText ? (
-          <span className="hidden text-xs text-muted-foreground sm:inline">{statusText}</span>
-        ) : null}
-        <Button
-          type="button"
-          size="sm"
-          className="rounded-md bg-foreground px-4 text-background hover:bg-foreground/90"
-          disabled={busy}
-          onClick={ready ? onRestart : onCheck}
-        >
-          {busy ? <RotateCwIcon data-icon="inline-start" className="animate-spin" /> : null}
-          {buttonLabel}
-        </Button>
-      </div>
-    </div>
   )
 }
 
