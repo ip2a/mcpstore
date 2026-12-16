@@ -8,6 +8,8 @@ fn downloading() -> State {
         notes_en: vec![],
         notes_zh: vec![],
         published_at: None,
+        manual_url: String::new(),
+        mirror_url: None,
     });
     state.cancel = Some(oneshot::channel().0);
     state.job = 2;
@@ -137,4 +139,34 @@ async fn preferences_replace_atomically_without_persisting_installer() {
     for key in ["phase", "bytes", "release"] {
         assert!(raw.get(key).is_none());
     }
+}
+
+#[test]
+fn only_retry_the_failed_stage_for_the_same_candidate() {
+    for error in [Failure::Timeout, Failure::Offline, Failure::Download] {
+        let mut s = downloading();
+        s.downloaded(2, Err(error));
+        assert!(s.view.allows(Retry::Download, "3.0.0"));
+        assert!(!s.view.allows(Retry::Download, "2.9.0"));
+        assert!(!s.view.allows(Retry::Install, "3.0.0"));
+        assert_eq!(serde_json::to_value(&s.view).unwrap()["retry"], "download");
+        s.reserve(UpdateAction::Check).unwrap();
+        assert_eq!(s.view.retry, None);
+    }
+    for error in [Failure::Signature, Failure::Manifest] {
+        let mut s = downloading();
+        s.downloaded(2, Err(error));
+        assert_eq!(s.view.retry, None);
+        assert!(!s.view.allows(Retry::Download, "3.0.0"));
+    }
+    let mut s = downloading();
+    s.downloaded(2, Ok(vec![42]));
+    s.installed(Err(Failure::Backend));
+    assert_eq!(s.view.phase, Phase::Failed);
+    assert_eq!(serde_json::to_value(&s.view).unwrap()["retry"], "install");
+    assert!(s.view.allows(Retry::Install, "3.0.0"));
+    assert!(!s.view.allows(Retry::Download, "3.0.0"));
+    s.installed(Ok(()));
+    assert_eq!(s.view.retry, None);
+    assert_eq!(s.view.phase, Phase::Ready);
 }

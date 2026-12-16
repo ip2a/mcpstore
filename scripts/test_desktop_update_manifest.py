@@ -7,12 +7,12 @@ from desktop_update_manifest import build_manifest, load_notes, validate_manifes
 
 FILES = {
     "darwin-aarch64": "mcpstore.app.tar.gz",
-    "windows-x86_64-msi": "mcpstore_x64_en-US.msi",
-    "windows-x86_64-nsis": "mcpstore_x64-setup.exe",
-    "linux-x86_64-deb": "mcpstore_amd64.deb",
-    "linux-x86_64-appimage": "mcpstore_amd64.AppImage",
-    "linux-aarch64-deb": "mcpstore_arm64.deb",
-    "linux-aarch64-appimage": "mcpstore_aarch64.AppImage",
+    "windows-x86_64-msi": "mcpstore_1.2.3_x64_en-US.msi",
+    "windows-x86_64-nsis": "mcpstore_1.2.3_x64-setup.exe",
+    "linux-x86_64-deb": "mcpstore_1.2.3_amd64.deb",
+    "linux-x86_64-appimage": "mcpstore_1.2.3_amd64.AppImage",
+    "linux-aarch64-deb": "mcpstore_1.2.3_arm64.deb",
+    "linux-aarch64-appimage": "mcpstore_1.2.3_aarch64.AppImage",
 }
 REPO = "https://example.org/repo"
 TAG = "v1.2.3"
@@ -61,6 +61,9 @@ class DesktopUpdateTest(TestCase):
             platforms = make_dist(dist)
             legacy = {"version": "1.2.3", "platforms": platforms}
             validate_manifest(legacy, TAG)
+            wrong = dict(legacy, platforms=dict(platforms, **{"linux-aarch64-deb": platforms["linux-x86_64-deb"]}))
+            with self.assertRaisesRegex(ValueError, "Unexpected installer"):
+                validate_manifest(wrong, TAG)
 
             extended = build(dist)
             validate_manifest(extended, TAG)
@@ -79,7 +82,7 @@ class DesktopUpdateTest(TestCase):
         with TemporaryDirectory() as temp:
             dist = Path(temp)
             make_dist(dist)
-            missing = dist / "mcpstore-desktop-windows-x86_64/mcpstore_x64_en-US.msi.sig"
+            missing = dist / "mcpstore-desktop-windows-x86_64/mcpstore_1.2.3_x64_en-US.msi.sig"
             missing.unlink()
             with self.assertRaises(FileNotFoundError):
                 build(dist)
@@ -87,7 +90,7 @@ class DesktopUpdateTest(TestCase):
         with TemporaryDirectory() as temp:
             dist = Path(temp)
             make_dist(dist)
-            empty = dist / "mcpstore-desktop-windows-x86_64/mcpstore_x64-setup.exe.sig"
+            empty = dist / "mcpstore-desktop-windows-x86_64/mcpstore_1.2.3_x64-setup.exe.sig"
             empty.write_text(" \n")
             with self.assertRaisesRegex(ValueError, "Empty updater signature"):
                 build(dist)
@@ -103,8 +106,8 @@ class DesktopUpdateTest(TestCase):
         with TemporaryDirectory() as temp:
             dist = Path(temp)
             make_dist(dist)
-            old = dist / "mcpstore-desktop-linux-x86_64/mcpstore_amd64.deb"
-            new = dist / "mcpstore-desktop-linux-x86_64/mcpstore_arm64.deb"
+            old = dist / "mcpstore-desktop-linux-x86_64/mcpstore_1.2.3_amd64.deb"
+            new = dist / "mcpstore-desktop-linux-x86_64/mcpstore_1.2.3_arm64.deb"
             old.rename(new)
             old.with_name(old.name + ".sig").rename(new.with_name(new.name + ".sig"))
             with self.assertRaisesRegex(ValueError, "Duplicate release asset name"):

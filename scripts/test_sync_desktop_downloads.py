@@ -16,12 +16,12 @@ from sync_desktop_downloads import (
 
 FILES = {
     "darwin-aarch64": "mcpstore.app.tar.gz",
-    "windows-x86_64-msi": "mcpstore_x64_en-US.msi",
-    "windows-x86_64-nsis": "mcpstore_x64-setup.exe",
-    "linux-x86_64-deb": "mcpstore_amd64.deb",
-    "linux-x86_64-appimage": "mcpstore_amd64.AppImage",
-    "linux-aarch64-deb": "mcpstore_arm64.deb",
-    "linux-aarch64-appimage": "mcpstore_aarch64.AppImage",
+    "windows-x86_64-msi": "mcpstore_1.2.3_x64_en-US.msi",
+    "windows-x86_64-nsis": "mcpstore_1.2.3_x64-setup.exe",
+    "linux-x86_64-deb": "mcpstore_1.2.3_amd64.deb",
+    "linux-x86_64-appimage": "mcpstore_1.2.3_amd64.AppImage",
+    "linux-aarch64-deb": "mcpstore_1.2.3_arm64.deb",
+    "linux-aarch64-appimage": "mcpstore_1.2.3_aarch64.AppImage",
 }
 TAG = "v1.2.3"
 REPO = "https://example.org/repo"
@@ -115,7 +115,7 @@ class SyncDesktopDownloadsTest(TestCase):
         with TemporaryDirectory() as temp:
             source, _ = make_source(Path(temp))
             store = FakeStore()
-            store.fail_put = f"releases/download/{TAG}/mcpstore_x64_en-US.msi"
+            store.fail_put = f"releases/download/{TAG}/mcpstore_1.2.3_x64_en-US.msi"
             with self.assertRaisesRegex(RuntimeError, "injected put failure"):
                 sync_downloads(source, TAG, REPO, MIRROR, store, confirm_ok)
             self.assertEqual(store.objects["latest.json"], OLD_MANIFEST)
@@ -125,7 +125,7 @@ class SyncDesktopDownloadsTest(TestCase):
         with TemporaryDirectory() as temp:
             source, _ = make_source(Path(temp))
             store = FakeStore()
-            store.corrupt_readback = f"releases/download/{TAG}/mcpstore_amd64.deb"
+            store.corrupt_readback = f"releases/download/{TAG}/mcpstore_1.2.3_amd64.deb"
             with self.assertRaisesRegex(ValueError, "length or SHA-256 mismatch"):
                 sync_downloads(source, TAG, REPO, MIRROR, store, confirm_ok)
             self.assertEqual(store.objects["latest.json"], OLD_MANIFEST)
@@ -161,9 +161,9 @@ class SyncDesktopDownloadsTest(TestCase):
             with self.subTest(kind=kind), TemporaryDirectory() as temp:
                 source, manifest = make_source(Path(temp))
                 if kind == "missing":
-                    (source / "mcpstore_amd64.deb").unlink()
+                    (source / "mcpstore_1.2.3_amd64.deb").unlink()
                 elif kind == "signature":
-                    (source / "mcpstore_amd64.deb.sig").write_text("wrong signature")
+                    (source / "mcpstore_1.2.3_amd64.deb.sig").write_text("wrong signature")
                 else:
                     manifest["version"] = "1.2.4"
                     (source / "latest.json").write_text(json.dumps(manifest))

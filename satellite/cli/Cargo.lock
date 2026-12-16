@@ -1959,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "mcpstore-cli"
-version = "2.3.3"
+version = "2.3.4"
 dependencies = [
  "async-trait",
  "axum",

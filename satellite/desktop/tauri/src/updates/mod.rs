@@ -80,10 +80,13 @@ struct ReleaseInfo {
     notes_zh: Vec<String>,
     notes_en: Vec<String>,
     published_at: Option<String>,
+    manual_url: String,
+    mirror_url: Option<String>,
 }
 
 impl ReleaseInfo {
     fn from_update(update: &Update) -> Self {
+        let (manual_url, mirror_url) = source::manual_links(update);
         let json = &update.raw_json;
         let notes = |lang: &str| {
             json["notes_i18n"][lang]
@@ -98,6 +101,8 @@ impl ReleaseInfo {
         };
         Self {
             version: update.version.clone(),
+            manual_url,
+            mirror_url,
             notes_zh: notes("zh"),
             notes_en: notes("en"),
             published_at: json["pub_date"].as_str().map(str::to_owned),
@@ -105,11 +110,19 @@ impl ReleaseInfo {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Retry {
+    Download,
+    Install,
+}
+
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpdateSnapshot {
     revision: u64,
     phase: Phase,
+    retry: Option<Retry>,
     current: String,
     release: Option<ReleaseInfo>,
     received: u64,
@@ -142,6 +155,15 @@ impl UpdateSnapshot {
     }
     fn matches(&self, version: &str) -> bool {
         self.release.as_ref().is_some_and(|r| r.version == version)
+    }
+    fn allows(&self, stage: Retry, version: &str) -> bool {
+        self.matches(version)
+            && match self.phase {
+                Phase::Available => stage == Retry::Download,
+                Phase::Ready => stage == Retry::Install,
+                Phase::Failed => self.retry == Some(stage),
+                _ => false,
+            }
     }
     fn automatic_download(&self, automatic: bool) -> bool {
         automatic
@@ -223,9 +245,7 @@ impl State {
                 view.saved.last_attempt_ms = Some(now());
                 Work::Check
             }
-            UpdateAction::Download { version }
-                if view.phase == Phase::Available && view.matches(&version) =>
-            {
+            UpdateAction::Download { version } if view.allows(Retry::Download, &version) => {
                 let update = self.candidate.clone().ok_or(Failure::Manifest)?;
                 let (tx, rx) = oneshot::channel();
                 self.cancel = Some(tx);
@@ -233,9 +253,7 @@ impl State {
                 view.phase = Phase::Downloading;
                 Work::Download(Box::new(update), rx)
             }
-            UpdateAction::Install { version }
-                if view.phase == Phase::Ready && view.matches(&version) =>
-            {
+            UpdateAction::Install { version } if view.allows(Retry::Install, &version) => {
                 if cfg!(debug_assertions) {
                     return Err(Failure::Unsupported);
                 }
@@ -259,6 +277,7 @@ impl State {
             _ => return Err(Failure::Busy),
         };
         self.job += 1;
+        view.retry = None;
         view.saved.error = None;
         Ok(work)
     }
@@ -313,6 +332,23 @@ impl State {
         }
     }
 
+    fn installed(&mut self, result: Result<()>) {
+        // A successful installation exits the process. Ok here means the user declined.
+        self.view.saved.pending_target = None;
+        self.view.saved.error = result.err();
+        self.view.phase = if result.is_ok() {
+            Phase::Ready
+        } else {
+            Phase::Failed
+        };
+        self.view.retry = match result {
+            Err(Failure::Backend | Failure::Install | Failure::Storage) if self.bytes.is_some() => {
+                Some(Retry::Install)
+            }
+            _ => None,
+        };
+    }
+
     fn downloaded(&mut self, job: u64, result: Result<Vec<u8>>) {
         if self.job != job || self.view.phase != Phase::Downloading {
             return;
@@ -330,6 +366,12 @@ impl State {
                 self.view.phase = Phase::Ready;
             }
             Err(error) => {
+                if matches!(
+                    error,
+                    Failure::Download | Failure::Timeout | Failure::Offline
+                ) {
+                    self.view.retry = Some(Retry::Download);
+                }
                 self.view.phase = Phase::Failed;
                 self.view.saved.error = Some(error);
             }
@@ -494,7 +536,10 @@ fn dispatch(app: &AppHandle, action: UpdateAction, automatic: bool) -> Result<Up
         let manager = app.state::<UpdateManager>();
         match work {
             Work::Check => {
-                let result = source::check_release(&app).await;
+                let known = manager.snapshot().release;
+                let result =
+                    source::check_release(&app, known.as_ref().map(|info| info.version.as_str()))
+                        .await;
                 let snapshot = publish(&app, |s| s.checked(result));
                 if snapshot.automatic_download(automatic) {
                     if let Some(info) = snapshot.release {
@@ -518,11 +563,7 @@ fn dispatch(app: &AppHandle, action: UpdateAction, automatic: bool) -> Result<Up
             }
             Work::Install(update, bytes) => {
                 let result = install::run(&app, *update, bytes).await;
-                publish(&app, |s| {
-                    s.view.phase = Phase::Ready;
-                    s.view.saved.pending_target = None;
-                    s.view.saved.error = result.err();
-                });
+                publish(&app, |s| s.installed(result));
             }
             Work::Save => (),
             Work::None => unreachable!(),
@@ -538,8 +579,10 @@ fn updater_error(error: Error) -> Failure {
     match error {
         Error::Minisign(_) | Error::SignatureUtf8(_) | Error::Base64(_) => Failure::Signature,
         Error::Reqwest(e) if e.is_timeout() => Failure::Timeout,
-        Error::Reqwest(e) if e.is_decode() => Failure::Manifest,
-        Error::Reqwest(_) | Error::ReleaseNotFound => Failure::Offline,
+        Error::Reqwest(e) if e.is_connect() || e.is_body() => Failure::Offline,
+        // The plugin collapses non-success HTTP responses into ReleaseNotFound.
+        // Do not mistake missing release metadata for a transport outage.
+        Error::ReleaseNotFound => Failure::Manifest,
         Error::Network(_) => Failure::Download,
         Error::TargetsNotFound(_)
         | Error::TargetNotFound(_)

@@ -1,0 +1,106 @@
+# Repository variables: DESKTOP_DOWNLOAD_GITEE_ENABLED=true and
+# DESKTOP_DOWNLOAD_GITEE_REPO=ip2a/mcpstore. Keep GITEE_MIRROR_TOKEN in the
+# protected desktop-download-sync environment only after the real-network
+# acceptance gates in the desktop update plan have passed. The token is only
+# ever sent as a request header to gitee.com API endpoints; all readbacks are
+# anonymous.
+name: sync-desktop-downloads-gitee
+
+on:
+  workflow_run:
+    workflows: [release-finalize]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Exact public stable App tag to synchronize again (vX.Y.Z)
+        required: true
+        type: string
+      confirm_latest:
+        description: Confirm that this tag is still the current public stable latest release
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-desktop-downloads-gitee
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    environment: desktop-download-sync
+    if: >-
+      github.repository == 'ip2a/mcpstore' && github.ref == 'refs/heads/main' &&
+      vars.DESKTOP_DOWNLOAD_GITEE_ENABLED == 'true' &&
+      vars.DESKTOP_DOWNLOAD_GITEE_REPO == 'ip2a/mcpstore' &&
+      (
+        (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.confirm_latest)
+      )
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      GITEE_REPO: ${{ vars.DESKTOP_DOWNLOAD_GITEE_REPO }}
+
+    steps:
+      - name: Checkout sync tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Resolve exact stable App tag
+        id: release
+        env:
+          EVENT_TAG: ${{ github.event.workflow_run.head_branch }}
+          EVENT_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          latest=$(gh release view --json tagName --jq .tagName)
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            tag="$INPUT_TAG"
+          else
+            # A tag-triggered run can have a null head_branch. Bind the
+            # current stable tag to the exact commit finalized by this run.
+            tag="${EVENT_TAG:-$latest}"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$tag" != "$latest" ]]; then
+            echo '::error::Expected the latest public stable App tag'
+            exit 1
+          fi
+          commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" = workflow_run && "$commit" != "$EVENT_SHA" ]]; then
+            echo '::error::Latest tag does not match the finalized commit'
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Download only the fixed tag's desktop assets
+        run: |
+          mkdir source
+          gh release download "${{ steps.release.outputs.tag }}" --dir source --clobber \
+            --pattern 'latest.json' \
+            --pattern '*.app.tar.gz' --pattern '*.app.tar.gz.sig' \
+            --pattern '*.msi' --pattern '*.msi.sig' \
+            --pattern '*.exe' --pattern '*.exe.sig' \
+            --pattern '*.deb' --pattern '*.deb.sig' \
+            --pattern '*.AppImage' --pattern '*.AppImage.sig' \
+            --pattern '*.dmg'
+
+      - name: Mirror assets and publish latest.json last
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_MIRROR_TOKEN }}
+          RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          python3 scripts/sync_desktop_downloads_gitee.py \
+            source "${{ steps.release.outputs.tag }}" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITEE_REPO" "$RELEASE_COMMIT"

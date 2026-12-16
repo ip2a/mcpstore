@@ -92,7 +92,7 @@ The GUI is the control plane: manage MCP services and tools, inspect parameters,
 
 The desktop app attaches to the local daemon and web panel or starts bundled copies when needed.
 
-**Desktop updates:** In builds with separate update controls, open **Settings → About** or **App updates** in the tray. Checking does not download a package. Downloads continue while the window is hidden, but quitting discards the package. Save work before confirming installation: local connections may be interrupted. If an independently started daemon or panel blocks installation, stop it from its own terminal or service manager, then reopen the app. For manual updates, use the same installer format from Releases.
+**Desktop updates:** In builds with separate update controls, open **Settings → About** or **App updates** in the tray. A manual check never downloads a package. In update details, retry an interrupted download or skip this version. Closing the dialog does not skip it. Downloads continue while the window is hidden, but quitting discards the package. Save work before confirming installation: local connections may be interrupted. If an independently started daemon or panel blocks installation, stop it from its own terminal or service manager, then reopen the app. For manual updates, use the same installer format from Releases.
 
 **Windows 2.3.3:** Save work before checking for updates. This older client may start installation and exit immediately.
 

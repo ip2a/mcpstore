@@ -28,6 +28,19 @@ PLATFORM_KEYS = {
 }
 
 
+def installer_names(version: str) -> dict[str, str]:
+    # Keep the signed desktop client's exact target-to-filename contract.
+    return {
+        "darwin-aarch64": "mcpstore.app.tar.gz",
+        "windows-x86_64-msi": f"mcpstore_{version}_x64_en-US.msi",
+        "windows-x86_64-nsis": f"mcpstore_{version}_x64-setup.exe",
+        "linux-x86_64-deb": f"mcpstore_{version}_amd64.deb",
+        "linux-aarch64-deb": f"mcpstore_{version}_arm64.deb",
+        "linux-x86_64-appimage": f"mcpstore_{version}_amd64.AppImage",
+        "linux-aarch64-appimage": f"mcpstore_{version}_aarch64.AppImage",
+    }
+
+
 def _validate_notes(notes: dict[str, list[str]]) -> dict[str, list[str]]:
     if not isinstance(notes, dict) or set(notes) != {"zh", "en"}:
         raise ValueError("Release notes must contain exactly zh and en")
@@ -85,6 +98,7 @@ def validate_manifest(manifest: dict, tag: str | None = None) -> None:
     platforms = manifest.get("platforms")
     if not isinstance(platforms, dict) or set(platforms) != PLATFORM_KEYS:
         raise ValueError("Updater manifest must contain exactly the seven desktop platform keys")
+    expected = installer_names(version)
     for key, platform in platforms.items():
         if not isinstance(platform, dict):
             raise ValueError(f"Invalid platform entry: {key}")
@@ -92,6 +106,8 @@ def validate_manifest(manifest: dict, tag: str | None = None) -> None:
         parsed = urlsplit(url) if isinstance(url, str) else None
         if parsed is None or parsed.scheme != "https" or not parsed.netloc:
             raise ValueError(f"Platform {key} requires an absolute HTTPS URL")
+        if parsed.path.rsplit("/", 1)[-1] != expected[key] or parsed.query or parsed.fragment:
+            raise ValueError(f"Unexpected installer for {key}: expected {expected[key]}")
         if not isinstance(platform.get("signature"), str) or not platform["signature"].strip():
             raise ValueError(f"Platform {key} requires a non-empty signature")
 

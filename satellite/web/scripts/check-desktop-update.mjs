@@ -14,6 +14,7 @@ const {
   updateDownloadPercent,
   updateFailureFromUnknown,
   updatePrimaryAction,
+  updateRetryAction,
 } = await jiti.import(`${WEB}/src/features/settings/desktop-update.tsx`)
 
 function snapshot(phase, overrides = {}) {
@@ -56,6 +57,19 @@ assert.deepEqual(updatePrimaryAction(snapshot("ready", { error: "offline" })), {
 })
 assert.equal(updatePrimaryAction(snapshot("downloading")), null)
 assert.equal(updatePrimaryAction(snapshot("installing")), null)
+
+assert.deepEqual(updateRetryAction(snapshot("failed", { retry: "download" })), {
+  kind: "download",
+  version: "2.4.0",
+})
+assert.deepEqual(updateRetryAction(snapshot("failed", { retry: "install" })), {
+  kind: "install",
+  version: "2.4.0",
+})
+assert.equal(updateRetryAction(snapshot("failed")), null)
+assert.equal(updateRetryAction(snapshot("failed", { retry: null })), null)
+assert.equal(updateRetryAction(snapshot("failed", { retry: "other" })), null)
+assert.equal(updateRetryAction(snapshot("failed", { retry: "download", release: null })), null)
 
 assert.equal(canCancelDownload(snapshot("downloading")), true)
 assert.equal(canCancelDownload(snapshot("downloading", { verifying: true })), true)

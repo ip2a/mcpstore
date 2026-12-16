@@ -1,13 +1,15 @@
 {
-  "version": "2.3.3",
+  "version": "2.3.4",
   "zh": [
-    "修复连接实例时服务列表卡住的问题，避免标准输入输出握手阻塞后台执行。",
-    "完善客户端配置导入、鉴权和文件系统服务管理。",
-    "Windows 旧版用户请先保存工作再检查更新；旧版安装流程可能直接退出应用。"
+    "检查、下载和安装现在分开进行。下载可以取消，安装前会再次确认。",
+    "可在设置中开启后台自动下载。下载完成后会验证签名，网络中断后可重试。",
+    "修复 Windows 安装和运行时弹出控制台窗口的问题。",
+    "从旧版 Windows 客户端升级前请先保存工作，旧版更新器可能直接退出应用。"
   ],
   "en": [
-    "Fix service-list stalls while connecting instances and waiting for stdio process handshakes.",
-    "Improve client configuration import, authentication, and filesystem service management.",
-    "Windows users on older versions: save your work before checking for updates; the legacy installer may exit the app."
+    "Check, download and install separately. Cancel a download or wait to confirm installation when ready.",
+    "Enable background downloads in Settings. Packages are verified after download, and interrupted downloads can be retried.",
+    "Fix console windows appearing during installation and startup on Windows.",
+    "Save your work before updating from an older Windows client. Its updater may exit the app immediately."
   ]
 }

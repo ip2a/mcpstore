@@ -66,6 +66,8 @@ export type ReleaseInfo = {
   notesZh: string[]
   notesEn: string[]
   publishedAt: string | null
+  manualUrl?: string | null
+  mirrorUrl?: string | null
 }
 
 export type UpdateSnapshot = {
@@ -85,6 +87,7 @@ export type UpdateSnapshot = {
   daemonVersion: string | null
   verifying?: boolean
   switchedSource?: boolean
+  retry?: "download" | "install" | null
 }
 
 export type UpdateAction =
@@ -150,6 +153,14 @@ export function updatePrimaryAction(snapshot: UpdateSnapshot | null): UpdateActi
 
 export function canCancelDownload(snapshot: UpdateSnapshot | null): boolean {
   return snapshot?.phase === "downloading"
+}
+
+export function updateRetryAction(snapshot: UpdateSnapshot | null): UpdateAction | null {
+  const version = snapshot?.release?.version
+  if (!version) return null
+  if (snapshot?.retry === "download") return { kind: "download", version }
+  if (snapshot?.retry === "install") return { kind: "install", version }
+  return null
 }
 
 export function updateDownloadPercent(snapshot: UpdateSnapshot): number | null {
@@ -323,6 +334,10 @@ function primaryLabel(action: UpdateAction, t: ReturnType<typeof useI18n>["t"]) 
   }
 }
 
+function retryLabel(action: UpdateAction, t: ReturnType<typeof useI18n>["t"]) {
+  return action.kind === "install" ? t("retryInstall") : t("retryDownload")
+}
+
 function releaseUrl(version: string) {
   return /^\d+\.\d+\.\d+$/.test(version)
     ? `https://github.com/ip2a/mcpstore/releases/tag/v${version}`
@@ -463,9 +478,11 @@ export function DesktopUpdateDialog() {
   const { language, t } = useI18n()
   const { snapshot, actionError, pending, detailsOpen, setDetailsOpen, act } = useDesktopUpdate()
   const primary = updatePrimaryAction(snapshot)
+  const retry = updateRetryAction(snapshot)
   const error = actionError ?? snapshot?.error ?? null
   const release = snapshot?.release
   const notes = language === "zh" ? release?.notesZh : release?.notesEn
+  const allowDirectDownload = error !== "signature" && error !== "manifest"
   const officialUrl = release
     ? releaseUrl(release.version)
     : "https://github.com/ip2a/mcpstore/releases/latest"
@@ -530,6 +547,9 @@ export function DesktopUpdateDialog() {
                     })}
                   </p>
                 ) : null}
+                {error === "signature" ? (
+                  <p className="text-xs text-muted-foreground">{t("updateSignatureGuidance")}</p>
+                ) : null}
               </div>
             ) : null}
             {notes?.length ? (
@@ -542,16 +562,42 @@ export function DesktopUpdateDialog() {
                 </ul>
               </section>
             ) : null}
-            {officialUrl ? (
-              <a
-                href={officialUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-2 text-sm text-primary underline-offset-4 hover:underline"
-              >
-                <DownloadIcon className="size-4" aria-hidden="true" />
-                {t("officialUpdateDetails")}
-              </a>
+            {officialUrl || release?.manualUrl || release?.mirrorUrl ? (
+              <div className="flex flex-wrap gap-x-4 gap-y-1">
+                {officialUrl ? (
+                  <a
+                    href={officialUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-2 text-sm text-primary underline-offset-4 hover:underline"
+                  >
+                    <DownloadIcon className="size-4" aria-hidden="true" />
+                    {t("officialUpdateDetails")}
+                  </a>
+                ) : null}
+                {allowDirectDownload && release?.manualUrl ? (
+                  <a
+                    href={release.manualUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-2 text-sm text-primary underline-offset-4 hover:underline"
+                  >
+                    <DownloadIcon className="size-4" aria-hidden="true" />
+                    {t("manualDownload")}
+                  </a>
+                ) : null}
+                {allowDirectDownload && release?.mirrorUrl ? (
+                  <a
+                    href={release.mirrorUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-2 text-sm text-primary underline-offset-4 hover:underline"
+                  >
+                    <DownloadIcon className="size-4" aria-hidden="true" />
+                    {t("mirrorDownload")}
+                  </a>
+                ) : null}
+              </div>
             ) : null}
           </div>
         ) : (
@@ -571,7 +617,7 @@ export function DesktopUpdateDialog() {
                 disabled={pending}
                 onClick={() => void act(later).then((ok) => ok && setDetailsOpen(false))}
               >
-                {t("later")}
+                {t("skipVersion")}
               </Button>
             ) : null}
           </div>
@@ -584,6 +630,16 @@ export function DesktopUpdateDialog() {
                 onClick={() => void act({ kind: "cancel" })}
               >
                 {t("cancelDownload")}
+              </Button>
+            ) : null}
+            {retry ? (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={pending}
+                onClick={() => void act(retry)}
+              >
+                {retryLabel(retry, t)}
               </Button>
             ) : null}
             {primary ? (
