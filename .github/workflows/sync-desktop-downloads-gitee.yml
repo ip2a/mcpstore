@@ -1,9 +1,12 @@
 # Repository variables: DESKTOP_DOWNLOAD_GITEE_ENABLED=true and
-# DESKTOP_DOWNLOAD_GITEE_REPO=ip2a/mcpstore. Keep GITEE_MIRROR_TOKEN in the
-# protected desktop-download-sync environment only after the real-network
-# acceptance gates in the desktop update plan have passed. The token is only
-# ever sent as a request header to gitee.com API endpoints; all readbacks are
-# anonymous.
+# DESKTOP_DOWNLOAD_GITEE_REPO=ip2a/mcpstore; GITEE_MIRROR_TOKEN lives in the
+# protected desktop-download-sync environment. Gitee throttles anonymous
+# release downloads from datacenter IPs, so byte-level readback acceptance
+# cannot run on a hosted runner: CI syncs structure with --ci (uploads,
+# attachment URLs, updater pointer via the API), and full anonymous readback
+# acceptance runs from a China network with the same script without --ci.
+# The token is only ever sent as a request header to gitee.com API endpoints;
+# runner-mode readbacks use the API, not asset downloads.
 name: sync-desktop-downloads-gitee
 
 on:
@@ -101,6 +104,6 @@ jobs:
           GITEE_TOKEN: ${{ secrets.GITEE_MIRROR_TOKEN }}
           RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
         run: |
-          python3 scripts/sync_desktop_downloads_gitee.py \
+          python3 scripts/sync_desktop_downloads_gitee.py --ci \
             source "${{ steps.release.outputs.tag }}" \
             "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITEE_REPO" "$RELEASE_COMMIT"

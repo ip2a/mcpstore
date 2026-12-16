@@ -246,6 +246,44 @@ class SyncDesktopDownloadsGiteeTest(TestCase):
             )
             self.assertEqual(json.loads(gitee.published_pointer()), pointer)
 
+    def test_runner_mode_skips_byte_readbacks_but_publishes_the_same_pointer(self):
+        with TemporaryDirectory() as temp:
+            source, _ = make_source(Path(temp))
+            runner = FakeGitee()
+            seed_release(runner, source)
+            runner.objects = {}  # any byte readback would explode
+            pointer = sync_downloads_gitee(
+                source, TAG, REPO, runner, lambda _tag: None, verify_bytes=False
+            )
+            self.assertEqual(
+                [event for event in runner.events if event.startswith("upload:")], []
+            )
+            self.assertEqual(json.loads(runner.published_pointer()), pointer)
+            # The runner publishes exactly what a full run publishes, so runs
+            # may interleave across modes without a manifest conflict.
+            full = FakeGitee()
+            seed_release(full, source)
+            sync_downloads_gitee(source, TAG, REPO, full, lambda _tag: None)
+            self.assertEqual(
+                full.published_pointer(), runner.published_pointer()
+            )
+
+    def test_runner_mode_still_fails_on_a_tampered_attachment_url(self):
+        with TemporaryDirectory() as temp:
+            source, _ = make_source(Path(temp))
+            gitee = FakeGitee()
+            seed_release(gitee, source)
+            release_id = gitee.releases[TAG]["id"]
+            gitee.attachments[release_id][0]["browser_download_url"] = (
+                f"https://gitee.com/{GITEE_REPO}/releases/download/v9.9.9/"
+                + gitee.attachments[release_id][0]["name"]
+            )
+            with self.assertRaisesRegex(ValueError, "Unexpected Gitee attachment URL"):
+                sync_downloads_gitee(
+                    source, TAG, REPO, gitee, lambda _tag: None, verify_bytes=False
+                )
+            self.assertNotIn(f"publish:{UPDATER_PATH}", gitee.events)
+
     def test_existing_attachment_with_different_content_fails_loudly(self):
         with TemporaryDirectory() as temp:
             source, _ = make_source(Path(temp))
