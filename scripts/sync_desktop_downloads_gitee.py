@@ -99,8 +99,14 @@ class GiteeRepo:
         _, body = self._request(f"{self.api}/releases/tags/{quote(tag)}")
         return body if isinstance(body, dict) else None
 
-    def create_release(self, tag: str, *, body: str) -> dict:
-        payload = {"tag_name": tag, "name": tag, "body": body, "prerelease": False}
+    def create_release(self, tag: str, *, body: str, commit: str) -> dict:
+        payload = {
+            "tag_name": tag,
+            "name": tag,
+            "body": body,
+            "prerelease": False,
+            "target_commitish": commit,
+        }
         _, created = self._request(f"{self.api}/releases", method="POST", authed=True, json_body=payload)
         return created
 
@@ -308,6 +314,7 @@ def sync_downloads_gitee(
     if release is None:
         release = gitee.create_release(
             tag,
+            commit=commit,
             body=(
                 f"Desktop installers mirrored from {repo_url}/releases/tag/{tag}; "
                 "see the GitHub release for the full notes."
