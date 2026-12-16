@@ -195,6 +195,8 @@ def _reconcile_attachments(
     upload_names: set[str],
     assets: dict[str, Path],
     readback: Path,
+    *,
+    verify_bytes: bool = True,
 ) -> dict[str, str]:
     """Upload missing attachments; never overwrite. Existing attachment names
     are verified byte-identical by anonymous readback instead of re-uploaded,
@@ -217,10 +219,11 @@ def _reconcile_attachments(
         url = entry["browser_download_url"]
         if url != f"{gitee.download_prefix}{tag}/{quote(name)}":
             raise ValueError(f"Unexpected Gitee attachment URL for {name}: {url!r}")
-        downloaded = readback / f"asset-{index}"
-        gitee.download(url, downloaded)
-        _verify_readback(assets[name], downloaded, name)
         urls[name] = url
+        if verify_bytes:
+            downloaded = readback / f"asset-{index}"
+            gitee.download(url, downloaded)
+            _verify_readback(assets[name], downloaded, name)
     return urls
 
 
@@ -298,6 +301,7 @@ def sync_downloads_gitee(
     confirm_latest: Callable[[str], None],
     *,
     commit: str,
+    verify_bytes: bool = True,
     raw_attempts: int = 5,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
@@ -329,7 +333,10 @@ def sync_downloads_gitee(
             upload_names.update({name, name + ".sig"})
 
     with TemporaryDirectory() as temp:
-        urls = _reconcile_attachments(gitee, tag, release["id"], upload_names, assets, Path(temp))
+        urls = _reconcile_attachments(
+            gitee, tag, release["id"], upload_names, assets, Path(temp),
+            verify_bytes=verify_bytes,
+        )
         # A queued older run must not replace a newer release's pointer.
         confirm_latest(tag)
         mirrored = copy.deepcopy(manifest)
@@ -340,7 +347,19 @@ def sync_downloads_gitee(
         _publish_updater_pointer(gitee, tag, mirrored)
 
     expected = (json.dumps(mirrored, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    _verify_raw_manifest(gitee, expected, attempts=raw_attempts, sleep=sleep)
+    if verify_bytes:
+        _verify_raw_manifest(gitee, expected, attempts=raw_attempts, sleep=sleep)
+    else:
+        # Gitee throttles anonymous release downloads from datacenter IPs, so a
+        # runner cannot read the assets back. Runner mode only re-checks the
+        # pointer through the API; full byte-level acceptance runs from a China
+        # network with the same script and no --ci.
+        published = gitee.get_file(UPDATER_BRANCH, UPDATER_PATH)
+        if published is None or base64.b64decode(
+            "".join(published["content"].split())
+        ) != expected:
+            raise ValueError("The Gitee updater pointer does not serve the expected manifest")
+        print(f"[ok] {gitee.raw_url()} serves the new manifest (API readback)")
     return mirrored
 
 
@@ -351,12 +370,23 @@ def main() -> None:
     parser.add_argument("repo_url", help="GitHub repository URL the release was downloaded from")
     parser.add_argument("gitee_repo", help="Gitee repository to mirror into, as owner/name")
     parser.add_argument("commit", help="GitHub commit resolved from this stable tag")
+    parser.add_argument(
+        "--ci",
+        action="store_true",
+        help="runner mode: Gitee throttles anonymous release downloads from "
+        "datacenter IPs, so skip byte readbacks and only re-check the updater "
+        "pointer through the API; full anonymous readback acceptance runs from "
+        "a China network with the same script and no --ci",
+    )
     token = os.environ.pop("GITEE_TOKEN", None)
     if not token:
         raise SystemExit("[error] GITEE_TOKEN is required for the explicitly configured Gitee mirror")
     args = parser.parse_args()
     gitee = GiteeRepo(args.gitee_repo, token)
-    sync_downloads_gitee(args.source, args.tag, args.repo_url, gitee, confirm_latest_release, commit=args.commit)
+    sync_downloads_gitee(
+        args.source, args.tag, args.repo_url, gitee, confirm_latest_release,
+        commit=args.commit, verify_bytes=not args.ci,
+    )
     print(f"[ok] synchronized {args.tag} to gitee.com/{gitee.repo}; {gitee.raw_url()} was published last")
 
 
