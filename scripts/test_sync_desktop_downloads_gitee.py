@@ -73,7 +73,7 @@ class FakeGitee:
     def get_release_by_tag(self, tag):
         return self.releases.get(tag)
 
-    def create_release(self, tag, *, body):
+    def create_release(self, tag, *, body, commit):
         assert tag not in self.releases, "would recreate an existing release"
         release = {
             "id": 100 + len(self.releases),
@@ -81,7 +81,7 @@ class FakeGitee:
             "name": tag,
             "body": body,
             "prerelease": False,
-            "target_commitish": "a" * 40,
+            "target_commitish": commit,
         }
         self.releases[tag] = release
         self.attachments[release["id"]] = []
@@ -169,7 +169,7 @@ def make_source(root: Path) -> tuple[Path, dict]:
 
 
 def seed_release(gitee: FakeGitee, source: Path, *, attachments: bool = True):
-    gitee.create_release(TAG, body="pre-existing release")
+    gitee.create_release(TAG, body="pre-existing release", commit="a" * 40)
     if attachments:
         for name in EXPECTED_UPLOADS:
             origin = source / name
@@ -308,7 +308,7 @@ class SyncDesktopDownloadsGiteeTest(TestCase):
         with TemporaryDirectory() as temp:
             source, _ = make_source(Path(temp))
             gitee = FakeGitee()
-            gitee.create_release(TAG, body="pre-existing release")
+            gitee.create_release(TAG, body="pre-existing release", commit="a" * 40)
             gitee.branch = UPDATER_BRANCH
             gitee.files[(UPDATER_BRANCH, UPDATER_PATH)] = {
                 "sha": "blob-old",
@@ -356,7 +356,7 @@ class SyncDesktopDownloadsGiteeTest(TestCase):
             ):
                 with self.subTest(field=field):
                     gitee = FakeGitee()
-                    release = gitee.create_release(TAG, body="broken")
+                    release = gitee.create_release(TAG, body="broken", commit="a" * 40)
                     release[field] = value
                     with self.assertRaisesRegex(
                         ValueError, "not a public stable release"
@@ -370,7 +370,7 @@ class SyncDesktopDownloadsGiteeTest(TestCase):
             run.return_value.returncode = 0
             run.return_value.stdout = "302"
             with self.assertRaisesRegex(RuntimeError, "HTTP 302"):
-                gitee.create_release(TAG, body="test")
+                gitee.create_release(TAG, body="test", commit="a" * 40)
             self.assertNotIn("test-secret", str(run.call_args.args))
             self.assertNotIn("-L", run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["input"], "Authorization: Bearer test-secret\n")
