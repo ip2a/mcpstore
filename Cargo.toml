@@ -20,7 +20,7 @@ toml = "0.8"
 toml_edit = { version = "0.22", features = ["serde"] }
 fs2 = "0.4"
 tempfile = "3"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
 thiserror = "2.0"
 tracing = "0.1"
 async-trait = "0.1"
