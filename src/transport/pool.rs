@@ -27,11 +27,6 @@ use crate::transport::{
 /// stampede the machine (R3: 26 parallel connects starved 10 services into
 /// a silent, unlogged hang).
 pub(crate) const CONNECT_MAX_PARALLEL: usize = 4;
-/// Hard ceiling on one connect attempt end to end — window queue, gate-held
-/// span (OAuth discovery, transport connect, startup probe, tool sync), and
-/// the terminal-failure cleanup. Anything still inside when it elapses is
-/// recorded as a terminal failure — no eternal `starting`, panel-visible.
-pub(crate) const CONNECT_HARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 pub struct ConnectionPool {
     /// One mutex per connection: transport-level awaits (connect, disconnect,
@@ -117,12 +112,6 @@ impl ConnectionPool {
     /// drain at once (see CONNECT_MAX_PARALLEL).
     pub(crate) fn connect_window(&self) -> Arc<tokio::sync::Semaphore> {
         Arc::clone(&self.connect_window)
-    }
-
-    /// Hard ceiling on one connect attempt end to end (see
-    /// CONNECT_HARD_TIMEOUT).
-    pub(crate) fn connect_hard_timeout() -> std::time::Duration {
-        CONNECT_HARD_TIMEOUT
     }
 
     pub(crate) fn attach_supervisor(&self, supervisor: Arc<InstanceSupervisor>) {

@@ -5216,6 +5216,267 @@ async fn connect_service_times_out_hanging_stdio_startup() {
     std::fs::remove_dir_all(fixture_dir).ok();
 }
 
+/// The CLI suite's stdio MCP fixture, reused so a test connect runs a real
+/// handshake without a second copy of the script.
+fn working_stdio_config() -> ServerConfig {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut config = stdio_config();
+    config.command = Some("python3".to_string());
+    config.args = vec![
+        root.join("satellite/cli/tests/fixtures/mock_mcp_server.py")
+            .display()
+            .to_string(),
+    ];
+    config.env.insert(
+        "PYTHONPATH".to_string(),
+        format!(
+            "{}:{}",
+            root.join("satellite/python").display(),
+            root.join("satellite/cli/tests/fixtures").display()
+        ),
+    );
+    config
+}
+
+fn budget_cleanup_store(namespace: &str) -> std::sync::Arc<MCPStore> {
+    MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(temp_config_path()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some(namespace.to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap()
+}
+
+fn budget_timeout_error() -> crate::error::Error {
+    crate::error::Error::new(
+        crate::error::FailureCode::ConnectionTimedOut,
+        "connect hard timeout (test repro)".to_string(),
+    )
+}
+
+/// The timeout of one attempt must not tear down the connection another
+/// same-instance attempt established, nor fail a connected instance.
+#[tokio::test]
+async fn connect_budget_cleanup_spares_a_completed_same_instance_attempt() {
+    let store = budget_cleanup_store("test-budget-cleanup-winner");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service("good", working_stdio_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("good");
+    store.connect_service(instance_id).await.unwrap();
+    assert!(store.kernel.execution.pool.is_connected(instance_id).await);
+
+    store
+        .record_connect_budget_failure(instance_id, &budget_timeout_error(), Duration::from_secs(5))
+        .await;
+
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.phase,
+        crate::state::RuntimePhase::Running,
+        "a timed-out waiter must not fail a connected instance: {state:?}"
+    );
+    assert!(state.failure.is_none(), "{state:?}");
+    assert!(
+        store.kernel.execution.pool.is_connected(instance_id).await,
+        "a timed-out waiter must not disconnect the winner's connection"
+    );
+    std::fs::remove_file(path).ok();
+}
+
+/// The terminal bookkeeping of a timed-out attempt serializes on the
+/// same-instance gate: while an attempt is in flight the waiter changes
+/// nothing; once it holds the gate, the failure lands as terminal state.
+#[tokio::test]
+async fn connect_budget_cleanup_waits_for_the_same_instance_gate() {
+    let store = budget_cleanup_store("test-budget-cleanup-gate");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service("pending", working_stdio_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("pending");
+    // Simulate an attempt in flight: gate held, phase Starting.
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            instance_id,
+            crate::state::ServiceStateEvent::StartRequested,
+            MCPStore::now_timestamp(),
+        )
+        .await
+        .unwrap();
+    let gate = store.kernel.execution.pool.connect_guard(instance_id).await;
+    let held = gate.lock().await;
+
+    let cleanup = tokio::spawn({
+        let store = store.clone();
+        let error = budget_timeout_error();
+        async move {
+            store
+                .record_connect_budget_failure(instance_id, &error, Duration::from_secs(10))
+                .await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !cleanup.is_finished(),
+        "cleanup must wait for the in-flight attempt's gate"
+    );
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.phase,
+        crate::state::RuntimePhase::Starting,
+        "a gate-held attempt's state must not be failed by the timed-out waiter"
+    );
+    drop(held);
+    cleanup.await.unwrap();
+
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.phase, crate::state::RuntimePhase::Stopped);
+    assert!(state.failure.is_some(), "{state:?}");
+    std::fs::remove_file(path).ok();
+}
+
+/// Cleanup is bounded end to end: when a live attempt holds the gate past
+/// the budget, the waiter gives up and leaves the state to that attempt.
+#[tokio::test]
+async fn connect_budget_cleanup_gives_up_within_its_budget() {
+    let store = budget_cleanup_store("test-budget-cleanup-bound");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service("stuck", hanging_stdio_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("stuck");
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            instance_id,
+            crate::state::ServiceStateEvent::StartRequested,
+            MCPStore::now_timestamp(),
+        )
+        .await
+        .unwrap();
+    let gate = store.kernel.execution.pool.connect_guard(instance_id).await;
+    let held = gate.lock().await;
+
+    let started = Instant::now();
+    store
+        .record_connect_budget_failure(instance_id, &budget_timeout_error(), Duration::from_millis(300))
+        .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "cleanup must give up within its budget, took {elapsed:?}"
+    );
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.phase,
+        crate::state::RuntimePhase::Starting,
+        "a live attempt owns the state; the waiter must not touch it"
+    );
+    drop(held);
+    std::fs::remove_file(path).ok();
+}
+
+/// The hard connect budget fires ahead of the inner handshake timeout and
+/// drains the attempt to a terminal, queryable failure with no lingering
+/// pool entry.
+#[tokio::test]
+async fn connect_hard_timeout_records_terminal_failure_within_budget() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-hard-timeout-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let path = fixture_dir.join("mcp.json").to_string_lossy().to_string();
+    let app_path = fixture_dir.join("config.toml");
+    std::fs::write(
+        &app_path,
+        "[health_check]\nstartup_timeout = 30\nstartup_hard_timeout = 30\nconnect_hard_timeout = 2\n",
+    )
+    .unwrap();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-hard-timeout-terminal".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    store
+        .add_service("hanging", hanging_stdio_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("hanging");
+
+    let started = Instant::now();
+    let error = store.connect_service(instance_id).await.unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the hard budget must fire ahead of the 30s handshake budget, took {elapsed:?}"
+    );
+    assert!(matches!(
+        error.code(),
+        crate::error::FailureCode::ConnectionTimedOut
+    ));
+    assert!(error.to_string().contains("hard timeout"), "{error}");
+
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.phase, crate::state::RuntimePhase::Stopped);
+    assert_eq!(state.health, crate::state::HealthState::Unhealthy);
+    assert!(state.failure.is_some(), "{state:?}");
+    assert!(
+        !store.kernel.execution.pool.contains(instance_id).await,
+        "the timed-out attempt must leave no pool entry behind"
+    );
+
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
 #[tokio::test]
 async fn automatic_retry_respects_backoff_and_enters_half_open_when_due() {
     let path = temp_config_path();

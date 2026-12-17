@@ -168,8 +168,15 @@ impl MCPStore {
         // paths below park forever when a quit streamable-http worker swallows
         // the disconnect ack (live wedge: linear stayed `starting` for hours
         // because `record_failure` never ran after `connect failed`).
+        let hard_budget = std::time::Duration::from_secs(
+            self.kernel
+                .runtime
+                .runtime_config
+                .connect_hard_timeout_secs
+                .max(1) as u64,
+        );
         let result = tokio::time::timeout(
-            crate::transport::client::ConnectionPool::connect_hard_timeout(),
+            hard_budget,
             async {
                 tracing::info!(%instance_id, "[CONNECT] queued for the connect window");
                 // Underscore binding: unnamed drops immediately, plain name
@@ -193,44 +200,69 @@ impl MCPStore {
         match result {
             Ok(inner) => inner,
             Err(_) => {
-                let budget = crate::transport::client::ConnectionPool::connect_hard_timeout();
                 tracing::error!(
                     %instance_id,
-                    budget_secs = budget.as_secs(),
+                    budget_secs = hard_budget.as_secs(),
                     "[CONNECT] hard timeout: connect span exceeded the budget; recording terminal failure"
                 );
                 let error = Error::new(
                     FailureCode::ConnectionTimedOut,
                     format!(
                         "service instance connect hard timeout: {instance_id}, budget={}s",
-                        budget.as_secs()
+                        hard_budget.as_secs()
                     ),
                 );
-                let cleanup = tokio::time::timeout(budget, async {
-                    self.kernel
-                        .execution
-                        .pool
-                        .disconnect(instance_id)
-                        .await
-                        .ok();
-                    if let Err(record_error) = self.record_failure(instance_id, &error).await {
-                        // A rejected transition (e.g. desired stopped) must not
-                        // mask the real cause: the caller still gets the timeout.
-                        tracing::warn!(
-                            %instance_id,
-                            "[CONNECT] could not record hard-timeout failure: {record_error}"
-                        );
-                    }
-                })
-                .await;
-                if cleanup.is_err() {
-                    tracing::error!(
-                        %instance_id,
-                        "[CONNECT] hard-timeout cleanup itself exceeded the budget; terminal failure returned without state record"
-                    );
-                }
+                self.record_connect_budget_failure(instance_id, &error, hard_budget)
+                    .await;
                 Err(error)
             }
+        }
+    }
+
+    /// Terminal bookkeeping for a connect attempt whose hard budget elapsed,
+    /// bounded by `budget` end to end. The caller still returns the timeout
+    /// error regardless of what this achieves.
+    ///
+    /// Ordering under the same-instance gate: a waiter that timed out must
+    /// not tear down or fail a connection a coalesced attempt has already
+    /// completed, so the gate serializes against any in-flight attempt; the
+    /// winner check then reads the state the winner left behind. Only a
+    /// genuinely connected-less attempt gets the terminal record plus
+    /// transport teardown.
+    pub(crate) async fn record_connect_budget_failure(
+        &self,
+        instance_id: InstanceId,
+        error: &Error,
+        budget: std::time::Duration,
+    ) {
+        let cleanup = tokio::time::timeout(budget, async {
+            let gate = self.kernel.execution.pool.connect_guard(instance_id).await;
+            let _gate = gate.lock().await;
+            if self.kernel.execution.pool.is_connected(instance_id).await {
+                tracing::info!(
+                    %instance_id,
+                    "[CONNECT] hard timeout was the waiter's budget; a coalesced attempt completed this instance — leaving it running"
+                );
+                return;
+            }
+            if let Err(record_error) = self.record_failure(instance_id, error).await {
+                // A rejected transition (e.g. desired stopped) must not
+                // mask the real cause: the caller still gets the timeout.
+                tracing::warn!(
+                    %instance_id,
+                    "[CONNECT] could not record hard-timeout failure: {record_error}"
+                );
+            }
+            // Terminal failure: tear down AND drop the pool entry — nothing
+            // is left for reuse; the next attempt rebuilds from scratch.
+            self.kernel.execution.pool.remove(instance_id).await.ok();
+        })
+        .await;
+        if cleanup.is_err() {
+            tracing::error!(
+                %instance_id,
+                "[CONNECT] hard-timeout cleanup itself exceeded the budget; terminal failure returned without state record"
+            );
         }
     }
 

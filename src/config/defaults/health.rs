@@ -69,3 +69,7 @@ pub(in crate::config) fn default_half_open_success_rate_threshold() -> f64 {
 pub(in crate::config) fn default_reconnect_hard_timeout() -> f64 {
     900.0
 }
+
+pub(in crate::config) fn default_connect_hard_timeout() -> f64 {
+    90.0
+}

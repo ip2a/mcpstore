@@ -127,4 +127,11 @@ pub(super) fn validate_health_check_config(health: &HealthCheckConfig, errors: &
         7200.0,
         errors,
     );
+    validate_range_f64(
+        "health_check.connect_hard_timeout",
+        health.connect_hard_timeout,
+        1.0,
+        7200.0,
+        errors,
+    );
 }

@@ -6,6 +6,7 @@ use crate::store::{CoreDiagnosticsOptions, MCPStore};
 pub(crate) struct StoreRuntimeConfig {
     pub(crate) connect_timeout_secs: i64,
     pub(crate) connect_timeout_stdio_secs: i64,
+    pub(crate) connect_hard_timeout_secs: i64,
     pub(crate) retry_backoff_base_secs: i64,
     pub(crate) retry_backoff_max_secs: i64,
     pub(crate) reconnect_hard_timeout_secs: i64,
@@ -60,6 +61,7 @@ impl StoreRuntimeConfig {
         Self {
             connect_timeout_secs: ceil_seconds(health.startup_timeout, 1),
             connect_timeout_stdio_secs: ceil_seconds(health.startup_hard_timeout, 1),
+            connect_hard_timeout_secs: ceil_seconds(health.connect_hard_timeout, 1),
             retry_backoff_base_secs: ceil_seconds(health.backoff_base, 1),
             retry_backoff_max_secs: ceil_seconds(health.backoff_max, 1),
             reconnect_hard_timeout_secs: ceil_seconds(health.reconnect_hard_timeout, 1),
