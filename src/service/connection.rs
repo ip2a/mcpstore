@@ -966,8 +966,23 @@ impl MCPStore {
         let connect_gate = self.kernel.execution.pool.connect_guard(instance_id).await;
         let _connect_gate = connect_gate.lock().await;
         // This span now owns the instance's connect state: later timeout
-        // cleanups compare against this number.
-        attempt.claim(self.kernel.execution.pool.claim_connect_attempt(instance_id));
+        // cleanups compare against this number. The claim floors at the
+        // attempt the persisted state already follows — after a reload the
+        // in-process counter restarts at zero while the state carries the
+        // previous life's number, and a claim below that floor would make
+        // the state machine refuse this attempt's verdict as stale.
+        let persisted_attempt = self
+            .kernel
+            .control
+            .state
+            .get(instance_id)
+            .await?
+            .map(|state| state.connect_attempt)
+            .unwrap_or(0);
+        attempt.claim(self.kernel.execution.pool.claim_connect_attempt(
+            instance_id,
+            persisted_attempt,
+        ));
         let lifecycle_phase = if automatic_retry {
             crate::state::FailurePhase::Recovery
         } else {

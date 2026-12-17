@@ -219,9 +219,16 @@ impl ConnectionPool {
     /// Claim the next attempt number for one instance. Called by a connect
     /// span right after it acquires the same-instance gate — the claim is
     /// what makes the attempt the current owner of the instance's state.
-    pub(crate) fn claim_connect_attempt(&self, instance_id: InstanceId) -> u64 {
+    /// `floor` is the attempt number the persisted state already follows
+    /// (it survives a reload that resets this in-process counter): the
+    /// claim never re-issues a number the state has already followed, or
+    /// the state machine would refuse this attempt's verdict as stale.
+    pub(crate) fn claim_connect_attempt(&self, instance_id: InstanceId, floor: u64) -> u64 {
         let mut attempts = self.connect_attempts.lock().unwrap();
-        let entry = attempts.entry(instance_id).or_insert(0);
+        let entry = attempts.entry(instance_id).or_insert(floor);
+        if *entry < floor {
+            *entry = floor;
+        }
         *entry = entry.saturating_add(1);
         *entry
     }

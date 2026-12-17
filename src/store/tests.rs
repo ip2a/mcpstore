@@ -5403,7 +5403,7 @@ async fn connect_budget_cleanup_adjudicates_without_the_gate() {
         .await
         .unwrap();
     assert_eq!(
-        store.kernel.execution.pool.claim_connect_attempt(instance_id),
+        store.kernel.execution.pool.claim_connect_attempt(instance_id, 0),
         1
     );
     let gate = store.kernel.execution.pool.connect_guard(instance_id).await;
@@ -5457,12 +5457,12 @@ async fn connect_budget_cleanup_leaves_superseded_attempts_state_alone() {
         .await
         .unwrap();
     assert_eq!(
-        store.kernel.execution.pool.claim_connect_attempt(instance_id),
+        store.kernel.execution.pool.claim_connect_attempt(instance_id, 0),
         1
     );
     // A successor takes over the instance.
     assert_eq!(
-        store.kernel.execution.pool.claim_connect_attempt(instance_id),
+        store.kernel.execution.pool.claim_connect_attempt(instance_id, 0),
         2
     );
 
@@ -5820,7 +5820,7 @@ async fn superseded_boundary_leaves_the_instance_to_its_successor() {
                 .await;
         }
     });
-    let successor_claim = store.kernel.execution.pool.claim_connect_attempt(instance_id);
+    let successor_claim = store.kernel.execution.pool.claim_connect_attempt(instance_id, 0);
     assert_eq!(successor_claim, 2, "the successor must own attempt 2");
     drop(held);
     drop(gate);
@@ -5929,7 +5929,7 @@ async fn connect_budget_cleanup_tears_down_an_uncommitted_transport() {
             .kernel
             .execution
             .pool
-            .claim_connect_attempt(instance_id),
+            .claim_connect_attempt(instance_id, 0),
         1
     );
     store
@@ -5997,7 +5997,7 @@ async fn hard_timeout_reports_the_phase_the_span_was_cancelled_in() {
                 .kernel
                 .execution
                 .pool
-                .claim_connect_attempt(instance_id),
+                .claim_connect_attempt(instance_id, 0),
             1
         );
         store
@@ -6820,6 +6820,113 @@ async fn stalled_failure_record_does_not_hold_the_budget_return() {
         "the timed-out connect left the fixture running"
     );
     assert_terminal_budget_failure(&store, instance_id, crate::state::FailurePhase::Tools).await;
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// A reload resets the in-process attempt counter while the persisted state
+/// carries the previous life's attempt number. The fresh pool's first
+/// attempt must claim ABOVE that persisted number — below it, the state
+/// machine would refuse the new attempt's verdict as stale and the reload's
+/// first timeout would never land.
+#[tokio::test]
+#[cfg(unix)]
+async fn reload_fresh_pool_claims_above_the_persisted_attempt() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-reload-floor-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let path = fixture_dir.join("mcp.json").to_string_lossy().to_string();
+    let app_path = fixture_dir.join("config.toml");
+    std::fs::write(&app_path, "[health_check]\nconnect_hard_timeout = 2\n").unwrap();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-reload-floor".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let pid_path = fixture_dir.join("server.pid");
+    let config = execution_stdio_config_with_pid(&pid_path, &[]);
+    store.add_service("reloadfloor", config).await.unwrap();
+    let instance_id = store_instance_id("reloadfloor");
+    let now = MCPStore::now_timestamp();
+
+    // The previous life's final state: attempt 5 started and died exhausted.
+    // A reload keeps exactly this state while the fresh pool counts from
+    // zero.
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            instance_id,
+            crate::state::ServiceStateEvent::StartRequested { attempt: 5 },
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            instance_id,
+            crate::state::ServiceStateEvent::AttemptFailed {
+                failure: crate::state::FailureInfo::from_error(
+                    crate::state::FailurePhase::Transport,
+                    &budget_timeout_error(),
+                ),
+                recovery: crate::state::RecoveryDecision::Exhausted { attempts: 2 },
+                connect_attempt: 5,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    // The reload's first connect: parks in the tools phase so the hard
+    // budget — not a request timeout — ends it, and its verdict must land
+    // on top of the persisted attempt 5, not be refused as stale.
+    let tools_hold = crate::service::connection::budget_holds::hold(
+        crate::service::connection::budget_holds::Lane::Tools,
+        &store_namespace(&store),
+        instance_id,
+        5000,
+    );
+    let err = store
+        .connect_service(instance_id)
+        .await
+        .expect_err("the parked first post-reload connect must hit the hard budget");
+    drop(tools_hold);
+    assert_eq!(err.code(), crate::error::FailureCode::ConnectionTimedOut);
+
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.connect_attempt, 6,
+        "the fresh pool must claim above the persisted attempt, not from zero: {state:?}"
+    );
+    let failure = state.failure.as_ref().expect(
+        "the reload's first timeout must land — a claim from zero would be refused as stale",
+    );
+    assert_eq!(failure.phase, crate::state::FailurePhase::Tools, "{state:?}");
+    assert_eq!(
+        state.phase,
+        crate::state::RuntimePhase::Stopped,
+        "{state:?}"
+    );
+    assert!(
+        !store.kernel.execution.pool.contains(instance_id).await,
+        "no pool entry may survive the terminal failure"
+    );
+    let pid = fixture_pid(&pid_path);
+    assert!(pid_gone(pid).await, "the timed-out fixture must be reaped");
     std::fs::remove_dir_all(fixture_dir).ok();
 }
 
