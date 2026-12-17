@@ -57,32 +57,66 @@ pub fn save_client_agent_registry(path: &Path, registry: &ClientAgentRegistry) -
     })
 }
 
-/// Get or assign an agent_id for a client. If the client has no binding yet, creates one
-/// with agent_id = client_id and persists it. Returns whether the registry was
-/// modified: an already-correct binding writes nothing, so a caller rolling a
-/// failed multi-file commit back has nothing to undo for it.
-pub fn ensure_client_agent_binding(registry_path: &Path, client_id: &str) -> Result<(String, bool)> {
-    let mut registry = load_client_agent_registry(registry_path)?;
-
+/// Decide whether `client_id` still needs its binding written: `Some` hands
+/// back the binding to write, `None` means an already-correct binding. A
+/// caller about to run a multi-file commit uses this BEFORE preparing any
+/// backup — a no-change client must not fail because backup preparation is
+/// obstructed, and must not leave a backup behind at all.
+pub fn plan_client_agent_binding(registry_path: &Path, client_id: &str) -> Result<Option<String>> {
+    let registry = load_client_agent_registry(registry_path)?;
     if registry
         .bindings
         .get(client_id)
         .is_some_and(|binding| binding.agent_id == client_id)
     {
-        return Ok((client_id.to_owned(), false));
+        return Ok(None);
     }
+    Ok(Some(client_id.to_string()))
+}
 
-    let agent_id = client_id.to_string();
-    let binding = ClientAgentBinding {
-        agent_id: agent_id.clone(),
-        created_at_unix_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64,
-    };
-    registry.bindings.insert(client_id.to_string(), binding);
-    save_client_agent_registry(registry_path, &registry)?;
-    Ok((agent_id, true))
+/// Persist the binding [`plan_client_agent_binding`] decided on. The save is
+/// tmp+rename atomic; a failure leaves the registry untouched. Public so a
+/// caller driving the two-phase commit — plan, back up, then write — can
+/// hold the backup window between the decision and the persistence;
+/// [`ensure_client_agent_binding`] stays the one-call shape.
+pub fn write_client_agent_binding(registry_path: &Path, client_id: &str, agent_id: &str) -> Result<()> {
+    let mut registry = load_client_agent_registry(registry_path)?;
+    registry.bindings.insert(
+        client_id.to_string(),
+        ClientAgentBinding {
+            agent_id: agent_id.to_string(),
+            created_at_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
+        },
+    );
+    save_client_agent_registry(registry_path, &registry)
+}
+
+/// Get or assign an agent_id for a client. If the client has no binding yet,
+/// creates one with agent_id = client_id and persists it. Public SDK shape —
+/// unchanged since the binding registry shipped; the modified flag lives on
+/// [`ensure_client_agent_binding_checked`].
+pub fn ensure_client_agent_binding(registry_path: &Path, client_id: &str) -> Result<String> {
+    ensure_client_agent_binding_checked(registry_path, client_id)
+        .map(|(agent_id, _modified)| agent_id)
+}
+
+/// Same as [`ensure_client_agent_binding`] plus whether the registry was
+/// modified: an already-correct binding writes nothing, so a caller rolling
+/// a failed multi-file commit back has nothing to undo for it.
+pub fn ensure_client_agent_binding_checked(
+    registry_path: &Path,
+    client_id: &str,
+) -> Result<(String, bool)> {
+    match plan_client_agent_binding(registry_path, client_id)? {
+        None => Ok((client_id.to_owned(), false)),
+        Some(agent_id) => {
+            write_client_agent_binding(registry_path, client_id, &agent_id)?;
+            Ok((agent_id, true))
+        }
+    }
 }
 
 /// A plugin owns only its same-id agent scope, never a shared/custom mount
@@ -143,7 +177,7 @@ mod tests {
     #[test]
     fn ensure_binding_creates_and_persists_on_first_call() {
         let path = std::env::temp_dir().join(format!("mcpstore-agent-{}", std::process::id()));
-        let (agent_id, modified) = ensure_client_agent_binding(&path, "claude").unwrap();
+        let (agent_id, modified) = ensure_client_agent_binding_checked(&path, "claude").unwrap();
         assert_eq!(agent_id, "claude");
         assert!(modified, "the first call creates the binding");
 
@@ -151,7 +185,7 @@ mod tests {
         assert_eq!(registry.bindings.len(), 1);
         assert_eq!(registry.bindings["claude"].agent_id, "claude");
 
-        let (again, modified_again) = ensure_client_agent_binding(&path, "claude").unwrap();
+        let (again, modified_again) = ensure_client_agent_binding_checked(&path, "claude").unwrap();
         assert_eq!(again, "claude");
         assert!(!modified_again, "an already-correct binding writes nothing");
         let _ = fs::remove_file(path);
