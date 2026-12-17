@@ -255,6 +255,21 @@ impl ControlPlane {
         service_name: &str,
         scope: &ScopeRef,
     ) -> Result<()> {
+        #[cfg(test)]
+        if store.namespace().starts_with("rr4-") {
+            // Test fault-probe: count business unbind invocations so the
+            // reliability regressions can assert "no third unbind".
+            use std::sync::atomic::Ordering::SeqCst;
+            let calls = crate::kv::entity::event_faults::CALLS.fetch_add(1, SeqCst) + 1;
+            let pane = if store.kv() as *const _ as usize
+                == crate::kv::entity::event_faults::B.load(SeqCst)
+            {
+                "B"
+            } else {
+                "A"
+            };
+            eprintln!("[rr4] apply_remove_service_scope #{calls} pane={pane} svc={service_name} scope={scope:?}");
+        }
         let mut config = store.show_config_entry().await?;
         let server = config
             .mcp_servers

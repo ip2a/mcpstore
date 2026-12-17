@@ -3,6 +3,121 @@ use std::time::Instant;
 
 use crate::kv::{models, serializer, KvError, KvLayerManager, Result};
 
+/// Test-only fault injection for the service-event reliability probes
+/// (`rr4-` namespaces only; compiled out of production builds).
+#[cfg(test)]
+pub(crate) mod event_faults {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
+
+    use serde_json::Value;
+
+    use super::{KvError, KvLayerManager, Result};
+
+    /// Fail dead-letter (`service_event_failures`) puts.
+    pub const FAIL_DL: usize = 1;
+    /// Fail decision-stamp CAS puts (outcome rejected/exhausted) on the queue.
+    pub const FAIL_STAMP: usize = 2;
+    /// Fail backfill bookkeeping puts (`outcome_write_attempts`) on the queue.
+    pub const FAIL_BOOK: usize = 4;
+    /// Delay delivery of consumer B's read of a pending remove_scope value
+    /// until the flag clears, so B acts on a pre-decision snapshot.
+    pub const HOLD_B: usize = 8;
+
+    pub static MODE: AtomicUsize = AtomicUsize::new(0);
+    pub static DL: AtomicUsize = AtomicUsize::new(0);
+    pub static STAMP: AtomicUsize = AtomicUsize::new(0);
+    pub static BOOK: AtomicUsize = AtomicUsize::new(0);
+    /// Business unbind invocations, incremented by the scope.rs probe.
+    pub static CALLS: AtomicUsize = AtomicUsize::new(0);
+    /// KvLayerManager pointer identifying the consumer instance probed as B.
+    pub static B: AtomicUsize = AtomicUsize::new(0);
+    /// 1 once B is holding its stale read (the two-consumer barrier).
+    pub static HELD: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn reset() {
+        for counter in [&MODE, &DL, &STAMP, &BOOK, &CALLS, &B, &HELD] {
+            counter.store(0, SeqCst);
+        }
+    }
+
+    fn enabled(entity_type: &str) -> bool {
+        entity_type.starts_with("service_event")
+    }
+
+    /// Intercept plain puts: dead-letter writes (with the B barrier) and
+    /// backfill bookkeeping writes.
+    pub(crate) async fn intercept_put(entity_type: &str, key: &str, value: &Value) -> Result<()> {
+        let mode = MODE.load(SeqCst);
+        let (counter, bit) = if entity_type == "service_event_failures" {
+            // Barrier: while the probe wants B to hold a stale read, the
+            // rejecting producer's dead-letter write must not complete (and
+            // let the decision stamp land) before B has actually read the
+            // pre-decision value.
+            if mode & HOLD_B != 0 && HELD.load(SeqCst) == 0 {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while HELD.load(SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("B did not read a pending value");
+            }
+            (&DL, FAIL_DL)
+        } else if entity_type == "service_events"
+            && MODE.load(SeqCst) != 0
+            && value.get("outcome_write_attempts").is_some()
+        {
+            (&BOOK, FAIL_BOOK)
+        } else {
+            return Ok(());
+        };
+        let n = counter.fetch_add(1, SeqCst) + 1;
+        let injected = mode & bit != 0;
+        if n <= 3 || !injected {
+            eprintln!("[rr4] put {entity_type} {key} bit={bit} n={n} injected={injected}");
+        }
+        if injected {
+            return Err(KvError::Store(format!(
+                "rr4 injected {entity_type} bit={bit}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Intercept CAS puts: decision stamps (rejected/exhausted).
+    pub(crate) fn intercept_cas(entity_type: &str, key: &str, value: &Value) -> Result<()> {
+        if entity_type == "service_events"
+            && matches!(value["outcome"].as_str(), Some("rejected" | "exhausted"))
+            && MODE.load(SeqCst) & FAIL_STAMP != 0
+        {
+            let n = STAMP.fetch_add(1, SeqCst) + 1;
+            eprintln!("[rr4] cas stamp {key} n={n} injected=true");
+            return Err(KvError::Store(format!("rr4 injected stamp n={n}")));
+        }
+        Ok(())
+    }
+
+    /// Delay B's delivery of a pending (undecided) remove_scope value until
+    /// HOLD_B clears, so B resumes holding a pre-decision snapshot.
+    pub(crate) async fn intercept_get(manager: &KvLayerManager, key: &str, read: &(Value, openkeyv::Revision)) {
+        let (read_value, _) = read;
+        if manager.namespace().starts_with("rr4-")
+            && read_value["op"] == "remove_scope"
+            && read_value.get("outcome").is_none()
+            && MODE.load(SeqCst) & HOLD_B != 0
+            && manager as *const KvLayerManager as usize == B.load(SeqCst)
+        {
+            eprintln!("[rr4] B obtained real get {key}, delaying delivery");
+            HELD.store(1, SeqCst);
+            while MODE.load(SeqCst) & HOLD_B != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            eprintln!("[rr4] B returning previously read value {key}");
+        }
+    }
+}
+
 impl KvLayerManager {
     pub async fn put_entity(
         &self,
@@ -10,6 +125,10 @@ impl KvLayerManager {
         key: &str,
         value: serde_json::Value,
     ) -> Result<()> {
+        #[cfg(test)]
+        if entity_type.starts_with("service_event") && self.namespace().starts_with("rr4-") {
+            event_faults::intercept_put(entity_type, key, &value).await?;
+        }
         self.ensure_current_schema().await?;
         if !value.is_object() {
             return Err(KvError::NotAnObject(format!(
@@ -61,6 +180,60 @@ impl KvLayerManager {
         let result = self.active_store().get(key, &collection).await;
         let hit = result.as_ref().ok().map(|value| value.is_some());
         self.record_request(started_at, hit, result.is_ok());
+        result
+    }
+
+    /// Read an entity together with its store revision. The revision feeds
+    /// [`Self::compare_and_put_entity_revision`]: a CAS built on it succeeds
+    /// only while no other writer has touched the key.
+    pub async fn get_entity_with_revision(
+        &self,
+        entity_type: &str,
+        key: &str,
+    ) -> Result<Option<(serde_json::Value, openkeyv::Revision)>> {
+        self.ensure_current_schema().await?;
+        Self::validate_entity_type(entity_type)?;
+        let collection = self.entity_collection(entity_type);
+        let started_at = Instant::now();
+        let result = self.active_store().get_with_revision(key, &collection).await;
+        #[cfg(test)]
+        if entity_type == "service_events" && self.namespace().starts_with("rr4-") {
+            if let Ok(Some(read)) = &result {
+                event_faults::intercept_get(self, key, read).await;
+            }
+        }
+        let hit = result.as_ref().ok().map(|value| value.is_some());
+        self.record_request(started_at, hit, result.is_ok());
+        result
+    }
+
+    /// Put only while the stored entry still carries `expected`'s revision.
+    /// Returns the fresh revision on success, `None` on conflict.
+    pub async fn compare_and_put_entity_revision(
+        &self,
+        entity_type: &str,
+        key: &str,
+        expected: &openkeyv::Revision,
+        value: serde_json::Value,
+    ) -> Result<Option<openkeyv::Revision>> {
+        #[cfg(test)]
+        if entity_type == "service_events" && self.namespace().starts_with("rr4-") {
+            event_faults::intercept_cas(entity_type, key, &value)?;
+        }
+        self.ensure_current_schema().await?;
+        if !value.is_object() {
+            return Err(KvError::NotAnObject(format!(
+                "entity_type={entity_type}, key={key}"
+            )));
+        }
+        Self::validate_entity_type(entity_type)?;
+        let collection = self.entity_collection(entity_type);
+        let started_at = Instant::now();
+        let (_route, store) = self.write_store().await;
+        let result = store
+            .compare_and_put_revision(key, expected, value, &collection)
+            .await;
+        self.record_request(started_at, None, result.is_ok());
         result
     }
 
