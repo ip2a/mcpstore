@@ -166,6 +166,76 @@ fn hanging_stdio_config(fixture_dir: &std::path::Path) -> ServerConfig {
     }
 }
 
+/// One `ps` observation of a pid: `Some(stat)` = live, `None` = gone (a
+/// zombie — the kill landed, the reap is pending — or no such process). A
+/// broken query PANICS: a failed lookup must never read as "gone", or
+/// every liveness assertion in the suite becomes fakeable.
+#[cfg(unix)]
+async fn ps_stat(pid: u32) -> Option<String> {
+    let output = tokio::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .await
+        .expect("the ps query itself must work for liveness to be observable");
+    let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() {
+        assert!(
+            !stat.is_empty(),
+            "ps -p {pid} succeeded but reported no stat line"
+        );
+        if stat.starts_with('Z') {
+            None
+        } else {
+            Some(stat)
+        }
+    } else {
+        // Exit 1 with empty stdout is what an unknown pid looks like — but
+        // also what a syntactically broken query looks like. Discriminate
+        // by re-running the IDENTICAL invocation against this process
+        // (known live): if the probe fails too, the query form is broken —
+        // panic, because a broken query reading as "gone" would fake every
+        // liveness assertion in the suite.
+        let probe = tokio::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &std::process::id().to_string()])
+            .output()
+            .await
+            .expect("the ps query itself must work for liveness to be observable");
+        let probe_stat = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+        assert!(
+            probe.status.success() && !probe_stat.is_empty(),
+            "ps -p {pid} failed (exit {:?}, stderr {:?}) and the self-probe failed too (exit {:?}, stderr {:?}): the query form itself is broken",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr),
+            probe.status.code(),
+            String::from_utf8_lossy(&probe.stderr),
+        );
+        assert!(
+            stat.is_empty(),
+            "ps -p {pid} failed but still produced output {stat:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        None
+    }
+}
+
+/// The process group a pid currently belongs to (panics on a broken query).
+#[cfg(unix)]
+async fn pid_group(pid: u32) -> u32 {
+    let output = tokio::process::Command::new("ps")
+        .args(["-o", "pgid=", "-p", &pid.to_string()])
+        .output()
+        .await
+        .expect("the ps query itself must work for group identity to be observable");
+    let pgid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert!(
+        output.status.success() && !pgid.is_empty(),
+        "ps -o pgid= -p {pid} failed (exit {:?}, output {pgid:?}): {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    pgid.parse().expect("pgid is a number")
+}
+
 /// Watchdog: poll until the process with this pid is gone or a zombie (the
 /// kill landed; only the watcher's reap is pending). Async on purpose — a
 /// blocking poll would starve the current-thread runtime and freeze the
@@ -174,14 +244,7 @@ fn hanging_stdio_config(fixture_dir: &std::path::Path) -> ServerConfig {
 #[cfg(unix)]
 async fn wait_for_child_exit(pid: u32) -> bool {
     for _ in 0..100 {
-        let stat = tokio::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .await
-            .ok()
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .unwrap_or_default();
-        if stat.is_empty() || stat.starts_with('Z') {
+        if ps_stat(pid).await.is_none() {
             return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -6892,14 +6955,7 @@ fn fixture_pid(pid_path: &std::path::Path) -> u32 {
 
 async fn pid_gone(pid: u32) -> bool {
     for _ in 0..100 {
-        let stat = tokio::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .await
-            .ok()
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .unwrap_or_default();
-        if stat.is_empty() || stat.starts_with('Z') {
+        if ps_stat(pid).await.is_none() {
             return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

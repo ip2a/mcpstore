@@ -144,19 +144,48 @@ fn logged_pids(pid_log: &Path) -> Vec<u32> {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    // A failed `ps` invocation proves nothing: treating its empty output as
-    // "gone" would let a broken query fake every liveness assertion in the
-    // suite. Only a successful query with no matching process (or a zombie,
-    // whose kill landed and only the reap is pending) reads as gone.
+    // Three-way observation, never a swallowed failure: a live stat reads
+    // alive, a zombie (kill landed, reap pending) or an unknown pid reads
+    // gone — and any other ps failure PANICS, because a broken query
+    // reading as "gone" would fake every liveness assertion in the suite.
     let output = std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .expect("the ps query itself must work for liveness to be observable");
     let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() && !stat.is_empty() {
-        panic!("ps -p {pid} failed: {}", String::from_utf8_lossy(&output.stderr));
+    if output.status.success() {
+        assert!(
+            !stat.is_empty(),
+            "ps -p {pid} succeeded but reported no stat line"
+        );
+        !stat.starts_with('Z')
+    } else {
+        // ps exits 1 with no output for an unknown pid; any other failure
+        // is a broken query, not an exit.
+        let code = output.status.code().unwrap_or(-1);
+        assert!(
+            code == 1 && stat.is_empty(),
+            "ps -p {pid} failed (exit {code}): {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
     }
-    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+/// The process group a pid belongs to (panics on a broken query).
+fn pid_group(pid: u32) -> u32 {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "pgid=", "-p", &pid.to_string()])
+        .output()
+        .expect("the ps query itself must work for group identity to be observable");
+    let pgid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    assert!(
+        output.status.success() && !pgid.is_empty(),
+        "ps -o pgid= -p {pid} failed (exit {:?}, output {pgid:?}): {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    pgid.parse().expect("pgid is a number")
 }
 
 async fn wait_pid_gone(pid: u32, window: std::time::Duration) -> bool {
@@ -360,27 +389,36 @@ fn destroying_the_runtime_mid_handshake_kills_the_whole_tree() {
     });
     // Wait until the launch is live (pid files written), then destroy the
     // runtime while the handshake is parked forever.
+    // Bounded wait that can only exit two ways: the identity file exists,
+    // or the deadline passes and the test fails NOW — a missing identity
+    // must never spin forever.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !(fixture_dir.join("grandchild.pid").exists()
-        && std::time::Instant::now() < deadline)
-    {
+    while !fixture_dir.join("grandchild.pid").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fixture tree never came up within 5s"
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(
-        fixture_dir.join("grandchild.pid").exists(),
-        "the fixture tree never came up"
-    );
     let leader = std::fs::read_to_string(fixture_dir.join("child.pid"))
-        .expect("leader pid file")
+        .expect("leader pid file must exist once the tree is up")
         .trim()
         .parse::<u32>()
-        .expect("leader pid");
+        .expect("leader pid file holds a pid");
     let grandchild = std::fs::read_to_string(fixture_dir.join("grandchild.pid"))
-        .expect("grandchild pid file")
+        .expect("grandchild pid file must exist once the tree is up")
         .trim()
         .parse::<u32>()
-        .expect("grandchild pid");
+        .expect("grandchild pid file holds a pid");
     assert!(pid_alive(leader) && pid_alive(grandchild), "the tree must be alive before the runtime drop");
+    // The leader leads its own group and the wrapper's grandchild joined
+    // it: group identity is part of the observed launch, and a later
+    // group-kill claim is only provable against it.
+    assert_eq!(
+        pid_group(leader),
+        pid_group(grandchild),
+        "the wrapper's grandchild must sit in the leader's process group"
+    );
 
     drop(connect);
     drop(runtime);
@@ -478,31 +516,42 @@ async fn hard_timeout_host_exits_immediately_with_no_orphans() {
             .expect("spawn host process"),
     );
     let started = std::time::Instant::now();
-    // The host must exit on its own shortly after the budget return. A hung
-    // host is a finding, not a test that waits forever: bound the wait and
-    // kill the host if the deadline passes. The child sits in an Option so
-    // the timeout branch still owns it (wait_with_output consumes the
-    // child only when the future is actually polled to completion).
-    let output = match tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        async { host.take().expect("host present").wait_with_output().await },
-    )
-    .await
+    // The host must exit on its own shortly after the budget return. A
+    // hung host is a finding, not a test that waits forever. The child
+    // handle stays OWNED across the timeout: the pipes detach before the
+    // wait (wait() borrows), so the deadline branch still holds a child
+    // it can kill and reap — `take()` inside the future would empty the
+    // slot and leave the timeout branch nothing to reclaim.
+    let mut child = host.take().expect("host present");
+    let mut stdout_pipe = child.stdout.take().expect("host stdout piped");
+    let mut stderr_pipe = child.stderr.take().expect("host stderr piped");
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(20), child.wait())
+        .await
     {
-        Ok(output) => output.expect("host run"),
-        Err(_) => {
-            if let Some(child) = host.as_mut() {
-                let _ = child.start_kill();
-            }
+        Ok(status) => status.expect("host wait"),
+        Err(_elapsed) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
             panic!("the host never exited; the budget return must not be followed by an unbounded cleanup wait");
         }
     };
+    use tokio::io::AsyncReadExt;
+    let mut stdout_bytes = Vec::new();
+    stdout_pipe
+        .read_to_end(&mut stdout_bytes)
+        .await
+        .expect("host stdout drain");
+    let mut stderr_bytes = Vec::new();
+    stderr_pipe
+        .read_to_end(&mut stderr_bytes)
+        .await
+        .expect("host stderr drain");
     let elapsed = started.elapsed();
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
     assert!(
-        output.status.success(),
+        status.success(),
         "the host failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&stderr_bytes)
     );
     assert!(
         stdout.contains("HOST-BUDGET-RETURNED"),
@@ -524,7 +573,10 @@ async fn hard_timeout_host_exits_immediately_with_no_orphans() {
         .expect("grandchild pid file")
         .trim()
         .parse()
-        .expect("grandchild pid");
+        .expect("grandchild pid file holds a pid");
+    // Same-group identity for this fixture is asserted in the live-tree
+    // tests; here the tree is already reaped (the boundary settles before
+    // the budget return), so only identity parseability and reap are checkable.
     // The host is gone; whatever it did not kill in the boundary is now an
     // orphan nobody will ever reap.
     assert!(
