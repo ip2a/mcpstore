@@ -1,0 +1,354 @@
+//! Integration test compiled against the library WITHOUT `cfg(test)`, so the
+//! production protocol request timeout applies. The unit suite shortens that
+//! timeout to 100ms, which would pre-empt the connect hard budget inside
+//! tool sync — the real hard-timeout cancellation e2e has to live here.
+//!
+//! Journey: the raw-JSON-RPC fixture answers the handshake and the startup
+//! pings, then parks inside tools/list; the connect hard budget cancels the
+//! span THERE, and the recorded failure phase must be Tools — stamped at the
+//! cancellation point by the attempt slot — never a phase guessed from the
+//! caller's flags.
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use mcpstore::{
+    FailureCode, FailurePhase, JsonStoreConfig, PanelRole, ScopeRef, ServerConfig,
+    ServiceInstanceKey, StoreOptions, MCPStore,
+};
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time before unix epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("mcpstore-{tag}-{nanos}"));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_hard_timeout_inside_tool_sync_records_the_tools_phase() {
+    let fixture_dir = unique_temp_dir("tools-phase");
+    let config_path = fixture_dir.join("mcp.json");
+    std::fs::write(
+        fixture_dir.join("config.toml"),
+        "[health_check]\nconnect_hard_timeout = 3\n",
+    )
+    .expect("write app config");
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(config_path.to_string_lossy().to_string()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-tools-phase-integration".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .expect("store setup");
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("satellite/cli/tests/fixtures/execution_mcp_server.py");
+    let mut env = HashMap::new();
+    env.insert(
+        "MCPSTORE_FIXTURE_TOOLS_LIST_DELAY".to_string(),
+        "8".to_string(),
+    );
+    let config = ServerConfig {
+        command: Some("python3".to_string()),
+        args: vec![fixture.display().to_string()],
+        env,
+        transport: Some("stdio".to_string()),
+        ..ServerConfig::default()
+    };
+
+    store
+        .add_service("slowtools", config)
+        .await
+        .expect("add service");
+    let instance_id = ServiceInstanceKey::new("slowtools", ScopeRef::Store).instance_id();
+
+    let started = std::time::Instant::now();
+    let error = store
+        .connect_service(instance_id)
+        .await
+        .expect_err("the stalled tool sync must fail the connect");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(error.code(), FailureCode::ConnectionTimedOut),
+        "the hard budget must be the failure: {error}"
+    );
+    assert!(error.to_string().contains("hard timeout"), "{error}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(7),
+        "the hard budget (3s) must cancel the span well before the fixture's 8s stall ends: {elapsed:?}"
+    );
+
+    let state = store
+        .service_state_entry(instance_id)
+        .await
+        .expect("state readable");
+    assert_eq!(
+        state.failure.as_ref().map(|failure| failure.phase),
+        Some(FailurePhase::Tools),
+        "a span cancelled inside tool sync records the Tools phase: {state:?}"
+    );
+
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// A stdio config running the handshake-fallback fixture; every process the
+/// connect spawns appends its pid to `pid_log`, in spawn order.
+fn fallback_fixture_config(
+    fixture_dir: &Path,
+    pid_log: &Path,
+    discover: &str,
+    initialize: &str,
+) -> ServerConfig {
+    let script = fixture_dir.join("handshake_fallback_server.py");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("satellite/cli/tests/fixtures/handshake_fallback_server.py");
+    std::fs::copy(&source, &script).expect("copy fallback fixture next to its config");
+    let mut env = HashMap::new();
+    env.insert(
+        "MCPSTORE_FIXTURE_PID_LOG".to_string(),
+        pid_log.display().to_string(),
+    );
+    env.insert("MCPSTORE_FIXTURE_DISCOVER".to_string(), discover.to_string());
+    env.insert(
+        "MCPSTORE_FIXTURE_INITIALIZE".to_string(),
+        initialize.to_string(),
+    );
+    ServerConfig {
+        command: Some("python3".to_string()),
+        args: vec![script.display().to_string()],
+        env,
+        transport: Some("stdio".to_string()),
+        // Discover mode is what probes `server/discover` first; the fallback
+        // successor runs the legacy `initialize` handshake.
+        mcpstore: Some(mcpstore::config::McpStoreExtension {
+            scopes: mcpstore::config::ScopeDeclarations::store_only(),
+            lifecycle: None,
+            handshake_mode: Some(mcpstore::config::HandshakeMode::Discover),
+            protocol_version: None,
+            revision: 1,
+            extra: Default::default(),
+        }),
+        ..ServerConfig::default()
+    }
+}
+
+fn logged_pids(pid_log: &Path) -> Vec<u32> {
+    std::fs::read_to_string(pid_log)
+        .expect("fixture processes logged their pids")
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+fn pid_alive(pid: u32) -> bool {
+    let stat = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+async fn wait_pid_gone(pid: u32, window: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + window;
+    while std::time::Instant::now() < deadline {
+        if !pid_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    !pid_alive(pid)
+}
+
+fn fallback_store(tag: &str, config_path: &Path) -> std::sync::Arc<mcpstore::MCPStore> {
+    mcpstore::MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(config_path.to_string_lossy().to_string()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some(tag.to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .expect("store setup")
+}
+
+/// The first process of an Auto-mode connect answers the handshake but
+/// rejects `server/discover` with -32601 and exits naturally; the fallback
+/// successor completes the connect and commits as a NEW generation. The old
+/// process's exit report carries the old generation and must be dropped:
+/// the committed fallback connection stays Running, healthy, with no
+/// failure — the old reap-then-report world tore the successor down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fallback_success_survives_the_failed_generations_exit_report() {
+    let fixture_dir = unique_temp_dir("fallback-success");
+    let pid_log = fixture_dir.join("pids.log");
+    let store = fallback_store(
+        "test-fallback-success",
+        &fixture_dir.join("mcp.json"),
+    );
+    let config = fallback_fixture_config(&fixture_dir, &pid_log, "error", "ok");
+    store.add_service("fallbacking", config).await.expect("add service");
+    let instance_id = ServiceInstanceKey::new("fallbacking", ScopeRef::Store).instance_id();
+
+    store
+        .connect_service(instance_id)
+        .await
+        .expect("the fallback successor must complete the connect");
+
+    let pids = logged_pids(&pid_log);
+    assert_eq!(
+        pids.len(),
+        2,
+        "exactly one fallback: the rejected first process and its successor: {pids:?}"
+    );
+    let (rejected, successor) = (pids[0], pids[1]);
+    assert!(
+        wait_pid_gone(rejected, std::time::Duration::from_secs(3)).await,
+        "the discover-rejecting process must be gone after its natural exit"
+    );
+    assert!(
+        pid_alive(successor),
+        "the fallback successor must still be running"
+    );
+
+    // The rejected process's exit observation lands shortly after its exit;
+    // give the machinery time to (wrongly) act on it before reading state.
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let state = store
+        .service_state_entry(instance_id)
+        .await
+        .expect("state readable");
+    assert_eq!(
+        state.phase,
+        mcpstore::state::RuntimePhase::Running,
+        "the stale generation's exit report must not tear down the live successor: {state:?}"
+    );
+    assert!(
+        state.failure.is_none(),
+        "a live fallback successor records no failure: {state:?}"
+    );
+
+    store.disconnect_service(instance_id).await.ok();
+    assert!(
+        wait_pid_gone(successor, std::time::Duration::from_secs(3)).await,
+        "the disconnect must kill the successor"
+    );
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// When even the fallback successor rejects `initialize`, the connect fails
+/// with the structured handshake classification and NO process survives:
+/// the rejected first process died naturally, the second is killed by the
+/// failed connect's cleanup.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fallback_failure_reports_incompatibility_and_leaves_no_process() {
+    let fixture_dir = unique_temp_dir("fallback-failure");
+    let pid_log = fixture_dir.join("pids.log");
+    let store = fallback_store(
+        "test-fallback-failure",
+        &fixture_dir.join("mcp.json"),
+    );
+    let config = fallback_fixture_config(&fixture_dir, &pid_log, "error", "error");
+    store.add_service("hopeless", config).await.expect("add service");
+    let instance_id = ServiceInstanceKey::new("hopeless", ScopeRef::Store).instance_id();
+
+    let error = store
+        .connect_service(instance_id)
+        .await
+        .expect_err("both handshake attempts must fail the connect");
+    assert!(
+        matches!(error.code(), FailureCode::HandshakeIncompatible),
+        "the fallback successor's initialize rejection is the surfaced failure: {error}"
+    );
+
+    let pids = logged_pids(&pid_log);
+    assert_eq!(pids.len(), 2, "one rejected attempt + one fallback: {pids:?}");
+    for pid in pids {
+        assert!(
+            wait_pid_gone(pid, std::time::Duration::from_secs(3)).await,
+            "process {pid} survived a fully failed connect"
+        );
+    }
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// Dropping the runtime mid-handshake must not leak the launch: the
+/// termination owner is a plain OS thread, so the leader AND its wrapper
+/// descendants die and get reaped with no runtime alive at all. The old
+/// tokio-watcher design lost its only killer task with the runtime — the
+/// wrapper's grandchildren survived as orphans.
+#[test]
+#[cfg(unix)]
+fn destroying_the_runtime_mid_handshake_kills_the_whole_tree() {
+    let fixture_dir = unique_temp_dir("runtime-destroy");
+    std::fs::write(
+        fixture_dir.join("tree.sh"),
+        "#!/bin/sh\necho $$ > child.pid\nsleep 60 &\necho $! > grandchild.pid\nexec sleep 60\n",
+    )
+    .expect("write tree fixture script");
+    let runtime = tokio::runtime::Runtime::new().expect("nested runtime");
+    let store = runtime.block_on(async {
+        let store = fallback_store("test-runtime-destroy", &fixture_dir.join("mcp.json"));
+        let config = ServerConfig {
+            command: Some("sh".to_string()),
+            args: vec!["tree.sh".to_string()],
+            transport: Some("stdio".to_string()),
+            working_dir: Some(fixture_dir.display().to_string()),
+            ..ServerConfig::default()
+        };
+        store.add_service("tree", config).await.expect("add service");
+        store
+    });
+    let instance_id = ServiceInstanceKey::new("tree", ScopeRef::Store).instance_id();
+
+    let connect = runtime.block_on(async {
+        let store = store.clone();
+        tokio::spawn(async move { store.connect_service(instance_id).await })
+    });
+    // Wait until the launch is live (pid files written), then destroy the
+    // runtime while the handshake is parked forever.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !(fixture_dir.join("grandchild.pid").exists()
+        && std::time::Instant::now() < deadline)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        fixture_dir.join("grandchild.pid").exists(),
+        "the fixture tree never came up"
+    );
+    let leader = std::fs::read_to_string(fixture_dir.join("child.pid"))
+        .expect("leader pid file")
+        .trim()
+        .parse::<u32>()
+        .expect("leader pid");
+    let grandchild = std::fs::read_to_string(fixture_dir.join("grandchild.pid"))
+        .expect("grandchild pid file")
+        .trim()
+        .parse::<u32>()
+        .expect("grandchild pid");
+    assert!(pid_alive(leader) && pid_alive(grandchild), "the tree must be alive before the runtime drop");
+
+    drop(connect);
+    drop(runtime);
+
+    // No runtime exists anymore; the kill and the reap must already be in
+    // flight on the monitor thread. Both the leader and its descendant have
+    // to disappear — an orphaned grandchild would sit in `sleep 60`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline && (pid_alive(leader) || pid_alive(grandchild)) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        !pid_alive(leader),
+        "the runtime died mid-handshake and the leader {leader} survived it"
+    );
+    assert!(
+        !pid_alive(grandchild),
+        "the runtime died mid-handshake and the wrapper's grandchild {grandchild} survived as an orphan"
+    );
+    std::fs::remove_dir_all(fixture_dir).ok();
+}

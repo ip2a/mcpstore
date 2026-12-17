@@ -4322,7 +4322,7 @@ async fn swap_store_updates_namespace() {
     .unwrap();
     store.add_service("svc", stdio_config()).await.unwrap();
 
-    let result = store.swap_store(&JsonStoreConfig::memory()).await.unwrap();
+    let _ = store.swap_store(&JsonStoreConfig::memory()).await.unwrap();
 
     assert_eq!(store.namespace(), "before-switch");
 
@@ -4566,7 +4566,7 @@ async fn swap_store_to_openkeyv_memory_migrates_runtime_cache() {
     let store = MCPStore::setup(Some(&path)).unwrap();
     store.add_service("svc", stdio_config()).await.unwrap();
 
-    let result = store.swap_store(&JsonStoreConfig::memory()).await.unwrap();
+    let _ = store.swap_store(&JsonStoreConfig::memory()).await.unwrap();
 
     assert_eq!(store.current_store_name().await, "memory");
     assert!(store
@@ -6029,6 +6029,295 @@ async fn stalled_subscriber_does_not_hold_failure_bookkeeping_hostage() {
     std::fs::remove_file(path).ok();
 }
 
+/// The failure record and the recovery verdict are ONE state version: no
+/// reader can observe a failure without its decision between two dispatches.
+#[tokio::test]
+async fn retryable_failure_lands_failure_and_recovery_in_one_state_version() {
+    let store = budget_cleanup_store("test-attemptfailed-combined");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service(
+            "combi",
+            config_with_lifecycle(
+                working_stdio_config(),
+                None,
+                Some(crate::config::RestartPolicy {
+                    kind: crate::config::RestartPolicyKind::OnFailure,
+                    max_retries: None,
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("combi");
+    store.connect_service(instance_id).await.unwrap();
+    let before = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .version;
+
+    store
+        .mark_instance_retryable_failure(
+            instance_id,
+            &budget_timeout_error(),
+            crate::state::FailurePhase::Transport,
+        )
+        .await
+        .unwrap();
+
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.version,
+        before + 1,
+        "failure and recovery verdict must land in one version bump: {state:?}"
+    );
+    let failure = state.failure.as_ref().expect("failure recorded");
+    assert_eq!(failure.phase, crate::state::FailurePhase::Transport);
+    assert!(matches!(
+        state.recovery,
+        crate::state::RecoveryState::Waiting { attempt: 1, .. }
+    ));
+    std::fs::remove_file(path).ok();
+}
+
+/// Disconnecting a committed connection revokes its commit stamp, so a hard
+/// timeout arriving after the disconnect records the failure and drops the
+/// pool entry — the stamp must not exempt a transport that no longer exists.
+#[tokio::test]
+async fn budget_cleanup_after_disconnect_records_the_failure_and_drops_the_entry() {
+    let store = budget_cleanup_store("test-budget-after-disconnect");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service("revoked", working_stdio_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("revoked");
+    store.connect_service(instance_id).await.unwrap();
+    assert!(store.kernel.execution.pool.is_connected(instance_id).await);
+    // Transport-level disconnect only (the user never stopped the service):
+    // desired stays Running, mirroring a hard-timeout cleanup racing a
+    // disconnect. The facade-level disconnect would set desired=Stopped and
+    // the later failure record is (correctly) rejected there.
+    store
+        .kernel
+        .execution
+        .pool
+        .disconnect(instance_id)
+        .await
+        .ok();
+    assert!(
+        !store.kernel.execution.pool.is_connected(instance_id).await,
+        "disconnect must drop the connection"
+    );
+
+    store.record_connect_budget_failure(
+        instance_id,
+        &budget_timeout_error(),
+        Duration::from_secs(5),
+        std::sync::Arc::new(crate::service::connection::ConnectAttemptSlot::for_test(
+            1,
+            crate::state::FailurePhase::Transport,
+        )),
+    ).await;
+
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.phase, crate::state::RuntimePhase::Stopped);
+    assert_eq!(state.health, crate::state::HealthState::Unhealthy);
+    let failure = state.failure.as_ref().expect("failure recorded");
+    assert_eq!(failure.phase, crate::state::FailurePhase::Transport);
+    assert!(
+        matches!(
+            state.recovery,
+            crate::state::RecoveryState::Exhausted { attempts: 1 }
+        ),
+        "no restart policy: the single attempt must be exhausted, in the SAME write as the failure: {state:?}"
+    );
+    assert!(
+        !store.kernel.execution.pool.is_connected(instance_id).await,
+        "the revoked pool entry must stay gone"
+    );
+    std::fs::remove_file(path).ok();
+}
+
+/// Three stalled subscribers used to hold the whole failure bookkeeping for
+/// three serial seconds (one wait cap each) — enough to push the cleanup past
+/// its budget and leave the instance stuck. The single shared publish
+/// deadline plus the detached fan-out keep the full journey bounded: failure
+/// recorded, recovery decided, transport gone, child dead.
+#[tokio::test]
+#[cfg(unix)]
+async fn stalled_subscribers_do_not_delay_the_connect_timeout_journey() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-stalled-journey-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let path = fixture_dir.join("mcp.json").to_string_lossy().to_string();
+    let app_path = fixture_dir.join("config.toml");
+    std::fs::write(&app_path, "[health_check]\nconnect_hard_timeout = 2\n").unwrap();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-stalled-journey".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    store
+        .add_service("journey", hanging_stdio_config(&fixture_dir))
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("journey");
+    for _ in 0..3 {
+        store
+            .kernel
+            .execution
+            .event_bus
+            .subscribe("SERVICE_STATE_CHANGED", 0, std::sync::Arc::new(StallingHandler))
+            .await;
+    }
+
+    let started = Instant::now();
+    let err = store
+        .connect_service(instance_id)
+        .await
+        .expect_err("the hanging handshake must hit the hard timeout");
+    let elapsed = started.elapsed();
+    let child_pid = hanging_child_pid(&fixture_dir);
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "budget 2s + teardown must stay bounded despite three stalled subscribers: {elapsed:?} ({err})"
+    );
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.phase, crate::state::RuntimePhase::Stopped);
+    assert_eq!(state.health, crate::state::HealthState::Unhealthy);
+    let failure = state.failure.as_ref().expect("failure recorded");
+    assert_eq!(failure.phase, crate::state::FailurePhase::Transport);
+    assert!(
+        matches!(
+            state.recovery,
+            crate::state::RecoveryState::Exhausted { attempts: 1 }
+        ),
+        "no restart policy: the single attempt must be exhausted, in the SAME write as the failure: {state:?}"
+    );
+    assert!(
+        !store.kernel.execution.pool.is_connected(instance_id).await,
+        "the timed-out transport must be torn down"
+    );
+    assert!(
+        wait_for_child_exit(child_pid).await,
+        "the timed-out connect left the hang child {child_pid} running"
+    );
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// A stall that eats the publish wait must not push the failure phase back to
+/// a stale value: the attempt marks Tools BEFORE the first awaitable tool-sync
+/// operation, so the budget handler always sees the phase the attempt was
+/// actually in.
+#[tokio::test]
+#[cfg(unix)]
+async fn budget_timeout_during_tool_sync_records_the_tools_phase_despite_stalls() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-stalled-tools-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let path = fixture_dir.join("mcp.json").to_string_lossy().to_string();
+    let app_path = fixture_dir.join("config.toml");
+    std::fs::write(&app_path, "[health_check]\nconnect_hard_timeout = 2\n").unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut config = stdio_config();
+    config.command = Some("python3".to_string());
+    config.args = vec![
+        root.join("satellite/cli/tests/fixtures/execution_mcp_server.py")
+            .display()
+            .to_string(),
+    ];
+    config.env.insert(
+        "PYTHONPATH".to_string(),
+        format!(
+            "{}:{}",
+            root.join("satellite/python").display(),
+            root.join("satellite/cli/tests/fixtures").display()
+        ),
+    );
+    config
+        .env
+        .insert("MCPSTORE_FIXTURE_TOOLS_LIST_DELAY".to_string(), "8".to_string());
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-stalled-tools-phase".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    store
+        .add_service("slowtools", config)
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("slowtools");
+    for _ in 0..3 {
+        store
+            .kernel
+            .execution
+            .event_bus
+            .subscribe("SERVICE_STATE_CHANGED", 0, std::sync::Arc::new(StallingHandler))
+            .await;
+    }
+
+    store
+        .connect_service(instance_id)
+        .await
+        .expect_err("the delayed tools sync must hit the hard timeout");
+
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let failure = state
+        .failure
+        .as_ref()
+        .expect("the timed-out attempt recorded a failure");
+    assert_eq!(
+        failure.phase,
+        crate::state::FailurePhase::Tools,
+        "the timeout fired inside the tools span: {state:?}"
+    );
+    assert!(
+        !store.kernel.execution.pool.is_connected(instance_id).await,
+        "the timed-out transport must be torn down"
+    );
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
 /// The Ready publication is the LAST commit step: by the time a subscriber
 /// sees ToolSyncSucceeded, the registry already holds the synced tools. The
 /// old ordering published first and wrote the registry after, so a caller
@@ -6098,7 +6387,18 @@ async fn ready_is_published_only_after_the_registry_is_written() {
         .await
         .len();
     assert!(expected > 0, "the fixture exposes tools");
-    let seen = observed.lock().unwrap().clone();
+    // The state commit no longer waits on subscriber fan-out (a stalled
+    // subscriber must not hold state transitions hostage), so the handler
+    // runs asynchronously; wait for the Ready publication to reach it, then
+    // assert what the registry looked like at that moment.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let seen = loop {
+        let seen = observed.lock().unwrap().clone();
+        if !seen.is_empty() || std::time::Instant::now() >= deadline {
+            break seen;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     assert_eq!(
         seen,
         vec![expected],
@@ -9568,7 +9868,7 @@ mod swap_and_cache_tests {
             .unwrap()
             .is_some());
 
-        let result = store.swap_store(&MemoryStoreConfig).await.unwrap();
+        let _ = store.swap_store(&MemoryStoreConfig).await.unwrap();
         assert!(store
             .kv()
             .get_entity("service_definitions", "redis-svc")
@@ -9688,7 +9988,7 @@ mod swap_and_cache_tests {
             })
             .unwrap();
             let (target, shm_path) = shm_swap_target("claim");
-            let result = store.swap_store(&target).await.unwrap();
+            let _ = store.swap_store(&target).await.unwrap();
 
             // One remote tool-call request sitting in the shared store; every
             // panel that wakes up claims it. The claim is get_with_revision +

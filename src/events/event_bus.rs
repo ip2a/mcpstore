@@ -7,11 +7,12 @@ use tokio::sync::{broadcast, RwLock};
 use crate::events::bus::{EventHandler, EventHistory, SubscriberMap};
 use crate::events::Event;
 
-/// How long a `wait=true` publish waits on one handler before moving on.
-/// The publisher (state transitions, teardown sequences) must never be
-/// hostage to a stalled subscriber: past this bound the handler keeps
-/// running detached — its task is not aborted, so it can never be killed
-/// mid-write — and the publish proceeds in order.
+/// How long a `wait=true` publish may wait across its WHOLE handler fan-out
+/// (one shared bound, not one per subscriber). The publisher (state
+/// transitions, teardown sequences) must never be hostage to a stalled
+/// subscriber: past this bound the handlers keep running detached — their
+/// tasks are not aborted, so they can never be killed mid-write — and the
+/// publish proceeds in order.
 const HANDLER_WAIT: Duration = Duration::from_secs(1);
 
 /// Core event bus using tokio async primitives.
@@ -95,6 +96,12 @@ impl EventBus {
         }
 
         if wait {
+            // Handlers already run concurrently (each is its own task); the
+            // shared deadline caps the WHOLE fan-out at one bound, not one
+            // bound per subscriber — three stalled subscribers used to hold
+            // the publisher for three serial seconds, eating connect and
+            // cleanup budgets.
+            let deadline = tokio::time::Instant::now() + HANDLER_WAIT;
             for sub in subs {
                 let payload = event.clone();
                 let handler = sub.handler.clone();
@@ -114,7 +121,7 @@ impl EventBus {
                         );
                     }
                 });
-                if tokio::time::timeout(HANDLER_WAIT, handle).await.is_err() {
+                if tokio::time::timeout_at(deadline, handle).await.is_err() {
                     tracing::warn!(
                         "[EVENT] Handler for {} exceeded the {}s publish wait; left running detached",
                         event.event_type,

@@ -161,21 +161,53 @@ impl MCPStore {
                 .registry
                 .register_instance(updated)
                 .await;
-            self.mark_instance_applied(instance_id).await?;
-            self.kernel
-                .runtime
-                .local_connections
-                .write()
-                .await
-                .insert(instance_id);
-            let tools = self
-                .kernel
-                .control
-                .registry
-                .list_instance_tools(instance_id)
-                .await;
-            self.upsert_instance_tools_projection(instance_id, &tools)
-                .await?;
+            // Same one-transaction rule as the wired path: a failed apply or
+            // projection write rolls the registry back to the pre-update
+            // snapshot, drops the local ownership entry and the applied-config
+            // marker, and records the failure in the Tools phase.
+            let committed = async {
+                self.mark_instance_applied(instance_id).await?;
+                self.kernel
+                    .runtime
+                    .local_connections
+                    .write()
+                    .await
+                    .insert(instance_id);
+                let tools = self
+                    .kernel
+                    .control
+                    .registry
+                    .list_instance_tools(instance_id)
+                    .await;
+                self.upsert_instance_tools_projection(instance_id, &tools)
+                    .await?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = committed {
+                tracing::warn!("committing OpenAPI instance {instance_id} failed; rolling back the half-built connection: {error}");
+                self.kernel
+                    .control
+                    .registry
+                    .register_instance(instance.clone())
+                    .await;
+                self.kernel
+                    .runtime
+                    .local_connections
+                    .write()
+                    .await
+                    .remove(&instance_id);
+                self.kernel
+                    .runtime
+                    .applied_openapi_configs
+                    .write()
+                    .await
+                    .remove(&instance_id);
+                self.kernel.execution.pool.remove(instance_id).await.ok();
+                self.record_failure_in_phase(instance_id, &error, FailurePhase::Tools)
+                    .await?;
+                return Err(error);
+            }
 
             // route.toml tool/policy entries skip never-connected instances at
             // boot ("no synced tools yet"), which made override persistence
@@ -676,6 +708,12 @@ impl MCPStore {
                 Self::now_timestamp(),
             )
             .await?;
+        // The attempt's phase must be Tools BEFORE the first awaitable
+        // operation of the tools span (the sync announcement dispatch). A hard
+        // timeout that fires inside that dispatch — or a stalled subscriber
+        // eating the publish wait — must still settle the failure in the
+        // phase the attempt was actually in, not the stale earlier phase.
+        attempt.set_phase(FailurePhase::Tools);
         self.kernel
             .control
             .state
@@ -686,7 +724,6 @@ impl MCPStore {
             )
             .await?;
 
-        attempt.set_phase(FailurePhase::Tools);
         let tool_discovery = match self
             .kernel
             .execution
@@ -735,22 +772,49 @@ impl MCPStore {
             .registry
             .register_instance(updated)
             .await;
-        self.mark_instance_applied(instance_id).await?;
-        self.kernel
-            .runtime
-            .local_connections
-            .write()
-            .await
-            .insert(instance_id);
-
-        let tools = self
-            .kernel
-            .control
-            .registry
-            .list_instance_tools(instance_id)
-            .await;
-        self.upsert_instance_tools_projection(instance_id, &tools)
-            .await?;
+        // The three durable writes below are one transaction. A failure in
+        // any of them must not strand a half-built connection: the registry
+        // is rolled back to the PRE-update snapshot, the local ownership
+        // entry is removed, and the pool entry is dropped (it was never
+        // stamped, so no fast path can reuse it). The attempt ends in the
+        // Tools phase carrying the original error.
+        let committed = async {
+            self.mark_instance_applied(instance_id).await?;
+            self.kernel
+                .runtime
+                .local_connections
+                .write()
+                .await
+                .insert(instance_id);
+            let tools = self
+                .kernel
+                .control
+                .registry
+                .list_instance_tools(instance_id)
+                .await;
+            self.upsert_instance_tools_projection(instance_id, &tools)
+                .await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = committed {
+            tracing::warn!("committing {instance_id} failed; rolling back the half-built connection: {error}");
+            self.kernel
+                .control
+                .registry
+                .register_instance(instance.clone())
+                .await;
+            self.kernel
+                .runtime
+                .local_connections
+                .write()
+                .await
+                .remove(&instance_id);
+            self.kernel.execution.pool.remove(instance_id).await.ok();
+            self.record_failure_in_phase(instance_id, &error, FailurePhase::Tools)
+                .await?;
+            return Err(error);
+        }
 
         // route.toml tool/policy entries skip never-connected instances at
         // boot ("no synced tools yet"), which made override persistence

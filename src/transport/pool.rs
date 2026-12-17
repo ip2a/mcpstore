@@ -28,6 +28,58 @@ use crate::transport::{
 /// a silent, unlogged hang).
 pub(crate) const CONNECT_MAX_PARALLEL: usize = 4;
 
+/// The identity a stdio launch reports its process exit against. One value
+/// per REAL process start: every spawn of the entry's connection allocates a
+/// fresh epoch (handshake fallback included), so a late exit report from a
+/// dead attempt can never be attributed to — and tear down — the process
+/// that actually succeeded.
+#[derive(Clone)]
+pub(crate) struct ConnectionIdentity {
+    epochs: Arc<std::sync::Mutex<HashMap<InstanceId, u64>>>,
+    seq: Arc<std::sync::atomic::AtomicU64>,
+    instance_id: InstanceId,
+}
+
+impl ConnectionIdentity {
+    pub(crate) fn shared(
+        epochs: Arc<std::sync::Mutex<HashMap<InstanceId, u64>>>,
+        seq: Arc<std::sync::atomic::AtomicU64>,
+        instance_id: InstanceId,
+    ) -> Self {
+        Self {
+            epochs,
+            seq,
+            instance_id,
+        }
+    }
+
+    /// Allocate the identity for the next process this entry spawns and make
+    /// it the entry's current generation. Called before each real spawn —
+    /// never on the reuse path.
+    pub(crate) fn begin_process(&self) -> u64 {
+        let epoch = self
+            .seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.epochs
+            .lock()
+            .unwrap()
+            .insert(self.instance_id, epoch);
+        epoch
+    }
+
+    /// A standalone identity for protocol-level tests that never touch a
+    /// pool; the epoch is fixed and nothing is re-pointed.
+    #[cfg(test)]
+    pub(crate) fn detached(instance_id: InstanceId, epoch: u64) -> Self {
+        Self {
+            epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            seq: Arc::new(std::sync::atomic::AtomicU64::new(epoch)),
+            instance_id,
+        }
+    }
+}
+
 pub struct ConnectionPool {
     /// One mutex per connection: transport-level awaits (connect, disconnect,
     /// ping) must never serialize unrelated instances. The map lock is only
@@ -244,7 +296,11 @@ impl ConnectionPool {
             instance_id,
             service_name.to_string(),
             config,
-            epoch,
+            ConnectionIdentity::shared(
+                Arc::clone(&self.connection_epochs),
+                Arc::clone(&self.connection_seq),
+                instance_id,
+            ),
             self.auth_coordinator.clone(),
             self.registry.clone(),
             self.event_bus.clone(),
@@ -307,6 +363,12 @@ impl ConnectionPool {
     }
 
     pub async fn disconnect(&self, instance_id: InstanceId) -> Result<()> {
+        // Transport deactivation revokes the commit stamp: a disconnected
+        // entry is not a fully-started connection. The stamp surviving here
+        // exempted a LATER attempt's hard-timeout cleanup from recording the
+        // failure and tearing the entry down — the instance was left stuck in
+        // Starting behind a commit fact that no longer had a live transport.
+        self.committed_epochs.lock().unwrap().remove(&instance_id);
         if let Some(conn) = self.connection_opt(instance_id).await {
             conn.lock().await.disconnect().await?;
         }

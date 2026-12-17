@@ -165,44 +165,33 @@ impl MCPStore {
         failure.retryable = should_restart;
         failure.since = now;
 
-        let failed = self
-            .kernel
+        // One consistent write: failure and recovery verdict land in the same
+        // state version. The old two-dispatch sequence (TransportFailed, then
+        // RecoveryScheduled/Exhausted) exposed a failure-without-decision
+        // state between the writes and let a stalled event subscriber delay
+        // the recovery decision past the hard-timeout cleanup budget —
+        // leaving the instance stuck between Failed and its retry.
+        let recovery = if should_restart {
+            crate::state::RecoveryDecision::Scheduled {
+                attempt: attempts,
+                retry_at: now_f64 + self.retry_delay_secs(attempts, instance_id) as f64,
+                hard_deadline,
+            }
+        } else {
+            crate::state::RecoveryDecision::Exhausted { attempts }
+        };
+        self.kernel
             .control
             .state
             .dispatch(
                 instance_id,
-                ServiceStateEvent::TransportFailed(failure.clone()),
+                ServiceStateEvent::AttemptFailed {
+                    failure,
+                    recovery,
+                },
                 now,
             )
-            .await?;
-        if should_restart {
-            let retry_at = now_f64 + self.retry_delay_secs(attempts, instance_id) as f64;
-            Ok(self
-                .kernel
-                .control
-                .state
-                .dispatch(
-                    instance_id,
-                    ServiceStateEvent::RecoveryScheduled {
-                        attempt: attempts,
-                        retry_at,
-                        hard_deadline,
-                    },
-                    now,
-                )
-                .await?)
-        } else {
-            let _ = failed;
-            Ok(self
-                .kernel
-                .control
-                .state
-                .dispatch(
-                    instance_id,
-                    ServiceStateEvent::RecoveryExhausted { attempts, failure },
-                    now,
-                )
-                .await?)
-        }
+            .await
+            .map_err(Into::into)
     }
 }

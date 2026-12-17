@@ -38,9 +38,11 @@ pub struct McpConnection {
     instance_id: InstanceId,
     name: String,
     config: ServerConfig,
-    /// Pool-assigned connection generation: the identity this connection's
-    /// stdio watcher reports its process exit against.
-    connection_epoch: u64,
+    /// Per-process-start identity: every stdio spawn allocates a fresh epoch
+    /// and re-points the pool entry's generation to it, so an exit report is
+    /// attributed to the exact process that produced it — two spawns of one
+    /// connection (handshake fallback) never share an identity.
+    identity: crate::transport::pool::ConnectionIdentity,
     client: Option<ActiveClient>,
     stdio_process: Option<stdio_transport::StdioProcess>,
     auth_coordinator: AuthCoordinator,
@@ -55,11 +57,11 @@ pub struct McpConnection {
 }
 
 impl McpConnection {
-    pub fn new(
+    pub(crate) fn new(
         instance_id: InstanceId,
         name: String,
         config: ServerConfig,
-        connection_epoch: u64,
+        identity: crate::transport::pool::ConnectionIdentity,
         auth_coordinator: AuthCoordinator,
         registry: ServiceRegistry,
         event_bus: EventBus,
@@ -71,7 +73,7 @@ impl McpConnection {
             instance_id,
             name,
             config: config.clone(),
-            connection_epoch,
+            identity,
             client: None,
             stdio_process: None,
             auth_coordinator,
@@ -117,7 +119,7 @@ impl McpConnection {
             instance_id,
             name: "protocol-test".to_string(),
             config: ServerConfig::default(),
-            connection_epoch: 1,
+            identity: crate::transport::pool::ConnectionIdentity::detached(instance_id, 1),
             client: Some(ActiveClient::Stdio(client)),
             stdio_process: None,
             auth_coordinator: AuthCoordinator::for_tests(
@@ -209,12 +211,16 @@ impl McpConnection {
     }
 
     async fn connect_stdio(&mut self, supervisor: Option<Arc<InstanceSupervisor>>) -> Result<()> {
+        // A fresh identity per real process start: the fallback attempt is a
+        // different process than the failed one, and only the CURRENT
+        // process's exit may ever influence this entry.
+        let connection_epoch = self.identity.begin_process();
         let (client, process) = stdio_transport::connect(
             &self.name,
             &self.config,
             self.handler.clone(),
             self.instance_id,
-            self.connection_epoch,
+            connection_epoch,
             supervisor,
             self.frame_telemetry(),
             self.upstream_frames.capture_payload,
@@ -620,7 +626,7 @@ mod tests {
             instance_id,
             "sse-service".to_string(),
             config,
-            1,
+            crate::transport::pool::ConnectionIdentity::detached(instance_id, 1),
             AuthCoordinator::for_tests(
                 crate::auth::SystemKeyring::new().expect("test keyring"),
                 crate::auth::test_state_manager(),
@@ -656,7 +662,7 @@ mod tests {
             instance_id,
             "fallback-service".to_string(),
             config,
-            1,
+            crate::transport::pool::ConnectionIdentity::detached(instance_id, 1),
             AuthCoordinator::for_tests(
                 crate::auth::SystemKeyring::new().expect("test keyring"),
                 crate::auth::test_state_manager(),

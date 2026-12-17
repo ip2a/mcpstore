@@ -188,6 +188,24 @@ pub fn default_state_node() -> String {
     "control".to_string()
 }
 
+/// The recovery verdict for a failed attempt, written in the SAME state
+/// write as the failure itself: a reader can never observe a failure without
+/// its scheduled retry (or exhaustion) — the old two-dispatch sequence
+/// exposed a failure-only state between the writes and let a stalled event
+/// subscriber delay the retry decision past the cleanup budget.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RecoveryDecision {
+    Scheduled {
+        attempt: u32,
+        retry_at: f64,
+        hard_deadline: f64,
+    },
+    Exhausted {
+        attempts: u32,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServiceStateEvent {
@@ -197,6 +215,12 @@ pub enum ServiceStateEvent {
     TransportConnected,
     TransportStopped,
     TransportFailed(FailureInfo),
+    /// A failed connect/recovery attempt plus its recovery verdict, applied
+    /// atomically: one state version carries failure and decision together.
+    AttemptFailed {
+        failure: FailureInfo,
+        recovery: RecoveryDecision,
+    },
     HealthObserved {
         health: HealthState,
         metrics: HealthMetrics,
@@ -333,6 +357,27 @@ impl ServiceState {
                 self.health = HealthState::Unhealthy;
                 self.tools.status = ToolsStatus::Stale;
                 self.failure = Some(failure);
+            }
+            ServiceStateEvent::AttemptFailed { failure, recovery } => {
+                self.require_running("attempt_failed")?;
+                self.phase = RuntimePhase::Stopped;
+                self.health = HealthState::Unhealthy;
+                self.tools.status = ToolsStatus::Stale;
+                self.failure = Some(failure);
+                match recovery {
+                    RecoveryDecision::Scheduled {
+                        attempt,
+                        retry_at,
+                        hard_deadline,
+                    } => self.recovery = RecoveryState::Waiting {
+                        attempt,
+                        retry_at,
+                        hard_deadline,
+                    },
+                    RecoveryDecision::Exhausted { attempts } => {
+                        self.recovery = RecoveryState::Exhausted { attempts };
+                    }
+                }
             }
             ServiceStateEvent::HealthObserved {
                 health,

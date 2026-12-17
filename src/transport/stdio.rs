@@ -3,7 +3,7 @@ use std::fmt::Display;
 use std::io;
 use std::pin::Pin;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     Arc, Mutex,
 };
 use std::task::{Context, Poll};
@@ -120,7 +120,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for ObservedStdout<R> {
     }
 }
 
-/// Why a running child must die. The watcher suppresses the process-exit
+/// Why a running child must die. The monitor suppresses the process-exit
 /// health observation for every requested termination: an exit caused by a
 /// cancel or shutdown belongs to that decision, never to the recovery
 /// machinery.
@@ -132,14 +132,37 @@ enum Termination {
     Cancel,
 }
 
+impl Termination {
+    fn slot_value(self) -> u8 {
+        match self {
+            Termination::Shutdown => 2,
+            Termination::Cancel => 1,
+        }
+    }
+}
+
+/// Termination request slot shared by every owner of one launch. A plain
+/// atomic instead of a channel because the consumer is a plain OS thread
+/// that must act on the request even when the runtime that spawned the
+/// connection is already gone.
+type TerminationSlot = AtomicU8;
+
+fn request_termination(slot: &TerminationSlot, reason: Termination) {
+    slot.store(reason.slot_value(), Ordering::Release);
+}
+
+fn termination_requested(slot: &TerminationSlot) -> bool {
+    slot.load(Ordering::Acquire) != 0
+}
+
 pub(super) struct StdioProcess {
-    /// PID captured at spawn, before `child` moves into the wait task. None
-    /// only if the OS already reaped it before we read the id.
+    /// PID captured at spawn. None only if the OS already reaped it before
+    /// we read the id.
     pid: Option<u32>,
     exited: Arc<AtomicBool>,
-    /// Termination request to the watcher task — the only entity that ever
-    /// signals the process. Consumed exactly once; `None` after shutdown.
-    terminate: Option<tokio::sync::oneshot::Sender<Termination>>,
+    /// Termination request to the monitor thread — the only entity that
+    /// ever signals the process.
+    terminate: Arc<TerminationSlot>,
 }
 
 impl StdioProcess {
@@ -152,23 +175,36 @@ impl StdioProcess {
         !self.exited.load(Ordering::Acquire)
     }
 
-    pub(super) async fn shutdown(mut self) {
-        if let Some(sender) = self.terminate.take() {
-            let _ = sender.send(Termination::Shutdown);
-        }
+    pub(super) async fn shutdown(self) {
+        request_termination(&self.terminate, Termination::Shutdown);
         // A disconnect must answer only after the process is really gone:
-        // the watcher kills and reaps on request, wait for it (bounded — a
+        // the monitor kills and reaps on request, wait for it (bounded — a
         // wedged child cannot hang the caller).
         await_exit(&self.exited, std::time::Duration::from_secs(2)).await;
     }
 }
 
-/// Kill what is left of the child's process group after the leader exited
-/// and was reaped. The group id equals the leader's pid and stays reserved
-/// while any member lives, so a successful probe means members of our
-/// launch (wrapper-script descendants) are still there. Probing right
-/// before the kill keeps an already-empty group — its id only reusable
-/// after pid wrap-around — from being signaled.
+impl Drop for StdioProcess {
+    fn drop(&mut self) {
+        // A StdioProcess discarded without shutdown (its owning connection
+        // dropped wholesale) still owes the tree a termination, and the
+        // monitor thread acts on the request regardless of any runtime.
+        self.terminate
+            .compare_exchange(
+                0,
+                Termination::Cancel.slot_value(),
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .ok();
+    }
+}
+
+/// Kill what is left of the child's process group. The group id equals the
+/// leader's pid. Called while the leader is still unreaped — its zombie
+/// keeps the pid, and therefore the group id, reserved for this launch — so
+/// the signal cannot land in a group the number was recycled into. The probe
+/// additionally spares an already-empty group the kill.
 #[cfg(unix)]
 fn kill_leftover_process_group(pid: u32) {
     let pgid = pid as libc::pid_t;
@@ -178,12 +214,12 @@ fn kill_leftover_process_group(pid: u32) {
     }
 }
 
-/// Terminate the whole process tree of a child this task still owns (has
-/// spawned but not yet reaped). The child led its own process group, so
-/// `-pid` reaches every descendant the launch created; the direct pid is
-/// signaled too in case the group kill failed or the child already left
-/// its group. Only the watcher task — which holds the unreaped child and
-/// is therefore the pid's authoritative owner — calls this.
+/// Terminate the whole process tree of a child whose leader is still
+/// unreaped. The child led its own process group, so `-pid` reaches every
+/// descendant the launch created; the direct pid is signaled too in case the
+/// group kill failed or the child already left its group. Only the monitor
+/// thread — which holds the unreaped child and is therefore the pid's
+/// authoritative owner — calls this.
 #[cfg(unix)]
 fn kill_process_tree(pid: u32) {
     let pid = pid as libc::pid_t;
@@ -191,7 +227,61 @@ fn kill_process_tree(pid: u32) {
     unsafe { libc::kill(pid, libc::SIGKILL) };
 }
 
-/// Bounded wait for the watcher task to confirm the child exited.
+/// Reap one of our children by pid, tolerating signals interrupting the
+/// wait. Blocking; only ever called from the monitor thread or a dedicated
+/// reaper thread, never from the executor.
+#[cfg(unix)]
+fn reap_child(pid: u32) {
+    loop {
+        let reaped = unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
+        if reaped == pid as libc::pid_t {
+            return;
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if errno == Some(libc::EINTR) {
+            continue;
+        }
+        // ECHILD (already reaped) or worse: nothing left to reap.
+        return;
+    }
+}
+
+/// Exit check that never reaps: `ExitPending` means the child exited but is
+/// deliberately left a zombie so its pid — and with it the process-group id —
+/// stays reserved until the group termination has landed.
+#[cfg(unix)]
+enum ExitCheck {
+    ExitPending,
+    StillRunning,
+    Gone,
+}
+
+#[cfg(unix)]
+fn exit_pending_without_reaping(pid: u32) -> ExitCheck {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if result == 0 {
+        if unsafe { info.si_pid() } == pid as i32 {
+            ExitCheck::ExitPending
+        } else {
+            ExitCheck::StillRunning
+        }
+    } else {
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::ECHILD) => ExitCheck::Gone,
+            _ => ExitCheck::StillRunning,
+        }
+    }
+}
+
+/// Bounded wait for the monitor thread to confirm the child exited.
 async fn await_exit(exited: &AtomicBool, cap: std::time::Duration) {
     let deadline = std::time::Instant::now() + cap;
     while !exited.load(Ordering::Acquire) {
@@ -203,19 +293,161 @@ async fn await_exit(exited: &AtomicBool, cap: std::time::Duration) {
     }
 }
 
+/// Report one natural process exit to the health machinery. A requested exit
+/// belongs to the cancel/shutdown that caused it and is never reported; the
+/// observation carries the connection generation so a report from a replaced
+/// or fallback process is dropped instead of tearing down the live one.
+fn report_natural_exit(
+    supervisor: Option<Arc<InstanceSupervisor>>,
+    runtime: Option<tokio::runtime::Handle>,
+    instance_id: InstanceId,
+    connection_epoch: u64,
+) {
+    if let (Some(supervisor), Some(runtime)) = (supervisor, runtime) {
+        let observed_at = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        let observation = crate::health::state_machine::HealthObservation {
+            observed_at,
+            kind: crate::health::state_machine::ObservationKind::ProcessExit,
+            succeeded: false,
+            latency_ms: None,
+            connection_epoch: Some(connection_epoch),
+        };
+        // The health machinery lives on the spawning runtime; if that runtime
+        // is already gone there is nothing left to observe into, and the
+        // spawn fails harmlessly.
+        let _ = runtime.spawn(async move {
+            let _ = supervisor.observe_and_commit(instance_id, observation).await;
+        });
+    }
+}
+
+/// The single owner of one spawned launch, running as a plain OS thread:
+/// waits for a natural exit or a termination request, terminates the process
+/// group while the leader's identity is still held (the leader is left a
+/// zombie — unreaped — until every signal has landed), then reaps, and only
+/// then reports the exit. Everything here survives the runtime being
+/// destroyed mid-handshake: the tree dies and is reaped no matter what.
+#[cfg(unix)]
+fn run_stdio_monitor(
+    child_pid: Option<u32>,
+    child: tokio::process::Child,
+    terminate: Arc<TerminationSlot>,
+    exited: Arc<AtomicBool>,
+    instance_id: InstanceId,
+    connection_epoch: u64,
+    supervisor: Option<Arc<InstanceSupervisor>>,
+    runtime: Option<tokio::runtime::Handle>,
+) {
+    let pid = match child_pid {
+        Some(pid) => pid,
+        None => {
+            // The OS already reaped the launch before its pid could be read —
+            // nothing left to own or signal. Forget the handle so
+            // kill-on-drop cannot act on a recycled id.
+            std::mem::forget(child);
+            exited.store(true, Ordering::Release);
+            return;
+        }
+    };
+    let mut requested = termination_requested(&terminate);
+    let mut exit_pending = false;
+    while !requested && !exit_pending {
+        match exit_pending_without_reaping(pid) {
+            ExitCheck::ExitPending => exit_pending = true,
+            ExitCheck::Gone => {
+                // Reaped elsewhere — nothing of this launch is left to own.
+                exited.store(true, Ordering::Release);
+                return;
+            }
+            ExitCheck::StillRunning => {
+                if termination_requested(&terminate) {
+                    requested = true;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    // Group termination lands BEFORE the reap: the unreaped leader keeps its
+    // pid — and therefore the group id — reserved for this launch, so the
+    // signal cannot reach a group the number was recycled into. The old
+    // reap-then-probe-then-kill order left exactly that window.
+    if requested {
+        kill_process_tree(pid);
+    } else {
+        kill_leftover_process_group(pid);
+    }
+    reap_child(pid);
+    // The libc reap above is the authoritative one; forget the tokio handle
+    // so its kill_on_drop bookkeeping does not fire against a reaped pid.
+    std::mem::forget(child);
+    exited.store(true, Ordering::Release);
+    if !requested {
+        report_natural_exit(supervisor, runtime, instance_id, connection_epoch);
+    }
+}
+
+/// Non-unix twin: no process groups (the child does not lead one), so the
+/// identity-held termination reduces to kill-then-poll-reap on the single
+/// owned handle.
+#[cfg(not(unix))]
+fn run_stdio_monitor(
+    child_pid: Option<u32>,
+    mut child: tokio::process::Child,
+    terminate: Arc<TerminationSlot>,
+    exited: Arc<AtomicBool>,
+    instance_id: InstanceId,
+    connection_epoch: u64,
+    supervisor: Option<Arc<InstanceSupervisor>>,
+    runtime: Option<tokio::runtime::Handle>,
+) {
+    if child_pid.is_none() {
+        // The launch exited (and was reaped) before its pid could be read.
+        exited.store(true, Ordering::Release);
+        return;
+    }
+    let mut requested = termination_requested(&terminate);
+    let mut reaped = false;
+    while !requested && !reaped {
+        match child.try_wait() {
+            Ok(Some(_)) => reaped = true,
+            Ok(None) => {
+                if termination_requested(&terminate) {
+                    requested = true;
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if requested {
+        child.start_kill().ok();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+    }
+    exited.store(true, Ordering::Release);
+    if !requested {
+        report_natural_exit(supervisor, runtime, instance_id, connection_epoch);
+    }
+}
+
 /// Armed across the connect span. The child has exactly one owner at every
-/// moment: the guard itself before the watcher task exists (pipe extraction
-/// can still fail with `?`), then the watcher task. Signaling has one owner
-/// too: the guard never sends signals by numeric pid — termination requests
-/// go through the watcher channel, and a request is only honored while the
-/// child is unreaped, so no path can signal a pid the watcher already
-/// reaped.
+/// moment: the guard itself before the monitor thread exists (pipe
+/// extraction can still fail with `?`), then the monitor thread. Signaling
+/// has one owner too: the guard never signals by numeric pid — termination
+/// requests go through the shared slot, and the monitor only acts while the
+/// child is unreaped, so no path can signal a pid it already reaped.
 struct SpawnGuard {
     exited: Arc<AtomicBool>,
-    /// `Some` until the child moves into the watcher task.
+    terminate: Arc<TerminationSlot>,
+    /// `Some` until the monitor thread takes the child.
     child: Option<tokio::process::Child>,
-    /// Watcher termination trigger. `None` until the watcher exists.
-    terminate: Option<tokio::sync::oneshot::Sender<Termination>>,
     armed: bool,
 }
 
@@ -224,15 +456,14 @@ impl SpawnGuard {
         self.armed = false;
     }
 
-    /// Full termination for a failed connect or a shutdown: hand the reason
-    /// to the watcher — the single owner that signals and reaps — then
-    /// bounded-await its exit confirmation. Consumes the guard so its
+    /// Full termination for a failed connect or a shutdown: store the reason
+    /// in the slot — the monitor is the single owner that signals and reaps
+    /// — then bounded-await its exit confirmation. Consumes the guard so its
     /// `Drop` stays silent.
-    async fn terminate(mut self, reason: Termination, exited: &AtomicBool) {
-        self.armed = false;
-        if let Some(sender) = self.terminate.take() {
-            let _ = sender.send(reason);
-        }
+    async fn terminate(self, reason: Termination, exited: &AtomicBool) {
+        let mut guard = self;
+        guard.armed = false;
+        request_termination(&guard.terminate, reason);
         await_exit(exited, std::time::Duration::from_secs(2)).await;
     }
 }
@@ -243,23 +474,28 @@ impl Drop for SpawnGuard {
             return;
         }
         if let Some(mut child) = self.child.take() {
-            // The watcher does not exist yet: the guard still owns the child
-            // (a pipe-extraction failure). Kill it here — `start_kill` works
-            // on every platform — and reap it off the hot path.
+            // The monitor thread does not exist yet: the guard still owns the
+            // child (a pipe-extraction failure). Kill it here — `start_kill`
+            // works on every platform — and reap it on a detached OS thread
+            // so the reap survives a runtime teardown too.
             child.start_kill().ok();
+            let pid = child.id();
+            std::mem::forget(child);
             let exited = Arc::clone(&self.exited);
-            tokio::spawn(async move {
-                let _ = child.wait().await;
+            std::thread::spawn(move || {
+                #[cfg(unix)]
+                if let Some(pid) = pid {
+                    reap_child(pid);
+                }
+                let _ = pid;
                 exited.store(true, Ordering::Release);
             });
             return;
         }
-        // The watcher owns the child: hand it a cancellation. Fire-and-forget
-        // — Drop cannot await — and the watcher suppresses the process-exit
-        // observation for a requested exit.
-        if let Some(sender) = self.terminate.take() {
-            let _ = sender.send(Termination::Cancel);
-        }
+        // The monitor thread owns the child: store a cancellation in the
+        // slot and return — Drop cannot await, and the monitor (a plain OS
+        // thread) completes the kill and the reap with or without a runtime.
+        request_termination(&self.terminate, Termination::Cancel);
     }
 }
 
@@ -319,16 +555,17 @@ pub(super) async fn connect(
     })?;
     let child_pid = child.id();
     let exited = Arc::new(AtomicBool::new(false));
+    let terminate = Arc::new(TerminationSlot::new(0));
     let mut guard = SpawnGuard {
         exited: Arc::clone(&exited),
         child: Some(child),
-        terminate: None,
+        terminate: Arc::clone(&terminate),
         armed: true,
     };
     let stdout = guard
         .child
         .as_mut()
-        .expect("child stays in the guard until the watcher exists")
+        .expect("child stays in the guard until the monitor exists")
         .stdout
         .take()
         .ok_or_else(|| {
@@ -340,7 +577,7 @@ pub(super) async fn connect(
     let stdin = guard
         .child
         .as_mut()
-        .expect("child stays in the guard until the watcher exists")
+        .expect("child stays in the guard until the monitor exists")
         .stdin
         .take()
         .ok_or_else(|| {
@@ -352,7 +589,7 @@ pub(super) async fn connect(
     let stderr = guard
         .child
         .as_mut()
-        .expect("child stays in the guard until the watcher exists")
+        .expect("child stays in the guard until the monitor exists")
         .stderr
         .take();
 
@@ -408,72 +645,46 @@ pub(super) async fn connect(
         });
     }
 
-    let exited_signal = Arc::clone(&exited);
-    let (terminate_sender, mut terminate_receiver) = tokio::sync::oneshot::channel();
-    // From here on the watcher task is the child's single owner AND the
-    // only entity that signals it: every termination arrives as a request,
-    // honored only while the child is unreaped, so no path can signal a
-    // pid that was already reaped (and possibly reused).
-    let mut child = guard.child.take().expect("child stays in the guard until the watcher exists");
-    let watcher_pid = child_pid;
-    let watcher_supervisor = supervisor;
-    tokio::spawn(async move {
-        let requested = tokio::select! {
-            result = child.wait() => {
-                if let Err(error) = result {
-                    tracing::warn!("stdio child wait failed: {error}");
-                }
-                false
-            }
-            _reason = &mut terminate_receiver => true,
-        };
-        if requested {
-            // Requested exit: the tree kill first (wrapper descendants die
-            // with the launch), then the direct kill and the reap.
-            #[cfg(unix)]
-            if let Some(pid) = watcher_pid {
-                kill_process_tree(pid);
-            }
-            if let Err(error) = child.kill().await {
-                tracing::debug!("stdio child kill failed during shutdown: {error}");
-            }
-            let _ = child.wait().await;
-        } else {
-            // Natural exit, reaped above. Wrapper descendants may outlive
-            // the leader: while our group id is still fresh, kill whatever
-            // is left of it (probe first — an empty group is never signaled).
-            #[cfg(unix)]
-            if let Some(pid) = watcher_pid {
-                kill_leftover_process_group(pid);
-            }
-            #[cfg(not(unix))]
-            let _ = watcher_pid;
-        }
-        exited_signal.store(true, Ordering::Release);
-        // Only a natural exit reaches the health machinery: a requested
-        // exit belongs to the cancel/shutdown that caused it, and the
-        // observation carries the connection generation so a report from
-        // a replaced connection is dropped instead of tearing down its
-        // successor.
-        if !requested {
-            if let Some(supervisor) = watcher_supervisor {
-                let observed_at = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-                let observation = crate::health::state_machine::HealthObservation {
-                    observed_at,
-                    kind: crate::health::state_machine::ObservationKind::ProcessExit,
-                    succeeded: false,
-                    latency_ms: None,
-                    connection_epoch: Some(connection_epoch),
-                };
-                let _ = supervisor
-                    .observe_and_commit(instance_id, observation)
-                    .await;
-                // Transition persistence and recovery actions are handled by the
-                // supervisor's single observation path.
-            }
-        }
-    });
-    guard.terminate = Some(terminate_sender);
+    // From here on the monitor thread is the child's single owner AND the
+    // only entity that signals it: every termination arrives as a request in
+    // the slot, honored only while the child is unreaped, so no path can
+    // signal a pid that was already reaped (and possibly reused). A plain OS
+    // thread, not a runtime task — the kill and the reap complete even when
+    // the runtime that ran this connect is destroyed mid-handshake. The
+    // runtime handle is captured HERE (async context) for the natural-exit
+    // observation: the monitor thread itself has no runtime context.
+    let connect_runtime = tokio::runtime::Handle::try_current().ok();
+    let monitor_child = guard
+        .child
+        .take()
+        .expect("child stays in the guard until the monitor exists");
+    let monitor_exited = Arc::clone(&exited);
+    let monitor_terminate = Arc::clone(&terminate);
+    let monitor = std::thread::Builder::new()
+        .name(format!("stdio-monitor-{child_pid:?}"))
+        .spawn(move || {
+            run_stdio_monitor(
+                child_pid,
+                monitor_child,
+                monitor_terminate,
+                monitor_exited,
+                instance_id,
+                connection_epoch,
+                supervisor,
+                connect_runtime,
+            )
+        });
+    if let Err(error) = monitor {
+        // No monitor thread can exist, so the launch must not either. The
+        // child was moved into the (dropped) closure, whose `Drop` fired
+        // `kill_on_drop`; the spawning runtime's driver reaps the orphan on
+        // its next poll. Surface the failure instead of running an
+        // owner-less launch.
+        return Err(Error::new(
+            FailureCode::ConnectionSpawnFailed,
+            format!("failed to spawn the stdio monitor thread: {error}"),
+        ));
+    }
 
     let stdout = ObservedStdout::new(stdout, instance_id);
     let transport = StdioTransport::new_client(stdout, stdin);
@@ -538,15 +749,16 @@ pub(super) async fn connect(
         }
     };
 
-    // The disarmed guard drops silently; the termination channel moves to the
-    // live client's process handle (dropping it would read as a shutdown).
-    let shutdown = guard.terminate.take();
+    // The disarmed guard drops silently; the termination slot moves to the
+    // live client's process handle (dropping a live StdioProcess reads as a
+    // cancellation via its Drop, so the tree still dies without a runtime).
+    drop(guard);
     Ok((
         client,
         StdioProcess {
             pid: child_pid,
             exited,
-            terminate: shutdown,
+            terminate,
         },
     ))
 }

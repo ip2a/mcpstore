@@ -144,6 +144,13 @@ impl ServiceStateManager {
                 serde_json::to_value(&current)?,
             )
             .await?;
+        // Detached fan-out, never on the state critical path: the KV write
+        // above is the commit, so subscribers still observe a committed state
+        // (each event carries its own previous/current payload), but a slow
+        // or stalled subscriber can no longer serialize every state
+        // transition of the instance — the old in-lock wait drove a
+        // stalled recovery decision and a starved PID cleanup. Handlers run
+        // to completion detached; the publish is never aborted mid-write.
         self.event_bus
             .publish(
                 Event::new(
@@ -155,7 +162,7 @@ impl ServiceStateManager {
                         "current": current,
                     }),
                 ),
-                true,
+                false,
             )
             .await;
         Ok(current)
