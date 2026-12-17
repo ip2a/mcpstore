@@ -199,6 +199,10 @@ fn wired_ledger_path(store: &MCPStore) -> std::path::PathBuf {
 
 /// Daemon-owned MCP backend. Its lifetime is independent of proxy children,
 /// so stopping or restarting a gateway never rebuilds mounts or connections.
+/// Hot-added scope mounts live only in this backend's memory: they survive a
+/// proxy restart on identical launch options, but a daemon restart or changed
+/// options rebuilds from the wired ledger plus the launch options — the
+/// caller must re-ensure any other scope it still needs.
 pub(crate) struct GatewayRuntime {
     options: GatewayOptions,
     router: axum::Router,
@@ -227,6 +231,12 @@ impl GatewayRuntime {
         let feed = store.subscribe_tool_projection_changes().await?;
         let mount_set = build_mounts(&store, &options, Arc::clone(&call_log), &wired_path).await?;
         let generic_path = normalize_http_path(&options.path);
+        // Claim only the launch scopes this build actually mounted as
+        // caller-less scope mounts. A launch scope whose path is already
+        // served by a wired client mount is governed by the ledger —
+        // claiming it here would exempt the wired mount from pruning and
+        // keep serving it after the client deactivates.
+        let ensured_scopes = scope_claims(&mount_set.routers, &options.agent_scopes);
         let mounts = Arc::new(std::sync::RwLock::new(mount_set.routers));
         let projections = Arc::new(std::sync::RwLock::new(Vec::new()));
         publish_projections(&mounts, &projections)?;
@@ -256,13 +266,7 @@ impl GatewayRuntime {
             mounts,
             projections,
             generic_path,
-            ensured_scopes: std::sync::RwLock::new(
-                options
-                    .agent_scopes
-                    .iter()
-                    .map(|agent_id| agent_mount_path(agent_id))
-                    .collect(),
-            ),
+            ensured_scopes: std::sync::RwLock::new(ensured_scopes),
             update: tokio::sync::Mutex::new(()),
         });
         let projection_watch = tokio::spawn(projection_watch::run(Arc::clone(&mounts), feed, membership));
@@ -337,7 +341,18 @@ impl GatewayRuntime {
         map.insert(path.clone(), mount);
         drop(map);
         eprintln!("[GATEWAY] mounted {path} (hot)");
-        publish_projections(&self.mounts.mounts, &self.mounts.projections)?;
+        if let Err(error) = publish_projections(&self.mounts.mounts, &self.mounts.projections) {
+            // Roll the insertion back: the mount never reached the
+            // projections, so it must not keep serving as a route the
+            // runtime does not own. Publication is all-or-nothing (the
+            // projection list was not touched), and the path is not claimed
+            // yet — removing the entry restores the pre-call state.
+            if let Ok(mut map) = self.mounts.mounts.write() {
+                map.remove(&path);
+                eprintln!("[GATEWAY] unmounted {path} (hot): {error}");
+            }
+            return Err(error);
+        }
         // Record the scope as runtime-owned while still holding the update
         // lock, so the next reconciliation tick cannot prune the fresh mount.
         self.mounts
@@ -354,7 +369,12 @@ impl GatewayRuntime {
     pub(crate) async fn sync_client(&self, id: &str, active: bool) -> mcpstore::Result<()> {
         let _update = self.mounts.update.lock().await;
         let state = client_wire::load_wired_state(&self.mounts.wired_path)?;
-        self.mounts.apply(&state).await;
+        self.mounts.apply(&state).await.map_err(|error| {
+            mcpstore::Error::new(
+                mcpstore::FailureCode::Internal,
+                format!("gateway reconciliation unavailable: {error}"),
+            )
+        })?;
         let path = format!("/mcp/{id}");
         let mounted = self
             .mounts
@@ -549,6 +569,26 @@ async fn build_mounts(
 /// Mount path of a launch's dedicated agent-scope surface.
 fn agent_mount_path(agent_id: &str) -> String {
     format!("{}/{}", normalize_http_path("/mcp"), agent_id)
+}
+
+/// Runtime-owned scope claims from a freshly built mount set: the mount path
+/// of every launch scope that was built as a caller-less scope mount. A
+/// launch scope whose path is occupied by a wired client mount (caller set)
+/// stays unclaimed — the ledger governs it — and so does one whose mount
+/// build was skipped: nothing exists to own.
+fn scope_claims(
+    mounted: &std::collections::HashMap<String, LiveMount>,
+    agent_scopes: &[String],
+) -> std::collections::BTreeSet<String> {
+    agent_scopes
+        .iter()
+        .map(|agent_id| agent_mount_path(agent_id))
+        .filter(|path| {
+            mounted
+                .get(path)
+                .is_some_and(|mount| mount.projection.caller.is_none())
+        })
+        .collect()
 }
 
 /// Build the dedicated mount of one agent scope: caller-less, so its FS
@@ -758,10 +798,12 @@ struct MountReconciler {
 }
 
 impl MountReconciler {
-    async fn apply(&self, state: &client_wire::WiredState) {
+    async fn apply(&self, state: &client_wire::WiredState) -> Result<(), BoxErr> {
         // Snapshot the runtime-owned paths before awaiting: the guard never
-        // spans the reconciliation work.
-        let keep = self.retain_paths();
+        // spans the reconciliation work. An unreadable claim registry must
+        // skip the whole round — pruning with only the generic path in hand
+        // would unmount every runtime-owned scope.
+        let keep = self.retain_paths()?;
         reconcile_once(
             &self.store,
             &self.options,
@@ -770,18 +812,39 @@ impl MountReconciler {
             &self.mounts,
             &self.projections,
             &keep,
+            &self.ensured_scopes,
         )
         .await;
+        Ok(())
     }
 
     /// Paths reconciliation must never prune: the generic mount plus every
-    /// ensured agent scope.
-    fn retain_paths(&self) -> std::collections::HashSet<String> {
+    /// runtime-owned agent scope.
+    fn retain_paths(&self) -> Result<std::collections::HashSet<String>, BoxErr> {
+        let scopes = self
+            .ensured_scopes
+            .read()
+            .map_err(|_| err("gateway scope claim registry unavailable; reconciliation skipped"))?;
         let mut keep = std::collections::HashSet::from([self.generic_path.clone()]);
-        if let Ok(scopes) = self.ensured_scopes.read() {
-            keep.extend(scopes.iter().cloned());
+        keep.extend(scopes.iter().cloned());
+        Ok(keep)
+    }
+}
+
+/// Drop a path from the runtime-owned scope claims. A failed release is
+/// loud: a claim that survives its ownership transfer would exempt the
+/// ledger-governed mount from pruning forever.
+fn release_scope_claim(
+    ensured_scopes: &std::sync::RwLock<std::collections::BTreeSet<String>>,
+    path: &str,
+) {
+    match ensured_scopes.write() {
+        Ok(mut claims) => {
+            claims.remove(path);
         }
-        keep
+        Err(_) => eprintln!(
+            "[GATEWAY] scope claim registry unavailable; {path} keeps its runtime claim"
+        ),
     }
 }
 
@@ -796,8 +859,15 @@ async fn reconcile_loop(mounts: Arc<MountReconciler>) {
         let _update = mounts.update.lock().await;
         match read_wired_ledger(&mounts.wired_path) {
             LedgerRead::State(state) => {
-                quiet = false;
-                mounts.apply(&state).await;
+                match mounts.apply(&state).await {
+                    Ok(()) => quiet = false,
+                    Err(error) => {
+                        if !quiet {
+                            eprintln!("[GATEWAY] reconciliation skipped: {error}");
+                        }
+                        quiet = true;
+                    }
+                }
             }
             unreadable => {
                 let reason = match unreadable {
@@ -821,6 +891,7 @@ async fn reconcile_once(
     mounts: &Arc<std::sync::RwLock<std::collections::HashMap<String, LiveMount>>>,
     projections: &Arc<std::sync::RwLock<ProjectionMounts>>,
     keep: &std::collections::HashSet<String>,
+    ensured_scopes: &std::sync::RwLock<std::collections::BTreeSet<String>>,
 ) {
     let (adds, rebuilds, removes, warnings) = plan_mount_changes(mounts, state, keep);
     for warning in &warnings {
@@ -854,6 +925,11 @@ async fn reconcile_once(
         }
     }
     for entry in rebuilds {
+        // A rebuild installs the ledger's mount on this path. If the path
+        // was runtime-owned (a caller-less scope mount), ownership transfers
+        // to the ledger here — releasing the claim lets a later unwire prune
+        // the path instead of preserving a stale wired identity forever.
+        release_scope_claim(ensured_scopes, &format!("/mcp/{}", entry.client_id));
         match build_mount(store, options, call_log, &entry).await {
             Ok((path, mount)) => {
                 eprintln!("[GATEWAY] rebuilt mount {path}");
@@ -1018,8 +1094,66 @@ mod tests {
         }
     }
 
+    fn wired_mount(
+        store: &std::sync::Arc<mcpstore::MCPStore>,
+        entry: &client_wire::WiredEntry,
+    ) -> (String, LiveMount) {
+        (
+            format!("/mcp/{}", entry.client_id),
+            LiveMount {
+                fingerprint: MountFingerprint {
+                    scope: entry.scope(),
+                    expose: entry.effective_expose(),
+                },
+                router: axum::Router::new(),
+                projection: MountProjection {
+                    caller: Some(entry.client_id.clone()),
+                    issues: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                },
+                catalog: GatewayCatalog::blank(
+                    Arc::clone(store),
+                    mcpstore::ScopeRef::Store,
+                    None,
+                    None,
+                ),
+            },
+        )
+    }
+
+    /// A live runtime-owned scope mount: caller-less, agent scope fingerprint.
+    fn scope_mount(
+        store: &std::sync::Arc<mcpstore::MCPStore>,
+        agent_id: &str,
+    ) -> (String, LiveMount) {
+        (
+            format!("/mcp/{agent_id}"),
+            LiveMount {
+                fingerprint: MountFingerprint {
+                    scope: mcpstore::ScopeRef::Agent {
+                        agent_id: agent_id.to_string(),
+                    },
+                    expose: ExposeConfig::default(),
+                },
+                router: axum::Router::new(),
+                projection: MountProjection {
+                    caller: None,
+                    issues: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                },
+                catalog: GatewayCatalog::blank(
+                    Arc::clone(store),
+                    mcpstore::ScopeRef::Agent {
+                        agent_id: agent_id.to_string(),
+                    },
+                    None,
+                    None,
+                ),
+            },
+        )
+    }
+
     fn running_with(
         entries: &[client_wire::WiredEntry],
+        scope_agents: &[&str],
     ) -> std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, LiveMount>>> {
         let store = Arc::new(
             mcpstore::MCPStore::setup_with_options(mcpstore::StoreOptions {
@@ -1028,30 +1162,14 @@ mod tests {
             })
             .expect("memory store for mount planning"),
         );
-        let map = entries
+        let mut map = entries
             .iter()
-            .map(|entry| {
-                let scope = entry.scope();
-                let expose = entry.effective_expose();
-                (
-                    format!("/mcp/{}", entry.client_id),
-                    LiveMount {
-                        fingerprint: MountFingerprint { scope, expose },
-                        router: axum::Router::new(),
-                        projection: MountProjection {
-                            caller: Some(entry.client_id.clone()),
-                            issues: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-                        },
-                        catalog: GatewayCatalog::blank(
-                            Arc::clone(&store),
-                            mcpstore::ScopeRef::Store,
-                            None,
-                            None,
-                        ),
-                    },
-                )
-            })
+            .map(|entry| wired_mount(&store, entry))
             .collect::<std::collections::HashMap<_, _>>();
+        for agent_id in scope_agents {
+            let (path, mount) = scope_mount(&store, agent_id);
+            map.insert(path, mount);
+        }
         Arc::new(std::sync::RwLock::new(map))
     }
 
@@ -1068,7 +1186,7 @@ mod tests {
 
     #[test]
     fn mount_dispatch_never_routes_an_inactive_client_to_the_generic_mount() {
-        let mounts = running_with(&[entry("claude", false)]);
+        let mounts = running_with(&[entry("claude", false)], &[]);
         // Inject the generic `/mcp` mount alongside the wired client.
         {
             let store = Arc::new(
@@ -1123,7 +1241,7 @@ mod tests {
 
     #[test]
     fn plan_adds_new_and_removes_gone() {
-        let mounts = running_with(&[entry("agent-a", false)]);
+        let mounts = running_with(&[entry("agent-a", false)], &[]);
         let (adds, rebuilds, removes, warnings) = plan_of(
             &mounts,
             vec![entry("agent-a", false), entry("agent-b", false)],
@@ -1145,10 +1263,10 @@ mod tests {
 
     #[test]
     fn plan_spares_runtime_owned_scopes_absent_from_the_ledger() {
-        // A hot-added scope mount (/mcp/hot-a) with no ledger record lives
-        // alongside a wired client mount: runtime-owned paths survive the
-        // ledger diff, unknown client mounts still prune.
-        let mounts = running_with(&[entry("agent-a", false), entry("hot-a", true)]);
+        // A hot-added scope mount (/mcp/hot-a, caller-less) with no ledger
+        // record lives alongside a wired client mount: runtime-owned paths
+        // survive the ledger diff, unknown client mounts still prune.
+        let mounts = running_with(&[entry("agent-a", false)], &["hot-a"]);
         let keep = std::collections::HashSet::from([
             "/mcp".to_string(),
             "/mcp/hot-a".to_string(),
@@ -1160,8 +1278,37 @@ mod tests {
     }
 
     #[test]
+    fn scope_claims_only_caller_less_launch_scopes() {
+        // A launch scope sharing its path with a wired client mount is
+        // ledger-governed, not runtime-owned; a scope mount the build actually
+        // created is claimed; a skipped build claims nothing.
+        let store = Arc::new(
+            mcpstore::MCPStore::setup_with_options(mcpstore::StoreOptions {
+                store: Some(mcpstore::JsonStoreConfig::memory()),
+                ..mcpstore::StoreOptions::default()
+            })
+            .expect("memory store for claim planning"),
+        );
+        let mounted = [
+            wired_mount(&store, &entry("claude", false)),
+            scope_mount(&store, "solo"),
+        ]
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+        let claims = scope_claims(
+            &mounted,
+            &["claude".to_string(), "solo".to_string(), "absent".to_string()],
+        );
+        assert_eq!(
+            claims,
+            std::collections::BTreeSet::from(["/mcp/solo".to_string()]),
+            "only the caller-less scope mount is runtime-owned"
+        );
+    }
+
+    #[test]
     fn plan_rebuilds_on_fingerprint_drift() {
-        let mounts = running_with(&[entry("agent-a", false)]);
+        let mounts = running_with(&[entry("agent-a", false)], &[]);
         // same client, exposure flipped → rebuild, not keep
         let (adds, rebuilds, removes, warnings) = plan_of(&mounts, vec![entry("agent-a", true)]);
         assert!(adds.is_empty() && removes.is_empty() && warnings.is_empty());

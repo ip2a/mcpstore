@@ -637,9 +637,9 @@ async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts() ->
 }
 
 /// The daemon face hot-adds agent mounts onto a running gateway. While the
-/// hot-adds run, an in-test watchdog probes daemon `/health` with its own
-/// request timeout: the daemon wedging — even without crashing — fails the
-/// test, independent of any timer inside the process under test.
+/// hot-adds run, an in-test watchdog probes the proxy's `/health` with its
+/// own request timeout: the daemon wedging — even without crashing — fails
+/// the test, independent of any timer inside the process under test.
 async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inner() -> TestResult {
     let temp_dir = unique_temp_dir();
     let config_path = temp_dir.join("mcp.json");
@@ -668,7 +668,7 @@ async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inne
         .await?;
     // A non-empty ledger is the production state that arms reconcile pruning:
     // any deployment that ever wired a client has one.
-    daemon.seed_wired_ledger("seed-client")?;
+    daemon.seed_wired_ledger(&["seed-client"])?;
     daemon.connect_service("store-svc", "scope=store").await?;
     daemon.connect_service("agent-a", "scope=agent&agent_id=hot-a").await?;
     daemon.connect_service("agent-b", "scope=agent&agent_id=hot-b").await?;
@@ -817,6 +817,289 @@ async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inne
     store_client.cancel().await?;
     let _ = gateway_child.shutdown().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn gateway_deactivation_reclaims_same_name_scope_paths() -> TestResult {
+    run_test_with_timeout(
+        "gateway_deactivation_reclaims_same_name_scope_paths",
+        gateway_deactivation_reclaims_same_name_scope_paths_inner(),
+    )
+    .await
+}
+
+/// A launch agent whose name matches a wired client: the scope mount build is
+/// skipped at startup (the wired mount already serves the path) and the path
+/// stays ledger-governed. Deactivating that client must reclaim the route —
+/// a runtime claim taken from the launch argument alone would exempt the
+/// wired mount from pruning and keep serving the deactivated client.
+async fn gateway_deactivation_reclaims_same_name_scope_paths_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    for (name, agent, label) in [
+        ("claude-svc", "claude", "CLAUDE"),
+        ("control-svc", "control", "CONTROL"),
+    ] {
+        assert_success(
+            &run_cli(&fixture_add_agent_args(
+                &config_path,
+                name,
+                agent,
+                &[("MCPSTORE_FIXTURE_LABEL", label.to_string())],
+            )),
+            &format!("add {name}"),
+        );
+    }
+    let daemon =
+        TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
+            .await?;
+    daemon.seed_wired_ledger(&["claude", "control"])?;
+    daemon
+        .connect_service("claude-svc", "scope=agent&agent_id=claude")
+        .await?;
+    daemon
+        .connect_service("control-svc", "scope=agent&agent_id=control")
+        .await?;
+    // The launch scope `claude` collides with the wired client of the same id.
+    let gateway_child = spawn_gateway(
+        &daemon,
+        &["--agent-scopes".to_string(), "claude".to_string()],
+    )
+    .await?;
+    let mount_url = |path: &str| format!("http://127.0.0.1:{}/mcp{path}", gateway_child.port);
+    let claude_client = connect_http_client(&mount_url("/claude")).await?;
+    let control_client = connect_http_client(&mount_url("/control")).await?;
+    assert_eq!(call_greet(&claude_client, "A").await?, "CLAUDE: Hello, A!");
+    assert_eq!(call_greet(&control_client, "B").await?, "CONTROL: Hello, B!");
+
+    // Control: an ordinary wired client goes away and stays away.
+    let response = daemon.set_client_activation("control", false).await?;
+    assert!(
+        response["error"].is_null(),
+        "deactivate control failed: {response}"
+    );
+    wait_for_catalog_status(&mount_url("/control"), StatusCode::NOT_FOUND).await?;
+
+    // The regression: the same-named client's route must be reclaimed too,
+    // not exempted by its launch-scope name.
+    let response = daemon.set_client_activation("claude", false).await?;
+    assert!(
+        response["error"].is_null(),
+        "deactivate claude failed: {response}"
+    );
+    wait_for_catalog_status(&mount_url("/claude"), StatusCode::NOT_FOUND).await?;
+
+    // The launch argument must not resurrect the path: later reconciliations
+    // keep both paths pruned.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let status = catalog_status(&mount_url("/claude")).await?;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "deactivated claude mount must stay pruned"
+    );
+
+    claude_client.cancel().await?;
+    control_client.cancel().await?;
+    let _ = gateway_child.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_ledger_rebuild_takes_over_a_hot_added_scope_path() -> TestResult {
+    run_test_with_timeout(
+        "gateway_ledger_rebuild_takes_over_a_hot_added_scope_path",
+        gateway_ledger_rebuild_takes_over_a_hot_added_scope_path_inner(),
+    )
+    .await
+}
+
+/// Ownership transfer between the runtime and the ledger on one path, hot-add
+/// first: a same-exposure ledger record leaves the caller-less mount in place
+/// and the wire attempt fails loud without touching the mount; a different
+/// exposure rebuilds the path as a wired mount and takes the runtime claim
+/// with it — a later unwire must then prune the path instead of preserving
+/// a stale wired identity forever.
+async fn gateway_ledger_rebuild_takes_over_a_hot_added_scope_path_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "claude-svc",
+            "claude",
+            &[("MCPSTORE_FIXTURE_LABEL", "CLAUDE".to_string())],
+        )),
+        "add claude-svc",
+    );
+    let daemon =
+        TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
+            .await?;
+    // A non-empty ledger arms reconcile pruning.
+    daemon.seed_wired_ledger(&["seed-client"])?;
+    daemon
+        .connect_service("claude-svc", "scope=agent&agent_id=claude")
+        .await?;
+    let gateway_child = spawn_gateway(&daemon, &[]).await?;
+    // Hot-add the agent scope first: a caller-less mount the runtime owns.
+    let ensure = reqwest::Client::new()
+        .post(format!(
+            "{}/gateway/ensure?scope=agent&agent_id=claude",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    assert!(
+        ensure.status().is_success(),
+        "ensure claude failed: {} {}",
+        ensure.status(),
+        ensure.text().await.unwrap_or_default()
+    );
+    let mount_url = |path: &str| format!("http://127.0.0.1:{}/mcp{path}", gateway_child.port);
+    let hot_client = connect_http_client(&mount_url("/claude")).await?;
+    assert_eq!(call_greet(&hot_client, "A").await?, "CLAUDE: Hello, A!");
+    let no_caller = |projection: &serde_json::Value| {
+        !projection["data"]["mounts"]
+            .as_array()
+            .map(|mounts| {
+                mounts
+                    .iter()
+                    .any(|mount| mount["caller"].as_str() == Some("claude"))
+            })
+            .unwrap_or(false)
+    };
+
+    let write_ledger = |entries: serde_json::Value| {
+        let ledger = temp_dir.join("gateway-wired.json");
+        async move {
+            let tmp = ledger.with_extension("json.tmp");
+            std::fs::write(&tmp, entries.to_string())?;
+            std::fs::rename(&tmp, &ledger)?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        }
+    };
+    let projection = || async {
+        reqwest::Client::new()
+            .get(format!("{}/gateway/projection", daemon.core_url()))
+            .send()
+            .await
+            .expect("projection request")
+            .json::<serde_json::Value>()
+            .await
+            .expect("projection body")
+    };
+
+    // Phase A — default exposure: identical fingerprint, one full reconcile
+    // interval must pass without the mount changing hands.
+    write_ledger(serde_json::json!({"entries": [
+        {"client_id": "seed-client", "applied_at_unix_ms": 0},
+        {"client_id": "claude", "applied_at_unix_ms": 0},
+    ]}))
+    .await?;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(
+        no_caller(&projection().await),
+        "a same-exposure ledger record must not rebuild the caller-less mount"
+    );
+    // Wiring that client fails loud (the caller-less mount cannot answer the
+    // activation check), rolls its ledger record back, and leaves the mount
+    // serving the agent.
+    let wire = daemon.set_client_activation("claude", true).await?;
+    assert!(
+        !wire["error"].is_null(),
+        "activating over a caller-less mount must fail loud: {wire}"
+    );
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(temp_dir.join("gateway-wired.json"))?)?;
+    let ids: Vec<&str> = ledger["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["client_id"].as_str().expect("client_id"))
+        .collect();
+    assert!(
+        !ids.contains(&"claude"),
+        "the failed wire must roll back its ledger record: {ids:?}"
+    );
+    assert_eq!(
+        call_greet(&hot_client, "PostWire").await?,
+        "CLAUDE: Hello, PostWire!"
+    );
+
+    // Phase B — different exposure: the record now differs, the next
+    // reconciliation rebuilds the path as a wired mount and takes the
+    // runtime claim with it.
+    write_ledger(serde_json::json!({"entries": [
+        {"client_id": "seed-client", "applied_at_unix_ms": 0},
+        {"client_id": "claude", "applied_at_unix_ms": 0,
+         "expose": {"session_state": false, "tool": true, "prompt": false,
+                    "resource": false, "openapi": false, "service": false,
+                    "kv": false, "search": false}},
+    ]}))
+    .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let served = projection().await;
+        if !no_caller(&served) {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "the divergent ledger record never rebuilt the mount as wired: {served}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(
+        call_greet(&hot_client, "Wired").await?,
+        "CLAUDE: Hello, Wired!"
+    );
+
+    // Phase C — unwire: the transferred path must prune, not survive on the
+    // stale launch claim.
+    let unwire = daemon.set_client_activation("claude", false).await?;
+    assert!(
+        unwire["error"].is_null(),
+        "deactivate after ownership transfer failed: {unwire}"
+    );
+    wait_for_catalog_status(&mount_url("/claude"), StatusCode::NOT_FOUND).await?;
+
+    hot_client.cancel().await?;
+    let _ = gateway_child.shutdown().await;
+    Ok(())
+}
+
+/// One FS-catalog probe that reads only the status: a pruned mount answers
+/// an empty-bodied 404, which would break a JSON-parsing helper.
+async fn catalog_status(
+    mount_url: &str,
+) -> Result<reqwest::StatusCode, Box<dyn std::error::Error>> {
+    Ok(reqwest::Client::new()
+        .post(format!("{mount_url}/fs-catalog"))
+        .header("Accept", "application/json")
+        .send()
+        .await?
+        .status())
+}
+
+/// Poll a mount's FS catalog until it answers `expected`.
+async fn wait_for_catalog_status(
+    mount_url: &str,
+    expected: reqwest::StatusCode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = catalog_status(mount_url).await?;
+        if status == expected {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("catalog still answers {status}, wanted {expected}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 async fn call_greet(
@@ -1935,6 +2218,8 @@ struct TestDaemon {
     core: std::net::SocketAddr,
     /// Directory holding the daemon's mcp.json / config.toml / gateway ledger.
     data_dir: PathBuf,
+    /// The daemon's admin kernel socket (ClientActivate/Deactivate channel).
+    socket: PathBuf,
 }
 
 impl TestDaemon {
@@ -1943,18 +2228,44 @@ impl TestDaemon {
         format!("http://{}", self.core)
     }
 
-    /// Seed the gateway wired ledger with one activated client. Production
+    /// Activate or deactivate a wired client through the daemon's kernel
+    /// socket — the channel the panel drives. The ledger write plus the
+    /// gateway mount reconciliation happen before the response returns.
+    async fn set_client_activation(
+        &self,
+        client_id: &str,
+        active: bool,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        kernel_request(
+            &self.socket,
+            1,
+            if active {
+                "ClientActivate"
+            } else {
+                "ClientDeactivate"
+            },
+            serde_json::json!({ "id": client_id }),
+        )
+        .await
+    }
+
+    /// Seed the gateway wired ledger with activated clients. Production
     /// runs reconcile actively once the ledger exists; a missing ledger file
     /// keeps every mount unchanged and would hide prune regressions.
-    fn seed_wired_ledger(&self, client_id: &str) -> std::io::Result<()> {
+    fn seed_wired_ledger(&self, client_ids: &[&str]) -> std::io::Result<()> {
         let ledger = self.data_dir.join("gateway-wired.json");
         std::fs::write(
             &ledger,
             serde_json::json!({
-                "entries": [{
-                    "client_id": client_id,
-                    "applied_at_unix_ms": 0,
-                }]
+                "entries": client_ids
+                    .iter()
+                    .map(|client_id| {
+                        serde_json::json!({
+                            "client_id": client_id,
+                            "applied_at_unix_ms": 0,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
             })
             .to_string(),
         )
@@ -2017,6 +2328,7 @@ impl TestDaemon {
                     child,
                     core,
                     data_dir: dir.to_path_buf(),
+                    socket: socket.clone(),
                 }));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2142,7 +2454,11 @@ async fn spawn_gateway_on(
         };
         let key = match flag {
             "--scope" => "scope",
+            // `--agent X` launches an agent-scoped gateway (`agent_id`); for
+            // a store-scope launch with extra dedicated mounts pass
+            // `--agent-scopes a,b` (comma-separated, same as production).
             "--agent" => "agent_id",
+            "--agent-scopes" => "agent_scopes",
             "--instance-id" => "instance_id",
             "--session-key" => "session_key",
             "--expose-session-state-tools" => "expose_session_state",
@@ -2290,6 +2606,58 @@ async fn fs_catalog(
     binding: Option<&str>,
 ) -> Result<(reqwest::StatusCode, serde_json::Value), Box<dyn std::error::Error>> {
     post_mount(&format!("{mount_url}/fs-catalog"), binding, None).await
+}
+
+/// One request over the daemon's admin kernel socket (newline-delimited
+/// JSON, protocol 1, default namespace), the way the panel drives it.
+async fn kernel_request(
+    socket: &std::path::Path,
+    request_id: u64,
+    operation: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use tokio::io::AsyncBufReadExt;
+    let stream = tokio::net::UnixStream::connect(socket).await?;
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(reader);
+    kernel_write_line(
+        &mut writer,
+        &serde_json::json!({
+            "protocol_version": 1,
+            "namespace": "mcpstore",
+            "client_capabilities": [],
+        }),
+    )
+    .await?;
+    let mut handshake_line = String::new();
+    reader.read_line(&mut handshake_line).await?;
+    let accepted: serde_json::Value = serde_json::from_str(handshake_line.trim())?;
+    if !accepted["error"].is_null() {
+        return Err(format!("kernel handshake rejected: {accepted}").into());
+    }
+    kernel_write_line(
+        &mut writer,
+        &serde_json::json!({
+            "request_id": request_id,
+            "operation": operation,
+            "payload": payload,
+            "deadline_ms": 30_000,
+        }),
+    )
+    .await?;
+    let mut response_line = String::new();
+    reader.read_line(&mut response_line).await?;
+    Ok(serde_json::from_str(response_line.trim())?)
+}
+
+async fn kernel_write_line(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    value: &serde_json::Value,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut line = serde_json::to_string(value).expect("kernel line");
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await
 }
 
 fn greet_call(name: &str) -> serde_json::Value {
