@@ -2,6 +2,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rmcp::{
@@ -624,6 +625,180 @@ async fn gateway_command_exposes_session_scope_over_stdio_inner(redis_url: Strin
     client.cancel().await?;
     let _ = gateway_child.shutdown().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts() -> TestResult {
+    run_test_with_timeout(
+        "gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts",
+        gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inner(),
+    )
+    .await
+}
+
+/// The daemon face hot-adds agent mounts onto a running gateway. While the
+/// hot-adds run, an in-test watchdog probes daemon `/health` with its own
+/// request timeout: the daemon wedging — even without crashing — fails the
+/// test, independent of any timer inside the process under test.
+async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    for (name, agent, label) in [
+        ("store-svc", None, "STORE"),
+        ("agent-a", Some("hot-a"), "AGENTA"),
+        ("agent-b", Some("hot-b"), "AGENTB"),
+    ] {
+        let args = match agent {
+            Some(agent) => fixture_add_agent_args(
+                &config_path,
+                name,
+                agent,
+                &[("MCPSTORE_FIXTURE_LABEL", label.to_string())],
+            ),
+            None => fixture_add_args(
+                &config_path,
+                name,
+                &[("MCPSTORE_FIXTURE_LABEL", label.to_string())],
+            ),
+        };
+        assert_success(&run_cli(&args), &format!("add {name}"));
+    }
+
+    let daemon = TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
+        .await?;
+    daemon.connect_service("store-svc", "scope=store").await?;
+    daemon.connect_service("agent-a", "scope=agent&agent_id=hot-a").await?;
+    daemon.connect_service("agent-b", "scope=agent&agent_id=hot-b").await?;
+    let gateway_child = spawn_gateway(&daemon, &[]).await?;
+    let mount_url = |path: &str| format!("http://127.0.0.1:{}/mcp{path}", gateway_child.port);
+    let store_client = connect_http_client(&mount_url("")).await?;
+    assert_eq!(call_greet(&store_client, "Before").await?, "STORE: Hello, Before!");
+
+    let core_url = daemon.core_url();
+    let probe_url = format!("{core_url}/health");
+    let health_failures: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let probes = Arc::new(AtomicU64::new(0));
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let watchdog_failures = Arc::clone(&health_failures);
+    let watchdog_probes = Arc::clone(&probes);
+    let watchdog = tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("watchdog client");
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = stop_rx.changed() => break,
+            }
+            watchdog_probes.fetch_add(1, Ordering::SeqCst);
+            match client.get(&probe_url).send().await {
+                Ok(response) if response.status().is_success() => {}
+                Ok(response) => watchdog_failures
+                    .lock()
+                    .expect("watchdog lock")
+                    .push(format!("health answered {}", response.status())),
+                Err(error) => watchdog_failures
+                    .lock()
+                    .expect("watchdog lock")
+                    .push(format!("health probe failed: {error}")),
+            }
+        }
+    });
+
+    // Duplicate and concurrent hot-adds: the same agent twice plus a second
+    // agent, all while the generic mount keeps serving.
+    let ensure = |agent_id: &str| {
+        let client = reqwest::Client::new();
+        let url = format!("{core_url}/gateway/ensure?scope=agent&agent_id={agent_id}");
+        async move { client.post(url).send().await }
+    };
+    let (first, duplicate, second) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(20), ensure("hot-a")),
+        tokio::time::timeout(Duration::from_secs(20), ensure("hot-a")),
+        tokio::time::timeout(Duration::from_secs(20), ensure("hot-b")),
+    );
+    for (step, outcome) in [
+        ("ensure hot-a (first)", first),
+        ("ensure hot-a (duplicate)", duplicate),
+        ("ensure hot-b", second),
+    ] {
+        let response = outcome.map_err(|_| format!("{step} did not answer within 20s"))??;
+        assert!(
+            response.status().is_success(),
+            "{step} failed: {} {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        );
+    }
+
+    // The hot-added mounts route immediately, each scoped to its own agent.
+    let agent_a_client = connect_http_client(&mount_url("/hot-a")).await?;
+    let agent_b_client = connect_http_client(&mount_url("/hot-b")).await?;
+    assert_eq!(call_greet(&agent_a_client, "A").await?, "AGENTA: Hello, A!");
+    assert_eq!(call_greet(&agent_b_client, "B").await?, "AGENTB: Hello, B!");
+    // The generic mount keeps serving the store scope throughout.
+    assert_eq!(call_greet(&store_client, "After").await?, "STORE: Hello, After!");
+
+    // A structured request error must leave the face untouched.
+    let missing_agent = reqwest::Client::new()
+        .post(format!("{core_url}/gateway/ensure?scope=agent"))
+        .send()
+        .await?;
+    assert!(
+        !missing_agent.status().is_success(),
+        "ensure without agent_id must fail, got {}",
+        missing_agent.status()
+    );
+    assert_eq!(call_greet(&store_client, "Final").await?, "STORE: Hello, Final!");
+
+    // Sustained live traffic while the watchdog watches: the face must keep
+    // serving well past the hot-add storm, not just answer one last call.
+    for beat in 0..6 {
+        assert_eq!(
+            call_greet(&store_client, &format!("Beat{beat}")).await?,
+            format!("STORE: Hello, Beat{beat}!")
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    stop_tx.send(true).ok();
+    watchdog.await.ok();
+    let failures = health_failures.lock().expect("watchdog lock").clone();
+    let probe_count = probes.load(Ordering::SeqCst);
+    assert!(
+        probe_count >= 3,
+        "watchdog barely ran ({probe_count} probes); scenario not exercised"
+    );
+    assert!(
+        failures.is_empty(),
+        "daemon face stalled during hot-add ({probe_count} probes): {failures:?}"
+    );
+
+    agent_a_client.cancel().await?;
+    agent_b_client.cancel().await?;
+    store_client.cancel().await?;
+    let _ = gateway_child.shutdown().await;
+    Ok(())
+}
+
+async fn call_greet(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    name: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("greet").with_arguments(
+                serde_json::json!({"name": name}).as_object().cloned().unwrap(),
+            ),
+        )
+        .await?;
+    Ok(result
+        .content
+        .first()
+        .and_then(ContentBlock::as_text)
+        .map(|text| text.text.clone())
+        .unwrap_or_default())
 }
 
 /// Shared `mcpstore add` arguments for the fixture server plus the

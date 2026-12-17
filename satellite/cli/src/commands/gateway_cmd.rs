@@ -229,7 +229,7 @@ impl GatewayRuntime {
         let generic_path = normalize_http_path(&options.path);
         let mounts = Arc::new(std::sync::RwLock::new(mount_set.routers));
         let projections = Arc::new(std::sync::RwLock::new(Vec::new()));
-        publish_projections(&mounts, &projections);
+        publish_projections(&mounts, &projections)?;
         let calls = axum::Router::new()
             .route("/calls", axum::routing::get(calls_route))
             .with_state(call_log.clone());
@@ -321,11 +321,16 @@ impl GatewayRuntime {
             agent_id,
         )
         .await?;
-        if let Ok(mut map) = self.mounts.mounts.write() {
-            map.insert(path.clone(), mount);
-            eprintln!("[GATEWAY] mounted {path} (hot)");
-            publish_projections(&self.mounts.mounts, &self.mounts.projections);
-        }
+        // Drop the write guard before rebuilding projections: the rebuild
+        // reads this same registry, and a guard held across it wedges the
+        // whole face (mount dispatch and /health read it per request).
+        let mut map = self.mounts.mounts.write().map_err(|_| {
+            err("gateway mount registry unavailable; cannot add the scope")
+        })?;
+        map.insert(path.clone(), mount);
+        drop(map);
+        eprintln!("[GATEWAY] mounted {path} (hot)");
+        publish_projections(&self.mounts.mounts, &self.mounts.projections)?;
         Ok(())
     }
 
@@ -571,21 +576,24 @@ async fn build_scope_mount(
 }
 
 /// Rebuild the shared projection list from every live mount (wired + generic).
+/// Callers must not hold a mounts lock guard: the rebuild reads the registry.
+/// A failed read or write is an error, never an empty view — publishing an
+/// empty list would unlist every tool the mounts still serve.
 fn publish_projections(
     mounts: &Arc<std::sync::RwLock<std::collections::HashMap<String, LiveMount>>>,
     projections: &Arc<std::sync::RwLock<ProjectionMounts>>,
-) {
+) -> Result<(), BoxErr> {
     let all = mounts
         .read()
-        .map(|map| {
-            map.values()
-                .map(|mount| mount.projection.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if let Ok(mut guard) = projections.write() {
-        *guard = all;
-    }
+        .map_err(|_| err("gateway mount registry unavailable; keeping current projections"))?
+        .values()
+        .map(|mount| mount.projection.clone())
+        .collect::<Vec<_>>();
+    let mut guard = projections
+        .write()
+        .map_err(|_| err("gateway projection registry unavailable; keeping current projections"))?;
+    *guard = all;
+    Ok(())
 }
 
 /// One gateway mount's live projection report, for the /projection route the
@@ -834,7 +842,9 @@ async fn reconcile_once(
         }
     }
     if changed {
-        publish_projections(mounts, projections);
+        if let Err(error) = publish_projections(mounts, projections) {
+            eprintln!("[GATEWAY] {error}");
+        }
     }
 }
 
