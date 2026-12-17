@@ -325,7 +325,7 @@ impl GatewayRuntime {
         let ensured_scopes = scope_claims(&mount_set.routers, &options.agent_scopes);
         let mounts = Arc::new(std::sync::RwLock::new(mount_set.routers));
         let projections = Arc::new(std::sync::RwLock::new(Vec::new()));
-        publish_projections(&mounts, &projections)?;
+        publish_projections(&mounts, &projections);
         let calls = axum::Router::new()
             .route("/calls", axum::routing::get(calls_route))
             .with_state(call_log.clone());
@@ -439,18 +439,7 @@ impl GatewayRuntime {
         map.insert(path.clone(), mount);
         drop(map);
         eprintln!("[GATEWAY] mounted {path} (hot)");
-        if let Err(error) = publish_projections(&self.mounts.mounts, &self.mounts.projections) {
-            // Roll the insertion back: the mount never reached the
-            // projections, so it must not keep serving as a route the
-            // runtime does not own. Publication is all-or-nothing (the
-            // projection list was not touched), and the path is not claimed
-            // yet — removing the entry restores the pre-call state.
-            if let Ok(mut map) = self.mounts.mounts.write() {
-                map.remove(&path);
-                eprintln!("[GATEWAY] unmounted {path} (hot): {error}");
-            }
-            return Err(error);
-        }
+        publish_projections(&self.mounts.mounts, &self.mounts.projections);
         // Record the scope as runtime-owned while still holding the update
         // lock, so the next reconciliation tick cannot prune the fresh mount.
         self.mounts
@@ -498,10 +487,8 @@ impl GatewayRuntime {
             }
         }
         release_scope_claim(&self.mounts.ensured_scopes, &path);
-        match publish_projections(&self.mounts.mounts, &self.mounts.projections) {
-            Ok(()) => eprintln!("[GATEWAY] unmounted {path} (launch unwind)"),
-            Err(error) => eprintln!("[GATEWAY] unmounted {path} (launch unwind): {error}"),
-        }
+        publish_projections(&self.mounts.mounts, &self.mounts.projections);
+        eprintln!("[GATEWAY] unmounted {path} (launch unwind)");
     }
 
     /// Build the mount a lifecycle change will commit, from the ledger entry
@@ -786,21 +773,25 @@ async fn build_scope_mount(
 /// Callers must not hold a mounts lock guard: the rebuild reads the registry.
 /// A failed read or write is an error, never an empty view — publishing an
 /// empty list would unlist every tool the mounts still serve.
+/// Republish the projections from the live mount registry. Both registries
+/// recover from a poisoned lock via `PoisonError::into_inner`: the guarded
+/// data is structurally intact, so the last-known view stays readable and
+/// the recovery write is a wholesale replace — readers never fall back to an
+/// empty table and publication cannot silently fail.
 fn publish_projections(
     mounts: &Arc<std::sync::RwLock<std::collections::HashMap<String, LiveMount>>>,
     projections: &Arc<std::sync::RwLock<ProjectionMounts>>,
-) -> Result<(), BoxErr> {
+) {
     let all = mounts
         .read()
-        .map_err(|_| err("gateway mount registry unavailable; keeping current projections"))?
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
         .map(|mount| mount.projection.clone())
         .collect::<Vec<_>>();
     let mut guard = projections
         .write()
-        .map_err(|_| err("gateway projection registry unavailable; keeping current projections"))?;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     *guard = all;
-    Ok(())
 }
 
 /// One gateway mount's live projection report, for the /projection route the
@@ -816,22 +807,21 @@ type ProjectionMounts = Vec<MountProjection>;
 async fn projection_route(
     State(projections): State<Arc<std::sync::RwLock<ProjectionMounts>>>,
 ) -> Response {
+    // A poisoned registry still holds the last valid view: recover the
+    // guard rather than reporting an empty mount table.
     let mounts: Vec<Value> = projections
         .read()
-        .map(|mounts| {
-            mounts
-                .iter()
-                .map(|mount| {
-                    let issues = mount
-                        .issues
-                        .lock()
-                        .map(|guard| guard.iter().cloned().collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    json!({ "caller": mount.caller, "issues": issues })
-                })
-                .collect()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|mount| {
+            let issues = mount
+                .issues
+                .lock()
+                .map(|guard| guard.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            json!({ "caller": mount.caller, "issues": issues })
         })
-        .unwrap_or_default();
+        .collect();
     axum::Json(json!({
         "success": true,
         "data": { "running": true, "mounts": mounts },
@@ -851,21 +841,20 @@ struct HealthState {
 /// against shell-side RSS: how many mounts are served and how many catalog
 /// rebuilds have completed since mount builds.
 async fn health_route(State(health): State<HealthState>) -> Response {
+    // Poisoned registries still hold their last valid view: recover rather
+    // than reporting zeros.
     let mount_count = health
         .projections
         .read()
-        .map(|mounts| mounts.len())
-        .unwrap_or(0);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len();
     let rebuilds: u64 = health
         .mounts
         .read()
-        .map(|mounts| {
-            mounts
-                .values()
-                .map(|mount| mount.catalog.rebuild_count())
-                .sum()
-        })
-        .unwrap_or(0);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .map(|mount| mount.catalog.rebuild_count())
+        .sum();
     axum::Json(json!({
         "success": true,
         "data": { "running": true, "mounts": mount_count, "catalog_rebuilds": rebuilds },
@@ -973,11 +962,17 @@ impl MountReconciler {
 
     /// Install a committed mount. A registry failure is loud and returns
     /// false: the ledger is already committed, so the next reconcile tick
-    /// builds the mount from it (adds = ledger minus live mounts).
+    /// builds the mount from it (adds = ledger minus live mounts). On success
+    /// the mount's ownership moved to the ledger, so any runtime claim on
+    /// the path is released — the same handover the reconcile rebuild
+    /// performs; keeping the stale claim would exempt the path from pruning
+    /// after the ledger says otherwise. The claim is released only on the
+    /// successful insert; a failed insert keeps it, like a failed rebuild.
     pub(crate) fn insert_mount(&self, path: String, mount: LiveMount) -> bool {
         match self.mounts.write() {
             Ok(mut map) => {
                 map.insert(path.clone(), mount);
+                release_scope_claim(&self.ensured_scopes, &path);
                 eprintln!("[GATEWAY] mounted {path} (lifecycle commit)");
                 true
             }
@@ -1068,13 +1063,12 @@ impl MountReconciler {
         }
     }
 
-    /// Republish the projections. A failure here is loud, never fatal: the
-    /// ledger and mount table are already consistent, and the periodic
-    /// reconcile republishes within one tick.
+    /// Republish the projections. Publication recovers a poisoned registry
+    /// instead of failing over it: the last-known view stays readable and the
+    /// recovery write is a wholesale replace, so readers never serve an
+    /// empty table.
     pub(crate) fn publish(&self) {
-        if let Err(error) = publish_projections(&self.mounts, &self.projections) {
-            eprintln!("[GATEWAY] {error}; reconcile republishes within one tick");
-        }
+        publish_projections(&self.mounts, &self.projections);
     }
 
     /// Paths reconciliation must never prune: the generic mount plus every
@@ -1212,9 +1206,7 @@ async fn reconcile_once(
         }
     }
     if changed {
-        if let Err(error) = publish_projections(mounts, projections) {
-            eprintln!("[GATEWAY] {error}");
-        }
+        publish_projections(mounts, projections);
     }
 }
 
@@ -1607,7 +1599,7 @@ mod tests {
     /// protected commit keeps the committed mount and the previous
     /// projections — never an emptied view while mounts still serve.
     #[tokio::test]
-    async fn publish_failure_keeps_the_commit_and_the_previous_projections() {
+    async fn poisoned_registry_publish_recovers_and_lands() {
         let dir = std::env::temp_dir().join(format!(
             "gateway-publish-failure-{}",
             std::time::SystemTime::now()
@@ -1639,7 +1631,8 @@ mod tests {
             .unwrap_or_default();
         assert!(baseline > 0, "the build published the generic mount");
 
-        // Poison the projection registry: the publish inside the commit fails.
+        // Poison the projection registry: publication must recover the
+        // guard and still land the commit's mount in the view.
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = runtime.mounts.projections.write().expect("fresh registry");
             panic!("poison the projection registry");
@@ -1654,14 +1647,14 @@ mod tests {
                 Ok(())
             })
             .await;
-        assert!(committed.is_ok(), "publish failure does not fail the commit");
+        assert!(committed.is_ok(), "publish never fails the commit");
         {
             let map = runtime.mounts.mounts.read().expect("registry untouched");
             assert!(map.contains_key("/mcp/poison"), "the commit stays installed");
         }
-        // The failed publish must not replace the view: a poison read still
-        // yields the previous values, and a successful write would carry the
-        // newly mounted path (baseline + 1).
+        // The poisoned publish recovers the guard and lands: the view carries
+        // the newly mounted path (baseline + 1) — never an empty table and
+        // never a stale one.
         let view = runtime
             .mounts
             .projections
@@ -1669,8 +1662,8 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner());
         assert_eq!(
             view.len(),
-            baseline,
-            "a failed publish keeps the previous projections — never an empty view"
+            baseline + 1,
+            "a poisoned publish recovers and publishes the new mount"
         );
     }
 }

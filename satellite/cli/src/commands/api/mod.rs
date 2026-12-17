@@ -215,6 +215,14 @@ struct PendingUnwind {
     signal: Arc<UnwindSignal>,
 }
 
+/// What a single slot acquisition hands a reader: the runtime to serve, the
+/// signal of an unwind that is still deleting from that runtime, or nothing.
+pub(super) enum BackendObservation {
+    Ready(Arc<crate::commands::gateway_cmd::GatewayRuntime>),
+    Unwinding(Arc<UnwindSignal>),
+    Absent,
+}
+
 /// The backend slot plus what a still-uncommitted launch displaced. A child
 /// reaches its backend only through this slot, so a launch must publish its
 /// candidate before the proxy can bind — and one that never becomes ready
@@ -245,6 +253,22 @@ impl GatewayBackendSlot {
     /// The runtime later requests and internal routes serve against.
     pub(super) fn runtime(&self) -> Option<Arc<crate::commands::gateway_cmd::GatewayRuntime>> {
         self.runtime.clone()
+    }
+
+    /// What one lock acquisition sees. `Unwinding` takes precedence over the
+    /// runtime it targets: taking the object is the adjudication point, so a
+    /// reader that arrives while a failed launch's unwind is still deleting
+    /// from the table receives the signal instead of the half-unwound
+    /// runtime — it waits outside the lock and re-enters. Only an
+    /// acquisition that sees no in-flight unwind may take the runtime.
+    pub(super) fn observe(&self) -> BackendObservation {
+        if let Some(signal) = self.in_flight_unwind() {
+            return BackendObservation::Unwinding(signal);
+        }
+        match self.runtime.clone() {
+            Some(runtime) => BackendObservation::Ready(runtime),
+            None => BackendObservation::Absent,
+        }
     }
 
     /// Publish the verified candidate, keeping what it displaced. `added`

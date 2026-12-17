@@ -241,6 +241,13 @@ pub(super) async fn gateway_stop(State(state): State<Arc<ApiState>>) -> ApiResul
             .and_then(|boot| boot.as_ref().map(|boot| boot.phase))
             .is_some_and(|phase| phase == GatewayBootPhase::Ready);
         if !ready {
+            // Terminal BEFORE any await: a client that drops this request at
+            // the unwind wait must not leave a starting boot behind — the
+            // first query after the disconnect must see a terminal phase.
+            let _ = set_gateway_boot(
+                &state,
+                GatewayBoot::failed("gateway stopped before it became ready"),
+            );
             let restored = state
                 .gateway_backend
                 .lock()
@@ -264,7 +271,16 @@ pub(super) async fn gateway_stop(State(state): State<Arc<ApiState>>) -> ApiResul
     clear_gateway_boot(&state)?;
     let Some(mut process) = process else {
         // The supervisor's harvester may have taken the process already and
-        // spawned its unwind; the stop answer reflects completed cleanup.
+        // spawned its unwind; the stop answer reflects completed cleanup. A
+        // starting boot left behind by a dropped stop request must not
+        // outlive its launch: make it terminal before settling.
+        let boot = current_gateway_boot(&state)?;
+        if boot.as_ref().is_some_and(|boot| boot.phase.is_starting()) {
+            let _ = set_gateway_boot(
+                &state,
+                GatewayBoot::failed("gateway stopped before it became ready"),
+            );
+        }
         wait_backend_unwind_settled(&state).await;
         return Ok(success(
             "Gateway is not running",
@@ -298,16 +314,27 @@ pub(super) async fn ensure_gateway_backend(
     state: &ApiState,
     options: &GatewayOptions,
 ) -> Result<(Arc<crate::commands::gateway_cmd::GatewayRuntime>, bool), ApiError> {
-    // A restored backend whose unwind is still running must not be observed:
-    // coverage would adopt a mount the unwind is about to delete.
-    wait_backend_unwind_settled(state).await;
-    if let Some(runtime) = state
-        .gateway_backend
-        .lock()
-        .map_err(|_| ApiError::internal("Gateway backend unavailable"))?
-        .runtime()
-        .filter(|runtime| runtime.matches(options))
-    {
+    // Coverage must not adopt a mount a failed launch's unwind is about to
+    // delete: one acquisition returns the runtime only when no unwind is in
+    // flight against it.
+    let runtime = loop {
+        let observation = state
+            .gateway_backend
+            .lock()
+            .map_err(|_| ApiError::internal("Gateway backend unavailable"))?
+            .observe();
+        match observation {
+            BackendObservation::Ready(runtime) => break Some(runtime),
+            BackendObservation::Unwinding(signal) => {
+                signal.wait().await;
+                if let Ok(mut slot) = state.gateway_backend.lock() {
+                    slot.finish_unwind(&signal);
+                }
+            }
+            BackendObservation::Absent => break None,
+        }
+    };
+    if let Some(runtime) = runtime.filter(|runtime| runtime.matches(options)) {
         return Ok((runtime, true));
     }
     let reporter: crate::gateway::GatewayBootReporter = {
@@ -333,15 +360,30 @@ pub(super) async fn ensure_gateway_backend(
 /// serve is hot-added as a dedicated mount. Returns whether the launch's
 /// summary changed.
 async fn hot_ensure_scopes(state: &ApiState, options: &GatewayOptions) -> Result<bool, ApiError> {
-    wait_backend_unwind_settled(state).await;
-    let runtime = state
-        .gateway_backend
-        .lock()
-        .map_err(|_| ApiError::internal("Gateway backend unavailable"))?
-        .runtime()
-        .ok_or_else(|| {
-            ApiError::invalid_request("Gateway backend is not running; start the gateway first")
-        })?;
+    // A lifecycle change must not verify its scope coverage against a mount
+    // table an in-flight unwind is deleting from: one acquisition decides
+    // between the runtime and the signal.
+    let runtime = loop {
+        let observation = state
+            .gateway_backend
+            .lock()
+            .map_err(|_| ApiError::internal("Gateway backend unavailable"))?
+            .observe();
+        match observation {
+            BackendObservation::Ready(runtime) => break runtime,
+            BackendObservation::Unwinding(signal) => {
+                signal.wait().await;
+                if let Ok(mut slot) = state.gateway_backend.lock() {
+                    slot.finish_unwind(&signal);
+                }
+            }
+            BackendObservation::Absent => {
+                return Err(ApiError::invalid_request(
+                    "Gateway backend is not running; start the gateway first",
+                ));
+            }
+        }
+    };
     let added = ensure_launch_scopes(&runtime, options).await?;
     Ok(!added.is_empty())
 }
@@ -857,22 +899,32 @@ async fn gateway_internal(
     State(state): State<Arc<ApiState>>,
     request: axum::extract::Request,
 ) -> Response {
-    // The restored backend's mount table is untrustworthy while a failed
-    // launch's unwind is deleting from it: take the in-flight signal under
-    // the slot lock, wait outside the locks, then re-take the runtime.
-    wait_backend_unwind_settled(&state).await;
-    let runtime = state
-        .gateway_backend
-        .lock()
-        .ok()
-        .and_then(|backend| backend.runtime());
-    match runtime {
-        Some(runtime) => runtime.handle(request).await,
-        None => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "gateway backend is not running; start it through the daemon",
-        )
-            .into_response(),
+    // Taking the runtime IS the adjudication: a single slot acquisition
+    // hands back either the runtime or the signal of an unwind still
+    // deleting from it — never a half-unwound table. A signal waits outside
+    // the lock and re-enters.
+    loop {
+        let observation = state
+            .gateway_backend
+            .lock()
+            .ok()
+            .map(|slot| slot.observe());
+        match observation {
+            Some(BackendObservation::Ready(runtime)) => return runtime.handle(request).await,
+            Some(BackendObservation::Unwinding(signal)) => {
+                signal.wait().await;
+                if let Ok(mut slot) = state.gateway_backend.lock() {
+                    slot.finish_unwind(&signal);
+                }
+            }
+            Some(BackendObservation::Absent) | None => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "gateway backend is not running; start it through the daemon",
+                )
+                    .into_response();
+            }
+        }
     }
 }
 
@@ -1699,6 +1751,7 @@ pub(crate) async fn set_activation(
             // The cancellable part runs first: the mount build awaits with
             // nothing persisted yet.
             let (path, mount) = backend.build_client_mount(&entry).await?;
+            let mut wired_entry = None;
             backend
                 .commit_mounts(|mounts| {
                     // The gate runs before any persistence: refusing a
@@ -1706,22 +1759,73 @@ pub(crate) async fn set_activation(
                     // registry and the mount table exactly as they were —
                     // no rollback write to get cancelled halfway.
                     mounts.refuse_same_surface_takeover(&path, &mount)?;
-                    mcpstore::client_agent::ensure_client_agent_binding(&bindings, id)?;
-                    mcpstore::client_wire::wire_gateway(id, &ledger)?;
+                    // The binding write precedes the ledger write, so a
+                    // failed ledger write must restore the binding file's
+                    // exact pre-commit state: an absent file stays absent,
+                    // existing bindings (custom targets included) keep
+                    // their bytes.
+                    let original_bindings = std::fs::read(&bindings).ok();
+                    let wired = wire_client_and_bind(&bindings, &ledger, id);
+                    let wired = match wired {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            restore_binding_registry(&bindings, original_bindings, id);
+                            return Err(error);
+                        }
+                    };
+                    wired_entry = Some(wired);
                     mounts.insert_mount(path, mount);
                     mounts.publish();
                     Ok(())
                 })
                 .await?;
-            return Ok(mount_payload(&entry, url));
+            return Ok(mount_payload(
+                wired_entry.as_ref().unwrap_or(&entry),
+                url,
+            ));
         }
         None => {
             // No live backend: the ledger is the whole change, and the next
             // launch builds its mounts from it.
-            mcpstore::client_agent::ensure_client_agent_binding(&bindings, id)?;
-            let entry = mcpstore::client_wire::wire_gateway(id, &ledger)?;
-            return Ok(mount_payload(&entry, url));
+            let original_bindings = std::fs::read(&bindings).ok();
+            let wired = match wire_client_and_bind(&bindings, &ledger, id) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    restore_binding_registry(&bindings, original_bindings, id);
+                    return Err(error);
+                }
+            };
+            return Ok(mount_payload(&wired, url));
         }
+    }
+}
+
+/// Persist the client's binding and ledger entry as one step: the binding
+/// write precedes the ledger write, and the caller restores the binding
+/// registry from its snapshot when the ledger write fails.
+fn wire_client_and_bind(
+    bindings: &std::path::Path,
+    ledger: &std::path::Path,
+    id: &str,
+) -> mcpstore::Result<mcpstore::client_wire::WiredEntry> {
+    mcpstore::client_agent::ensure_client_agent_binding(bindings, id)?;
+    mcpstore::client_wire::wire_gateway(id, ledger)
+}
+
+/// Roll the binding file back to its exact pre-commit bytes: an absent file
+/// stays absent, existing bindings (custom targets included) keep theirs.
+/// Best-effort — a failed restore is logged and reported through the
+/// original activation error.
+fn restore_binding_registry(bindings: &std::path::Path, original: Option<Vec<u8>>, id: &str) {
+    let outcome = match original {
+        Some(bytes) => std::fs::write(bindings, bytes),
+        None => std::fs::remove_file(bindings),
+    };
+    if let Err(error) = outcome {
+        tracing::error!(
+            client = %id,
+            "failed to restore the client binding registry after a failed activation: {error}"
+        );
     }
 }
 
@@ -2214,10 +2318,11 @@ fn public_client_summary(setup: &dyn mcpstore::agents::ClientSetup) -> Value {
 mod tests {
     use super::{
         fail_gateway, gateway_entry_host, gateway_entry_url, gateway_internal_router,
-        gateway_stop, parse_gateway_boot_line, set_activation, uninstall_client,
-        unwind_launch_added_task, update_gateway_boot, wait_backend_unwind_settled,
+        gateway_stop, parse_gateway_boot_line, restore_binding_registry, set_activation,
+        uninstall_client, unwind_launch_added_task, update_gateway_boot,
+        wait_backend_unwind_settled, wire_client_and_bind,
     };
-    use crate::commands::api::{state_for_store, GatewayProcess};
+    use crate::commands::api::{state_for_store, BackendObservation, GatewayProcess};
     use crate::commands::gateway_cmd::GatewayRuntime;
     use crate::gateway::{GatewayBoot, GatewayBootPhase, GatewayLaunchDescriptor, GatewayOptions};
     use mcpstore::ScopeRef;
@@ -2487,6 +2592,176 @@ mod tests {
                 .in_flight_unwind()
                 .is_none()
         );
+    }
+
+    /// P1-A slot invariant: taking the object is the adjudication point — an
+    /// in-flight unwind hands the reader its signal, never the runtime the
+    /// unwind is still deleting from; an empty slot is Absent; and a stale
+    /// pending record whose target is no longer the slot's runtime stops
+    /// gating.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn observe_hands_the_signal_not_the_unwinding_runtime() {
+        let (store, _dir) = isolated_store();
+        let state = state_for_store(Arc::clone(&store));
+        assert!(matches!(
+            state.gateway_backend.lock().expect("slot lock").observe(),
+            BackendObservation::Absent,
+        ));
+        let runtime = runtime_with_hot_mount(&store, true).await;
+        let generation = {
+            let mut slot = state.gateway_backend.lock().expect("slot lock");
+            slot.register(Arc::clone(&runtime), Vec::new());
+            slot.register(Arc::clone(&runtime), vec!["hot".to_string()])
+        };
+        // The failed launch hands back its additions as a pending unwind.
+        let (restored, added, signal) = state
+            .gateway_backend
+            .lock()
+            .expect("slot lock")
+            .restore(generation)
+            .expect("the pending unwind is recorded");
+        assert_eq!(added, vec!["hot".to_string()]);
+        {
+            let slot = state.gateway_backend.lock().expect("slot lock");
+            match slot.observe() {
+                BackendObservation::Unwinding(observed) => assert!(
+                    Arc::ptr_eq(&observed, &signal),
+                    "the reader waits on the launch's own signal"
+                ),
+                _ => panic!("an in-flight unwind must gate the observation"),
+            }
+        }
+        // A newer registration replaces the slot's runtime, so the pending
+        // record's target no longer matches: it must stop gating.
+        let newer = runtime_with_hot_mount(&store, true).await;
+        assert!(
+            !Arc::ptr_eq(&newer, &restored),
+            "the sculpt needs a runtime the pending unwind does not target"
+        );
+        {
+            let mut slot = state.gateway_backend.lock().expect("slot lock");
+            slot.register(Arc::clone(&newer), Vec::new());
+        }
+        {
+            let slot = state.gateway_backend.lock().expect("slot lock");
+            match slot.observe() {
+                BackendObservation::Ready(observed) => assert!(
+                    Arc::ptr_eq(&observed, &newer),
+                    "a stale pending record must not gate the newer runtime"
+                ),
+                _ => panic!("a stale pending record must not gate the observation"),
+            }
+        }
+    }
+
+    /// P1-A: the stop's terminal boot verdict lands before its first await,
+    /// so a client that drops the request during the unwind wait still leaves
+    /// a Failed boot — the first query after the disconnect sees a terminal
+    /// phase instead of a starting one that blocks the next launch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_dropped_before_unwind_leaves_a_terminal_boot() {
+        let (store, _dir) = isolated_store();
+        let state = state_for_store(Arc::clone(&store));
+        let runtime = runtime_with_hot_mount(&store, true).await;
+        let generation = {
+            let mut slot = state.gateway_backend.lock().expect("slot lock");
+            slot.register(Arc::clone(&runtime), Vec::new());
+            slot.register(Arc::clone(&runtime), vec!["hot".to_string()])
+        };
+        *state.gateway.lock().expect("gateway lock") =
+            Some(launch_process(424_243, generation));
+        *state.gateway_boot.lock().expect("boot lock") =
+            Some(GatewayBoot::new(GatewayBootPhase::Mounting));
+
+        let (release_tx, _barrier) = hold_update_lock(&runtime);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let stop = tokio::spawn(gateway_stop(axum::extract::State(Arc::clone(&state))));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state
+            .gateway_backend
+            .lock()
+            .expect("slot lock")
+            .in_flight_unwind()
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stop never reached the handover"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The client gives up: the request future dies mid-signal-wait.
+        stop.abort();
+        let _ = stop.await;
+
+        release_tx.send(()).expect("barrier release");
+        tokio::time::timeout(Duration::from_secs(5), wait_backend_unwind_settled(&state))
+            .await
+            .expect("the handed-over unwind settles without its request");
+        let boot = state
+            .gateway_boot
+            .lock()
+            .expect("boot lock")
+            .clone()
+            .expect("the stop recorded a boot verdict");
+        assert_eq!(
+            boot.phase,
+            GatewayBootPhase::Failed,
+            "a dropped stop still leaves a terminal boot"
+        );
+        assert!(
+            !boot.phase.is_starting(),
+            "the failed boot is terminal: no starting phase survives the disconnect"
+        );
+    }
+
+    /// P1-B: the binding write precedes the ledger write, so a ledger write
+    /// that fails after the binding landed must restore the binding file's
+    /// exact pre-commit state — a pre-existing custom binding keeps its
+    /// bytes, and an absent file stays absent.
+    #[test]
+    fn failed_ledger_write_restores_the_binding_registry() {
+        let dir = std::env::temp_dir().join(format!(
+            "rr01-ledger-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let ledger = dir.join("gateway-wired.json");
+        // Poison the ledger's temp write path: save_wired_state persists via
+        // `path.with_extension("mcpstore-tmp")` + rename, so a directory
+        // parked there fails the ledger write after the binding persisted.
+        std::fs::create_dir_all(ledger.with_extension("mcpstore-tmp")).expect("poison tmp");
+        let id = "restore-probe";
+
+        // Case 1: a pre-existing custom binding keeps its exact bytes.
+        let bindings = dir.join("bindings-custom.json");
+        let custom: &[u8] = br#"{"agent_id":"custom-scope","created_at_unix_ms":42}"#;
+        std::fs::write(&bindings, custom).expect("seed the custom binding");
+        let original = std::fs::read(&bindings).ok();
+        let wired = wire_client_and_bind(&bindings, &ledger, id);
+        if wired.is_err() {
+            restore_binding_registry(&bindings, original, id);
+        }
+        assert!(wired.is_err(), "the poisoned ledger write fails");
+        assert_eq!(
+            std::fs::read(&bindings).expect("binding present").as_slice(),
+            custom,
+            "the failed ledger write restores the custom binding's bytes"
+        );
+
+        // Case 2: an absent binding file stays absent.
+        let fresh = dir.join("bindings-absent.json");
+        let original = std::fs::read(&fresh).ok();
+        let wired = wire_client_and_bind(&fresh, &ledger, id);
+        if wired.is_err() {
+            restore_binding_registry(&fresh, original, id);
+        }
+        assert!(wired.is_err(), "the poisoned ledger write fails");
+        assert!(!fresh.exists(), "the absent binding stays absent");
     }
 
     /// P1-C: a delayed observer carrying an older generation of a recycled
