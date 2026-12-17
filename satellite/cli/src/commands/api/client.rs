@@ -306,7 +306,10 @@ async fn hot_ensure_scopes(state: &ApiState, options: &GatewayOptions) -> Result
 
 /// Serve the launch's explicitly requested agent scopes on the selected
 /// runtime: every scope without a live mount is hot-added, and a mount that
-/// fails to build fails the request. A ready answer must mean the requested
+/// fails to build fails the request. All-or-nothing: the mounts this loop
+/// added are unwound when a later agent fails, so a failed batch ensure
+/// leaves no runtime-owned path whose exposure would keep failing later
+/// activations of the same clients. A ready answer must mean the requested
 /// paths serve — a reused backend can be missing a scope whose mount was
 /// reclaimed (same-named client deactivated), and a fresh backend build
 /// skips scope mounts that fail; both would otherwise answer ready over a
@@ -324,6 +327,7 @@ async fn ensure_launch_scopes(
         ));
     }
     let mut changed = false;
+    let mut added: Vec<&str> = Vec::new();
     for agent_id in &options.agent_scopes {
         let scope = ScopeRef::Agent {
             agent_id: agent_id.clone(),
@@ -331,10 +335,23 @@ async fn ensure_launch_scopes(
         if runtime.covers(&scope) {
             continue;
         }
-        runtime
-            .ensure_scope(&scope)
-            .await
-            .map_err(|error| ApiError::internal(format!("Failed to mount agent {agent_id}: {error}")))?;
+        // The error's scope must end before the unwind awaits: BoxErr is not
+        // Send and its destructor obligation would keep it in the handler
+        // future's state across them.
+        let failure = if let Err(error) = runtime.ensure_scope(&scope).await {
+            Some(format!("Failed to mount agent {agent_id}: {error}"))
+        } else {
+            None
+        };
+        if let Some(message) = failure {
+            // Only this loop's additions are unwound — the covered paths
+            // predate the launch and are not its residue.
+            for mounted in added.iter().rev() {
+                runtime.unwind_scope(mounted).await;
+            }
+            return Err(ApiError::internal(message));
+        }
+        added.push(agent_id.as_str());
         changed = true;
     }
     Ok(changed)

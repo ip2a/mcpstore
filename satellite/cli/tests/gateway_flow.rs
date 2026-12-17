@@ -1186,6 +1186,217 @@ async fn gateway_failed_launch_does_not_poison_later_activations() -> TestResult
     .await
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_batch_ensure_failure_unwinds_the_mounts_it_added() -> TestResult {
+    run_test_with_timeout(
+        "gateway_batch_ensure_failure_unwinds_the_mounts_it_added",
+        gateway_batch_ensure_failure_unwinds_the_mounts_it_added_inner(),
+    )
+    .await
+}
+
+/// A batch ensure that fails halfway on a REUSED backend must unwind the
+/// mounts it already added: a residue mount is runtime-owned, so the same
+/// client's later activation keeps reconciling against the failed launch's
+/// exposure and fails forever ("Failed to reconcile gateway mount /mcp/good").
+/// Replay scenario: the launch succeeds while the scopes are client-covered,
+/// both clients are deactivated while the backend keeps running, hotfail's
+/// scope then gains a downstream tool named after a management tool, and the
+/// identical request re-runs — now the ensure really mounts, good lands,
+/// hotfail's build fails over the ambiguous surface, and the whole launch
+/// must come back out.
+#[cfg(unix)]
+async fn gateway_batch_ensure_failure_unwinds_the_mounts_it_added_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "hotfail-svc",
+            "hotfail",
+            &[("MCPSTORE_FIXTURE_LABEL", "HOTFAIL".to_string())],
+        )),
+        "add hotfail-svc",
+    );
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "good-svc",
+            "good",
+            &[("MCPSTORE_FIXTURE_LABEL", "GOOD".to_string())],
+        )),
+        "add good-svc",
+    );
+    seed_agent_plugin(&config_path, "good")?;
+    seed_agent_plugin(&config_path, "hotfail")?;
+    let daemon =
+        TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
+            .await?;
+    daemon.seed_wired_ledger(&[])?;
+    daemon
+        .connect_service("hotfail-svc", "scope=agent&agent_id=hotfail")
+        .await?;
+    daemon
+        .connect_service("good-svc", "scope=agent&agent_id=good")
+        .await?;
+    let port = reserve_local_port();
+    let start = |daemon: &TestDaemon| {
+        let url = format!(
+            "{}/gateway/start?scope=store&agent_scopes=good,hotfail&expose_tool=true&port={port}",
+            daemon.core_url()
+        );
+        async move { reqwest::Client::new().post(url).send().await }
+    };
+    // The proxy runs before any client is wired: the activations below
+    // create client-owned mounts on this already-running backend. ensure
+    // resolves into a ready gateway before answering. The launch carries
+    // expose_tool so the runtime's own options (which hot-adds build with)
+    // include the tool-route management family — that family is what the
+    // colliding surface below trips over.
+    let bare = reqwest::Client::new()
+        .post(format!(
+            "{}/gateway/ensure?scope=store&expose_tool=true&port={port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    assert!(
+        bare.status().is_success(),
+        "bare launch must succeed: {} {}",
+        bare.status(),
+        bare.text().await.unwrap_or_default()
+    );
+    // First launch: both scopes are covered by client mounts — nothing to
+    // add, nothing to collide.
+    for id in ["good", "hotfail"] {
+        let response = daemon.set_client_activation(id, true).await?;
+        assert!(
+            response["error"].is_null(),
+            "activating {id} failed: {response}"
+        );
+    }
+    wait_for_catalog_status(
+        &format!("http://127.0.0.1:{port}/mcp/good"),
+        reqwest::StatusCode::OK,
+    )
+    .await?;
+    wait_for_catalog_status(
+        &format!("http://127.0.0.1:{port}/mcp/hotfail"),
+        reqwest::StatusCode::OK,
+    )
+    .await?;
+    let first = start(&daemon).await?;
+    assert!(
+        first.status().is_success(),
+        "covered launch must succeed: {} {}",
+        first.status(),
+        first.text().await.unwrap_or_default()
+    );
+    // Drain the coverage: deactivate both clients. The backend keeps
+    // running — the replay below hits the same, now reused, runtime.
+    for id in ["good", "hotfail"] {
+        let response = daemon.set_client_activation(id, false).await?;
+        assert!(
+            response["error"].is_null(),
+            "deactivating {id} failed: {response}"
+        );
+    }
+    wait_for_catalog_status(
+        &format!("http://127.0.0.1:{port}/mcp/good"),
+        reqwest::StatusCode::NOT_FOUND,
+    )
+    .await?;
+    wait_for_catalog_status(
+        &format!("http://127.0.0.1:{port}/mcp/hotfail"),
+        reqwest::StatusCode::NOT_FOUND,
+    )
+    .await?;
+
+    // Give hotfail's scope a downstream tool named after a management tool:
+    // the replay's hot-add of hotfail then cannot build (the surface would
+    // be ambiguous), while good's still can. The second service joins the
+    // same agent scope through the live definitions API — the daemon only
+    // knows services declared at boot, plus what this API adds.
+    let declarations: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
+    let mut hotfail2 = declarations["mcpServers"]["hotfail-svc"].clone();
+    hotfail2["env"]["MCPSTORE_FIXTURE_LABEL"] = serde_json::json!("HOTFAIL2");
+    hotfail2["env"]["MCPSTORE_FIXTURE_ROUTE_TOOL"] = serde_json::json!("1");
+    let added = reqwest::Client::new()
+        .post(format!(
+            "{}/services/hotfail2-svc",
+            daemon.core_url()
+        ))
+        .json(&hotfail2)
+        .send()
+        .await?;
+    assert!(
+        added.status().is_success(),
+        "adding hotfail2-svc must succeed: {} {}",
+        added.status(),
+        added.text().await.unwrap_or_default()
+    );
+    daemon
+        .connect_service("hotfail2-svc", "scope=agent&agent_id=hotfail")
+        .await?;
+
+    // Identical replay on the reused backend: the ensure now really mounts —
+    // good lands, hotfail's build fails, and the launch fails. The mounts
+    // the loop added (good) must be unwound, not kept.
+    let replay = start(&daemon).await?;
+    let replay_status = replay.status();
+    let replay_body = replay.text().await.unwrap_or_default();
+    assert!(
+        !replay_status.is_success(),
+        "the colliding replay must fail: {replay_status} {replay_body}"
+    );
+    // The unwound mount must stop serving immediately: nothing of the failed
+    // launch remains routable on the reused backend.
+    wait_for_catalog_status(
+        &format!("http://127.0.0.1:{port}/mcp/good"),
+        reqwest::StatusCode::NOT_FOUND,
+    )
+    .await?;
+    // The launch's failure must not own /mcp/good: a normal activation over
+    // the same scope works immediately.
+    let response = daemon.set_client_activation("good", true).await?;
+    assert!(
+        response["error"].is_null(),
+        "activating good after the failed replay: {response}"
+    );
+    wait_for_catalog_status(
+        &format!("http://127.0.0.1:{port}/mcp/good"),
+        reqwest::StatusCode::OK,
+    )
+    .await?;
+    let ensure = reqwest::Client::new()
+        .post(format!(
+            "{}/gateway/ensure?scope=agent&agent_id=good&port={port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    assert!(
+        ensure.status().is_success(),
+        "ensure good after the failed replay: {} {}",
+        ensure.status(),
+        ensure.text().await.unwrap_or_default()
+    );
+    let mount_url = format!("http://127.0.0.1:{port}/mcp/good");
+    let (status, catalog) = fs_catalog(&mount_url, None).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "good catalog must serve");
+    assert_eq!(
+        catalog["binding"]["client_id"].as_str(),
+        Some("good"),
+        "the activated client must own the mount: {catalog}"
+    );
+    let client = connect_http_client(&mount_url).await?;
+    assert_eq!(call_greet(&client, "R").await?, "GOOD: Hello, R!");
+    client.cancel().await?;
+    Ok(())
+}
+
 /// A failed multi-scope cold launch must leave nothing behind: the candidate
 /// backend it built carries the failed launch's exposure, and keeping it
 /// registered makes a later normal activation over the same scopes reconcile

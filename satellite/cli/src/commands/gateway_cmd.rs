@@ -375,6 +375,35 @@ impl GatewayRuntime {
         Ok(())
     }
 
+    /// Undo a scope mount this runtime added for a launch whose later agent
+    /// failed: a failed batch ensure must leave no runtime-owned path behind,
+    /// or the same client's later activation keeps reconciling against the
+    /// failed launch's exposure ("Failed to reconcile gateway mount …").
+    /// Best-effort by design — the launch has already failed; every step
+    /// here only shrinks the residue.
+    pub(crate) async fn unwind_scope(self: &Arc<Self>, agent_id: &str) {
+        let path = agent_mount_path(agent_id);
+        let _update = self.mounts.update.lock().await;
+        {
+            let mut map = match self.mounts.mounts.write() {
+                Ok(map) => map,
+                Err(_) => {
+                    eprintln!("[GATEWAY] mount registry unavailable; {path} keeps serving after the failed launch");
+                    return;
+                }
+            };
+            if map.remove(&path).is_none() {
+                // Nothing this launch added survived — nothing to unwind.
+                return;
+            }
+        }
+        release_scope_claim(&self.mounts.ensured_scopes, &path);
+        match publish_projections(&self.mounts.mounts, &self.mounts.projections) {
+            Ok(()) => eprintln!("[GATEWAY] unmounted {path} (launch unwind)"),
+            Err(error) => eprintln!("[GATEWAY] unmounted {path} (launch unwind): {error}"),
+        }
+    }
+
     /// Reconcile the daemon's authoritative ledger before acknowledging a
     /// lifecycle change. The periodic reader shares this lock, so it cannot
     /// publish a stale mount after a successful deactivation.
