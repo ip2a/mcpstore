@@ -3267,6 +3267,7 @@ impl TestDaemon {
                 "ClientDeactivate"
             },
             serde_json::json!({ "id": client_id }),
+            30_000,
         )
         .await
     }
@@ -3665,13 +3666,17 @@ async fn fs_catalog(
 }
 
 /// One request over the daemon's admin kernel socket (newline-delimited
-/// JSON, protocol 1, default namespace), the way the panel drives it.
+/// JSON, protocol 1, default namespace), the way the panel drives it. The
+/// deadline is the caller's: the daemon drops the operation at its own
+/// deadline and answers a timeout error, so tests can exercise cancellation
+/// inside long-running operations.
 #[cfg(unix)]
 async fn kernel_request(
     socket: &std::path::Path,
     request_id: u64,
     operation: &str,
     payload: serde_json::Value,
+    deadline_ms: u64,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     use tokio::io::AsyncBufReadExt;
     let stream = tokio::net::UnixStream::connect(socket).await?;
@@ -3698,7 +3703,7 @@ async fn kernel_request(
             "request_id": request_id,
             "operation": operation,
             "payload": payload,
-            "deadline_ms": 30_000,
+            "deadline_ms": deadline_ms,
         }),
     )
     .await?;
@@ -5940,6 +5945,429 @@ async fn gateway_lifecycle_changes_survive_a_discarded_candidate_inner() -> Test
     let mount_client = connect_http_client(&format!("http://127.0.0.1:{port}/mcp/keep")).await?;
     assert_eq!(call_greet(&mount_client, "R").await?, "KEEP: Hello, R!");
     mount_client.cancel().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_timed_out_activation_leaves_no_trace() -> TestResult {
+    run_test_with_timeout(
+        "gateway_timed_out_activation_leaves_no_trace",
+        gateway_timed_out_activation_leaves_no_trace_inner(),
+    )
+    .await
+}
+
+/// A ClientActivate whose kernel deadline expires inside the settlement wait
+/// must leave no trace. The wait is held open by a launch whose child is
+/// suspended mid-start (alive, never ready, never reaped), so the dropped
+/// future dies exactly where the old order wrote first and rolled back
+/// never: the ledger entry, the agent binding, the mount and the projection
+/// must all still be the pre-operation state on the next reconcile pass.
+#[cfg(unix)]
+async fn gateway_timed_out_activation_leaves_no_trace_inner() -> TestResult {
+    use reqwest::StatusCode;
+
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    for (service, agent, label) in [
+        ("keep-svc", "keep", "KEEP"),
+        ("bad-svc", "bad", "BAD"),
+    ] {
+        assert_success(
+            &run_cli(&fixture_add_agent_args(
+                &config_path,
+                service,
+                agent,
+                &[("MCPSTORE_FIXTURE_LABEL", label.to_string())],
+            )),
+            &format!("add {service}"),
+        );
+    }
+    seed_agent_plugin(&config_path, "keep")?;
+    seed_agent_plugin(&config_path, "bad")?;
+    let daemon =
+        TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
+            .await?;
+    daemon.seed_wired_ledger(&[])?;
+    for service in ["keep-svc", "bad-svc"] {
+        let agent = service.trim_end_matches("-svc");
+        daemon
+            .connect_service(service, &format!("scope=agent&agent_id={agent}"))
+            .await?;
+    }
+    let port = reserve_local_port();
+    let client = reqwest::Client::new();
+
+    // Retained backend with keep mounted; bad was never activated.
+    let response = client
+        .post(format!(
+            "{}/gateway/ensure?scope=store&port={port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    assert!(
+        response.status().is_success(),
+        "store launch must succeed: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    let response = client
+        .post(format!(
+            "{}/gateway/ensure?scope=agent&agent_id=keep&port={port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    assert!(
+        response.status().is_success(),
+        "hot-adding keep must succeed: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    wait_for_catalog_status(&format!("http://127.0.0.1:{port}/mcp/keep"), StatusCode::OK).await?;
+
+    // Retire the proxy (the backend stays in the slot) and accept a launch
+    // whose port is already occupied: once resumed the child can only fail
+    // at bind; suspended before that, it stays alive without ever becoming
+    // ready or exit-reaped — a settlement wait with no end of its own. A
+    // live proxy would never allow a second launch, so the stop is what
+    // opens the window.
+    let response = client
+        .post(format!("{}/gateway/stop", daemon.core_url()))
+        .send()
+        .await?;
+    assert!(response.status().is_success(), "{}", response.status());
+    let launch_port = reserve_local_port();
+    let blocker =
+        std::net::TcpListener::bind(("127.0.0.1", launch_port)).expect("blocker listener");
+    let pid = start_suspended_launch(&daemon, &client, launch_port).await?;
+
+    // The activation's deadline expires inside the settlement wait.
+    let response = kernel_request(
+        &daemon.socket,
+        1,
+        "ClientActivate",
+        serde_json::json!({ "id": "bad" }),
+        300,
+    )
+    .await?;
+    assert!(
+        !response["error"].is_null(),
+        "the deadline must answer a timeout error: {response}"
+    );
+    assert!(
+        response.to_string().contains("deadline exceeded"),
+        "the error must be the kernel deadline: {response}"
+    );
+
+    // Nothing persisted: the ledger and the binding registry are untouched
+    // (file reads — nothing serves while the launch is pending).
+    let ledger: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        daemon.data_dir.join("gateway-wired.json"),
+    )?)?;
+    assert!(
+        ledger["entries"]
+            .as_array()
+            .is_none_or(|entries| entries.iter().all(|e| e["client_id"] != "bad")),
+        "the timed-out activation must not write the ledger: {ledger}"
+    );
+    let bindings = std::fs::read_to_string(daemon.data_dir.join("client-agents.json"))
+        .unwrap_or_default();
+    assert!(
+        !bindings.contains("\"bad\""),
+        "the timed-out activation must not write the agent binding: {bindings}"
+    );
+
+    // Release the suspension: the child bind-fails and exits, the retained
+    // backend comes back, and one reconcile pass later the pre-operation
+    // state holds everywhere — keep serves, bad does not, nothing was
+    // written by the dropped request. The blocker outlives the resume so
+    // the woken child's bind can only fail.
+    signal_process(pid, "CONT").await?;
+    wait_for_child_exit(pid).await?;
+    drop(blocker);
+    let response = client
+        .post(format!(
+            "{}/gateway/ensure?scope=store&port={port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    assert!(
+        response.status().is_success(),
+        "the retained launch must come back after the dropped request: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    wait_for_catalog_status(&format!("http://127.0.0.1:{port}/mcp/keep"), StatusCode::OK).await?;
+    let bad_status = catalog_status(&format!("http://127.0.0.1:{port}/mcp/bad")).await?;
+    assert_eq!(
+        bad_status,
+        StatusCode::NOT_FOUND,
+        "bad must still not serve after the reconcile pass"
+    );
+    let mount_client = connect_http_client(&format!("http://127.0.0.1:{port}/mcp/keep")).await?;
+    assert_eq!(call_greet(&mount_client, "R").await?, "KEEP: Hello, R!");
+    mount_client.cancel().await?;
+    let ledger: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        daemon.data_dir.join("gateway-wired.json"),
+    )?)?;
+    assert!(
+        ledger["entries"]
+            .as_array()
+            .is_none_or(|entries| entries.iter().all(|e| e["client_id"] != "bad")),
+        "the reconcile pass must keep the ledger clean of the dropped request: {ledger}"
+    );
+    Ok(())
+}
+
+/// Start a launch and suspend its child mid-start, so the launch stays
+/// pending (child alive, never ready, never reaped) until the test resumes
+/// it. The suspension is confirmed via the process state before returning:
+/// a child that exited before the signal landed is reaped by the next
+/// start's own resolution, and the launch is retried.
+#[cfg(unix)]
+async fn start_suspended_launch(
+    daemon: &std::sync::Arc<TestDaemon>,
+    client: &reqwest::Client,
+    port: u16,
+) -> Result<u32, Box<dyn std::error::Error>> {
+    for _ in 0..5 {
+        let response = client
+            .post(format!(
+                "{}/gateway/start?scope=store&port={port}",
+                daemon.core_url()
+            ))
+            .send()
+            .await?;
+        assert!(
+            response.status().is_success(),
+            "start accepts before the child binds: {} {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        );
+        let payload: serde_json::Value = response.json().await?;
+        let pid = payload["data"]["pid"].as_u64().expect("start reports the child pid") as u32;
+        signal_process(pid, "STOP").await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let output = tokio::process::Command::new("ps")
+                .args(["-o", "state=", "-p", &pid.to_string()])
+                .output()
+                .await?;
+            let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if state.starts_with('T') {
+                return Ok(pid);
+            }
+            if !output.status.success() || state.is_empty() || state.starts_with('Z') {
+                break; // exited before the suspension landed: retry the launch
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "gateway child {pid} neither stopped nor exited (state {state})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    Err("the launch child always exited before the suspension landed".into())
+}
+
+/// Signal a process through /bin/kill — std has no signal API, and the
+/// suspended launch child is what gives the settlement wait its window.
+#[cfg(unix)]
+async fn signal_process(pid: u32, signal: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let output = tokio::process::Command::new("kill")
+        .args(["-s", signal, &pid.to_string()])
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "kill -s {signal} {pid} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_retry_in_the_unwind_window_mounts_good_itself() -> TestResult {
+    run_test_with_timeout(
+        "gateway_retry_in_the_unwind_window_mounts_good_itself",
+        gateway_retry_in_the_unwind_window_mounts_good_itself_inner(),
+    )
+    .await
+}
+
+/// The window between a failed launch's restore (the runtime is handed back,
+/// the mount it added is doomed) and its spawned unwind completing: a
+/// same-options retry landing inside that window must wait the unwind out
+/// and mount the scope itself. Adopting the doomed table instead answers
+/// ready and then watches the mount vanish under it — or serves a leftover
+/// orphan the launch that owned it already gave up.
+#[cfg(unix)]
+async fn gateway_retry_in_the_unwind_window_mounts_good_itself_inner() -> TestResult {
+    use reqwest::StatusCode;
+
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "good-svc",
+            "good",
+            &[("MCPSTORE_FIXTURE_LABEL", "GOOD".to_string())],
+        )),
+        "add good-svc",
+    );
+    seed_agent_plugin(&config_path, "good")?;
+    let daemon =
+        TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
+            .await?;
+    daemon.seed_wired_ledger(&[])?;
+    daemon
+        .connect_service("good-svc", "scope=agent&agent_id=good")
+        .await?;
+    let port = reserve_local_port();
+    let client = reqwest::Client::new();
+    let ensure_good = format!(
+        "{}/gateway/ensure?scope=agent&agent_id=good&port={port}",
+        daemon.core_url()
+    );
+
+    // Good activates before any gateway exists (the ledger write stands
+    // alone), the launch serves it, then the proxy retires (the backend
+    // stays in the slot as the retained runtime). The deactivation reclaims
+    // good's mount, so the failing reuse launch below has a scope to
+    // hot-add — and to doom.
+    let response = daemon.set_client_activation("good", true).await?;
+    assert!(response["error"].is_null(), "activating good: {response}");
+    let response = client.post(&ensure_good).send().await?;
+    assert!(
+        response.status().is_success(),
+        "the first good launch must succeed: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    let response = daemon.set_client_activation("good", false).await?;
+    assert!(response["error"].is_null(), "deactivating good: {response}");
+    let response = client
+        .post(format!("{}/gateway/stop", daemon.core_url()))
+        .send()
+        .await?;
+    assert!(response.status().is_success(), "{}", response.status());
+
+    // The failing reuse launch: its port is occupied, and it has already
+    // hot-added good onto the reused runtime when the bind kills it. The
+    // failure response returns right at the restore — the spawned unwind
+    // may not have run yet.
+    let blocker = std::net::TcpListener::bind(("127.0.0.1", port)).expect("blocker listener");
+    let response = client.post(&ensure_good).send().await?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    assert!(
+        !status.is_success() && body.contains("Failed to bind gateway listener"),
+        "the failing reuse launch must fail at bind: {status} {body}"
+    );
+
+    // The retry fires while the unwind may still be in flight: it must wait
+    // the doomed mount out, mount good itself, and serve it — first read
+    // after ready, no polling, no healing window.
+    drop(blocker);
+    let response = client.post(&ensure_good).send().await?;
+    assert!(
+        response.status().is_success(),
+        "the same-options retry must succeed in the unwind window: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    let good_status = catalog_status(&good_url(port)).await?;
+    assert_eq!(
+        good_status,
+        StatusCode::OK,
+        "good must serve on the retry's first read"
+    );
+    let mount_client = connect_http_client(&good_url(port)).await?;
+    assert_eq!(call_greet(&mount_client, "R").await?, "GOOD: Hello, R!");
+    mount_client.cancel().await?;
+    Ok(())
+}
+
+fn good_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/mcp/good")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_custom_paths_serve_their_mount_root() -> TestResult {
+    run_test_with_timeout(
+        "gateway_custom_paths_serve_their_mount_root",
+        gateway_custom_paths_serve_their_mount_root_inner(),
+    )
+    .await
+}
+
+/// The proxy router must not reserve fixed routes a configurable mount path
+/// can land on: `/gateway` and `/gateway/launch` are legitimate generic
+/// mount paths. Both must start ready with a working mount root POST (a
+/// full MCP session) and a serving fs-catalog — a reserved literal route
+/// once turned the `/gateway/launch` mount's root POST into a 405.
+#[cfg(unix)]
+async fn gateway_custom_paths_serve_their_mount_root_inner() -> TestResult {
+    use reqwest::StatusCode;
+
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "good-svc",
+            "good",
+            &[("MCPSTORE_FIXTURE_LABEL", "GOOD".to_string())],
+        )),
+        "add good-svc",
+    );
+    seed_agent_plugin(&config_path, "good")?;
+    let daemon =
+        TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
+            .await?;
+    daemon.seed_wired_ledger(&[])?;
+    daemon
+        .connect_service("good-svc", "scope=agent&agent_id=good")
+        .await?;
+    let client = reqwest::Client::new();
+
+    for path in ["/gateway", "/gateway/launch"] {
+        let port = reserve_local_port();
+        let mount = format!("http://127.0.0.1:{port}{path}");
+        let response = client
+            .post(format!(
+                "{}/gateway/ensure?scope=agent&agent_id=good&port={port}&path={path}",
+                daemon.core_url()
+            ))
+            .send()
+            .await?;
+        assert!(
+            response.status().is_success(),
+            "the {path} launch must be accepted: {} {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        );
+        // Ready: the generic mount answers its fs-catalog on the custom path.
+        wait_for_catalog_status(&mount, StatusCode::OK).await?;
+        // Mount root POST: a full MCP session over the custom path — a
+        // reserved literal route would 405 the handshake.
+        let mount_client = connect_http_client(&mount).await?;
+        mount_client.cancel().await?;
+        // The dedicated agent mount still serves beside the custom generic.
+        wait_for_catalog_status(&good_url(port), StatusCode::OK).await?;
+        let response = client
+            .post(format!("{}/gateway/stop", daemon.core_url()))
+            .send()
+            .await?;
+        assert!(response.status().is_success(), "{}", response.status());
+    }
     Ok(())
 }
 

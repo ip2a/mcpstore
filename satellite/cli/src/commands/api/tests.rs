@@ -479,9 +479,18 @@ async fn slot_restore_hands_back_the_launchs_reused_additions() {
         Arc::clone(&runtime),
         vec!["good".to_string(), "other".to_string()],
     );
-    let (restored, added) = slot.restore(generation).expect("restore hands the runtime back");
+    let (restored, added, signal) =
+        slot.restore(generation).expect("restore hands the runtime back");
     assert!(Arc::ptr_eq(&restored, &runtime));
     assert_eq!(added, vec!["good".to_string(), "other".to_string()]);
+    assert!(
+        slot.in_flight_unwind()
+            .is_some_and(|pending| Arc::ptr_eq(&pending, &signal)),
+        "the restore records its unwind as in flight"
+    );
+    signal.complete();
+    slot.finish_unwind(&signal);
+    assert!(slot.in_flight_unwind().is_none());
     assert!(slot.restore(generation).is_none());
 
     drop(slot);

@@ -85,15 +85,20 @@ pub async fn run(args: GatewayArgs) -> Result<(), BoxErr> {
     };
     let limiter = Arc::new(crate::gateway::guards::RateLimiter::new());
     let generic_path = args.path.clone();
-    // Child-local launch attribution: answered by this process only, with a
-    // secret only the spawner knows. Never proxied — the fallback below
-    // handles everything else.
+    let launch_secret = Arc::new(launch_token);
+    // Child-local launch attribution rides the /health answer itself: this
+    // process serves /health by proxying the daemon backend and injecting
+    // the per-launch secret. A dedicated probe route (the old
+    // GET /gateway/launch) collided with configurable mount paths — a
+    // generic mount at /gateway or /gateway/launch turned the probe into a
+    // POST-only MCP face and the launch never became ready. A squatter
+    // cannot forge the secret, and the daemon backend never sees it.
     let app = axum::Router::new()
         .route(
-            "/gateway/launch",
-            axum::routing::get(move || {
-                let launch_token = launch_token.clone();
-                async move { axum::Json(serde_json::json!({ "launch": launch_token })) }
+            "/health",
+            axum::routing::get(move |State(state): State<ProxyState>| {
+                let launch_token = Arc::clone(&launch_secret);
+                async move { health_with_launch(state, launch_token).await }
             }),
         )
         .fallback(axum::routing::any(proxy_request))
@@ -114,8 +119,74 @@ pub async fn run(args: GatewayArgs) -> Result<(), BoxErr> {
     Ok(())
 }
 
-async fn proxy_request(State(state): State<ProxyState>, request: Request<Body>) -> Response {
-    let (parts, body) = request.into_parts();
+/// The child's /health: proxy the daemon backend's gateway health answer and
+/// inject this launch's secret into the JSON body. The parent's readiness
+/// probe reads BOTH facts from this one response — reachability of the
+/// authenticated backend and attribution to THIS child.
+async fn health_with_launch(state: ProxyState, launch_token: Arc<String>) -> Response {
+    let mut upstream = state.upstream.clone();
+    upstream.set_path("/internal/gateway/health");
+    let response = match state
+        .client
+        .get(upstream)
+        .bearer_auth(state.token.as_str())
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("daemon gateway backend unavailable: {error}"),
+            )
+                .into_response();
+        }
+    };
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = match response.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("daemon gateway backend unreadable: {error}"),
+            )
+                .into_response();
+        }
+    };
+    // A non-2xx or non-object body passes through untouched — only a real
+    // health answer from the daemon backend carries the launch proof.
+    let injected = if status.is_success() {
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
+            .ok()
+            .and_then(|mut object| {
+                object.insert(
+                    "launch".to_string(),
+                    serde_json::Value::String(launch_token.as_str().to_string()),
+                );
+                serde_json::to_vec(&object)
+                    .ok()
+                    .map(axum::body::Body::from)
+            })
+    } else {
+        None
+    };
+    let mut response = Response::builder().status(status);
+    for (name, value) in headers.iter() {
+        // content-length is dropped: the injected body has a different size.
+        if !is_hop_by_hop(name) && name != header::CONTENT_LENGTH {
+            response = response.header(name, value);
+        }
+    }
+    match injected {
+        Some(body) => response.body(body).unwrap_or_else(|_| status.into_response()),
+        None => response
+            .body(axum::body::Body::from(body))
+            .unwrap_or_else(|_| status.into_response()),
+    }
+}
+
+async fn proxy_request(State(state): State<ProxyState>, request: Request<Body>) -> Response {    let (parts, body) = request.into_parts();
     let path_and_query = parts
         .uri
         .path_and_query()
@@ -420,6 +491,7 @@ impl GatewayRuntime {
                 eprintln!(
                     "[GATEWAY] {path} was taken over by a client mount; launch unwind leaves it serving"
                 );
+                return;
             } else if map.remove(&path).is_none() {
                 // Nothing this launch added survived — nothing to unwind.
                 return;

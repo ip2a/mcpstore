@@ -246,8 +246,8 @@ pub(super) async fn gateway_stop(State(state): State<Arc<ApiState>>) -> ApiResul
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.restore(process.generation));
-            if let Some((restored, added)) = restored {
-                unwind_launch_added(&restored, &added).await;
+            if let Some((restored, added, signal)) = restored {
+                unwind_launch_added_tracked(Arc::clone(&state), restored, added, signal).await;
             }
         }
     }
@@ -285,6 +285,9 @@ pub(super) async fn ensure_gateway_backend(
     state: &ApiState,
     options: &GatewayOptions,
 ) -> Result<(Arc<crate::commands::gateway_cmd::GatewayRuntime>, bool), ApiError> {
+    // A restored backend whose unwind is still running must not be observed:
+    // coverage would adopt a mount the unwind is about to delete.
+    wait_backend_unwind_settled(state).await;
     if let Some(runtime) = state
         .gateway_backend
         .lock()
@@ -317,6 +320,7 @@ pub(super) async fn ensure_gateway_backend(
 /// serve is hot-added as a dedicated mount. Returns whether the launch's
 /// summary changed.
 async fn hot_ensure_scopes(state: &ApiState, options: &GatewayOptions) -> Result<bool, ApiError> {
+    wait_backend_unwind_settled(state).await;
     let runtime = state
         .gateway_backend
         .lock()
@@ -635,8 +639,12 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.restore(generation));
-            if let Some((restored, added)) = restored {
+            if let Some((restored, added, signal)) = restored {
                 unwind_launch_added(&restored, &added).await;
+                signal.complete();
+                if let Ok(mut slot) = state.gateway_backend.lock() {
+                    slot.finish_unwind(&signal);
+                }
             }
             let api_error = ApiError::invalid_request(format!(
                 "Failed to start gateway child process: {error}"
@@ -682,14 +690,57 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
 }
 
 /// Unwind the mounts a failed launch hot-added to a reused runtime, newest
-/// first. Best-effort: the launch has already failed, and each unwind step
-/// logs its own failures loudly.
+/// first, then complete the slot's signal. Best-effort: the launch has
+/// already failed, and each unwind step logs its own failures loudly.
 async fn unwind_launch_added(
     runtime: &Arc<crate::commands::gateway_cmd::GatewayRuntime>,
     added: &[String],
 ) {
     for agent_id in added.iter().rev() {
         runtime.unwind_scope(agent_id).await;
+    }
+}
+
+/// Tracked unwind: performs the mount unwind and releases the slot's
+/// in-flight record, so readers of the restored backend observe it only
+/// after the deletions landed. The task holds no launch or slot lock across
+/// its awaits — it progresses independently of the readers waiting on it.
+async fn unwind_launch_added_tracked(
+    state: Arc<ApiState>,
+    runtime: Arc<crate::commands::gateway_cmd::GatewayRuntime>,
+    added: Vec<String>,
+    signal: Arc<super::UnwindSignal>,
+) {
+    unwind_launch_added(&runtime, &added).await;
+    signal.complete();
+    if let Ok(mut slot) = state.gateway_backend.lock() {
+        slot.finish_unwind(&signal);
+    }
+}
+
+/// Readers of the restored backend must not trust its mount table while a
+/// failed reuse-launch's unwind is deleting from it: a mount about to vanish
+/// must not be adopted as covered, and a lifecycle change must not verify
+/// against it. The signal clone happens under the slot lock; the wait runs
+/// outside it.
+async fn wait_backend_unwind_settled(state: &ApiState) {
+    loop {
+        let signal = state
+            .gateway_backend
+            .lock()
+            .ok()
+            .and_then(|slot| slot.in_flight_unwind());
+        let Some(signal) = signal else {
+            return;
+        };
+        signal.wait().await;
+        // The spawned unwind only completes the flag; the waiter drops the
+        // settled record so the next read sees a settled backend. A newer
+        // unwind (a different signal) survives the pointer check and the
+        // loop waits on it.
+        if let Ok(mut slot) = state.gateway_backend.lock() {
+            slot.finish_unwind(&signal);
+        }
     }
 }
 
@@ -971,9 +1022,9 @@ fn fail_gateway(
         .is_some_and(|phase| phase == GatewayBootPhase::Ready);
     if !committed {
         if let Ok(mut slot) = state.gateway_backend.lock() {
-            if let Some((restored, added)) = slot.restore(generation) {
+            if let Some((restored, added, signal)) = slot.restore(generation) {
                 let restored = Arc::clone(&restored);
-                tokio::spawn(unwind_launch_added_owned(restored, added));
+                tokio::spawn(unwind_launch_added_owned(restored, added, signal));
             }
         }
     }
@@ -988,12 +1039,18 @@ fn fail_gateway(
     gateway.take()
 }
 
-/// Owned-argument variant for spawned unwind tasks.
+/// Owned-argument variant for spawned unwind tasks. The task owns only the
+/// runtime and the signal: the unwind holds no reader locks, and completion
+/// releases every waiter. The slot's in-flight record is dropped by the
+/// first waiter after the signal settles (or overwritten by the next
+/// restore), so no read of the mount table waits on a settled unwind.
 async fn unwind_launch_added_owned(
     runtime: Arc<crate::commands::gateway_cmd::GatewayRuntime>,
     added: Vec<String>,
+    signal: Arc<super::UnwindSignal>,
 ) {
     unwind_launch_added(&runtime, &added).await;
+    signal.complete();
 }
 
 fn parse_gateway_boot_line(line: &str) -> Option<Result<GatewayBoot, serde_json::Error>> {
@@ -1054,13 +1111,12 @@ async fn wait_for_gateway_ready(
         "::" => "::1",
         value => value,
     };
-    let launch_url = format!("http://{probe_host}:{port}/gateway/launch");
     let health_url = format!("http://{probe_host}:{port}/health");
-    // The proxy binds before this check. The launch route is answered by THIS
-    // child with the per-launch secret — a port squatter replying 2xx on the
-    // probed port cannot satisfy it — and only then does the daemon-backed
-    // /health route prove that the authenticated internal backend is
-    // reachable.
+    // The proxy binds before this check. The child appends THIS launch's
+    // secret to its proxied /health answer, so one response proves both
+    // facts: the authenticated daemon backend is reachable AND the answer
+    // comes from this child — a port squatter replying 2xx on the probed
+    // port cannot satisfy it.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 
     loop {
@@ -1104,10 +1160,10 @@ async fn wait_for_gateway_ready(
             return;
         }
 
-        let attributed = tokio::time::timeout(
+        let ready = tokio::time::timeout(
             Duration::from_millis(500),
             async {
-                let response = state.http_client.get(&launch_url).send().await.ok()?;
+                let response = state.http_client.get(&health_url).send().await.ok()?;
                 if !response.status().is_success() {
                     return None;
                 }
@@ -1119,13 +1175,6 @@ async fn wait_for_gateway_ready(
         .ok()
         .flatten()
         .is_some();
-        let ready = attributed
-            && tokio::time::timeout(
-                Duration::from_millis(500),
-                state.http_client.get(&health_url).send(),
-            )
-            .await
-            .is_ok_and(|result| result.is_ok_and(|response| response.status().is_success()));
         if ready {
             // Commit only rides an accepted boot update: a stale or replaced
             // process must not retire the displaced backend.
@@ -1189,9 +1238,9 @@ fn gateway_status_inner(
             .is_some_and(|boot| boot.phase == GatewayBootPhase::Ready);
         if !committed {
             if let Ok(mut slot) = state.gateway_backend.lock() {
-                if let Some((restored, added)) = slot.restore(generation) {
+                if let Some((restored, added, signal)) = slot.restore(generation) {
                     let restored = Arc::clone(&restored);
-                    tokio::spawn(unwind_launch_added_owned(restored, added));
+                    tokio::spawn(unwind_launch_added_owned(restored, added, signal));
                 }
             }
         }
@@ -1464,7 +1513,14 @@ pub(super) async fn gateway_wired<T: PanelCtx>(State(state): State<Arc<T>>) -> A
     Ok(success("Active gateway mounts", Value::Array(entries)))
 }
 
-async fn sync_client_mount(state: &ApiState, id: &str, active: bool) -> mcpstore::Result<()> {
+/// Wait until the gateway face is quiescent: no launch is pending (a live
+/// child whose boot has not reached Ready) and no restored backend is being
+/// unwound. Lifecycle changes call this BEFORE touching the ledger, so a
+/// request that times out or is cancelled while waiting leaves the
+/// persistent state exactly as it was — the previous order wrote the ledger
+/// first and a dropped future skipped the rollback, letting a timed-out
+/// activation take effect through the next reconcile.
+async fn settle_gateway_lifecycle(state: &ApiState) -> mcpstore::Result<()> {
     // A start accepted but not yet ready keeps its candidate in the slot:
     // /gateway/start answers before the child binds and releases the launch
     // lock, so lifecycle changes can arrive inside that window. Applying one
@@ -1475,6 +1531,14 @@ async fn sync_client_mount(state: &ApiState, id: &str, active: bool) -> mcpstore
     // actually serve. Reads stay lock-free; only this mutation waits, and
     // the wait itself reaps a dead child so a failed launch settles here.
     wait_for_launch_verdict(state).await?;
+    wait_backend_unwind_settled(state).await;
+    Ok(())
+}
+
+/// Verify the mounted surface against the ledger change: called after the
+/// settlement wait and the ledger write, against the backend that will
+/// actually serve.
+async fn sync_client_mount(state: &ApiState, id: &str, active: bool) -> mcpstore::Result<()> {
     let backend = state
         .gateway_backend
         .lock()
@@ -1536,15 +1600,28 @@ pub(crate) async fn set_activation(
     let url = default_gateway_url(state, id).map_err(|error| {
         mcpstore::Error::new(mcpstore::FailureCode::ConfigInvalid, error.message())
     })?;
+    // Settlement BEFORE any persistent change: a request that times out or
+    // is cancelled while the gateway face is unsettled must leave the
+    // ledger, mounts and projections exactly as they were.
     if !active {
-        let entry = mcpstore::client_wire::unwire_gateway(id, &ledger)?;
-        sync_client_mount(state, id, false).await?;
-        let entry = entry.ok_or_else(|| {
-            mcpstore::Error::new(
-                mcpstore::FailureCode::InvalidInput,
-                format!("Client {id} is not active"),
-            )
-        })?;
+        let wired = mcpstore::client_wire::load_wired_state(&ledger)?;
+        let entry = wired
+            .entries
+            .iter()
+            .find(|entry| entry.client_id == id)
+            .cloned()
+            .ok_or_else(|| {
+                mcpstore::Error::new(
+                    mcpstore::FailureCode::InvalidInput,
+                    format!("Client {id} is not active"),
+                )
+            })?;
+        settle_gateway_lifecycle(state).await?;
+        mcpstore::client_wire::unwire_gateway(id, &ledger)?;
+        if let Err(error) = sync_client_mount(state, id, false).await {
+            mcpstore::client_wire::wire_gateway(id, &ledger)?;
+            return Err(error);
+        }
         return Ok(mount_payload(&entry, url));
     }
     if mcpstore::agents::by_id(id).is_none() {
@@ -1554,6 +1631,10 @@ pub(crate) async fn set_activation(
         ));
     }
     mcpstore::agent_shell::validate_agent_shell_id(id)?;
+    // The binding write joins the ledger on the settled side of the wait: a
+    // request dropped by its deadline inside settlement must leave the
+    // binding registry untouched too.
+    settle_gateway_lifecycle(state).await?;
     let bindings = ledger.with_file_name("client-agents.json");
     mcpstore::client_agent::ensure_client_agent_binding(&bindings, id)?;
     let entry = mcpstore::client_wire::wire_gateway(id, &ledger)?;
@@ -1571,8 +1652,17 @@ pub(crate) async fn disable_client(state: &ApiState, id: &str) -> mcpstore::Resu
 
 pub(crate) async fn uninstall_client(state: &ApiState, id: &str) -> mcpstore::Result<()> {
     let _launch = state.gateway_launch.lock().await;
-    mcpstore::client_wire::unwire_gateway(id, &wired_state_path(state))?;
-    sync_client_mount(state, id, false).await?;
+    let ledger = wired_state_path(state);
+    // Settlement before the ledger removal, same as lifecycle changes: a
+    // timed-out uninstall must not leave a half-applied removal behind.
+    settle_gateway_lifecycle(state).await?;
+    let was_wired = mcpstore::client_wire::unwire_gateway(id, &ledger)?;
+    if let Err(error) = sync_client_mount(state, id, false).await {
+        if was_wired.is_some() {
+            mcpstore::client_wire::wire_gateway(id, &ledger)?;
+        }
+        return Err(error);
+    }
     mcpstore::agents::market::uninstall(&state.store, id).await
 }
 
