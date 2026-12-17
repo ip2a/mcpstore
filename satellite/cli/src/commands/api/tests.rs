@@ -378,6 +378,11 @@ async fn gateway_backend_preserves_memory_store_and_is_reused() {
     assert_eq!(store.store_config().await.store, "memory");
     assert!(!base.join("run").join("shm").exists());
 
+    // Registration is the launch's job — only a verified launch shares a
+    // backend, so an unregistered build is not reused. Registering it (as
+    // start_gateway_locked does after the scope verification) makes the next
+    // request reuse the same runtime.
+    *state.gateway_backend.lock().unwrap() = Some(Arc::clone(&first));
     let second = client::ensure_gateway_backend(&state, &options)
         .await
         .unwrap();
@@ -404,6 +409,9 @@ async fn activation_registers_empty_scope_and_deactivation_revokes_live_url() {
     let runtime = client::ensure_gateway_backend(&state, &GatewayOptions::default())
         .await
         .unwrap();
+    // Activation reconciles against the registered backend; register it the
+    // way a verified launch does.
+    *state.gateway_backend.lock().unwrap() = Some(Arc::clone(&runtime));
     let request = || {
         axum::http::Request::builder()
             .method("POST")

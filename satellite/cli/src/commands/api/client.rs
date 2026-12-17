@@ -253,7 +253,10 @@ pub(super) async fn gateway_stop(State(state): State<Arc<ApiState>>) -> ApiResul
 
 /// Build the backend once per daemon configuration. Proxy restarts reuse the
 /// same runtime, including its mounts and call log; a changed projection
-/// rebuilds only routers against the daemon's existing connection pool.
+/// rebuilds only routers against the daemon's existing connection pool. The
+/// returned runtime is not registered here: a launch must only share a
+/// backend that already serves its scopes, so registration belongs to the
+/// caller after verification.
 pub(super) async fn ensure_gateway_backend(
     state: &ApiState,
     options: &GatewayOptions,
@@ -276,19 +279,13 @@ pub(super) async fn ensure_gateway_backend(
             }
         })
     };
-    let runtime = crate::commands::gateway_cmd::GatewayRuntime::build(
+    crate::commands::gateway_cmd::GatewayRuntime::build(
         Arc::clone(&state.store),
         options.clone(),
         Some(reporter),
     )
     .await
-    .map_err(|error| ApiError::internal(format!("Failed to build gateway backend: {error}")))?;
-    *state
-        .gateway_backend
-        .lock()
-        .map_err(|_| ApiError::internal("Gateway backend unavailable"))? =
-        Some(Arc::clone(&runtime));
-    Ok(runtime)
+    .map_err(|error| ApiError::internal(format!("Failed to build gateway backend: {error}")))
 }
 
 /// While a gateway runs, satisfy the request's scopes against its daemon
@@ -546,6 +543,14 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
         let _ = set_gateway_boot(state, GatewayBoot::failed(error.message().to_string()));
         error
     })?;
+    // The launch verified: share the backend with later requests. A failed
+    // launch drops its candidate instead — a half-built runtime would keep
+    // reconciling later activations against the failed launch's exposure.
+    *state
+        .gateway_backend
+        .lock()
+        .map_err(|_| ApiError::internal("Gateway backend unavailable"))? =
+        Some(Arc::clone(&runtime));
     set_gateway_boot(state, GatewayBoot::new(GatewayBootPhase::Spawning))?;
     let mut command = tokio::process::Command::new(exe);
     command

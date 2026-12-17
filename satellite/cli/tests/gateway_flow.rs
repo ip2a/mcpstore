@@ -1178,6 +1178,112 @@ async fn gateway_colliding_scope_fails_the_first_fresh_launch_inner() -> TestRes
 
 #[cfg(unix)]
 #[tokio::test]
+async fn gateway_failed_launch_does_not_poison_later_activations() -> TestResult {
+    run_test_with_timeout(
+        "gateway_failed_launch_does_not_poison_later_activations",
+        gateway_failed_launch_does_not_poison_later_activations_inner(),
+    )
+    .await
+}
+
+/// A failed multi-scope cold launch must leave nothing behind: the candidate
+/// backend it built carries the failed launch's exposure, and keeping it
+/// registered makes a later normal activation over the same scopes reconcile
+/// against that failed surface and fail over and over.
+#[cfg(unix)]
+async fn gateway_failed_launch_does_not_poison_later_activations_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "hotfail-svc",
+            "hotfail",
+            &[
+                ("MCPSTORE_FIXTURE_LABEL", "HOTFAIL".to_string()),
+                ("MCPSTORE_FIXTURE_ROUTE_TOOL", "1".to_string()),
+            ],
+        )),
+        "add hotfail-svc",
+    );
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "good-svc",
+            "good",
+            &[("MCPSTORE_FIXTURE_LABEL", "GOOD".to_string())],
+        )),
+        "add good-svc",
+    );
+    // Both ids exist as ordinary client plugins: the activations below are
+    // the panel's normal wire-and-reconcile over these scopes.
+    seed_agent_plugin(&config_path, "good")?;
+    seed_agent_plugin(&config_path, "hotfail")?;
+    let daemon =
+        TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
+            .await?;
+    daemon.seed_wired_ledger(&[])?;
+    daemon
+        .connect_service("hotfail-svc", "scope=agent&agent_id=hotfail")
+        .await?;
+    daemon
+        .connect_service("good-svc", "scope=agent&agent_id=good")
+        .await?;
+    let port = reserve_local_port();
+    // The multi-scope cold launch fails on its colliding scope — and must
+    // fail as a whole, leaving no backend registered.
+    let start = reqwest::Client::new()
+        .post(format!(
+            "{}/gateway/start?scope=store&agent_scopes=good,hotfail&expose_tool=true&port={port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    assert!(
+        !start.status().is_success(),
+        "the colliding launch must fail: {} {}",
+        start.status(),
+        start.text().await.unwrap_or_default()
+    );
+    // A normal activation over the same scopes starts from a clean slate.
+    for id in ["good", "hotfail"] {
+        let response = daemon.set_client_activation(id, true).await?;
+        assert!(
+            response["error"].is_null(),
+            "activating {id} after the failed launch: {response}"
+        );
+    }
+    // The scopes stay launchable afterwards: the retained state did not
+    // bend the next launch.
+    let ensure = reqwest::Client::new()
+        .post(format!(
+            "{}/gateway/ensure?scope=agent&agent_id=good&port={port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    assert!(
+        ensure.status().is_success(),
+        "ensure good after the failed launch: {} {}",
+        ensure.status(),
+        ensure.text().await.unwrap_or_default()
+    );
+    let mount_url = format!("http://127.0.0.1:{port}/mcp/good");
+    let (status, catalog) = fs_catalog(&mount_url, None).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "good catalog must serve");
+    assert_eq!(
+        catalog["binding"]["client_id"].as_str(),
+        Some("good"),
+        "the activated client must own the mount: {catalog}"
+    );
+    let client = connect_http_client(&mount_url).await?;
+    assert_eq!(call_greet(&client, "R").await?, "GOOD: Hello, R!");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn gateway_ledger_rebuild_takes_over_a_hot_added_scope_path() -> TestResult {
     run_test_with_timeout(
         "gateway_ledger_rebuild_takes_over_a_hot_added_scope_path",
