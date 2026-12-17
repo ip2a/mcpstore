@@ -1,5 +1,7 @@
-use crate::state::{HealthMetrics, HealthState, RecoveryState, RuntimePhase, ServiceStateEvent};
+use crate::state::{FailurePhase, HealthMetrics, HealthState, RecoveryState, RuntimePhase, ServiceStateEvent};
 use crate::store::prelude::*;
+
+use std::sync::Arc;
 
 impl MCPStore {
     pub(crate) async fn connect_service_internal(
@@ -175,6 +177,12 @@ impl MCPStore {
                 .connect_hard_timeout_secs
                 .max(1) as u64,
         );
+        // The attempt slot pairs the timeout cleanup with the span it belongs
+        // to: 0 while the span is still queued on the same-instance gate,
+        // claimed once the span actually runs. A timeout that fires while the
+        // slot is 0 ends a queued waiter only; a claimed slot tells the
+        // cleanup which attempt number it may still act for.
+        let attempt = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let result = tokio::time::timeout(
             hard_budget,
             async {
@@ -192,7 +200,7 @@ impl MCPStore {
                         Error::new(FailureCode::Internal, "connection pool is shut down")
                     })?;
                 tracing::info!(%instance_id, "[CONNECT] window permit acquired");
-                self.connect_wired_instance(instance_id, instance, automatic_retry)
+                self.connect_wired_instance(instance_id, instance, automatic_retry, &attempt)
                     .await
             },
         )
@@ -212,8 +220,19 @@ impl MCPStore {
                         hard_budget.as_secs()
                     ),
                 );
-                self.record_connect_budget_failure(instance_id, &error, hard_budget)
-                    .await;
+                let phase = if automatic_retry {
+                    crate::state::FailurePhase::Recovery
+                } else {
+                    crate::state::FailurePhase::Start
+                };
+                self.record_connect_budget_failure(
+                    instance_id,
+                    &error,
+                    hard_budget,
+                    Arc::clone(&attempt),
+                    phase,
+                )
+                .await;
                 Err(error)
             }
         }
@@ -223,29 +242,51 @@ impl MCPStore {
     /// bounded by `budget` end to end. The caller still returns the timeout
     /// error regardless of what this achieves.
     ///
-    /// Ordering under the same-instance gate: a waiter that timed out must
-    /// not tear down or fail a connection a coalesced attempt has already
-    /// completed, so the gate serializes against any in-flight attempt; the
-    /// winner check then reads the state the winner left behind. Only a
-    /// genuinely connected-less attempt gets the terminal record plus
-    /// transport teardown.
+    /// Attempt attribution: only the span that actually ran (claimed its
+    /// attempt number under the same-instance gate) may write terminal state,
+    /// and only while no newer attempt has taken over the instance — a
+    /// queued-only timeout just ends the waiter, and a superseded attempt
+    /// leaves the state its successor owns. A ran-and-cancelled attempt that
+    /// committed a fully-started connection (a coalesced winner finished
+    /// through it) is spared; anything less than that is torn down and
+    /// recorded.
     pub(crate) async fn record_connect_budget_failure(
         &self,
         instance_id: InstanceId,
         error: &Error,
         budget: std::time::Duration,
+        attempt: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        phase: crate::state::FailurePhase,
     ) {
+        use std::sync::atomic::Ordering;
+        let claimed = attempt.load(Ordering::Acquire);
+        if claimed == 0 {
+            tracing::info!(
+                %instance_id,
+                "[CONNECT] hard timeout ended a queued attempt that never ran; nothing to record or clean up"
+            );
+            return;
+        }
         let cleanup = tokio::time::timeout(budget, async {
             let gate = self.kernel.execution.pool.connect_guard(instance_id).await;
             let _gate = gate.lock().await;
-            if self.kernel.execution.pool.is_connected(instance_id).await {
+            if self.kernel.execution.pool.connect_attempt(instance_id) != claimed {
+                tracing::info!(
+                    %instance_id,
+                    "[CONNECT] hard timeout's attempt was superseded; leaving the state to the current attempt"
+                );
+                return;
+            }
+            if self.connect_instance_committed(instance_id).await {
                 tracing::info!(
                     %instance_id,
                     "[CONNECT] hard timeout was the waiter's budget; a coalesced attempt completed this instance — leaving it running"
                 );
                 return;
             }
-            if let Err(record_error) = self.record_failure(instance_id, error).await {
+            if let Err(record_error) =
+                self.record_failure_in_phase(instance_id, error, phase).await
+            {
                 // A rejected transition (e.g. desired stopped) must not
                 // mask the real cause: the caller still gets the timeout.
                 tracing::warn!(
@@ -266,17 +307,45 @@ impl MCPStore {
         }
     }
 
+    /// True when the pool entry is a fully-started connection: transport up
+    /// AND tool sync completed. Anything less — a half-built entry whose span
+    /// was cancelled between the handshake and the commit point — must not be
+    /// reused or spared by a timeout cleanup.
+    async fn connect_instance_committed(&self, instance_id: InstanceId) -> bool {
+        match self.kernel.control.state.get(instance_id).await {
+            Ok(Some(state)) => {
+                state.phase == RuntimePhase::Running
+                    && state.tools.status == crate::state::ToolsStatus::Ready
+            }
+            _ => false,
+        }
+    }
+
     /// The gate-held connect span for a wired (non-OpenAPI) instance:
     /// same-instance coalescing, state transitions, transport connect,
     /// startup probe, tool sync. Caller holds a connect-window permit.
+    /// `attempt` is the caller's attempt slot: claimed (under the gate) once
+    /// this span becomes the instance's current attempt.
     async fn connect_wired_instance(
         &self,
         instance_id: InstanceId,
         instance: crate::registry::ServiceInstance,
         automatic_retry: bool,
+        attempt: &std::sync::atomic::AtomicU64,
     ) -> Result<()> {
         let connect_gate = self.kernel.execution.pool.connect_guard(instance_id).await;
         let _connect_gate = connect_gate.lock().await;
+        // This span now owns the instance's connect state: later timeout
+        // cleanups compare against this number.
+        attempt.store(
+            self.kernel.execution.pool.claim_connect_attempt(instance_id),
+            std::sync::atomic::Ordering::Release,
+        );
+        let lifecycle_phase = if automatic_retry {
+            crate::state::FailurePhase::Recovery
+        } else {
+            crate::state::FailurePhase::Start
+        };
         let service_state = self
             .kernel
             .control
@@ -285,7 +354,14 @@ impl MCPStore {
             .await?
             .ok_or_else(|| Error::new(FailureCode::ServiceNotFound, instance_id.to_string()))?;
         let now = Self::now_timestamp_f64();
-        if self.kernel.execution.pool.is_connected(instance_id).await {
+        // Fast reuse is only for a fully-started connection. A half-built
+        // entry (transport up, tool sync still pending or failed — e.g. the
+        // previous span was cancelled by the hard budget mid-sync) is torn
+        // down and rebuilt by the full span below, never reported as a
+        // connected service.
+        if self.kernel.execution.pool.is_connected(instance_id).await
+            && self.connect_instance_committed(instance_id).await
+        {
             if service_state.phase != RuntimePhase::Running {
                 self.kernel
                     .control
@@ -431,7 +507,8 @@ impl MCPStore {
                     .disconnect(instance_id)
                     .await
                     .ok();
-                self.record_failure(instance_id, &error).await?;
+                self.record_failure_in_phase(instance_id, &error, lifecycle_phase)
+                    .await?;
                 return Err(error);
             }
         };
@@ -480,7 +557,8 @@ impl MCPStore {
                 .disconnect(instance_id)
                 .await
                 .ok();
-            self.record_failure(instance_id, &error).await?;
+            self.record_failure_in_phase(instance_id, &error, lifecycle_phase)
+                .await?;
             return Err(error);
         }
         self.kernel
@@ -511,7 +589,8 @@ impl MCPStore {
                             FailureCode::ProbeTimedOut,
                             format!("service instance startup probe timed out: {instance_id}"),
                         );
-                        self.record_failure(instance_id, &error).await?;
+                        self.record_failure_in_phase(instance_id, &error, FailurePhase::Health)
+                            .await?;
                         return Err(error);
                     }
                 }
@@ -567,7 +646,8 @@ impl MCPStore {
                     .disconnect(instance_id)
                     .await
                     .ok();
-                self.record_failure(instance_id, &error).await?;
+                self.record_failure_in_phase(instance_id, &error, FailurePhase::Tools)
+                    .await?;
                 return Err(error);
             }
         };

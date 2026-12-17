@@ -29,6 +29,7 @@ impl MCPStore {
                             crate::error::FailureCode::NotConnected,
                             "transport is not connected",
                         ),
+                        crate::state::FailurePhase::Health,
                     )
                     .await;
             }

@@ -151,11 +151,18 @@ impl StdioProcess {
     }
 }
 
+/// Terminate a launch's whole process tree, best-effort, without reaping.
+/// The child was spawned as its own process-group leader (`process_group(0)`),
+/// so `-pid` reaches every descendant the launch created — wrapper scripts
+/// that fork background children included. The direct pid is signaled too in
+/// case the group kill failed or the child already left its group. Callers
+/// must skip this once the child has been reaped (`exited` set): after reap
+/// the pid can be reused and the signals would hit an innocent process.
 #[cfg(unix)]
-fn kill_stdio_child(pid: u32) {
-    // SIGKILL cannot be caught or deferred, so a cancelled or failed connect
-    // leaves no half-started service behind. The watcher task reaps the exit.
-    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+fn kill_process_tree(pid: u32) {
+    let pid = pid as libc::pid_t;
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+    unsafe { libc::kill(pid, libc::SIGKILL) };
 }
 
 /// Bounded wait for the watcher task to confirm the child exited.
@@ -170,39 +177,79 @@ async fn await_exit(exited: &AtomicBool, cap: std::time::Duration) {
     }
 }
 
-/// Kill (best-effort, by the pid captured at spawn) and bounded-await the
-/// watcher's exit confirmation. Failure paths only: after this returns, no
-/// child of the failed connect is still running.
-async fn reap_stdio_child(pid: Option<u32>, exited: &AtomicBool) {
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        kill_stdio_child(pid);
-    }
-    let _ = pid;
-    await_exit(exited, std::time::Duration::from_secs(2)).await;
+/// Armed across the connect span. The child has exactly one owner at every
+/// moment: the guard itself before the watcher task exists (pipe extraction
+/// can still fail with `?`), then the watcher task. Termination therefore has
+/// one path per phase — `start_kill` + off-runtime reap while the guard owns
+/// the child, a watcher notification plus a direct process-tree signal once
+/// the watcher owns it — and the guard is disarmed (or consumed by
+/// [`SpawnGuard::terminate`]) before the success return so nothing signals a
+/// pid the watcher may already have reaped.
+struct SpawnGuard {
+    pid: Option<u32>,
+    exited: Arc<AtomicBool>,
+    /// `Some` until the child moves into the watcher task.
+    child: Option<tokio::process::Child>,
+    /// Watcher termination trigger. `None` until the watcher exists.
+    terminate: Option<tokio::sync::oneshot::Sender<()>>,
+    armed: bool,
 }
 
-/// Armed across the handshake await. The child is owned by the watcher task
-/// by then, so a connect that is cancelled mid-handshake — the caller's
-/// future dropped on timeout — would otherwise leave the process running:
-/// the guard kills it synchronously on drop, and the watcher's `wait()` then
-/// reaps the exit. Disarmed once the handshake succeeds and the process
-/// belongs to a live client.
-struct HandshakeGuard(Option<u32>);
-
-impl HandshakeGuard {
+impl SpawnGuard {
     fn disarm(&mut self) {
-        self.0 = None;
+        self.armed = false;
+    }
+
+    /// Full termination for a failed connect: notify the watcher first (the
+    /// path that works on every platform), signal the process tree directly
+    /// on Unix for immediacy, then bounded-await the watcher's exit
+    /// confirmation. Consumes the guard so its `Drop` stays silent.
+    async fn terminate(mut self, exited: &AtomicBool) {
+        self.armed = false;
+        if let Some(sender) = self.terminate.take() {
+            let _ = sender.send(());
+        }
+        if !exited.load(Ordering::Acquire) {
+            #[cfg(unix)]
+            if let Some(pid) = self.pid {
+                kill_process_tree(pid);
+            }
+            #[cfg(not(unix))]
+            if let Some(pid) = self.pid {
+                tracing::debug!(
+                    "stdio child tree {pid} termination rides the watcher (no direct process-group kill on this platform)"
+                );
+            }
+        }
+        await_exit(exited, std::time::Duration::from_secs(2)).await;
     }
 }
 
-impl Drop for HandshakeGuard {
+impl Drop for SpawnGuard {
     fn drop(&mut self) {
-        if let Some(pid) = self.0.take() {
+        if !self.armed {
+            return;
+        }
+        if let Some(mut child) = self.child.take() {
+            // The watcher does not exist yet: the guard still owns the child
+            // (a pipe-extraction failure). Kill it here — `start_kill` works
+            // on every platform — and reap it off the hot path.
+            child.start_kill().ok();
+            let exited = Arc::clone(&self.exited);
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+                exited.store(true, Ordering::Release);
+            });
+            return;
+        }
+        if !self.exited.load(Ordering::Acquire) {
             #[cfg(unix)]
-            kill_stdio_child(pid);
-            #[cfg(not(unix))]
-            tracing::debug!("stdio child {pid} left to the watcher (no direct kill on this platform)");
+            if let Some(pid) = self.pid {
+                kill_process_tree(pid);
+            }
+        }
+        if let Some(sender) = self.terminate.take() {
+            let _ = sender.send(());
         }
     }
 }
@@ -224,6 +271,15 @@ pub(super) async fn connect(
         )
     })?;
 
+    // Lifecycle-mode validation runs BEFORE the spawn: a config-invalid
+    // combination (e.g. initialize mode pinned to a version without an
+    // initialize handshake) must fail with no process ever started.
+    let lifecycle_mode =
+        crate::transport::client_lifecycle_mode(config.handshake_mode(), config.protocol_version())
+            .map_err(|message| {
+            crate::error::Error::new(crate::error::FailureCode::ConfigInvalid, message)
+        })?;
+
     let mut cmd = tokio::process::Command::new(command);
     cmd.args(&config.args);
     for (key, value) in &config.env {
@@ -235,8 +291,16 @@ pub(super) async fn connect(
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // The child leads its own process group, so every descendant a wrapper
+    // script forks joins a group this launch exclusively owns and
+    // `kill_process_tree` can reap the whole tree. `kill_on_drop` is the
+    // handle-level backstop: no code path can drop the last Child handle
+    // without terminating the process.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(|err| {
+    let child = cmd.spawn().map_err(|err| {
         Error::new(
             FailureCode::ConnectionSpawnFailed,
             format!("Failed to spawn child process: {err}"),
@@ -244,19 +308,44 @@ pub(super) async fn connect(
         .with_source(err)
     })?;
     let child_pid = child.id();
-    let stdout = child.stdout.take().ok_or_else(|| {
-        Error::new(
-            FailureCode::ConnectionSpawnFailed,
-            format!("stdio child for {name} has no stdout"),
-        )
-    })?;
-    let stdin = child.stdin.take().ok_or_else(|| {
-        Error::new(
-            FailureCode::ConnectionSpawnFailed,
-            format!("stdio child for {name} has no stdin"),
-        )
-    })?;
-    let stderr = child.stderr.take();
+    let exited = Arc::new(AtomicBool::new(false));
+    let mut guard = SpawnGuard {
+        pid: child_pid,
+        exited: Arc::clone(&exited),
+        child: Some(child),
+        terminate: None,
+        armed: true,
+    };
+    let stdout = guard
+        .child
+        .as_mut()
+        .expect("child stays in the guard until the watcher exists")
+        .stdout
+        .take()
+        .ok_or_else(|| {
+            Error::new(
+                FailureCode::ConnectionSpawnFailed,
+                format!("stdio child for {name} has no stdout"),
+            )
+        })?;
+    let stdin = guard
+        .child
+        .as_mut()
+        .expect("child stays in the guard until the watcher exists")
+        .stdin
+        .take()
+        .ok_or_else(|| {
+            Error::new(
+                FailureCode::ConnectionSpawnFailed,
+                format!("stdio child for {name} has no stdin"),
+            )
+        })?;
+    let stderr = guard
+        .child
+        .as_mut()
+        .expect("child stays in the guard until the watcher exists")
+        .stderr
+        .take();
 
     // Always drain the piped stderr, even when capture is disabled; otherwise
     // a noisy child can block on a full OS pipe before completing the handshake.
@@ -310,11 +399,14 @@ pub(super) async fn connect(
         });
     }
 
-    let exited = Arc::new(AtomicBool::new(false));
     let exited_signal = Arc::clone(&exited);
     let shutdown_requested = Arc::new(AtomicBool::new(false));
     let shutdown_requested_signal = Arc::clone(&shutdown_requested);
     let (shutdown_sender, mut shutdown_receiver) = tokio::sync::oneshot::channel();
+    // From here on the watcher task is the child's single owner: it reaps the
+    // exit and answers every termination request (shutdown channel, guard
+    // drop, failed connect) — nothing else signals or waits by pid.
+    let mut child = guard.child.take().expect("child stays in the guard until the watcher exists");
     tokio::spawn(async move {
         tokio::select! {
             result = child.wait() => {
@@ -323,6 +415,12 @@ pub(super) async fn connect(
                 }
             }
             _ = &mut shutdown_receiver => {
+                // The tree kill first: descendants forked by wrapper scripts
+                // die with the launch, then the direct kill reap the child.
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    kill_process_tree(pid);
+                }
                 if let Err(error) = child.kill().await {
                     tracing::debug!("stdio child kill failed during shutdown: {error}");
                 }
@@ -347,6 +445,7 @@ pub(super) async fn connect(
             }
         }
     });
+    guard.terminate = Some(shutdown_sender);
 
     let stdout = ObservedStdout::new(stdout, instance_id);
     let transport = StdioTransport::new_client(stdout, stdin);
@@ -358,12 +457,6 @@ pub(super) async fn connect(
         name.to_string(),
         "stdio",
     );
-    let lifecycle_mode =
-        crate::transport::client_lifecycle_mode(config.handshake_mode(), config.protocol_version())
-            .map_err(|message| {
-                crate::error::Error::new(crate::error::FailureCode::ConfigInvalid, message)
-            })?;
-    let mut guard = HandshakeGuard(child_pid);
     let client = match rmcp::service::serve_client_with_lifecycle(
         handler,
         transport,
@@ -406,23 +499,27 @@ pub(super) async fn connect(
             // handshake codes survive); swap only the message for the
             // user-facing detail with the child's stderr tail.
             let classified = crate::transport::handshake_error(config.handshake_mode(), err);
-            // A failed connect must not leave the service process behind:
-            // kill and reap before the error surfaces, whether the handshake
-            // failed on a live process or the child crashed on its own.
-            reap_stdio_child(child_pid, &exited).await;
+            // A failed connect must not leave the service process tree behind:
+            // one termination request kills and reaps before the error
+            // surfaces, whether the handshake failed on a live process or the
+            // child crashed on its own.
+            guard.terminate(&exited).await;
             return Err(
                 Error::new(classified.code(), detail).with_context(classified.context().clone())
             );
         }
     };
 
+    // The disarmed guard drops silently; the termination channel moves to the
+    // live client's process handle (dropping it would read as a shutdown).
+    let shutdown = guard.terminate.take();
     Ok((
         client,
         StdioProcess {
             pid: child_pid,
             exited,
             shutdown_requested,
-            shutdown: Some(shutdown_sender),
+            shutdown,
         },
     ))
 }

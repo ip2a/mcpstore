@@ -6,8 +6,9 @@ impl MCPStore {
         &self,
         instance_id: InstanceId,
         error: &Error,
+        phase: FailurePhase,
     ) -> Result<ServiceState> {
-        self.mark_instance_retryable_failure(instance_id, error)
+        self.mark_instance_retryable_failure(instance_id, error, phase)
             .await
     }
 
@@ -74,6 +75,7 @@ impl MCPStore {
         &self,
         instance_id: InstanceId,
         error: &Error,
+        phase: FailurePhase,
     ) -> Result<ServiceState> {
         let now = Self::now_timestamp();
         let now_f64 = now as f64;
@@ -156,7 +158,10 @@ impl MCPStore {
             .restart_policy
             .should_restart_after_failure(attempts as i32)
             && now_f64 < hard_deadline;
-        let mut failure = FailureInfo::from_error(FailurePhase::Recovery, error);
+        // The phase says WHERE the attempt failed (start of a manual connect,
+        // a recovery probe, the startup probe, tool sync), not just "the
+        // recovery machinery ran" — read views surface it verbatim.
+        let mut failure = FailureInfo::from_error(phase, error);
         failure.retryable = should_restart;
         failure.since = now;
 

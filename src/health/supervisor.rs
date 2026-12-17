@@ -280,6 +280,7 @@ impl InstanceSupervisor {
                                 failure_code,
                                 format!("health check failed: {failure_reason}"),
                             ),
+                            crate::state::FailurePhase::Health,
                         )
                         .await
                     {

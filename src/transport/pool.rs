@@ -40,6 +40,12 @@ pub struct ConnectionPool {
     /// trampling each other's pool entries. The map lock is std and never
     /// held across an await.
     connect_guards: Arc<std::sync::Mutex<HashMap<InstanceId, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Monotonic attempt slot per instance. A connect span claims its number
+    /// right after acquiring the same-instance gate; the hard-timeout
+    /// cleanup later compares its attempt's number against the current one,
+    /// so a queued-only timeout (never claimed: slot 0) and a superseded
+    /// attempt (a newer span claimed after it) write nothing.
+    connect_attempts: Arc<std::sync::Mutex<HashMap<InstanceId, u64>>>,
     /// Bounds connect critical sections draining at once. A 26-service
     /// parallel batch boot must drain as a bounded queue, not stampede the
     /// machine with concurrent child-process spawns and handshakes.
@@ -65,6 +71,7 @@ impl Clone for ConnectionPool {
         Self {
             connections: Arc::clone(&self.connections),
             connect_guards: Arc::clone(&self.connect_guards),
+            connect_attempts: Arc::clone(&self.connect_attempts),
             connect_window: Arc::clone(&self.connect_window),
             resource_subscriptions: Arc::clone(&self.resource_subscriptions),
             auth_coordinator: self.auth_coordinator.clone(),
@@ -92,6 +99,7 @@ impl ConnectionPool {
         Self {
             connections: Arc::new(RwLock::new(HashMap::new())),
             connect_guards: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            connect_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connect_window: Arc::new(tokio::sync::Semaphore::const_new(CONNECT_MAX_PARALLEL)),
             resource_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             auth_coordinator,
@@ -130,6 +138,26 @@ impl ConnectionPool {
             .entry(instance_id)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    /// Claim the next attempt number for one instance. Called by a connect
+    /// span right after it acquires the same-instance gate — the claim is
+    /// what makes the attempt the current owner of the instance's state.
+    pub(crate) fn claim_connect_attempt(&self, instance_id: InstanceId) -> u64 {
+        let mut attempts = self.connect_attempts.lock().unwrap();
+        let entry = attempts.entry(instance_id).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// The attempt number currently owning the instance (0 = never claimed).
+    pub(crate) fn connect_attempt(&self, instance_id: InstanceId) -> u64 {
+        self.connect_attempts
+            .lock()
+            .unwrap()
+            .get(&instance_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Attach the frame-telemetry sink (host opts in; SDK default = off).

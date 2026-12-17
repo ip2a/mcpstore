@@ -440,14 +440,21 @@ impl ServiceState {
     }
 
     fn refresh_readiness(&mut self, now: i64) {
+        // The reason must say WHY the service is not ready, never echo a
+        // generic phase. The recovery decision comes first: a scheduled
+        // retry reports Recovering even though the phase fell back to
+        // Stopped/Starting, and exhaustion reports Unhealthy — both used to
+        // read as a perpetual "Starting", hiding the failure.
         let (status, reason) = if self.desired == DesiredState::Stopped {
             (ReadinessStatus::NotReady, ReadinessReason::Stopped)
-        } else if self.phase != RuntimePhase::Running {
-            (ReadinessStatus::NotReady, ReadinessReason::Starting)
+        } else if matches!(self.recovery, RecoveryState::Exhausted { .. }) {
+            (ReadinessStatus::NotReady, ReadinessReason::Unhealthy)
         } else if !matches!(self.recovery, RecoveryState::Idle) {
             (ReadinessStatus::NotReady, ReadinessReason::Recovering)
         } else if self.health == HealthState::Unhealthy {
             (ReadinessStatus::NotReady, ReadinessReason::Unhealthy)
+        } else if self.phase != RuntimePhase::Running {
+            (ReadinessStatus::NotReady, ReadinessReason::Starting)
         } else if !self.auth.satisfied() {
             (ReadinessStatus::NotReady, ReadinessReason::AuthRequired)
         } else if self.tools.status != ToolsStatus::Ready {

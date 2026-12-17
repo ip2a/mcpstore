@@ -35,11 +35,16 @@ impl MCPStore {
             .get(instance_id)
             .await?
             .ok_or_else(|| Error::new(FailureCode::ServiceNotFound, instance_id.to_string()))?;
+        // Only a fully-started connection counts as reusable: transport up
+        // AND tool sync completed. A half-built entry (phase Running, tools
+        // still Syncing because the connecting span was cancelled) must not
+        // satisfy callers that are about to call tools on it.
         let transport_connected = if self.is_openapi_virtual_instance(instance_id).await? {
             state.phase == RuntimePhase::Running
         } else {
             self.kernel.execution.pool.is_connected(instance_id).await
                 && state.phase == RuntimePhase::Running
+                && state.tools.status == crate::state::ToolsStatus::Ready
         };
         if transport_connected {
             return Ok(());

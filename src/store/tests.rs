@@ -5307,6 +5307,12 @@ fn budget_timeout_error() -> crate::error::Error {
     )
 }
 
+/// An attempt slot pre-loaded with the number a real span claimed under the
+/// same-instance gate. Slot 0 means "queued only, never ran".
+fn attempt_slot(claimed: u64) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(claimed))
+}
+
 /// The timeout of one attempt must not tear down the connection another
 /// same-instance attempt established, nor fail a connected instance.
 #[tokio::test]
@@ -5322,7 +5328,13 @@ async fn connect_budget_cleanup_spares_a_completed_same_instance_attempt() {
     assert!(store.kernel.execution.pool.is_connected(instance_id).await);
 
     store
-        .record_connect_budget_failure(instance_id, &budget_timeout_error(), Duration::from_secs(5))
+        .record_connect_budget_failure(
+            instance_id,
+            &budget_timeout_error(),
+            Duration::from_secs(5),
+            attempt_slot(1),
+            crate::state::FailurePhase::Start,
+        )
         .await;
 
     let state = store
@@ -5362,7 +5374,9 @@ async fn connect_budget_cleanup_waits_for_the_same_instance_gate() {
         .await
         .unwrap();
     let instance_id = store_instance_id("pending");
-    // Simulate an attempt in flight: gate held, phase Starting.
+    // Simulate an attempt in flight: gate held, phase Starting, and the
+    // attempt number claimed (only a span that ran under the gate owns the
+    // instance's state).
     store
         .kernel
         .control
@@ -5374,6 +5388,10 @@ async fn connect_budget_cleanup_waits_for_the_same_instance_gate() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        store.kernel.execution.pool.claim_connect_attempt(instance_id),
+        1
+    );
     let gate = store.kernel.execution.pool.connect_guard(instance_id).await;
     let held = gate.lock().await;
 
@@ -5382,7 +5400,13 @@ async fn connect_budget_cleanup_waits_for_the_same_instance_gate() {
         let error = budget_timeout_error();
         async move {
             store
-                .record_connect_budget_failure(instance_id, &error, Duration::from_secs(10))
+                .record_connect_budget_failure(
+                    instance_id,
+                    &error,
+                    Duration::from_secs(10),
+                    attempt_slot(1),
+                    crate::state::FailurePhase::Start,
+                )
                 .await;
         }
     });
@@ -5446,10 +5470,20 @@ async fn connect_budget_cleanup_gives_up_within_its_budget() {
         .unwrap();
     let gate = store.kernel.execution.pool.connect_guard(instance_id).await;
     let held = gate.lock().await;
+    assert_eq!(
+        store.kernel.execution.pool.claim_connect_attempt(instance_id),
+        1
+    );
 
     let started = Instant::now();
     store
-        .record_connect_budget_failure(instance_id, &budget_timeout_error(), Duration::from_millis(300))
+        .record_connect_budget_failure(
+            instance_id,
+            &budget_timeout_error(),
+            Duration::from_millis(300),
+            attempt_slot(1),
+            crate::state::FailurePhase::Start,
+        )
         .await;
     let elapsed = started.elapsed();
     assert!(
@@ -5527,6 +5561,15 @@ async fn connect_hard_timeout_records_terminal_failure_within_budget() {
     assert_eq!(state.phase, crate::state::RuntimePhase::Stopped);
     assert_eq!(state.health, crate::state::HealthState::Unhealthy);
     assert!(state.failure.is_some(), "{state:?}");
+    // The failure names where the attempt failed (a manual connect = Start,
+    // not the recovery machinery) and the public readiness reason says the
+    // service failed, not a perpetual "starting".
+    assert_eq!(
+        state.failure.as_ref().unwrap().phase,
+        crate::state::FailurePhase::Start
+    );
+    let view = store.service_state_entry(instance_id).await.unwrap();
+    assert_eq!(view.readiness.reason, crate::state::ReadinessReason::Unhealthy);
     assert!(
         !store.kernel.execution.pool.contains(instance_id).await,
         "the timed-out attempt must leave no pool entry behind"
@@ -5543,6 +5586,357 @@ async fn connect_hard_timeout_records_terminal_failure_within_budget() {
         );
     }
 
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// A hard timeout that fired while the attempt was still queued on the
+/// same-instance gate ends THAT WAITER ONLY: it must not wait for the gate,
+/// touch the state, or tear anything down.
+#[tokio::test]
+async fn connect_budget_cleanup_leaves_a_queued_waiter_nothing_to_do() {
+    let store = budget_cleanup_store("test-budget-cleanup-queued");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service("pending", working_stdio_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("pending");
+    // The attempt never made it past the queue: gate held, attempt slot 0.
+    let gate = store.kernel.execution.pool.connect_guard(instance_id).await;
+    let held = gate.lock().await;
+    let started = Instant::now();
+    store
+        .record_connect_budget_failure(
+            instance_id,
+            &budget_timeout_error(),
+            Duration::from_secs(5),
+            attempt_slot(0),
+            crate::state::FailurePhase::Start,
+        )
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "a queued-only timeout must skip the gate, took {:?}",
+        started.elapsed()
+    );
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        state.failure.is_none(),
+        "a queued-only timeout must not record a failure: {state:?}"
+    );
+    assert_eq!(state.phase, crate::state::RuntimePhase::Stopped);
+    drop(held);
+    std::fs::remove_file(path).ok();
+}
+
+/// The hard budget cancelled a span that had already installed a connected
+/// transport but never finished tool sync — the half-built residue. The
+/// cleanup must tear THAT down and record the failure; `is_connected` alone
+/// would wrongly spare it.
+#[tokio::test]
+async fn connect_budget_cleanup_tears_down_a_half_built_connection() {
+    let store = budget_cleanup_store("test-budget-cleanup-halfbuilt");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service("halfbuilt", working_stdio_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("halfbuilt");
+    store.connect_service(instance_id).await.unwrap();
+    assert!(store.kernel.execution.pool.is_connected(instance_id).await);
+    // Residue of a cancelled connecting span: transport up, tool sync pending.
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            instance_id,
+            crate::state::ServiceStateEvent::ToolSyncStarted,
+            MCPStore::now_timestamp(),
+        )
+        .await
+        .unwrap();
+    // The slot matches: this cleanup acts for the attempt that actually ran.
+    store
+        .record_connect_budget_failure(
+            instance_id,
+            &budget_timeout_error(),
+            Duration::from_secs(5),
+            attempt_slot(1),
+            crate::state::FailurePhase::Start,
+        )
+        .await;
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.failure.as_ref().map(|failure| failure.code),
+        Some(crate::error::FailureCode::ConnectionTimedOut)
+    );
+    assert!(
+        !store.kernel.execution.pool.contains(instance_id).await,
+        "a half-built connection must be torn down, not spared"
+    );
+    std::fs::remove_file(path).ok();
+}
+
+/// A connect racing a half-built pool entry must rebuild the connection for
+/// real (tool sync included) instead of reporting the uncommitted entry as
+/// an instant fake success.
+#[tokio::test]
+async fn connect_rebuilds_an_uncommitted_pool_entry_instead_of_reusing_it() {
+    let store = budget_cleanup_store("test-connect-halfbuilt-rebuild");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service("rebuild", working_stdio_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("rebuild");
+    store.connect_service(instance_id).await.unwrap();
+    // Residue of a cancelled connecting span: connected transport, sync pending.
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            instance_id,
+            crate::state::ServiceStateEvent::ToolSyncStarted,
+            MCPStore::now_timestamp(),
+        )
+        .await
+        .unwrap();
+
+    store.connect_service(instance_id).await.unwrap();
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.tools.status,
+        crate::state::ToolsStatus::Ready,
+        "the rebuilt connect must have re-run tool sync: {state:?}"
+    );
+    let view = store.service_state_entry(instance_id).await.unwrap();
+    assert_eq!(view.readiness.reason, crate::state::ReadinessReason::Ready);
+    store.disconnect_service(instance_id).await.unwrap();
+    std::fs::remove_file(path).ok();
+}
+
+/// The queued-attempt timeout from the verdict repro: A times out still
+/// waiting for the gate, B then takes the gate and fails. A's cleanup must
+/// leave B's terminal state and pool entry exactly as B left them.
+#[tokio::test]
+async fn queued_connect_timeout_leaves_the_next_attempts_failure_alone() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-queued-timeout-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let path = fixture_dir.join("mcp.json").to_string_lossy().to_string();
+    let app_path = fixture_dir.join("config.toml");
+    std::fs::write(&app_path, "[health_check]\nconnect_hard_timeout = 2\n").unwrap();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-queued-timeout-attribution".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    store
+        .add_service("flaky", broken_stdio_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("flaky");
+
+    let gate = store.kernel.execution.pool.connect_guard(instance_id).await;
+    let held = gate.lock().await;
+    let attempt_a = tokio::spawn({
+        let store = store.clone();
+        async move { store.connect_service(instance_id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    let attempt_b = tokio::spawn({
+        let store = store.clone();
+        async move { store.connect_service(instance_id).await }
+    });
+    // A's budget expires while the gate is still held; B's expires after the
+    // gate lets it run and fail fast.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(
+        !attempt_b.is_finished(),
+        "B must still be queued before the gate is released"
+    );
+    drop(held);
+
+    let error_b = attempt_b.await.unwrap().unwrap_err();
+    assert!(matches!(
+        error_b.code(),
+        crate::error::FailureCode::ConnectionSpawnFailed
+    ));
+    attempt_a.await.unwrap().unwrap_err();
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    // B's terminal record stands: A's stale timeout neither overwrote the
+    // failure nor bumped the attempt count nor removed the pool entry.
+    assert_eq!(
+        state.failure.as_ref().map(|failure| failure.code),
+        Some(crate::error::FailureCode::ConnectionSpawnFailed),
+        "the newest attempt's failure must survive an older waiter's timeout: {state:?}"
+    );
+    let attempts = match state.recovery {
+        crate::state::RecoveryState::Waiting { attempt, .. }
+        | crate::state::RecoveryState::Probing { attempt, .. } => attempt,
+        crate::state::RecoveryState::Exhausted { attempts } => attempts,
+        crate::state::RecoveryState::Idle => 0,
+    };
+    assert_eq!(
+        attempts, 1,
+        "A's stale timeout must not count as attempt 2: {state:?}"
+    );
+    assert!(
+        store.kernel.execution.pool.contains(instance_id).await,
+        "B's failed spawn leaves its pool entry for teardown, not A's cleanup"
+    );
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// Lifecycle-mode validation runs before the spawn: a config whose handshake
+/// mode and protocol pin cannot combine fails without ever starting a
+/// process (the validation used to run after the spawn).
+#[cfg(unix)]
+#[tokio::test]
+async fn config_invalid_handshake_starts_no_process() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-prespawn-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let mut config = stdio_config();
+    config.command = Some("/bin/sh".to_string());
+    config.args = vec![
+        "-c".to_string(),
+        format!(
+            "echo $$ > {}; exec sleep 60",
+            fixture_dir.join("started.pid").display()
+        ),
+    ];
+    // The definition strips its own _mcpstore from the transport config, so
+    // the pin rides the store-scope override (the real path for pins) while
+    // the handshake mode rides the definition-level field that the connect
+    // span re-injects.
+    config.mcpstore = Some(crate::config::McpStoreExtension {
+        scopes: ScopeDeclarations {
+            store: Some(crate::config::ScopeDescriptor {
+                config: serde_json::from_value(serde_json::json!({
+                    "_mcpstore": {"protocol_version": "2026-07-28", "scopes": {}}
+                }))
+                .unwrap(),
+                ..Default::default()
+            }),
+            agents: HashMap::new(),
+        },
+        lifecycle: None,
+        handshake_mode: Some(crate::config::HandshakeMode::Initialize),
+        protocol_version: None,
+        revision: 0,
+        extra: Map::new(),
+    });
+    let store = budget_cleanup_store("test-prespawn-validation");
+    let path = store.config_manager().path().to_path_buf();
+    store.add_service("invalid", config).await.unwrap();
+    let error = store
+        .connect_service(store_instance_id("invalid"))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.code(),
+        crate::error::FailureCode::ConfigInvalid
+    ));
+    assert!(
+        !fixture_dir.join("started.pid").exists(),
+        "a config-invalid handshake must fail before the spawn; a process was started"
+    );
+    std::fs::remove_file(path).ok();
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// A wrapper script that forks a background child before hanging: the failed
+/// connect kills the launch's whole process tree, not just the direct child.
+#[cfg(unix)]
+#[tokio::test]
+async fn wrapper_descendants_die_with_the_failed_connect() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-wrapper-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let path = fixture_dir.join("mcp.json").to_string_lossy().to_string();
+    let app_path = fixture_dir.join("config.toml");
+    std::fs::write(
+        &app_path,
+        "[health_check]\nstartup_timeout = 30\nstartup_hard_timeout = 30\nconnect_hard_timeout = 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture_dir.join("wrapper.sh"),
+        "#!/bin/sh\necho $$ > wrapper.pid\nsleep 60 &\necho $! > child.pid\nwait\n",
+    )
+    .expect("write wrapper fixture script");
+    let mut config = hanging_stdio_config(&fixture_dir);
+    config.command = Some("sh".to_string());
+    config.args = vec!["wrapper.sh".to_string()];
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-wrapper-descendants".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    store.add_service("wrapped", config).await.unwrap();
+    let instance_id = store_instance_id("wrapped");
+
+    let error = store.connect_service(instance_id).await.unwrap_err();
+    assert!(matches!(
+        error.code(),
+        crate::error::FailureCode::ConnectionTimedOut
+    ));
+
+    let wrapper_pid: u32 = std::fs::read_to_string(fixture_dir.join("wrapper.pid"))
+        .expect("wrapper wrote wrapper.pid")
+        .trim()
+        .parse()
+        .expect("wrapper.pid holds a pid");
+    let child_pid: u32 = std::fs::read_to_string(fixture_dir.join("child.pid"))
+        .expect("wrapper wrote child.pid")
+        .trim()
+        .parse()
+        .expect("child.pid holds a pid");
+    assert!(
+        wait_for_child_exit(wrapper_pid).await,
+        "wrapper process {wrapper_pid} survived the failed connect"
+    );
+    assert!(
+        wait_for_child_exit(child_pid).await,
+        "the wrapper's forked child {child_pid} was orphaned by the failed connect"
+    );
     std::fs::remove_dir_all(fixture_dir).ok();
 }
 

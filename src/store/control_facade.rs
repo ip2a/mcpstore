@@ -138,9 +138,21 @@ impl MCPStore {
         instance_id: InstanceId,
         error: &Error,
     ) -> Result<()> {
+        // Entry point shared by tool-invocation paths and tests; connect-path
+        // callers use `record_failure_in_phase` to name where they failed.
+        self.record_failure_in_phase(instance_id, error, crate::state::FailurePhase::Recovery)
+            .await
+    }
+
+    pub(crate) async fn record_failure_in_phase(
+        &self,
+        instance_id: InstanceId,
+        error: &Error,
+        phase: crate::state::FailurePhase,
+    ) -> Result<()> {
         self.kernel
             .control
-            .record_failure(self, instance_id, error)
+            .record_failure(self, instance_id, error, phase)
             .await
     }
     pub async fn auth_status(&self, instance_id: InstanceId) -> AuthStatus {
