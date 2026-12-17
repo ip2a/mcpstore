@@ -3,6 +3,54 @@ use crate::store::prelude::*;
 
 use std::sync::Arc;
 
+/// Per-attempt slot shared between the connect span and the hard-timeout
+/// handler: the attempt number claimed under the same-instance gate, plus
+/// the lifecycle phase the span is currently inside. The phase a timeout
+/// reports is the one the span was cancelled in — recorded right before
+/// each long await — never a guess derived from the caller's flags.
+#[derive(Debug, Default)]
+pub(crate) struct ConnectAttemptSlot {
+    number: std::sync::atomic::AtomicU64,
+    phase: std::sync::atomic::AtomicU8,
+}
+
+impl ConnectAttemptSlot {
+    /// The attempt number this span claimed (0 = queued, never ran).
+    pub(crate) fn claimed(&self) -> u64 {
+        self.number.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn claim(&self, number: u64) {
+        self.number
+            .store(number, std::sync::atomic::Ordering::Release);
+    }
+
+    fn set_phase(&self, phase: FailurePhase) {
+        self.phase
+            .store(phase as u8, std::sync::atomic::Ordering::Release);
+    }
+
+    fn current_phase(&self) -> FailurePhase {
+        match self.phase.load(std::sync::atomic::Ordering::Acquire) {
+            0 => FailurePhase::Start,
+            1 => FailurePhase::Transport,
+            2 => FailurePhase::Health,
+            3 => FailurePhase::Recovery,
+            4 => FailurePhase::Auth,
+            _ => FailurePhase::Tools,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(number: u64, phase: FailurePhase) -> Self {
+        let slot = Self::default();
+        slot.number
+            .store(number, std::sync::atomic::Ordering::Release);
+        slot.phase.store(phase as u8, std::sync::atomic::Ordering::Release);
+        slot
+    }
+}
+
 impl MCPStore {
     pub(crate) async fn connect_service_internal(
         &self,
@@ -181,8 +229,9 @@ impl MCPStore {
         // to: 0 while the span is still queued on the same-instance gate,
         // claimed once the span actually runs. A timeout that fires while the
         // slot is 0 ends a queued waiter only; a claimed slot tells the
-        // cleanup which attempt number it may still act for.
-        let attempt = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        // cleanup which attempt number it may still act for, and the phase
+        // field tells it where that attempt was cancelled.
+        let attempt = Arc::new(ConnectAttemptSlot::default());
         let result = tokio::time::timeout(
             hard_budget,
             async {
@@ -220,17 +269,11 @@ impl MCPStore {
                         hard_budget.as_secs()
                     ),
                 );
-                let phase = if automatic_retry {
-                    crate::state::FailurePhase::Recovery
-                } else {
-                    crate::state::FailurePhase::Start
-                };
                 self.record_connect_budget_failure(
                     instance_id,
                     &error,
                     hard_budget,
                     Arc::clone(&attempt),
-                    phase,
                 )
                 .await;
                 Err(error)
@@ -255,11 +298,9 @@ impl MCPStore {
         instance_id: InstanceId,
         error: &Error,
         budget: std::time::Duration,
-        attempt: std::sync::Arc<std::sync::atomic::AtomicU64>,
-        phase: crate::state::FailurePhase,
+        attempt: Arc<ConnectAttemptSlot>,
     ) {
-        use std::sync::atomic::Ordering;
-        let claimed = attempt.load(Ordering::Acquire);
+        let claimed = attempt.claimed();
         if claimed == 0 {
             tracing::info!(
                 %instance_id,
@@ -267,6 +308,9 @@ impl MCPStore {
             );
             return;
         }
+        // The phase the span was cancelled in: whichever await it was parked
+        // on when the budget elapsed updated the slot before parking.
+        let phase = attempt.current_phase();
         let cleanup = tokio::time::timeout(budget, async {
             let gate = self.kernel.execution.pool.connect_guard(instance_id).await;
             let _gate = gate.lock().await;
@@ -307,45 +351,43 @@ impl MCPStore {
         }
     }
 
-    /// True when the pool entry is a fully-started connection: transport up
-    /// AND tool sync completed. Anything less — a half-built entry whose span
-    /// was cancelled between the handshake and the commit point — must not be
-    /// reused or spared by a timeout cleanup.
+    /// True when the pool entry is a fully-started connection: the commit
+    /// stamp for the CURRENT connection epoch is set — meaning transport up
+    /// AND every registry/projection/ownership write finished. A refresh's
+    /// Syncing churn cannot clear it, and a half-built entry whose span was
+    /// cancelled between the handshake and the commit point never has it.
     async fn connect_instance_committed(&self, instance_id: InstanceId) -> bool {
-        match self.kernel.control.state.get(instance_id).await {
-            Ok(Some(state)) => {
-                state.phase == RuntimePhase::Running
-                    && state.tools.status == crate::state::ToolsStatus::Ready
-            }
-            _ => false,
-        }
+        self.kernel
+            .execution
+            .pool
+            .connection_committed(instance_id)
     }
 
     /// The gate-held connect span for a wired (non-OpenAPI) instance:
     /// same-instance coalescing, state transitions, transport connect,
     /// startup probe, tool sync. Caller holds a connect-window permit.
     /// `attempt` is the caller's attempt slot: claimed (under the gate) once
-    /// this span becomes the instance's current attempt.
+    /// this span becomes the instance's current attempt, and stamped with
+    /// the lifecycle phase before each long await so a hard timeout reports
+    /// the phase it actually cancelled.
     async fn connect_wired_instance(
         &self,
         instance_id: InstanceId,
         instance: crate::registry::ServiceInstance,
         automatic_retry: bool,
-        attempt: &std::sync::atomic::AtomicU64,
+        attempt: &ConnectAttemptSlot,
     ) -> Result<()> {
         let connect_gate = self.kernel.execution.pool.connect_guard(instance_id).await;
         let _connect_gate = connect_gate.lock().await;
         // This span now owns the instance's connect state: later timeout
         // cleanups compare against this number.
-        attempt.store(
-            self.kernel.execution.pool.claim_connect_attempt(instance_id),
-            std::sync::atomic::Ordering::Release,
-        );
+        attempt.claim(self.kernel.execution.pool.claim_connect_attempt(instance_id));
         let lifecycle_phase = if automatic_retry {
             crate::state::FailurePhase::Recovery
         } else {
             crate::state::FailurePhase::Start
         };
+        attempt.set_phase(lifecycle_phase);
         let service_state = self
             .kernel
             .control
@@ -358,7 +400,8 @@ impl MCPStore {
         // entry (transport up, tool sync still pending or failed — e.g. the
         // previous span was cancelled by the hard budget mid-sync) is torn
         // down and rebuilt by the full span below, never reported as a
-        // connected service.
+        // connected service. The committed fact is the pool's epoch stamp,
+        // so a concurrent refresh's Syncing churn cannot disqualify it.
         if self.kernel.execution.pool.is_connected(instance_id).await
             && self.connect_instance_committed(instance_id).await
         {
@@ -372,6 +415,36 @@ impl MCPStore {
                         Self::now_timestamp(),
                     )
                     .await?;
+            }
+            // Heal a tools.status a concurrent refresh left in Syncing: the
+            // connection is committed, so the tools are already in the
+            // registry — re-assert them instead of rebuilding the connection.
+            if service_state.tools.status != crate::state::ToolsStatus::Ready {
+                let synced = self
+                    .kernel
+                    .control
+                    .registry
+                    .list_instance_tools(instance_id)
+                    .await;
+                if let Err(error) = self
+                    .kernel
+                    .control
+                    .state
+                    .dispatch(
+                        instance_id,
+                        ServiceStateEvent::ToolSyncSucceeded {
+                            tools: synced.iter().map(|tool| tool.name.clone()).collect(),
+                        },
+                        Self::now_timestamp(),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        %instance_id,
+                        %error,
+                        "committed connection reused with a stale tools status; re-assert failed"
+                    );
+                }
             }
             return Ok(());
         }
@@ -501,12 +574,7 @@ impl MCPStore {
                         "Effective config for instance {instance_id} cannot be decoded: {error}"
                     ),
                 );
-                self.kernel
-                    .execution
-                    .pool
-                    .disconnect(instance_id)
-                    .await
-                    .ok();
+                self.kernel.execution.pool.remove(instance_id).await.ok();
                 self.record_failure_in_phase(instance_id, &error, lifecycle_phase)
                     .await?;
                 return Err(error);
@@ -534,6 +602,7 @@ impl MCPStore {
             .pool
             .add(instance_id, &instance.service_name, transport_config)
             .await;
+        attempt.set_phase(FailurePhase::Transport);
         let connect_result: Result<()> = match tokio::time::timeout(
             connect_timeout,
             self.kernel.execution.pool.connect(instance_id),
@@ -551,12 +620,7 @@ impl MCPStore {
             )),
         };
         if let Err(error) = connect_result {
-            self.kernel
-                .execution
-                .pool
-                .disconnect(instance_id)
-                .await
-                .ok();
+            self.kernel.execution.pool.remove(instance_id).await.ok();
             self.record_failure_in_phase(instance_id, &error, lifecycle_phase)
                 .await?;
             return Err(error);
@@ -575,6 +639,7 @@ impl MCPStore {
         // instances this is skipped; availability is determined by HTTP requests.
         if !self.is_openapi_virtual_instance(instance_id).await? {
             if let Some(supervisor) = self.kernel.execution.supervisor.get() {
+                attempt.set_phase(FailurePhase::Health);
                 match supervisor
                     .run_startup_probe(probe_runner, instance_id)
                     .await
@@ -589,6 +654,7 @@ impl MCPStore {
                             FailureCode::ProbeTimedOut,
                             format!("service instance startup probe timed out: {instance_id}"),
                         );
+                        self.kernel.execution.pool.remove(instance_id).await.ok();
                         self.record_failure_in_phase(instance_id, &error, FailurePhase::Health)
                             .await?;
                         return Err(error);
@@ -620,6 +686,7 @@ impl MCPStore {
             )
             .await?;
 
+        attempt.set_phase(FailurePhase::Tools);
         let tool_discovery = match self
             .kernel
             .execution
@@ -640,12 +707,9 @@ impl MCPStore {
         let tools = match tool_discovery {
             Ok(tools) => tools,
             Err(error) => {
-                self.kernel
-                    .execution
-                    .pool
-                    .disconnect(instance_id)
-                    .await
-                    .ok();
+                // A failed sync means the commit never happened: leave no
+                // half-built entry (and no parked child) behind.
+                self.kernel.execution.pool.remove(instance_id).await.ok();
                 self.record_failure_in_phase(instance_id, &error, FailurePhase::Tools)
                     .await?;
                 return Err(error);
@@ -653,19 +717,17 @@ impl MCPStore {
         };
         let tool_infos: Vec<crate::registry::ToolInfo> =
             tools.into_iter().map(Into::into).collect();
+        let tool_names: Vec<String> = tool_infos.iter().map(|tool| tool.name.clone()).collect();
         let tool_count = tool_infos.len();
-        self.kernel
-            .control
-            .state
-            .dispatch(
-                instance_id,
-                ServiceStateEvent::ToolSyncSucceeded {
-                    tools: tool_infos.iter().map(|tool| tool.name.clone()).collect(),
-                },
-                Self::now_timestamp(),
-            )
-            .await?;
 
+        // Commit sequence: registry, applied marker, local ownership and the
+        // tools projection are written FIRST; the pool commit stamp only goes
+        // down after they are durable; the Ready publication is LAST. This
+        // ordering is what makes the commit stamp mean "everything a caller
+        // needs is in place": publishing Ready (or stamping the epoch) before
+        // the registry write advertised a fully-tooled service that did not
+        // exist yet — a caller in that window saw zero tools and a hard
+        // timeout's cleanup spared a hollow connection.
         let mut updated = instance.clone();
         updated.tools = tool_infos;
         self.kernel
@@ -700,6 +762,22 @@ impl MCPStore {
         if let Err(error) = self.load_route_config().await {
             tracing::warn!("route.toml replay after connect failed: {error}");
         }
+
+        self.kernel
+            .execution
+            .pool
+            .mark_connection_committed(instance_id);
+        self.kernel
+            .control
+            .state
+            .dispatch(
+                instance_id,
+                ServiceStateEvent::ToolSyncSucceeded {
+                    tools: tool_names,
+                },
+                Self::now_timestamp(),
+            )
+            .await?;
 
         self.kernel
             .execution

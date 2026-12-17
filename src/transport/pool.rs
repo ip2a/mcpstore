@@ -46,6 +46,18 @@ pub struct ConnectionPool {
     /// so a queued-only timeout (never claimed: slot 0) and a superseded
     /// attempt (a newer span claimed after it) write nothing.
     connect_attempts: Arc<std::sync::Mutex<HashMap<InstanceId, u64>>>,
+    /// Connection generation per instance, bumped on every `add`. It is the
+    /// identity a spawned stdio watcher reports its process exit against:
+    /// a late exit observation from a replaced connection is dropped by
+    /// generation comparison instead of tearing down its successor.
+    connection_epochs: Arc<std::sync::Mutex<HashMap<InstanceId, u64>>>,
+    connection_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// The connection generation whose connect span committed (registry,
+    /// projections, local ownership all written). A committed generation is
+    /// the only one a hard-timeout cleanup spares and a fast reuse path
+    /// accepts — the state machine's tool-sync status churns during
+    /// ordinary refreshes and must not decide this.
+    committed_epochs: Arc<std::sync::Mutex<HashMap<InstanceId, u64>>>,
     /// Bounds connect critical sections draining at once. A 26-service
     /// parallel batch boot must drain as a bounded queue, not stampede the
     /// machine with concurrent child-process spawns and handshakes.
@@ -72,6 +84,9 @@ impl Clone for ConnectionPool {
             connections: Arc::clone(&self.connections),
             connect_guards: Arc::clone(&self.connect_guards),
             connect_attempts: Arc::clone(&self.connect_attempts),
+            connection_epochs: Arc::clone(&self.connection_epochs),
+            connection_seq: Arc::clone(&self.connection_seq),
+            committed_epochs: Arc::clone(&self.committed_epochs),
             connect_window: Arc::clone(&self.connect_window),
             resource_subscriptions: Arc::clone(&self.resource_subscriptions),
             auth_coordinator: self.auth_coordinator.clone(),
@@ -100,6 +115,9 @@ impl ConnectionPool {
             connections: Arc::new(RwLock::new(HashMap::new())),
             connect_guards: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connect_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            connection_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            connection_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            committed_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connect_window: Arc::new(tokio::sync::Semaphore::const_new(CONNECT_MAX_PARALLEL)),
             resource_subscriptions: Arc::new(RwLock::new(HashMap::new())),
             auth_coordinator,
@@ -160,6 +178,47 @@ impl ConnectionPool {
             .unwrap_or(0)
     }
 
+    /// Next connection generation. Every `add` hands one to the new
+    /// connection; stdio watchers carry it so a late process-exit report
+    /// can be attributed to the connection it belonged to.
+    pub(crate) fn next_connection_epoch(&self) -> u64 {
+        self.connection_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
+    /// The generation of the instance's current pool entry, `None` when the
+    /// instance has no entry.
+    pub(crate) fn current_connection_epoch(&self, instance_id: InstanceId) -> Option<u64> {
+        self.connection_epochs
+            .lock()
+            .unwrap()
+            .get(&instance_id)
+            .copied()
+    }
+
+    /// Stamp the instance's current connection generation as fully
+    /// committed. Called by the connect span after every commit step is
+    /// durably written and before the success is published to the state
+    /// machine — the commit fact the cleanup and reuse gates consult.
+    pub(crate) fn mark_connection_committed(&self, instance_id: InstanceId) {
+        if let Some(epoch) = self.current_connection_epoch(instance_id) {
+            self.committed_epochs
+                .lock()
+                .unwrap()
+                .insert(instance_id, epoch);
+        }
+    }
+
+    /// True when the current pool entry is the connection whose span
+    /// completed every commit step. False for a replaced connection, a
+    /// removed entry, and a half-built entry whose span was cancelled
+    /// before the commit point.
+    pub(crate) fn connection_committed(&self, instance_id: InstanceId) -> bool {
+        let committed = self.committed_epochs.lock().unwrap().get(&instance_id).copied();
+        committed.is_some() && committed == self.current_connection_epoch(instance_id)
+    }
+
     /// Attach the frame-telemetry sink (host opts in; SDK default = off).
     /// Idempotent: the first attach wins.
     pub(crate) fn attach_frame_telemetry(
@@ -176,10 +235,16 @@ impl ConnectionPool {
     /// `service_name` labels the connection in logs, errors, events, and
     /// frame telemetry, where an instance id means nothing to a reader.
     pub async fn add(&self, instance_id: InstanceId, service_name: &str, config: ServerConfig) {
+        let epoch = self.next_connection_epoch();
+        self.connection_epochs
+            .lock()
+            .unwrap()
+            .insert(instance_id, epoch);
         let conn = McpConnection::new(
             instance_id,
             service_name.to_string(),
             config,
+            epoch,
             self.auth_coordinator.clone(),
             self.registry.clone(),
             self.event_bus.clone(),
@@ -251,6 +316,8 @@ impl ConnectionPool {
 
     pub async fn remove(&self, instance_id: InstanceId) -> Result<()> {
         let conn = self.connections.write().await.remove(&instance_id);
+        self.connection_epochs.lock().unwrap().remove(&instance_id);
+        self.committed_epochs.lock().unwrap().remove(&instance_id);
         if let Some(conn) = conn {
             conn.lock().await.disconnect().await.ok();
         }
@@ -593,6 +660,23 @@ impl ConnectionPool {
     pub async fn is_connected(&self, instance_id: InstanceId) -> bool {
         match self.connection_opt(instance_id).await {
             Some(conn) => conn.lock().await.is_connected(),
+            None => false,
+        }
+    }
+
+    /// Non-blocking variant for connect fast paths. A connection mutex held
+    /// by an in-flight handshake means the entry is not reusable right now;
+    /// waiting on it here would stall the caller before its connect budget
+    /// even starts. The caller falls through to the gate-serialized connect
+    /// span, whose whole wait — including this one — the budget covers.
+    pub async fn is_connected_without_waiting(&self, instance_id: InstanceId) -> bool {
+        match self.connection_opt(instance_id).await {
+            Some(conn) => {
+                let Ok(conn) = conn.try_lock() else {
+                    return false;
+                };
+                conn.is_connected()
+            }
             None => false,
         }
     }

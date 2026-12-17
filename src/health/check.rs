@@ -181,6 +181,7 @@ impl MCPStore {
                         kind: observation_kind,
                         succeeded: ok,
                         latency_ms,
+                        connection_epoch: None,
                     },
                 )
                 .await;

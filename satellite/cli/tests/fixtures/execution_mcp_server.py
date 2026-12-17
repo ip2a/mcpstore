@@ -255,6 +255,11 @@ def handle(message):
     elif method == "ping":
         respond(request_id, {})
     elif method == "tools/list":
+        # Optional stall AFTER the handshake, so a connect-hard-timeout test
+        # can cancel the connecting span inside the Tools phase specifically.
+        tools_delay = float(os.getenv("MCPSTORE_FIXTURE_TOOLS_LIST_DELAY", "0"))
+        if tools_delay > 0:
+            time.sleep(tools_delay)
         respond(
             request_id,
             {

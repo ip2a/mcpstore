@@ -38,6 +38,9 @@ pub struct McpConnection {
     instance_id: InstanceId,
     name: String,
     config: ServerConfig,
+    /// Pool-assigned connection generation: the identity this connection's
+    /// stdio watcher reports its process exit against.
+    connection_epoch: u64,
     client: Option<ActiveClient>,
     stdio_process: Option<stdio_transport::StdioProcess>,
     auth_coordinator: AuthCoordinator,
@@ -56,6 +59,7 @@ impl McpConnection {
         instance_id: InstanceId,
         name: String,
         config: ServerConfig,
+        connection_epoch: u64,
         auth_coordinator: AuthCoordinator,
         registry: ServiceRegistry,
         event_bus: EventBus,
@@ -67,6 +71,7 @@ impl McpConnection {
             instance_id,
             name,
             config: config.clone(),
+            connection_epoch,
             client: None,
             stdio_process: None,
             auth_coordinator,
@@ -112,6 +117,7 @@ impl McpConnection {
             instance_id,
             name: "protocol-test".to_string(),
             config: ServerConfig::default(),
+            connection_epoch: 1,
             client: Some(ActiveClient::Stdio(client)),
             stdio_process: None,
             auth_coordinator: AuthCoordinator::for_tests(
@@ -208,6 +214,7 @@ impl McpConnection {
             &self.config,
             self.handler.clone(),
             self.instance_id,
+            self.connection_epoch,
             supervisor,
             self.frame_telemetry(),
             self.upstream_frames.capture_payload,
@@ -613,6 +620,7 @@ mod tests {
             instance_id,
             "sse-service".to_string(),
             config,
+            1,
             AuthCoordinator::for_tests(
                 crate::auth::SystemKeyring::new().expect("test keyring"),
                 crate::auth::test_state_manager(),
@@ -648,6 +656,7 @@ mod tests {
             instance_id,
             "fallback-service".to_string(),
             config,
+            1,
             AuthCoordinator::for_tests(
                 crate::auth::SystemKeyring::new().expect("test keyring"),
                 crate::auth::test_state_manager(),

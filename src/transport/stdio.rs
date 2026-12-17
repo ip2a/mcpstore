@@ -120,13 +120,26 @@ impl<R: AsyncRead + Unpin> AsyncRead for ObservedStdout<R> {
     }
 }
 
+/// Why a running child must die. The watcher suppresses the process-exit
+/// health observation for every requested termination: an exit caused by a
+/// cancel or shutdown belongs to that decision, never to the recovery
+/// machinery.
+#[derive(Clone, Copy, Debug)]
+enum Termination {
+    /// Explicit disconnect / client shutdown.
+    Shutdown,
+    /// Failed or cancelled connect.
+    Cancel,
+}
+
 pub(super) struct StdioProcess {
     /// PID captured at spawn, before `child` moves into the wait task. None
     /// only if the OS already reaped it before we read the id.
     pid: Option<u32>,
     exited: Arc<AtomicBool>,
-    shutdown_requested: Arc<AtomicBool>,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Termination request to the watcher task — the only entity that ever
+    /// signals the process. Consumed exactly once; `None` after shutdown.
+    terminate: Option<tokio::sync::oneshot::Sender<Termination>>,
 }
 
 impl StdioProcess {
@@ -140,24 +153,37 @@ impl StdioProcess {
     }
 
     pub(super) async fn shutdown(mut self) {
-        self.shutdown_requested.store(true, Ordering::Release);
-        if let Some(sender) = self.shutdown.take() {
-            let _ = sender.send(());
+        if let Some(sender) = self.terminate.take() {
+            let _ = sender.send(Termination::Shutdown);
         }
         // A disconnect must answer only after the process is really gone:
-        // the watcher reaps after the kill, wait for it (bounded — a wedged
-        // child cannot hang the caller).
+        // the watcher kills and reaps on request, wait for it (bounded — a
+        // wedged child cannot hang the caller).
         await_exit(&self.exited, std::time::Duration::from_secs(2)).await;
     }
 }
 
-/// Terminate a launch's whole process tree, best-effort, without reaping.
-/// The child was spawned as its own process-group leader (`process_group(0)`),
-/// so `-pid` reaches every descendant the launch created — wrapper scripts
-/// that fork background children included. The direct pid is signaled too in
-/// case the group kill failed or the child already left its group. Callers
-/// must skip this once the child has been reaped (`exited` set): after reap
-/// the pid can be reused and the signals would hit an innocent process.
+/// Kill what is left of the child's process group after the leader exited
+/// and was reaped. The group id equals the leader's pid and stays reserved
+/// while any member lives, so a successful probe means members of our
+/// launch (wrapper-script descendants) are still there. Probing right
+/// before the kill keeps an already-empty group — its id only reusable
+/// after pid wrap-around — from being signaled.
+#[cfg(unix)]
+fn kill_leftover_process_group(pid: u32) {
+    let pgid = pid as libc::pid_t;
+    let probe = unsafe { libc::kill(-pgid, 0) };
+    if probe == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+}
+
+/// Terminate the whole process tree of a child this task still owns (has
+/// spawned but not yet reaped). The child led its own process group, so
+/// `-pid` reaches every descendant the launch created; the direct pid is
+/// signaled too in case the group kill failed or the child already left
+/// its group. Only the watcher task — which holds the unreaped child and
+/// is therefore the pid's authoritative owner — calls this.
 #[cfg(unix)]
 fn kill_process_tree(pid: u32) {
     let pid = pid as libc::pid_t;
@@ -179,19 +205,17 @@ async fn await_exit(exited: &AtomicBool, cap: std::time::Duration) {
 
 /// Armed across the connect span. The child has exactly one owner at every
 /// moment: the guard itself before the watcher task exists (pipe extraction
-/// can still fail with `?`), then the watcher task. Termination therefore has
-/// one path per phase — `start_kill` + off-runtime reap while the guard owns
-/// the child, a watcher notification plus a direct process-tree signal once
-/// the watcher owns it — and the guard is disarmed (or consumed by
-/// [`SpawnGuard::terminate`]) before the success return so nothing signals a
-/// pid the watcher may already have reaped.
+/// can still fail with `?`), then the watcher task. Signaling has one owner
+/// too: the guard never sends signals by numeric pid — termination requests
+/// go through the watcher channel, and a request is only honored while the
+/// child is unreaped, so no path can signal a pid the watcher already
+/// reaped.
 struct SpawnGuard {
-    pid: Option<u32>,
     exited: Arc<AtomicBool>,
     /// `Some` until the child moves into the watcher task.
     child: Option<tokio::process::Child>,
     /// Watcher termination trigger. `None` until the watcher exists.
-    terminate: Option<tokio::sync::oneshot::Sender<()>>,
+    terminate: Option<tokio::sync::oneshot::Sender<Termination>>,
     armed: bool,
 }
 
@@ -200,26 +224,14 @@ impl SpawnGuard {
         self.armed = false;
     }
 
-    /// Full termination for a failed connect: notify the watcher first (the
-    /// path that works on every platform), signal the process tree directly
-    /// on Unix for immediacy, then bounded-await the watcher's exit
-    /// confirmation. Consumes the guard so its `Drop` stays silent.
-    async fn terminate(mut self, exited: &AtomicBool) {
+    /// Full termination for a failed connect or a shutdown: hand the reason
+    /// to the watcher — the single owner that signals and reaps — then
+    /// bounded-await its exit confirmation. Consumes the guard so its
+    /// `Drop` stays silent.
+    async fn terminate(mut self, reason: Termination, exited: &AtomicBool) {
         self.armed = false;
         if let Some(sender) = self.terminate.take() {
-            let _ = sender.send(());
-        }
-        if !exited.load(Ordering::Acquire) {
-            #[cfg(unix)]
-            if let Some(pid) = self.pid {
-                kill_process_tree(pid);
-            }
-            #[cfg(not(unix))]
-            if let Some(pid) = self.pid {
-                tracing::debug!(
-                    "stdio child tree {pid} termination rides the watcher (no direct process-group kill on this platform)"
-                );
-            }
+            let _ = sender.send(reason);
         }
         await_exit(exited, std::time::Duration::from_secs(2)).await;
     }
@@ -242,14 +254,11 @@ impl Drop for SpawnGuard {
             });
             return;
         }
-        if !self.exited.load(Ordering::Acquire) {
-            #[cfg(unix)]
-            if let Some(pid) = self.pid {
-                kill_process_tree(pid);
-            }
-        }
+        // The watcher owns the child: hand it a cancellation. Fire-and-forget
+        // — Drop cannot await — and the watcher suppresses the process-exit
+        // observation for a requested exit.
         if let Some(sender) = self.terminate.take() {
-            let _ = sender.send(());
+            let _ = sender.send(Termination::Cancel);
         }
     }
 }
@@ -259,6 +268,7 @@ pub(super) async fn connect(
     config: &ServerConfig,
     handler: McpStoreClientHandler,
     instance_id: InstanceId,
+    connection_epoch: u64,
     supervisor: Option<Arc<InstanceSupervisor>>,
     frame_telemetry: Option<Arc<dyn FrameTelemetry>>,
     capture_frame_payload: bool,
@@ -310,7 +320,6 @@ pub(super) async fn connect(
     let child_pid = child.id();
     let exited = Arc::new(AtomicBool::new(false));
     let mut guard = SpawnGuard {
-        pid: child_pid,
         exited: Arc::clone(&exited),
         child: Some(child),
         terminate: None,
@@ -400,42 +409,61 @@ pub(super) async fn connect(
     }
 
     let exited_signal = Arc::clone(&exited);
-    let shutdown_requested = Arc::new(AtomicBool::new(false));
-    let shutdown_requested_signal = Arc::clone(&shutdown_requested);
-    let (shutdown_sender, mut shutdown_receiver) = tokio::sync::oneshot::channel();
-    // From here on the watcher task is the child's single owner: it reaps the
-    // exit and answers every termination request (shutdown channel, guard
-    // drop, failed connect) — nothing else signals or waits by pid.
+    let (terminate_sender, mut terminate_receiver) = tokio::sync::oneshot::channel();
+    // From here on the watcher task is the child's single owner AND the
+    // only entity that signals it: every termination arrives as a request,
+    // honored only while the child is unreaped, so no path can signal a
+    // pid that was already reaped (and possibly reused).
     let mut child = guard.child.take().expect("child stays in the guard until the watcher exists");
+    let watcher_pid = child_pid;
+    let watcher_supervisor = supervisor;
     tokio::spawn(async move {
-        tokio::select! {
+        let requested = tokio::select! {
             result = child.wait() => {
                 if let Err(error) = result {
                     tracing::warn!("stdio child wait failed: {error}");
                 }
+                false
             }
-            _ = &mut shutdown_receiver => {
-                // The tree kill first: descendants forked by wrapper scripts
-                // die with the launch, then the direct kill reap the child.
-                #[cfg(unix)]
-                if let Some(pid) = child.id() {
-                    kill_process_tree(pid);
-                }
-                if let Err(error) = child.kill().await {
-                    tracing::debug!("stdio child kill failed during shutdown: {error}");
-                }
-                let _ = child.wait().await;
+            _reason = &mut terminate_receiver => true,
+        };
+        if requested {
+            // Requested exit: the tree kill first (wrapper descendants die
+            // with the launch), then the direct kill and the reap.
+            #[cfg(unix)]
+            if let Some(pid) = watcher_pid {
+                kill_process_tree(pid);
             }
+            if let Err(error) = child.kill().await {
+                tracing::debug!("stdio child kill failed during shutdown: {error}");
+            }
+            let _ = child.wait().await;
+        } else {
+            // Natural exit, reaped above. Wrapper descendants may outlive
+            // the leader: while our group id is still fresh, kill whatever
+            // is left of it (probe first — an empty group is never signaled).
+            #[cfg(unix)]
+            if let Some(pid) = watcher_pid {
+                kill_leftover_process_group(pid);
+            }
+            #[cfg(not(unix))]
+            let _ = watcher_pid;
         }
         exited_signal.store(true, Ordering::Release);
-        if !shutdown_requested_signal.load(Ordering::Acquire) {
-            if let Some(supervisor) = supervisor {
+        // Only a natural exit reaches the health machinery: a requested
+        // exit belongs to the cancel/shutdown that caused it, and the
+        // observation carries the connection generation so a report from
+        // a replaced connection is dropped instead of tearing down its
+        // successor.
+        if !requested {
+            if let Some(supervisor) = watcher_supervisor {
                 let observed_at = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
                 let observation = crate::health::state_machine::HealthObservation {
                     observed_at,
                     kind: crate::health::state_machine::ObservationKind::ProcessExit,
                     succeeded: false,
                     latency_ms: None,
+                    connection_epoch: Some(connection_epoch),
                 };
                 let _ = supervisor
                     .observe_and_commit(instance_id, observation)
@@ -445,7 +473,7 @@ pub(super) async fn connect(
             }
         }
     });
-    guard.terminate = Some(shutdown_sender);
+    guard.terminate = Some(terminate_sender);
 
     let stdout = ObservedStdout::new(stdout, instance_id);
     let transport = StdioTransport::new_client(stdout, stdin);
@@ -503,7 +531,7 @@ pub(super) async fn connect(
             // one termination request kills and reaps before the error
             // surfaces, whether the handshake failed on a live process or the
             // child crashed on its own.
-            guard.terminate(&exited).await;
+            guard.terminate(Termination::Cancel, &exited).await;
             return Err(
                 Error::new(classified.code(), detail).with_context(classified.context().clone())
             );
@@ -518,8 +546,7 @@ pub(super) async fn connect(
         StdioProcess {
             pid: child_pid,
             exited,
-            shutdown_requested,
-            shutdown,
+            terminate: shutdown,
         },
     ))
 }
@@ -655,6 +682,7 @@ mod tests {
                 &config,
                 handler,
                 instance_id,
+                1,
                 None,
                 None,
                 true,
@@ -703,6 +731,155 @@ mod tests {
         assert!(without_error_text
             .message()
             .contains("exited during startup"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn natural_wrapper_exit_kills_its_leftover_group() {
+        use crate::config::ServerConfig;
+        use crate::events::EventBus;
+        use crate::registry::ServiceRegistry;
+        use crate::transport::handler::McpStoreClientHandler;
+
+        let instance_id = instance();
+        // The wrapper exits immediately while a background descendant keeps
+        // running: the leftover must die with the launch's process group, not
+        // linger for its full sleep as an orphan.
+        let config = ServerConfig {
+            command: Some("/bin/sh".to_string()),
+            args: vec!["-c".to_string(), "sleep 41 & exit 9".to_string()],
+            ..ServerConfig::default()
+        };
+        let handler =
+            McpStoreClientHandler::new(instance_id, ServiceRegistry::new(), EventBus::new());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::connect(
+                "stdio-group-test",
+                &config,
+                handler,
+                instance_id,
+                1,
+                None,
+                None,
+                true,
+                CoreDiagnosticsOptions::default().stdio_stderr,
+            ),
+        )
+        .await
+        .expect("the wrapper's early exit must fail the connect fast");
+        assert!(result.is_err(), "the wrapper exited; the handshake must fail");
+
+        let leftover_alive = || async {
+            tokio::process::Command::new("pgrep")
+                .args(["-f", "sleep 41"])
+                .output()
+                .await
+                .ok()
+                .map(|out| !out.stdout.is_empty())
+                .unwrap_or(false)
+        };
+        for _ in 0..40 {
+            if !leftover_alive().await {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the wrapper's leftover `sleep 41` outlived its launch");
+    }
+
+    /// A config that is BOTH lifecycle-invalid and unspawnable must fail as
+    /// ConfigInvalid with no process ever attempted — lifecycle validation
+    /// runs before the spawn. The same unspawnable command with a valid
+    /// lifecycle reports the spawn failure instead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lifecycle_validation_outranks_spawn_and_never_spawns() {
+        use crate::config::ServerConfig;
+        use crate::events::EventBus;
+        use crate::registry::ServiceRegistry;
+        use crate::transport::handler::McpStoreClientHandler;
+
+        let pin = serde_json::from_str::<crate::config::ProtocolVersionPin>("\"2026-07-28\"")
+            .expect("a known version must deserialize");
+        let lifecycle_invalid = ServerConfig {
+            command: Some("definitely-not-a-real-binary-xyz".to_string()),
+            mcpstore: Some(crate::config::McpStoreExtension {
+                scopes: crate::config::ScopeDeclarations::store_only(),
+                lifecycle: None,
+                handshake_mode: Some(crate::config::HandshakeMode::Initialize),
+                protocol_version: Some(pin),
+                revision: 1,
+                extra: Default::default(),
+            }),
+            ..ServerConfig::default()
+        };
+        let config_error = {
+            let instance_id = instance();
+            let handler = McpStoreClientHandler::new(
+                instance_id,
+                ServiceRegistry::new(),
+                EventBus::new(),
+            );
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                super::connect(
+                    "stdio-validation-test",
+                    &lifecycle_invalid,
+                    handler,
+                    instance_id,
+                    1,
+                    None,
+                    None,
+                    true,
+                    CoreDiagnosticsOptions::default().stdio_stderr,
+                ),
+            )
+            .await
+            .expect("config validation must fail fast, not hang");
+            match result {
+                Ok(_) => panic!("a lifecycle-invalid config must not connect"),
+                Err(error) => error,
+            }
+        };
+        assert_eq!(
+            config_error.code(),
+            crate::error::FailureCode::ConfigInvalid,
+            "lifecycle validation outranks the spawn: {config_error}"
+        );
+
+        let spawn_only = ServerConfig {
+            command: Some("definitely-not-a-real-binary-xyz".to_string()),
+            ..ServerConfig::default()
+        };
+        let instance_id = instance();
+        let handler =
+            McpStoreClientHandler::new(instance_id, ServiceRegistry::new(), EventBus::new());
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            super::connect(
+                "stdio-validation-test",
+                &spawn_only,
+                handler,
+                instance_id,
+                1,
+                None,
+                None,
+                true,
+                CoreDiagnosticsOptions::default().stdio_stderr,
+            ),
+        )
+        .await
+        .expect("spawn failure must surface fast");
+        let spawn_error = match result {
+            Ok(_) => panic!("a nonexistent binary must not connect"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            spawn_error.code(),
+            crate::error::FailureCode::ConnectionSpawnFailed,
+            "a valid lifecycle with an unspawnable command reports the spawn: {spawn_error}"
+        );
     }
 
     #[cfg(unix)]

@@ -5289,6 +5289,17 @@ fn working_stdio_config() -> ServerConfig {
     config
 }
 
+/// The same working fixture, writing its own pid to `pid_path` so a test can
+/// prove the connection's process identity across operations.
+fn working_stdio_config_with_pid(pid_path: &std::path::Path) -> ServerConfig {
+    let mut config = working_stdio_config();
+    config.env.insert(
+        "MCPSTORE_FIXTURE_PID_FILE".to_string(),
+        pid_path.display().to_string(),
+    );
+    config
+}
+
 fn budget_cleanup_store(namespace: &str) -> std::sync::Arc<MCPStore> {
     MCPStore::setup_with_options(StoreOptions {
         config_path: Some(temp_config_path()),
@@ -5309,8 +5320,11 @@ fn budget_timeout_error() -> crate::error::Error {
 
 /// An attempt slot pre-loaded with the number a real span claimed under the
 /// same-instance gate. Slot 0 means "queued only, never ran".
-fn attempt_slot(claimed: u64) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
-    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(claimed))
+fn attempt_slot(claimed: u64) -> std::sync::Arc<crate::service::connection::ConnectAttemptSlot> {
+    std::sync::Arc::new(crate::service::connection::ConnectAttemptSlot::for_test(
+        claimed,
+        crate::state::FailurePhase::Start,
+    ))
 }
 
 /// The timeout of one attempt must not tear down the connection another
@@ -5333,7 +5347,6 @@ async fn connect_budget_cleanup_spares_a_completed_same_instance_attempt() {
             &budget_timeout_error(),
             Duration::from_secs(5),
             attempt_slot(1),
-            crate::state::FailurePhase::Start,
         )
         .await;
 
@@ -5405,7 +5418,6 @@ async fn connect_budget_cleanup_waits_for_the_same_instance_gate() {
                     &error,
                     Duration::from_secs(10),
                     attempt_slot(1),
-                    crate::state::FailurePhase::Start,
                 )
                 .await;
         }
@@ -5482,7 +5494,6 @@ async fn connect_budget_cleanup_gives_up_within_its_budget() {
             &budget_timeout_error(),
             Duration::from_millis(300),
             attempt_slot(1),
-            crate::state::FailurePhase::Start,
         )
         .await;
     let elapsed = started.elapsed();
@@ -5561,12 +5572,13 @@ async fn connect_hard_timeout_records_terminal_failure_within_budget() {
     assert_eq!(state.phase, crate::state::RuntimePhase::Stopped);
     assert_eq!(state.health, crate::state::HealthState::Unhealthy);
     assert!(state.failure.is_some(), "{state:?}");
-    // The failure names where the attempt failed (a manual connect = Start,
-    // not the recovery machinery) and the public readiness reason says the
-    // service failed, not a perpetual "starting".
+    // The failure names where the attempt actually failed: the hard budget
+    // cancelled the handshake, so the slot's last stamp is Transport — not
+    // the caller's start flag (the old flag-derived phase reported Start
+    // for a span that died in the transport handshake).
     assert_eq!(
         state.failure.as_ref().unwrap().phase,
-        crate::state::FailurePhase::Start
+        crate::state::FailurePhase::Transport
     );
     let view = store.service_state_entry(instance_id).await.unwrap();
     assert_eq!(view.readiness.reason, crate::state::ReadinessReason::Unhealthy);
@@ -5611,7 +5623,6 @@ async fn connect_budget_cleanup_leaves_a_queued_waiter_nothing_to_do() {
             &budget_timeout_error(),
             Duration::from_secs(5),
             attempt_slot(0),
-            crate::state::FailurePhase::Start,
         )
         .await;
     assert!(
@@ -5636,22 +5647,23 @@ async fn connect_budget_cleanup_leaves_a_queued_waiter_nothing_to_do() {
     std::fs::remove_file(path).ok();
 }
 
-/// The hard budget cancelled a span that had already installed a connected
-/// transport but never finished tool sync — the half-built residue. The
-/// cleanup must tear THAT down and record the failure; `is_connected` alone
-/// would wrongly spare it.
+/// The hard budget elapsed while a concurrent refresh had flipped
+/// tools.status to Syncing: the connection itself is committed (the pool's
+/// epoch stamp is set — a refresh's sync churn does not un-connect), so the
+/// cleanup must SPARE it. The old state-derived committed check read the
+/// churn as "half-built" and tore down a fully-started connection.
 #[tokio::test]
-async fn connect_budget_cleanup_tears_down_a_half_built_connection() {
-    let store = budget_cleanup_store("test-budget-cleanup-halfbuilt");
+async fn connect_budget_cleanup_spares_a_committed_connection_despite_sync_churn() {
+    let store = budget_cleanup_store("test-budget-cleanup-churn");
     let path = store.config_manager().path().to_path_buf();
     store
-        .add_service("halfbuilt", working_stdio_config())
+        .add_service("committed", working_stdio_config())
         .await
         .unwrap();
-    let instance_id = store_instance_id("halfbuilt");
+    let instance_id = store_instance_id("committed");
     store.connect_service(instance_id).await.unwrap();
-    assert!(store.kernel.execution.pool.is_connected(instance_id).await);
-    // Residue of a cancelled connecting span: transport up, tool sync pending.
+    // Residue of a concurrent refresh: tool sync reopened while the
+    // connection is fully committed.
     store
         .kernel
         .control
@@ -5670,7 +5682,93 @@ async fn connect_budget_cleanup_tears_down_a_half_built_connection() {
             &budget_timeout_error(),
             Duration::from_secs(5),
             attempt_slot(1),
-            crate::state::FailurePhase::Start,
+        )
+        .await;
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        state.failure.is_none(),
+        "a committed connection must be spared despite sync churn: {state:?}"
+    );
+    assert!(
+        store.kernel.execution.pool.is_connected(instance_id).await,
+        "cleanup must not tear down a committed connection"
+    );
+    store.disconnect_service(instance_id).await.unwrap();
+    std::fs::remove_file(path).ok();
+}
+
+/// The genuine half-built residue: a pool entry whose transport IS up but
+/// whose connecting span was cancelled before the commit sequence — no
+/// registry write, no commit stamp. The cleanup must tear THAT down and
+/// record the failure; only a committed connection earns the spare.
+#[tokio::test]
+async fn connect_budget_cleanup_tears_down_an_uncommitted_transport() {
+    let store = budget_cleanup_store("test-budget-cleanup-halfbuilt");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service("halfbuilt", working_stdio_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("halfbuilt");
+    // Residue of a cancelled connecting span, built at the pool level so it
+    // never passes the commit sequence: transport up, nothing committed.
+    let config = working_stdio_config();
+    store
+        .kernel
+        .execution
+        .pool
+        .add(instance_id, "halfbuilt", config)
+        .await;
+    store
+        .kernel
+        .execution
+        .pool
+        .connect(instance_id)
+        .await
+        .expect("the transport itself must connect");
+    assert!(store.kernel.execution.pool.is_connected(instance_id).await);
+    assert!(
+        !store
+            .kernel
+            .execution
+            .pool
+            .connection_committed(instance_id),
+        "a pool-level transport must not carry the commit stamp"
+    );
+    // A start journey that was cancelled mid-flight: the state sits at
+    // Starting under this attempt's number.
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            instance_id,
+            crate::state::ServiceStateEvent::StartRequested,
+            MCPStore::now_timestamp(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .kernel
+            .execution
+            .pool
+            .claim_connect_attempt(instance_id),
+        1
+    );
+    store
+        .record_connect_budget_failure(
+            instance_id,
+            &budget_timeout_error(),
+            Duration::from_secs(5),
+            attempt_slot(1),
         )
         .await;
     let state = store
@@ -5687,14 +5785,469 @@ async fn connect_budget_cleanup_tears_down_a_half_built_connection() {
     );
     assert!(
         !store.kernel.execution.pool.contains(instance_id).await,
-        "a half-built connection must be torn down, not spared"
+        "an uncommitted connection must be torn down, not spared"
     );
     std::fs::remove_file(path).ok();
 }
 
-/// A connect racing a half-built pool entry must rebuild the connection for
-/// real (tool sync included) instead of reporting the uncommitted entry as
-/// an instant fake success.
+/// The phase a hard timeout reports is the one the span was parked in —
+/// stamped on the attempt slot right before each long await — never a guess
+/// derived from the caller's flags. A span cancelled inside tool sync must
+/// record Tools, one cancelled during the handshake Transport, one during
+/// the startup probe Health.
+#[tokio::test]
+async fn hard_timeout_reports_the_phase_the_span_was_cancelled_in() {
+    let store = budget_cleanup_store("test-budget-phase-reporting");
+    let path = store.config_manager().path().to_path_buf();
+    let cases = [
+        ("phased-tools", crate::state::FailurePhase::Tools),
+        ("phased-transport", crate::state::FailurePhase::Transport),
+        ("phased-health", crate::state::FailurePhase::Health),
+    ];
+    for (name, cancelled_in) in cases {
+        store
+            .add_service(name, working_stdio_config())
+            .await
+            .unwrap();
+        let instance_id = store_instance_id(name);
+        // A start journey cancelled mid-flight: Starting under this
+        // attempt's number, connection never committed.
+        store
+            .kernel
+            .control
+            .state
+            .dispatch(
+                instance_id,
+                crate::state::ServiceStateEvent::StartRequested,
+                MCPStore::now_timestamp(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .kernel
+                .execution
+                .pool
+                .claim_connect_attempt(instance_id),
+            1
+        );
+        store
+            .record_connect_budget_failure(
+                instance_id,
+                &budget_timeout_error(),
+                Duration::from_secs(5),
+                std::sync::Arc::new(
+                    crate::service::connection::ConnectAttemptSlot::for_test(
+                        1, cancelled_in,
+                    ),
+                ),
+            )
+            .await;
+        let state = store
+            .kernel
+            .control
+            .state
+            .get(instance_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state.failure.as_ref().map(|failure| failure.phase),
+            Some(cancelled_in),
+            "the recorded phase must be the span's cancellation point: {state:?}"
+        );
+    }
+    std::fs::remove_file(path).ok();
+}
+
+/// A process-exit report from a connection that a reconnect has already
+/// replaced must be dropped outright — it must not tear down the successor.
+/// The matching-generation report goes through and tears down for real.
+#[tokio::test]
+async fn process_exit_from_a_replaced_connection_is_dropped() {
+    let store = budget_cleanup_store("test-process-exit-epoch");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service(
+            "generations",
+            config_with_lifecycle(
+                working_stdio_config(),
+                None,
+                Some(crate::config::RestartPolicy {
+                    kind: crate::config::RestartPolicyKind::OnFailure,
+                    max_retries: None,
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("generations");
+    store.connect_service(instance_id).await.unwrap();
+    let epoch = store
+        .kernel
+        .execution
+        .pool
+        .current_connection_epoch(instance_id)
+        .expect("a connected instance carries a connection epoch");
+    let supervisor = store.kernel.execution.supervisor.get().unwrap();
+
+    let stale = crate::health::state_machine::HealthObservation {
+        observed_at: MCPStore::now_timestamp_f64(),
+        kind: crate::health::state_machine::ObservationKind::ProcessExit,
+        succeeded: false,
+        latency_ms: None,
+        connection_epoch: Some(epoch + 1),
+    };
+    assert!(
+        supervisor.observe_and_commit(instance_id, stale).await.is_none(),
+        "a report from a replaced generation must be dropped"
+    );
+    assert!(
+        store
+            .kernel
+            .execution
+            .pool
+            .is_connected(instance_id)
+            .await,
+        "the stale report must not tear down the live connection"
+    );
+
+    let fresh = crate::health::state_machine::HealthObservation {
+        observed_at: MCPStore::now_timestamp_f64(),
+        kind: crate::health::state_machine::ObservationKind::ProcessExit,
+        succeeded: false,
+        latency_ms: None,
+        connection_epoch: Some(epoch),
+    };
+    assert!(
+        supervisor
+            .observe_and_commit(instance_id, fresh)
+            .await
+            .is_some(),
+        "the matching-generation exit report must be committed"
+    );
+    assert!(
+        !store
+            .kernel
+            .execution
+            .pool
+            .is_connected(instance_id)
+            .await,
+        "the live generation's exit must tear down its own connection"
+    );
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            state.recovery,
+            crate::state::RecoveryState::Waiting { attempt: 1, .. }
+        ),
+        "a genuine process exit schedules recovery: {state:?}"
+    );
+    std::fs::remove_file(path).ok();
+}
+
+/// A subscriber that stalls must not hold the failure bookkeeping hostage:
+/// the publisher (state transitions, recovery scheduling) proceeds past the
+/// bounded wait, and the stalled handler keeps running detached rather than
+/// being cancelled mid-write.
+struct StallingHandler;
+
+#[async_trait::async_trait]
+impl crate::events::bus::EventHandler for StallingHandler {
+    async fn handle(&self, _event: &crate::events::Event) {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+    }
+}
+
+#[tokio::test]
+async fn stalled_subscriber_does_not_hold_failure_bookkeeping_hostage() {
+    let store = budget_cleanup_store("test-stalled-subscriber");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service(
+            "stalled",
+            config_with_lifecycle(
+                working_stdio_config(),
+                None,
+                Some(crate::config::RestartPolicy {
+                    kind: crate::config::RestartPolicyKind::OnFailure,
+                    max_retries: None,
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("stalled");
+    store.connect_service(instance_id).await.unwrap();
+    store
+        .kernel
+        .execution
+        .event_bus
+        .subscribe(
+            "SERVICE_STATE_CHANGED",
+            0,
+            std::sync::Arc::new(StallingHandler),
+        )
+        .await;
+
+    let started = Instant::now();
+    store
+        .mark_instance_retryable_failure(
+            instance_id,
+            &budget_timeout_error(),
+            crate::state::FailurePhase::Transport,
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the bounded wait (1s) must release the publisher long before the 6s stall ends: {elapsed:?}"
+    );
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            state.recovery,
+            crate::state::RecoveryState::Waiting { attempt: 1, .. }
+        ),
+        "recovery must be scheduled despite the stalled subscriber: {state:?}"
+    );
+    std::fs::remove_file(path).ok();
+}
+
+/// The Ready publication is the LAST commit step: by the time a subscriber
+/// sees ToolSyncSucceeded, the registry already holds the synced tools. The
+/// old ordering published first and wrote the registry after, so a caller
+/// reacting to Ready read zero tools.
+struct RegistryAtReadyPublisher {
+    store: std::sync::Arc<MCPStore>,
+    instance_id: InstanceId,
+    observed: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::events::bus::EventHandler for RegistryAtReadyPublisher {
+    async fn handle(&self, event: &crate::events::Event) {
+        if event.event_type != "SERVICE_STATE_CHANGED" {
+            return;
+        }
+        let kind = event
+            .payload
+            .get("event")
+            .and_then(|event| event.get("type"))
+            .and_then(|kind| kind.as_str());
+        if kind != Some("tool_sync_succeeded") {
+            return;
+        }
+        let tools = self
+            .store
+            .kernel
+            .control
+            .registry
+            .list_instance_tools(self.instance_id)
+            .await;
+        self.observed.lock().unwrap().push(tools.len());
+    }
+}
+
+#[tokio::test]
+async fn ready_is_published_only_after_the_registry_is_written() {
+    let store = budget_cleanup_store("test-ready-after-registry");
+    let path = store.config_manager().path().to_path_buf();
+    store
+        .add_service("published", working_stdio_config())
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("published");
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    store
+        .kernel
+        .execution
+        .event_bus
+        .subscribe(
+            "SERVICE_STATE_CHANGED",
+            0,
+            std::sync::Arc::new(RegistryAtReadyPublisher {
+                store: std::sync::Arc::clone(&store),
+                instance_id,
+                observed: std::sync::Arc::clone(&observed),
+            }),
+        )
+        .await;
+
+    store.connect_service(instance_id).await.unwrap();
+    let expected = store
+        .kernel
+        .control
+        .registry
+        .list_instance_tools(instance_id)
+        .await
+        .len();
+    assert!(expected > 0, "the fixture exposes tools");
+    let seen = observed.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![expected],
+        "every Ready publication must observe the registry already populated: {seen:?} vs {expected}"
+    );
+    store.disconnect_service(instance_id).await.unwrap();
+    std::fs::remove_file(path).ok();
+}
+
+/// The real tool-sync failure path end to end: the raw-JSON-RPC fixture
+/// answers the handshake and pings fine, then stalls inside tools/list; the
+/// protocol request timeout fails the sync, and the span must tear the
+/// connection down, record the failure in the Tools phase (where it actually
+/// died), and schedule recovery. The hard-budget cancellation variant of
+/// this journey lives in tests/ (the lib's test protocol timeout would
+/// pre-empt the hard budget here).
+#[tokio::test]
+async fn tool_sync_failure_tears_down_and_records_the_tools_phase() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-tools-phase-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let path = fixture_dir.join("mcp.json").to_string_lossy().to_string();
+    let store = budget_cleanup_store("test-tools-phase-e2e");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("satellite/cli/tests/fixtures/execution_mcp_server.py");
+    let mut config = stdio_config();
+    config.command = Some("python3".to_string());
+    config.args = vec![fixture.display().to_string()];
+    config
+        .env
+        .insert("MCPSTORE_FIXTURE_TOOLS_LIST_DELAY".to_string(), "8".to_string());
+    // The default restart policy is No (terminal Exhausted); this journey
+    // exercises the retry-scheduling side, so opt into OnFailure explicitly.
+    let config = config_with_lifecycle(
+        config,
+        None,
+        Some(crate::config::RestartPolicy {
+            kind: crate::config::RestartPolicyKind::OnFailure,
+            max_retries: None,
+        }),
+    );
+    store.add_service("slowtools", config).await.unwrap();
+    let instance_id = store_instance_id("slowtools");
+
+    let error = store.connect_service(instance_id).await.unwrap_err();
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.failure.as_ref().map(|failure| failure.phase),
+        Some(crate::state::FailurePhase::Tools),
+        "a span that died inside tool sync records the Tools phase: {state:?} (error: {error})"
+    );
+    assert!(
+        !store.kernel.execution.pool.contains(instance_id).await,
+        "a failed tool sync must leave no pool entry behind"
+    );
+    assert!(
+        matches!(
+            state.recovery,
+            crate::state::RecoveryState::Waiting { attempt: 1, .. }
+        ),
+        "a tool-sync failure schedules recovery: {state:?}"
+    );
+    std::fs::remove_dir_all(fixture_dir).ok();
+    std::fs::remove_file(path).ok();
+}
+
+/// A reconnect racing a refresh's Syncing churn reuses the committed
+/// connection — one process, no rebuild behind the caller's back — and
+/// re-asserts the tools status. The old state-derived reuse gate read the
+/// churn as "half-built" and tore down + rebuilt the connection.
+#[tokio::test]
+async fn connect_reuses_a_committed_entry_despite_sync_churn_and_heals_it() {
+    let store = budget_cleanup_store("test-connect-churn-reuse");
+    let path = store.config_manager().path().to_path_buf();
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-churn-reuse-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let pid_path = fixture_dir.join("server.pid");
+    store
+        .add_service("steady", working_stdio_config_with_pid(&pid_path))
+        .await
+        .unwrap();
+    let instance_id = store_instance_id("steady");
+    store.connect_service(instance_id).await.unwrap();
+    let pid_a: u32 = std::fs::read_to_string(&pid_path)
+        .expect("fixture wrote its pid")
+        .trim()
+        .parse()
+        .expect("pid file holds a pid");
+    // The churn a concurrent refresh leaves behind: tool sync reopened.
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            instance_id,
+            crate::state::ServiceStateEvent::ToolSyncStarted,
+            MCPStore::now_timestamp(),
+        )
+        .await
+        .unwrap();
+
+    store.connect_service(instance_id).await.unwrap();
+    let pid_b: u32 = std::fs::read_to_string(&pid_path)
+        .expect("fixture wrote its pid")
+        .trim()
+        .parse()
+        .expect("pid file holds a pid");
+    assert_eq!(
+        pid_a, pid_b,
+        "a committed connection must be reused, not rebuilt behind the caller's back"
+    );
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.tools.status,
+        crate::state::ToolsStatus::Ready,
+        "the reuse path must heal the churned tools status: {state:?}"
+    );
+    assert_eq!(state.phase, crate::state::RuntimePhase::Running);
+    let view = store.service_state_entry(instance_id).await.unwrap();
+    assert_eq!(view.readiness.reason, crate::state::ReadinessReason::Ready);
+    store.disconnect_service(instance_id).await.unwrap();
+    #[cfg(unix)]
+    assert!(
+        wait_for_child_exit(pid_a).await,
+        "disconnect must retire the reused fixture process {pid_a}"
+    );
+    std::fs::remove_file(path).ok();
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// A connect racing a genuinely uncommitted pool entry (transport up, its
+/// connecting span cancelled before the commit sequence) must rebuild the
+/// connection for real — tool sync included — instead of reporting the
+/// uncommitted entry as an instant fake success.
 #[tokio::test]
 async fn connect_rebuilds_an_uncommitted_pool_entry_instead_of_reusing_it() {
     let store = budget_cleanup_store("test-connect-halfbuilt-rebuild");
@@ -5704,15 +6257,29 @@ async fn connect_rebuilds_an_uncommitted_pool_entry_instead_of_reusing_it() {
         .await
         .unwrap();
     let instance_id = store_instance_id("rebuild");
-    store.connect_service(instance_id).await.unwrap();
-    // Residue of a cancelled connecting span: connected transport, sync pending.
+    // Residue of a cancelled connecting span, built at the pool level so it
+    // never passes the commit sequence: transport up, nothing committed.
+    let config = working_stdio_config();
+    store
+        .kernel
+        .execution
+        .pool
+        .add(instance_id, "rebuild", config)
+        .await;
+    store
+        .kernel
+        .execution
+        .pool
+        .connect(instance_id)
+        .await
+        .expect("the transport itself must connect");
     store
         .kernel
         .control
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::ToolSyncStarted,
+            crate::state::ServiceStateEvent::StartRequested,
             MCPStore::now_timestamp(),
         )
         .await
@@ -5815,8 +6382,8 @@ async fn queued_connect_timeout_leaves_the_next_attempts_failure_alone() {
         "A's stale timeout must not count as attempt 2: {state:?}"
     );
     assert!(
-        store.kernel.execution.pool.contains(instance_id).await,
-        "B's failed spawn leaves its pool entry for teardown, not A's cleanup"
+        !store.kernel.execution.pool.contains(instance_id).await,
+        "B's failed spawn tears down its own pool entry; A's stale timeout contributed nothing"
     );
     std::fs::remove_dir_all(fixture_dir).ok();
 }
