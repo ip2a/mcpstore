@@ -7,7 +7,10 @@ alive.
 
 MCPSTORE_FIXTURE_DISCOVER: "error" — answer `server/discover` with a JSON-RPC
 error and exit naturally (the failed first attempt of a fallback pair);
-anything else answers discovery properly (the fallback successor mode).
+"error-stay" — answer `server/discover` with a JSON-RPC error and KEEP
+reading stdin (a same-transport fallback gets its initialize rejected by
+this same process); anything else answers discovery properly (the fallback
+successor mode).
 MCPSTORE_FIXTURE_INITIALIZE: "error" — answer `initialize` with -32601 and
 park (the fallback-incompatible successor; the connect error path kills it).
 """
@@ -49,6 +52,13 @@ def handle(message):
     if method is None or request_id is None:
         return
 
+    if method == "server/discover" and discover_mode == "error-stay":
+        # Same-transport double reject: answer the discover probe with a
+        # JSON-RPC error and KEEP the connection open, so a client whose
+        # fallback reuses the transport gets its `initialize` rejected by
+        # this same process.
+        error_reply(request_id, -32601, "fixture rejects discovery")
+        return
     if method == "initialize":
         if initialize_mode == "error":
             error_reply(request_id, -32601, "fixture rejects initialize")
@@ -63,7 +73,7 @@ def handle(message):
             },
         }
         send(respond)
-    elif method == "server/discover":
+    elif method == "server/discover" and discover_mode != "error-stay":
         if discover_mode == "error":
             error_reply(request_id, -32601, "fixture rejects discovery")
             sys.stdout.flush()

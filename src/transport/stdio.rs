@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-use std::fmt::Display;
 use std::io;
 use std::pin::Pin;
 use std::sync::{
@@ -1227,8 +1226,14 @@ pub(super) async fn connect(
             } else {
                 &[]
             };
+            let classified = crate::transport::handshake_error(config.handshake_mode(), err);
+            // The classified message — not rmcp's outer Display — frames the
+            // detail: a fallback failure's two phase reasons and its JSON-RPC
+            // code live in the classification, and the raw outer text would
+            // reduce the whole attempt to "discover and legacy initialize
+            // both failed".
             let detail = format_stdio_connect_failure(
-                &err,
+                classified.message(),
                 error_tail,
                 child_exited,
                 peer_responded,
@@ -1246,7 +1251,6 @@ pub(super) async fn connect(
             // Preserve rmcp's structured classification (fallback-eligible
             // handshake codes survive); swap only the message for the
             // user-facing detail with the child's stderr tail.
-            let classified = crate::transport::handshake_error(config.handshake_mode(), err);
             // A failed connect must not leave the service process tree behind:
             // one termination request kills and reaps before the error
             // surfaces, whether the handshake failed on a live process or the
@@ -1282,7 +1286,7 @@ pub(super) async fn connect(
 /// this attempt's teardown or the server quitting after answering — never
 /// a startup crash.
 fn format_stdio_connect_failure(
-    handshake_error: &impl Display,
+    reason: &str,
     stderr_tail: &[String],
     child_exited: bool,
     peer_responded: bool,
@@ -1311,7 +1315,7 @@ fn format_stdio_connect_failure(
     // Process alive, or the peer demonstrably spoke the protocol — a real
     // handshake/protocol failure, with any observed exit as a secondary
     // note.
-    let mut detail = format!("MCP handshake failed: {handshake_error}");
+    let mut detail = format!("MCP handshake failed: {reason}");
     if child_exited {
         detail.push_str(
             "\n  (the service process exited during the failed attempt, after a \
@@ -1387,7 +1391,7 @@ fn extract_startup_cause(lines: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_startup_cause, LaunchReceipts, LaunchOutcome, ObservedStdout, Termination};
+    use super::{extract_startup_cause, LaunchReceipts, LaunchOutcome, McpClient, ObservedStdout, StdioProcess, Termination};
     use crate::identity::InstanceId;
     use crate::store::{CoreDiagnosticsOptions, CoreStdioStderrOptions};
     use crate::telemetry::{bind_jsonrpc_trace, CallTrace};
@@ -1526,6 +1530,176 @@ mod tests {
     }
 
 
+    /// Build a ServerConfig against the handshake-fallback fixture with a
+    /// protocol pin that carries the legacy initialize handshake, so the
+    /// rmcp Auto mode can run its internal discover→initialize fallback on
+    /// ONE transport (one process). Every process logs its pid.
+    #[cfg(unix)]
+    fn auto_fallback_config(
+        discover: &str,
+        initialize: &str,
+        pid_log: &std::path::Path,
+    ) -> crate::config::ServerConfig {
+        use crate::config::{McpStoreExtension, ProtocolVersionPin, ServerConfig};
+        use std::collections::HashMap;
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("satellite/cli/tests/fixtures/handshake_fallback_server.py");
+        let mut env = HashMap::new();
+        env.insert(
+            "MCPSTORE_FIXTURE_PID_LOG".to_string(),
+            pid_log.display().to_string(),
+        );
+        env.insert("MCPSTORE_FIXTURE_DISCOVER".to_string(), discover.to_string());
+        env.insert(
+            "MCPSTORE_FIXTURE_INITIALIZE".to_string(),
+            initialize.to_string(),
+        );
+        ServerConfig {
+            command: Some("python3".to_string()),
+            args: vec![script.display().to_string()],
+            env,
+            transport: Some("stdio".to_string()),
+            mcpstore: Some(McpStoreExtension {
+                scopes: crate::config::ScopeDeclarations::store_only(),
+                lifecycle: None,
+                handshake_mode: Some(crate::config::HandshakeMode::Auto),
+                protocol_version: Some(
+                    serde_json::from_str::<ProtocolVersionPin>("\"2025-06-18\"").unwrap(),
+                ),
+                revision: 1,
+                extra: Default::default(),
+            }),
+            ..ServerConfig::default()
+        }
+    }
+
+    #[cfg(unix)]
+    async fn auto_fallback_connect(
+        config: &crate::config::ServerConfig,
+        instance_id: crate::identity::InstanceId,
+    ) -> crate::error::Result<(McpClient, StdioProcess)> {
+        use crate::events::EventBus;
+        use crate::registry::ServiceRegistry;
+        use crate::transport::handler::McpStoreClientHandler;
+        let handler =
+            McpStoreClientHandler::new(instance_id, ServiceRegistry::new(), EventBus::new());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            super::connect(
+                "stdio-auto-fallback-test",
+                "transport-tests",
+                config,
+                handler,
+                instance_id,
+                1,
+                None,
+                None,
+                true,
+                CoreDiagnosticsOptions::default().stdio_stderr,
+                &LaunchReceipts::new(),
+            ),
+        )
+        .await
+        .expect("the auto fallback must settle promptly")
+    }
+
+    /// Same-PID double reject (Auto mode): the peer answers `server/discover`
+    /// with `-32601` (a legacy verdict) and then rejects the same
+    /// transport's `initialize` — ONE process, both phases answered. The
+    /// failure must carry BOTH phase reasons and the RPC code, and never a
+    /// startup-crash story.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn same_pid_double_reject_reports_both_phase_reasons() {
+        let dir = std::env::temp_dir().join(format!("rr02-double-reject-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_log = dir.join("pids.log");
+        let instance_id = instance();
+        let config = auto_fallback_config("error-stay", "error", &pid_log);
+        let error = match auto_fallback_connect(&config, instance_id).await {
+            Ok(_) => panic!("a double reject cannot complete the handshake"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("handshake failed after fallback"),
+            "the fallback framing must lead: {message}"
+        );
+        assert!(
+            message.contains("discover") && message.contains("initialize"),
+            "both phase reasons must appear: {message}"
+        );
+        assert!(
+            message.contains("-32601"),
+            "the rejection's RPC code must ride along: {message}"
+        );
+        assert!(
+            !message.contains("exited during startup"),
+            "a peer that answered both phases is not a startup crash: {message}"
+        );
+        assert!(
+            matches!(
+                error.context(),
+                crate::error::ErrorContext::Handshake { rpc_code: Some(-32601), .. }
+            ),
+            "the structured context carries the rejection code: {error:?}"
+        );
+        let pids: Vec<u32> = std::fs::read_to_string(&pid_log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        assert_eq!(pids.len(), 1, "rmcp's Auto fallback reuses one process: {pids:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Reject-then-close (Auto mode): the peer answers `server/discover`
+    /// with `-32601` and exits; the same-transport fallback then hits a
+    /// closed connection. The discover answer still proves the exchange
+    /// happened — the failure must name the discover rejection (not
+    /// "never reached the MCP handshake") and keep the exit as a secondary
+    /// note.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reject_then_close_names_the_discover_answer_not_a_startup_crash() {
+        let dir = std::env::temp_dir().join(format!("rr02-reject-close-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_log = dir.join("pids.log");
+        let instance_id = instance();
+        let config = auto_fallback_config("error", "ok", &pid_log);
+        let error = match auto_fallback_connect(&config, instance_id).await {
+            Ok(_) => panic!("a reject-then-close cannot complete the handshake"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("discover"),
+            "the discover phase's answer must be named: {message}"
+        );
+        assert!(
+            !message.contains("never reached the MCP handshake"),
+            "a peer that answered discover did reach the handshake: {message}"
+        );
+        assert!(
+            message.contains("after a protocol response was received"),
+            "the observed exit stays a secondary note once the peer spoke: {message}"
+        );
+        assert!(
+            matches!(
+                error.context(),
+                crate::error::ErrorContext::Handshake { rpc_code: Some(-32601), .. }
+            ),
+            "the discover rejection's RPC code survives: {error:?}"
+        );
+        let pids: Vec<u32> = std::fs::read_to_string(&pid_log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        assert_eq!(pids.len(), 1, "one process: discover answer then exit: {pids:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A JSON-RPC error reply to the handshake is a protocol response, not
     /// a startup crash: the peer demonstrably speaks the protocol, so the
     /// real rejection leads. The old classification folded every observed
@@ -1583,6 +1757,13 @@ mod tests {
         assert!(
             message.contains("MCP handshake failed"),
             "a protocol rejection keeps the handshake framing: {message}"
+        );
+        assert!(
+            matches!(
+                error.context(),
+                crate::error::ErrorContext::Handshake { rpc_code: Some(-32601), .. }
+            ),
+            "the direct rejection's RPC code reaches the structured context: {error:?}"
         );
     }
 

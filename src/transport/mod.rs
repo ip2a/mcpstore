@@ -132,8 +132,11 @@ pub(crate) fn handshake_peer_responded(error: &rmcp::service::ClientInitializeEr
         | ClientInitializeError::UncorrelatedErrorResponse { .. }
         | ClientInitializeError::NoCompatibleProtocolVersion { .. }
         | ClientInitializeError::JsonRpcError(_) => true,
-        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
-            handshake_peer_responded(fallback)
+        // Either phase answering proves the exchange happened: a discover
+        // rejection followed by a fallback-phase close is still a peer that
+        // spoke the protocol, never a startup crash.
+        ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
+            handshake_peer_responded(discover) || handshake_peer_responded(fallback)
         }
         _ => false,
     }
@@ -197,15 +200,24 @@ pub(crate) fn handshake_error(
         }
         // rmcp's Auto already exhausted discover→initialize internally;
         // re-falling back would be a third attempt, so classify as a
-        // generic handshake failure (Retry policy, not fallback).
+        // generic handshake failure (Retry policy, not fallback). Both
+        // phase reasons and the first available JSON-RPC code ride along:
+        // a peer that answered the discover probe is not a blank failure.
         ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
+            let phase_rpc = |phase: &rmcp::service::ClientInitializeError| match phase {
+                rmcp::service::ClientInitializeError::JsonRpcError(data) => Some(data.code.0),
+                _ => None,
+            };
+            let rpc_code = phase_rpc(discover)
+                .or_else(|| phase_rpc(fallback))
+                .map(i64::from);
             return Error::new(
                     FailureCode::HandshakeFailed,
                     format!("handshake failed after fallback (discover: {discover}; initialize: {fallback})"),
                 )
                 .with_context(ErrorContext::Handshake {
                     mode,
-                    rpc_code: None,
+                    rpc_code,
                     expected_id: None,
                     received_id: None,
                 })
@@ -225,7 +237,7 @@ pub(crate) fn handshake_error(
         #[allow(unreachable_patterns)]
         _ => (FailureCode::HandshakeFailed, None, None, None),
     };
-    Error::new(code, format!("HTTP MCP handshake failed: {error}"))
+    Error::new(code, format!("MCP handshake failed: {error}"))
         .with_context(ErrorContext::Handshake {
             mode,
             rpc_code: rpc_code.map(i64::from),
