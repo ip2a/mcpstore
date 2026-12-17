@@ -277,11 +277,11 @@ mod tests {
         let created = control.create(initial()).await.unwrap();
         let instance_id = created.instance_id;
         control
-            .dispatch(instance_id, ServiceStateEvent::StartRequested { attempt: 0 }, 2)
+            .dispatch(instance_id, ServiceStateEvent::StartRequested, 2)
             .await
             .unwrap();
         control
-            .dispatch(instance_id, ServiceStateEvent::TransportConnected { attempt: 0 }, 3)
+            .dispatch(instance_id, ServiceStateEvent::TransportConnected, 3)
             .await
             .unwrap();
 
@@ -309,7 +309,7 @@ mod tests {
         let (manager, event_bus) = manager();
         let state = manager.create(initial()).await.unwrap();
         let current = manager
-            .dispatch(state.instance_id, ServiceStateEvent::StartRequested { attempt: 0 }, 2)
+            .dispatch(state.instance_id, ServiceStateEvent::StartRequested, 2)
             .await
             .unwrap();
         assert_eq!(current.phase, RuntimePhase::Starting);
@@ -328,11 +328,11 @@ mod tests {
         let state = manager.create(initial()).await.unwrap();
         let id = state.instance_id;
         manager
-            .dispatch(id, ServiceStateEvent::StartRequested { attempt: 4 }, 2)
+            .dispatch(id, ServiceStateEvent::AttributedStartRequested { attempt: 4 }, 2)
             .await
             .unwrap();
         let verdict = || {
-            ServiceStateEvent::AttemptFailed {
+            ServiceStateEvent::AttributedAttemptFailed {
                 failure: crate::state::FailureInfo::from_error(
                     crate::state::FailurePhase::Transport,
                     &crate::error::Error::new(
@@ -372,7 +372,7 @@ mod tests {
         let (manager, _) = manager();
         let state = manager.create(initial()).await.unwrap();
         let result = manager
-            .dispatch(state.instance_id, ServiceStateEvent::TransportConnected { attempt: 0 }, 2)
+            .dispatch(state.instance_id, ServiceStateEvent::TransportConnected, 2)
             .await;
         assert!(matches!(
             result,
@@ -389,7 +389,7 @@ mod tests {
             let manager = manager.clone();
             async move {
                 manager
-                    .dispatch(state.instance_id, ServiceStateEvent::StartRequested { attempt: 0 }, 2)
+                    .dispatch(state.instance_id, ServiceStateEvent::StartRequested, 2)
                     .await
             }
         });
@@ -438,7 +438,7 @@ mod tests {
         let result = manager
             .dispatch(
                 state.instance_id,
-                ServiceStateEvent::StartRequested { attempt: 1 },
+                ServiceStateEvent::AttributedStartRequested { attempt: 1 },
                 2,
             )
             .await;

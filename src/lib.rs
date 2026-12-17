@@ -89,12 +89,13 @@ pub use session::{
 
 // Facade re-exports: transport
 pub use transport::{
-    ContentItem, DiscoveredPrompt, DiscoveredResource, DiscoveredResourceTemplate, DiscoveredTool,
-    McpCompletion, McpCompletionReference, McpCompletionRequest, McpElicitationRequest,
-    McpElicitationRequestKind, McpElicitationResponseError, McpElicitationSession,
-    McpElicitationSessionOptions, McpExecutionOptions, McpExecutionProgress, McpExecutionUpdate,
-    McpServerCapabilities, McpServerImplementation, McpServerMetadata, McpTask, McpTaskRecord,
-    McpTaskStatus, McpToolExecution, McpToolExecutionHandle, ToolCallResult,
+    ConnectionPool, ContentItem, DiscoveredPrompt, DiscoveredResource, DiscoveredResourceTemplate,
+    DiscoveredTool, LaunchOutcome, LaunchReceipts, McpCompletion, McpCompletionReference,
+    McpCompletionRequest, McpElicitationRequest, McpElicitationRequestKind,
+    McpElicitationResponseError, McpElicitationSession, McpElicitationSessionOptions,
+    McpExecutionOptions, McpExecutionProgress, McpExecutionUpdate, McpServerCapabilities,
+    McpServerImplementation, McpServerMetadata, McpTask, McpTaskRecord, McpTaskStatus,
+    McpToolExecution, McpToolExecutionHandle, ToolCallResult,
 };
 
 // Facade re-exports: execution service

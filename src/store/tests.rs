@@ -1152,7 +1152,7 @@ async fn db_source_hydrates_definition_instance_tools_and_status() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::StartRequested { attempt: 0 },
+            crate::state::ServiceStateEvent::StartRequested,
             1,
         )
         .await
@@ -1163,7 +1163,7 @@ async fn db_source_hydrates_definition_instance_tools_and_status() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::TransportConnected { attempt: 0 },
+            crate::state::ServiceStateEvent::TransportConnected,
             2,
         )
         .await
@@ -5397,7 +5397,7 @@ async fn connect_budget_cleanup_adjudicates_without_the_gate() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::StartRequested { attempt: 1 },
+            crate::state::ServiceStateEvent::AttributedStartRequested { attempt: 1 },
             MCPStore::now_timestamp(),
         )
         .await
@@ -5451,7 +5451,7 @@ async fn connect_budget_cleanup_leaves_superseded_attempts_state_alone() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::StartRequested { attempt: 1 },
+            crate::state::ServiceStateEvent::AttributedStartRequested { attempt: 1 },
             MCPStore::now_timestamp(),
         )
         .await
@@ -5899,7 +5899,7 @@ async fn connect_budget_cleanup_tears_down_an_uncommitted_transport() {
         .kernel
         .execution
         .pool
-        .connect(instance_id, &crate::transport::LaunchReceipts::new())
+.connect(instance_id)
         .await
         .expect("the transport itself must connect");
     assert!(store.kernel.execution.pool.is_connected(instance_id).await);
@@ -5919,7 +5919,7 @@ async fn connect_budget_cleanup_tears_down_an_uncommitted_transport() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::StartRequested { attempt: 0 },
+            crate::state::ServiceStateEvent::StartRequested,
             MCPStore::now_timestamp(),
         )
         .await
@@ -6034,7 +6034,7 @@ async fn timed_out_teardown_without_an_entry_removes_nothing() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::StartRequested { attempt: 0 },
+            crate::state::ServiceStateEvent::StartRequested,
             MCPStore::now_timestamp(),
         )
         .await
@@ -6202,7 +6202,7 @@ async fn busy_connection_mutex_cannot_stall_the_boundary() {
     let handshake = {
         let pool = pool.clone();
         let receipts = crate::transport::LaunchReceipts::new();
-        tokio::spawn(async move { pool.connect(instance_id, &receipts).await })
+        tokio::spawn(async move { pool.connect_with_launches(instance_id, &receipts).await })
     };
     // Wait until the mutex is actually held by the handshake. A plain
     // poll loop here must yield on every pass, or the spawned task is
@@ -6282,7 +6282,7 @@ async fn hard_timeout_reports_the_phase_the_span_was_cancelled_in() {
             .state
             .dispatch(
                 instance_id,
-                crate::state::ServiceStateEvent::StartRequested { attempt: 0 },
+                crate::state::ServiceStateEvent::StartRequested,
                 MCPStore::now_timestamp(),
             )
             .await
@@ -7155,7 +7155,7 @@ async fn reload_fresh_pool_claims_above_the_persisted_attempt() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::StartRequested { attempt: 5 },
+            crate::state::ServiceStateEvent::AttributedStartRequested { attempt: 5 },
             now,
         )
         .await
@@ -7166,7 +7166,7 @@ async fn reload_fresh_pool_claims_above_the_persisted_attempt() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::AttemptFailed {
+            crate::state::ServiceStateEvent::AttributedAttemptFailed {
                 failure: crate::state::FailureInfo::from_error(
                     crate::state::FailurePhase::Transport,
                     &budget_timeout_error(),
@@ -7525,7 +7525,7 @@ async fn connect_backfills_the_parked_verdict_before_claiming() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::StartRequested { attempt: 3 },
+            crate::state::ServiceStateEvent::AttributedStartRequested { attempt: 3 },
             MCPStore::now_timestamp(),
         )
         .await
@@ -9071,7 +9071,7 @@ async fn connect_rebuilds_an_uncommitted_pool_entry_instead_of_reusing_it() {
         .kernel
         .execution
         .pool
-        .connect(instance_id, &crate::transport::LaunchReceipts::new())
+.connect(instance_id)
         .await
         .expect("the transport itself must connect");
     store
@@ -9080,7 +9080,7 @@ async fn connect_rebuilds_an_uncommitted_pool_entry_instead_of_reusing_it() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::StartRequested { attempt: 0 },
+            crate::state::ServiceStateEvent::StartRequested,
             MCPStore::now_timestamp(),
         )
         .await
@@ -9770,7 +9770,7 @@ async fn successful_health_check_records_canonical_health() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::StartRequested { attempt: 0 },
+            crate::state::ServiceStateEvent::StartRequested,
             MCPStore::now_timestamp(),
         )
         .await
@@ -9781,7 +9781,7 @@ async fn successful_health_check_records_canonical_health() {
         .state
         .dispatch(
             instance_id,
-            crate::state::ServiceStateEvent::TransportConnected { attempt: 0 },
+            crate::state::ServiceStateEvent::TransportConnected,
             MCPStore::now_timestamp(),
         )
         .await
@@ -10823,7 +10823,7 @@ mod scoped_contract {
             .state
             .dispatch(
                 instance_id,
-                crate::state::ServiceStateEvent::StartRequested { attempt: 0 },
+                crate::state::ServiceStateEvent::StartRequested,
                 40,
             )
             .await
@@ -10834,7 +10834,7 @@ mod scoped_contract {
             .state
             .dispatch(
                 instance_id,
-                crate::state::ServiceStateEvent::TransportConnected { attempt: 0 },
+                crate::state::ServiceStateEvent::TransportConnected,
                 41,
             )
             .await

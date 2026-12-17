@@ -27,6 +27,7 @@ mod tasks;
 mod telemetry_transport;
 mod tools;
 
+pub use pool::ConnectionPool;
 pub use stdio::{LaunchOutcome, LaunchReceipts};
 #[cfg(test)]
 #[cfg(test)]

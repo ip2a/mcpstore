@@ -234,14 +234,14 @@ async fn test_cache_instance_added_preserves_observed_status_on_upsert() {
         .kernel
         .control
         .state
-        .dispatch(instance_id, ServiceStateEvent::StartRequested { attempt: 0 }, 201)
+        .dispatch(instance_id, ServiceStateEvent::StartRequested, 201)
         .await
         .unwrap();
     store
         .kernel
         .control
         .state
-        .dispatch(instance_id, ServiceStateEvent::TransportConnected { attempt: 0 }, 202)
+        .dispatch(instance_id, ServiceStateEvent::TransportConnected, 202)
         .await
         .unwrap();
     store

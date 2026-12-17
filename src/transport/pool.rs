@@ -349,7 +349,54 @@ impl ConnectionPool {
         self.connections.read().await.get(&instance_id).cloned()
     }
 
-    pub async fn connect(
+    /// The public connect: connect an instance by identity alone. The pool
+    /// owns the launches this call starts — their receipts settle before
+    /// the result returns (unclaimed leftovers on success, everything on
+    /// failure), and a disposal anomaly is logged, never silent.
+    ///
+    /// # Examples
+    ///
+    /// External callers never pass launch bookkeeping:
+    ///
+    /// ```no_run
+    /// # use mcpstore::{ConnectionPool, ServiceInstanceKey, ScopeRef};
+    /// # async fn demo(pool: ConnectionPool) -> mcpstore::error::Result<()> {
+    /// let instance = ServiceInstanceKey::new("demo", ScopeRef::Store).instance_id();
+    /// pool.connect(instance).await
+    /// # }
+    /// ```
+    pub async fn connect(&self, instance_id: InstanceId) -> Result<()> {
+        let launches = crate::transport::LaunchReceipts::default();
+        let result = self.connect_with_launches(instance_id, &launches).await;
+        // Settle what this entry started: unclaimed leftovers when the
+        // connect succeeded (the claimed winner belongs to the live
+        // connection), every launch when it failed.
+        let outcomes = if result.is_ok() {
+            launches
+                .settle_unclaimed(std::time::Instant::now() + std::time::Duration::from_secs(3))
+                .await
+        } else {
+            launches
+                .settle_all(std::time::Instant::now() + std::time::Duration::from_secs(3))
+                .await
+        };
+        for (launch, epoch, outcome) in outcomes {
+            if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
+                tracing::error!(
+                    %instance_id,
+                    launch,
+                    epoch,
+                    %detail,
+                    "[POOL] launch disposal failed under the public connect entry"
+                );
+            }
+        }
+        result
+    }
+
+    /// The attributed connect: the caller brings the attempt's receipts so
+    /// a budget boundary can settle exactly this attempt's launches.
+    pub(crate) async fn connect_with_launches(
         &self,
         instance_id: InstanceId,
         launches: &crate::transport::LaunchReceipts,

@@ -215,26 +215,41 @@ pub enum RecoveryDecision {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum ServiceStateEvent {
-    /// A connect attempt claimed the instance for a fresh start (or an
-    /// unattributed path wants the desired state flipped to Running). The
-    /// attempt number stamps [`ServiceState::connect_attempt`].
-    StartRequested {
-        attempt: u64,
-    },
+    /// An unattributed caller wants the desired state flipped to Running.
+    /// The legacy constructor and JSON shape: no ownership floor is
+    /// stamped, so nothing about this event participates in attempt
+    /// attribution or stale-verdict rejection.
+    StartRequested,
     StopRequested,
     StopFailed(FailureInfo),
-    /// The transport came up under `attempt`; stamps the ownership floor.
-    TransportConnected {
-        attempt: u64,
-    },
+    /// The transport came up under an unattributed path. Legacy shape: no
+    /// ownership floor is stamped.
+    TransportConnected,
     TransportStopped,
     TransportFailed(FailureInfo),
+    /// A failed attempt plus its recovery verdict, applied atomically —
+    /// the legacy unattributed shape: always applies, no attempt
+    /// attribution, no stale-verdict rejection.
+    AttemptFailed {
+        failure: FailureInfo,
+        recovery: RecoveryDecision,
+    },
+    /// A connect attempt claimed the instance for a fresh start. The
+    /// attempt number stamps [`ServiceState::connect_attempt`] — the
+    /// ownership floor every later adjudication reads.
+    AttributedStartRequested {
+        attempt: u64,
+    },
+    /// The transport came up under `attempt`; stamps the ownership floor.
+    AttributedTransportConnected {
+        attempt: u64,
+    },
     /// A failed connect/recovery attempt plus its recovery verdict, applied
     /// atomically: one state version carries failure and decision together.
     /// `connect_attempt` is the attribution: 0 = unattributed (tool
     /// invocation paths), anything else must be at least the state's
     /// current attempt to land.
-    AttemptFailed {
+    AttributedAttemptFailed {
         failure: FailureInfo,
         recovery: RecoveryDecision,
         connect_attempt: u64,
@@ -329,7 +344,18 @@ impl ServiceState {
         now: i64,
     ) -> Result<bool, ServiceStateError> {
         match event {
-            ServiceStateEvent::StartRequested { attempt } => {
+            ServiceStateEvent::StartRequested => {
+                // Legacy unattributed start: the desired state flips, but
+                // no ownership floor is stamped.
+                self.desired = DesiredState::Running;
+                self.phase = RuntimePhase::Starting;
+                self.health = HealthState::Unknown;
+                self.health_metrics = HealthMetrics::default();
+                self.last_observed_at = None;
+                self.recovery = RecoveryState::Idle;
+                self.failure = None;
+            }
+            ServiceStateEvent::AttributedStartRequested { attempt } => {
                 self.connect_attempt = self.connect_attempt.max(attempt);
                 self.desired = DesiredState::Running;
                 self.phase = RuntimePhase::Starting;
@@ -356,7 +382,20 @@ impl ServiceState {
                 self.phase = RuntimePhase::Running;
                 self.failure = Some(failure);
             }
-            ServiceStateEvent::TransportConnected { attempt } => {
+            ServiceStateEvent::TransportConnected => {
+                // Legacy unattributed transport: the phase flips, but no
+                // ownership floor is stamped.
+                self.require_running("transport_connected")?;
+                self.phase = RuntimePhase::Running;
+                self.health = HealthState::Unknown;
+                self.health_metrics = HealthMetrics::default();
+                self.last_observed_at = None;
+                if !matches!(self.recovery, RecoveryState::Probing { .. }) {
+                    self.recovery = RecoveryState::Idle;
+                }
+                self.failure = None;
+            }
+            ServiceStateEvent::AttributedTransportConnected { attempt } => {
                 self.require_running("transport_connected")?;
                 self.connect_attempt = self.connect_attempt.max(attempt);
                 self.phase = RuntimePhase::Running;
@@ -387,7 +426,30 @@ impl ServiceState {
                 self.tools.status = ToolsStatus::Stale;
                 self.failure = Some(failure);
             }
-            ServiceStateEvent::AttemptFailed {
+            ServiceStateEvent::AttemptFailed { failure, recovery } => {
+                // Legacy unattributed verdict: always applies — no dedup,
+                // no staleness gate, no floor bump.
+                self.require_running("attempt_failed")?;
+                self.phase = RuntimePhase::Stopped;
+                self.health = HealthState::Unhealthy;
+                self.tools.status = ToolsStatus::Stale;
+                self.failure = Some(failure);
+                match recovery {
+                    RecoveryDecision::Scheduled {
+                        attempt,
+                        retry_at,
+                        hard_deadline,
+                    } => self.recovery = RecoveryState::Waiting {
+                        attempt,
+                        retry_at,
+                        hard_deadline,
+                    },
+                    RecoveryDecision::Exhausted { attempts } => {
+                        self.recovery = RecoveryState::Exhausted { attempts };
+                    }
+                }
+            }
+            ServiceStateEvent::AttributedAttemptFailed {
                 failure,
                 recovery,
                 connect_attempt,
@@ -633,11 +695,11 @@ mod tests {
     fn attempt_failed_refuses_verdicts_older_than_the_current_attempt() {
         let mut unattributed = state(DesiredState::Running);
         unattributed
-            .apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2)
+            .apply(ServiceStateEvent::StartRequested, 2)
             .unwrap();
         unattributed
             .apply(
-                ServiceStateEvent::AttemptFailed {
+                ServiceStateEvent::AttributedAttemptFailed {
                     failure: failure(FailurePhase::Health, true),
                     recovery: RecoveryDecision::Exhausted { attempts: 1 },
                     connect_attempt: 0,
@@ -649,12 +711,12 @@ mod tests {
 
         let mut state = state(DesiredState::Running);
         state
-            .apply(ServiceStateEvent::StartRequested { attempt: 2 }, 2)
+            .apply(ServiceStateEvent::AttributedStartRequested { attempt: 2 }, 2)
             .unwrap();
         assert_eq!(state.connect_attempt, 2);
 
         let refused = state.apply(
-            ServiceStateEvent::AttemptFailed {
+            ServiceStateEvent::AttributedAttemptFailed {
                 failure: failure(FailurePhase::Transport, true),
                 recovery: RecoveryDecision::Exhausted { attempts: 1 },
                 connect_attempt: 1,
@@ -673,7 +735,7 @@ mod tests {
 
         state
             .apply(
-                ServiceStateEvent::AttemptFailed {
+                ServiceStateEvent::AttributedAttemptFailed {
                     failure: failure(FailurePhase::Transport, true),
                     recovery: RecoveryDecision::Exhausted { attempts: 1 },
                     connect_attempt: 2,
@@ -692,11 +754,11 @@ mod tests {
     fn duplicate_attempt_verdict_is_a_no_op() {
         let mut state = state(DesiredState::Running);
         state
-            .apply(ServiceStateEvent::StartRequested { attempt: 3 }, 2)
+            .apply(ServiceStateEvent::AttributedStartRequested { attempt: 3 }, 2)
             .unwrap();
         state
             .apply(
-                ServiceStateEvent::AttemptFailed {
+                ServiceStateEvent::AttributedAttemptFailed {
                     failure: failure(FailurePhase::Tools, true),
                     recovery: RecoveryDecision::Scheduled {
                         attempt: 2,
@@ -713,7 +775,7 @@ mod tests {
 
         let reapplied = state
             .apply(
-                ServiceStateEvent::AttemptFailed {
+                ServiceStateEvent::AttributedAttemptFailed {
                     failure: failure(FailurePhase::Start, false),
                     recovery: RecoveryDecision::Exhausted { attempts: 9 },
                     connect_attempt: 3,
@@ -738,9 +800,9 @@ mod tests {
     #[test]
     fn service_becomes_ready_only_after_transport_health_and_tools() {
         let mut state = state(DesiredState::Running);
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 2).unwrap();
         state
-            .apply(ServiceStateEvent::TransportConnected { attempt: 0 }, 3)
+            .apply(ServiceStateEvent::TransportConnected, 3)
             .unwrap();
         state
             .apply(ServiceStateEvent::ToolSyncSucceeded { tools: vec![] }, 4)
@@ -762,9 +824,9 @@ mod tests {
     #[test]
     fn degraded_service_remains_ready() {
         let mut state = state(DesiredState::Running);
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 2).unwrap();
         state
-            .apply(ServiceStateEvent::TransportConnected { attempt: 0 }, 3)
+            .apply(ServiceStateEvent::TransportConnected, 3)
             .unwrap();
         state
             .apply(ServiceStateEvent::ToolSyncSucceeded { tools: vec![] }, 4)
@@ -785,7 +847,7 @@ mod tests {
     #[test]
     fn stop_clears_recovery_and_readiness() {
         let mut state = state(DesiredState::Running);
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 2).unwrap();
         state
             .apply(
                 ServiceStateEvent::RecoveryScheduled {
@@ -805,9 +867,9 @@ mod tests {
     #[test]
     fn failed_stop_preserves_desired_stop_and_running_transport() {
         let mut state = state(DesiredState::Running);
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 2).unwrap();
         state
-            .apply(ServiceStateEvent::TransportConnected { attempt: 0 }, 3)
+            .apply(ServiceStateEvent::TransportConnected, 3)
             .unwrap();
         state.apply(ServiceStateEvent::StopRequested, 4).unwrap();
         state
@@ -825,9 +887,9 @@ mod tests {
     #[test]
     fn unexpected_transport_loss_is_not_a_desired_stop() {
         let mut state = state(DesiredState::Running);
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 2).unwrap();
         state
-            .apply(ServiceStateEvent::TransportConnected { attempt: 0 }, 3)
+            .apply(ServiceStateEvent::TransportConnected, 3)
             .unwrap();
         state
             .apply(
@@ -843,7 +905,7 @@ mod tests {
     #[test]
     fn recovery_must_wait_before_probing() {
         let mut state = state(DesiredState::Running);
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 2).unwrap();
         let error = state
             .apply(ServiceStateEvent::RecoveryProbeStarted { attempt: 1 }, 3)
             .unwrap_err();
@@ -853,7 +915,7 @@ mod tests {
     #[test]
     fn recovery_probe_preserves_probing_until_explicit_success() {
         let mut state = state(DesiredState::Running);
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 2).unwrap();
         state
             .apply(
                 ServiceStateEvent::RecoveryScheduled {
@@ -868,7 +930,7 @@ mod tests {
             .apply(ServiceStateEvent::RecoveryProbeStarted { attempt: 1 }, 4)
             .unwrap();
         state
-            .apply(ServiceStateEvent::TransportConnected { attempt: 0 }, 5)
+            .apply(ServiceStateEvent::TransportConnected, 5)
             .unwrap();
         assert!(matches!(state.recovery, RecoveryState::Probing { .. }));
         state
@@ -880,7 +942,7 @@ mod tests {
     #[test]
     fn failed_recovery_probe_cannot_be_marked_successful_before_running() {
         let mut state = state(DesiredState::Running);
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 2).unwrap();
         state
             .apply(
                 ServiceStateEvent::RecoveryScheduled {
@@ -928,9 +990,9 @@ mod tests {
             AuthState::Unauthenticated,
             1,
         );
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 2).unwrap();
         state
-            .apply(ServiceStateEvent::TransportConnected { attempt: 0 }, 3)
+            .apply(ServiceStateEvent::TransportConnected, 3)
             .unwrap();
         state
             .apply(ServiceStateEvent::ToolSyncSucceeded { tools: vec![] }, 4)
@@ -958,7 +1020,7 @@ mod tests {
     #[test]
     fn auth_status_write_preserves_connect_failure() {
         let mut state = state(DesiredState::Running);
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 2).unwrap();
         state
             .apply(
                 ServiceStateEvent::TransportFailed(failure(FailurePhase::Transport, true)),
@@ -993,7 +1055,7 @@ mod tests {
     #[test]
     fn exhausted_recovery_requires_manual_start_to_clear() {
         let mut state = state(DesiredState::Running);
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 2).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 2).unwrap();
         state
             .apply(
                 ServiceStateEvent::RecoveryExhausted {
@@ -1017,8 +1079,70 @@ mod tests {
                 4,
             )
             .is_err());
-        state.apply(ServiceStateEvent::StartRequested { attempt: 0 }, 5).unwrap();
+        state.apply(ServiceStateEvent::StartRequested, 5).unwrap();
         assert_eq!(state.recovery, RecoveryState::Idle);
         assert_eq!(state.phase, RuntimePhase::Starting);
+    }
+
+    /// The pre-attribution JSON wire shapes must keep reading as the
+    /// legacy unattributed variants — persisted journals written before
+    /// the Attributed* split stay loadable, and they must land with
+    /// legacy semantics (no ownership floor, always-apply verdicts).
+    #[test]
+    fn legacy_event_json_shapes_still_deserialize_as_unattributed() {
+        let start: ServiceStateEvent =
+            serde_json::from_value(serde_json::json!({"type": "start_requested"})).unwrap();
+        assert_eq!(start, ServiceStateEvent::StartRequested);
+        let connected: ServiceStateEvent =
+            serde_json::from_value(serde_json::json!({"type": "transport_connected"})).unwrap();
+        assert_eq!(connected, ServiceStateEvent::TransportConnected);
+
+        let failure_json = serde_json::to_value(failure(FailurePhase::Transport, true)).unwrap();
+        let verdict: ServiceStateEvent = serde_json::from_value(serde_json::json!({
+            "type": "attempt_failed",
+            "data": {
+                "failure": failure_json,
+                "recovery": {"status": "exhausted", "attempts": 3},
+            },
+        }))
+        .unwrap();
+        assert!(matches!(verdict, ServiceStateEvent::AttemptFailed { .. }));
+
+        // Legacy constructor semantics: no floor is stamped, and the
+        // verdict always applies — re-delivering the same verdict is not
+        // deduplicated away the way attributed verdicts are.
+        let mut legacy = state(DesiredState::Running);
+        legacy.apply(ServiceStateEvent::StartRequested, 2).unwrap();
+        assert_eq!(legacy.connect_attempt, 0);
+        legacy.apply(ServiceStateEvent::TransportConnected, 3).unwrap();
+        assert_eq!(legacy.connect_attempt, 0);
+        assert_eq!(legacy.phase, RuntimePhase::Running);
+
+        let verdict = || {
+            ServiceStateEvent::AttemptFailed {
+                failure: failure(FailurePhase::Transport, true),
+                recovery: RecoveryDecision::Exhausted { attempts: 1 },
+            }
+        };
+        legacy.apply(verdict(), 4).unwrap();
+        assert_eq!(legacy.phase, RuntimePhase::Stopped);
+        assert_eq!(legacy.connect_attempt, 0);
+        assert!(legacy.apply(verdict(), 5).unwrap(), "legacy verdicts always re-apply");
+
+        // The same payload WITH attribution dedups against itself, pinning
+        // that the split variants — not the payload — carry the semantics.
+        let mut attributed = state(DesiredState::Running);
+        attributed
+            .apply(ServiceStateEvent::AttributedStartRequested { attempt: 2 }, 2)
+            .unwrap();
+        let attributed_verdict = || {
+            ServiceStateEvent::AttributedAttemptFailed {
+                failure: failure(FailurePhase::Transport, true),
+                recovery: RecoveryDecision::Exhausted { attempts: 1 },
+                connect_attempt: 2,
+            }
+        };
+        assert!(attributed.apply(attributed_verdict(), 3).unwrap());
+        assert!(!attributed.apply(attributed_verdict(), 4).unwrap());
     }
 }

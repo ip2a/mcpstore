@@ -326,7 +326,7 @@ impl MCPStore {
                     .state
                     .dispatch(
                         instance_id,
-                        ServiceStateEvent::StartRequested { attempt: 0 },
+                        ServiceStateEvent::StartRequested,
                         Self::now_timestamp(),
                     )
                     .await?;
@@ -347,7 +347,7 @@ impl MCPStore {
                 .state
                 .dispatch(
                     instance_id,
-                    ServiceStateEvent::TransportConnected { attempt: 0 },
+                    ServiceStateEvent::TransportConnected,
                     Self::now_timestamp(),
                 )
                 .await?;
@@ -1235,7 +1235,7 @@ impl MCPStore {
             if service_state.phase != RuntimePhase::Running {
                 self.dispatch_state_in_budget(
                     instance_id,
-                    ServiceStateEvent::TransportConnected {
+                    ServiceStateEvent::AttributedTransportConnected {
                         attempt: attempt.claimed(),
                     },
                 )
@@ -1296,7 +1296,7 @@ impl MCPStore {
                 {
                     self.dispatch_state_in_budget(
                         instance_id,
-                        ServiceStateEvent::StartRequested {
+                        ServiceStateEvent::AttributedStartRequested {
                             attempt: attempt.claimed(),
                         },
                     )
@@ -1310,7 +1310,7 @@ impl MCPStore {
         } else {
             self.dispatch_state_in_budget(
                 instance_id,
-                ServiceStateEvent::StartRequested {
+                ServiceStateEvent::AttributedStartRequested {
                     attempt: attempt.claimed(),
                 },
             )
@@ -1435,7 +1435,7 @@ impl MCPStore {
             self.kernel
                 .execution
                 .pool
-                .connect(instance_id, attempt.launch_receipts()),
+                .connect_with_launches(instance_id, attempt.launch_receipts()),
         )
         .await
         {
@@ -1457,7 +1457,7 @@ impl MCPStore {
         if let Err(error) = self
             .dispatch_state_in_budget(
                 instance_id,
-                ServiceStateEvent::TransportConnected {
+                ServiceStateEvent::AttributedTransportConnected {
                     attempt: attempt.claimed(),
                 },
             )

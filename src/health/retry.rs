@@ -128,7 +128,7 @@ impl MCPStore {
                     .state
                     .dispatch(
                         instance_id,
-                        ServiceStateEvent::StartRequested { attempt: 0 },
+                        ServiceStateEvent::StartRequested,
                         now,
                     )
                     .await?;
@@ -137,7 +137,7 @@ impl MCPStore {
                     .state
                     .dispatch(
                         instance_id,
-                        ServiceStateEvent::TransportConnected { attempt: 0 },
+                        ServiceStateEvent::TransportConnected,
                         now,
                     )
                     .await?;
@@ -215,7 +215,7 @@ impl MCPStore {
             .state
             .dispatch(
                 instance_id,
-                ServiceStateEvent::AttemptFailed {
+                ServiceStateEvent::AttributedAttemptFailed {
                     failure,
                     recovery,
                     connect_attempt,
