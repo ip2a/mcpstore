@@ -504,38 +504,39 @@ impl GatewayRuntime {
         }
     }
 
-    /// Reconcile the daemon's authoritative ledger before acknowledging a
-    /// lifecycle change. The periodic reader shares this lock, so it cannot
-    /// publish a stale mount after a successful deactivation.
-    pub(crate) async fn sync_client(&self, id: &str, active: bool) -> mcpstore::Result<()> {
-        let _update = self.mounts.update.lock().await;
-        let state = client_wire::load_wired_state(&self.mounts.wired_path)?;
-        self.mounts.apply(&state).await.map_err(|error| {
+    /// Build the mount a lifecycle change will commit, from the ledger entry
+    /// it will be persisted with. This is the cancellable part of the change:
+    /// callers run it BEFORE any persistence, so a dropped request leaves the
+    /// ledger, the binding registry and the mount table untouched.
+    pub(crate) async fn build_client_mount(
+        &self,
+        entry: &client_wire::WiredEntry,
+    ) -> mcpstore::Result<(String, LiveMount)> {
+        build_mount(
+            &self.mounts.store,
+            &self.mounts.options,
+            &self.mounts.call_log,
+            entry,
+        )
+        .await
+        .map_err(|error| {
             mcpstore::Error::new(
                 mcpstore::FailureCode::Internal,
-                format!("gateway reconciliation unavailable: {error}"),
+                format!("gateway mount build failed: {error}"),
             )
-        })?;
-        let path = format!("/mcp/{id}");
-        let mounted = self
-            .mounts
-            .mounts
-            .read()
-            .map_err(|_| {
-                mcpstore::Error::new(
-                    mcpstore::FailureCode::Internal,
-                    "Gateway mounts unavailable",
-                )
-            })?
-            .get(&path)
-            .is_some_and(|mount| mount.projection.caller.as_deref() == Some(id));
-        if mounted != active {
-            return Err(mcpstore::Error::new(
-                mcpstore::FailureCode::Internal,
-                format!("Failed to reconcile gateway mount {path}"),
-            ));
-        }
-        Ok(())
+        })
+    }
+
+    /// Commit a mount-table change in one protected section: the update lock
+    /// keeps the periodic reconcile out, and the closure is synchronous, so a
+    /// dropped request can never cancel a half-applied commit — cancellation
+    /// can only land on the awaits BEFORE this call (lock wait, mount build).
+    pub(crate) async fn commit_mounts(
+        &self,
+        commit: impl FnOnce(&MountReconciler) -> mcpstore::Result<()>,
+    ) -> mcpstore::Result<()> {
+        let _update = self.mounts.update.lock().await;
+        commit(&self.mounts)
     }
 
     pub(crate) async fn handle(&self, request: Request<Body>) -> Response {
@@ -554,6 +555,17 @@ impl Drop for GatewayRuntime {
     }
 }
 
+#[cfg(test)]
+impl GatewayRuntime {
+    /// Test barrier: hold the reconcile's update lock until the test releases
+    /// it, so lifecycle commits and unwinds queue behind a deterministic park.
+    /// Purely asynchronous — a blocking wait would starve a runtime worker.
+    pub(crate) async fn park_reconcile(&self, release: tokio::sync::oneshot::Receiver<()>) {
+        let _update = self.mounts.update.lock().await;
+        let _ = release.await;
+    }
+}
+
 /// What a mount must match to stay as it is: the ledger's derived scope and
 /// exposure. A diverging fingerprint rebuilds the mount.
 #[derive(Clone, PartialEq)]
@@ -564,7 +576,7 @@ struct MountFingerprint {
 
 /// One wired mount as currently served: its dispatch router plus the
 /// fingerprint, projection handle, and catalog handle reconciliation needs.
-struct LiveMount {
+pub(crate) struct LiveMount {
     fingerprint: MountFingerprint,
     router: axum::Router,
     projection: MountProjection,
@@ -923,7 +935,7 @@ const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5
 /// Fail-safe prune: a ledger that can't be read (parse failure or vanished
 /// file) means nothing is killed; the warning repeats only when the ledger
 /// state changes, not every 5s.
-struct MountReconciler {
+pub(crate) struct MountReconciler {
     store: Arc<MCPStore>,
     options: GatewayOptions,
     call_log: Arc<GatewayCallLog>,
@@ -957,6 +969,55 @@ impl MountReconciler {
         )
         .await;
         Ok(())
+    }
+
+    /// Install a committed mount. A registry failure is loud and returns
+    /// false: the ledger is already committed, so the next reconcile tick
+    /// builds the mount from it (adds = ledger minus live mounts).
+    pub(crate) fn insert_mount(&self, path: String, mount: LiveMount) -> bool {
+        match self.mounts.write() {
+            Ok(mut map) => {
+                map.insert(path.clone(), mount);
+                eprintln!("[GATEWAY] mounted {path} (lifecycle commit)");
+                true
+            }
+            Err(_) => {
+                eprintln!(
+                    "[GATEWAY] mount registry unavailable; reconcile rebuilds {path} from the ledger"
+                );
+                false
+            }
+        }
+    }
+
+    /// Remove a committed mount. A registry failure is loud and returns
+    /// false: the ledger is already committed, so the next reconcile tick
+    /// prunes the ledger-gone mount.
+    pub(crate) fn remove_mount(&self, path: &str) -> bool {
+        match self.mounts.write() {
+            Ok(mut map) => {
+                let removed = map.remove(path).is_some();
+                if removed {
+                    eprintln!("[GATEWAY] unmounted {path} (lifecycle commit)");
+                }
+                removed
+            }
+            Err(_) => {
+                eprintln!(
+                    "[GATEWAY] mount registry unavailable; reconcile prunes {path} from the ledger"
+                );
+                false
+            }
+        }
+    }
+
+    /// Republish the projections. A failure here is loud, never fatal: the
+    /// ledger and mount table are already consistent, and the periodic
+    /// reconcile republishes within one tick.
+    pub(crate) fn publish(&self) {
+        if let Err(error) = publish_projections(&self.mounts, &self.projections) {
+            eprintln!("[GATEWAY] {error}; reconcile republishes within one tick");
+        }
     }
 
     /// Paths reconciliation must never prune: the generic mount plus every
@@ -1483,5 +1544,76 @@ mod tests {
         ));
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// P1-B, publish failure: a failed projection republish inside the
+    /// protected commit keeps the committed mount and the previous
+    /// projections — never an emptied view while mounts still serve.
+    #[tokio::test]
+    async fn publish_failure_keeps_the_commit_and_the_previous_projections() {
+        let dir = std::env::temp_dir().join(format!(
+            "gateway-publish-failure-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = Arc::new(
+            mcpstore::MCPStore::setup_with_options(mcpstore::StoreOptions {
+                config_path: Some(dir.join("mcp.json").display().to_string()),
+                store: Some(mcpstore::JsonStoreConfig::memory()),
+                ..mcpstore::StoreOptions::default()
+            })
+            .expect("memory store"),
+        );
+        let runtime = GatewayRuntime::build(
+            Arc::clone(&store),
+            crate::gateway::GatewayOptions::default(),
+            None,
+        )
+        .await
+        .expect("runtime builds");
+        let baseline = runtime
+            .mounts
+            .projections
+            .read()
+            .map(|view| view.len())
+            .unwrap_or_default();
+        assert!(baseline > 0, "the build published the generic mount");
+
+        // Poison the projection registry: the publish inside the commit fails.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = runtime.mounts.projections.write().expect("fresh registry");
+            panic!("poison the projection registry");
+        }));
+        assert!(poisoned.is_err());
+
+        let committed = runtime
+            .commit_mounts(|reconciler| {
+                let (path, mount) = scope_mount(&store, "poison");
+                assert!(reconciler.insert_mount(path, mount));
+                reconciler.publish();
+                Ok(())
+            })
+            .await;
+        assert!(committed.is_ok(), "publish failure does not fail the commit");
+        {
+            let map = runtime.mounts.mounts.read().expect("registry untouched");
+            assert!(map.contains_key("/mcp/poison"), "the commit stays installed");
+        }
+        // The failed publish must not replace the view: a poison read still
+        // yields the previous values, and a successful write would carry the
+        // newly mounted path (baseline + 1).
+        let view = runtime
+            .mounts
+            .projections
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+        assert_eq!(
+            view.len(),
+            baseline,
+            "a failed publish keeps the previous projections — never an empty view"
+        );
     }
 }
