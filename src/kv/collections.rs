@@ -13,6 +13,7 @@ impl KvLayerManager {
         const ENTITY_TYPES: &[&str] = &[
             "agents",
             "clients",
+            "connect_verdicts",
             "service_definitions",
             "service_instances",
             "service_events",

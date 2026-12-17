@@ -632,12 +632,33 @@ impl MCPStore {
         // nor be dropped with it, and each replay re-checks the attempt
         // number and the stop desire while the state machine's
         // attempt-bound conditional write arbitrates the final landing.
+        // Before the state write is even attempted, the verdict is PARKED
+        // durably: a replay task dies with its runtime, the parked record
+        // does not — boot and the instance's next connect pick it up by
+        // attribution.
         let store = self
             .kernel
             .runtime
             .self_weak
             .get()
             .and_then(std::sync::Weak::upgrade);
+        let mut parked = false;
+        if let Some(store) = &store {
+            match tokio::time::timeout(
+                RECORD_INLINE_WINDOW,
+                store.park_pending_connect_verdict(instance_id, error, phase, claimed),
+            )
+            .await
+            {
+                Ok(Ok(())) => parked = true,
+                outcome => {
+                    tracing::warn!(
+                        %instance_id,
+                        "[CONNECT] pending verdict park did not land ({outcome:?}); the replay keeps trying"
+                    );
+                }
+            }
+        }
         if let Some(store) = store {
             // Rebuilt per write rather than cloned: the boundary's error is
             // always the plain ConnectionTimedOut envelope (code + message
@@ -655,7 +676,11 @@ impl MCPStore {
             )
             .await;
             match inline {
-                Ok(RecordOutcome::Landed) | Ok(RecordOutcome::Superseded) => {}
+                Ok(RecordOutcome::Landed) | Ok(RecordOutcome::Superseded) => {
+                    let _ = store
+                        .clear_pending_connect_verdict(instance_id, claimed)
+                        .await;
+                }
                 outcome => {
                     tracing::warn!(
                         %instance_id,
@@ -666,6 +691,19 @@ impl MCPStore {
                         let replay_deadline =
                             std::time::Instant::now() + RECORD_REPLAY_WINDOW;
                         loop {
+                            if !parked {
+                                parked = tokio::time::timeout(
+                                    RECORD_INLINE_WINDOW,
+                                    store.park_pending_connect_verdict(
+                                        instance_id,
+                                        &Error::new(error_code, error_message.clone()),
+                                        phase,
+                                        claimed,
+                                    ),
+                                )
+                                .await
+                                .is_ok_and(|result| result.is_ok());
+                            }
                             match store
                                 .record_failure_owned(
                                     instance_id,
@@ -675,7 +713,15 @@ impl MCPStore {
                                 )
                                 .await
                             {
-                                RecordOutcome::Landed | RecordOutcome::Superseded => return,
+                                RecordOutcome::Landed | RecordOutcome::Superseded => {
+                                    let _ = store
+                                        .clear_pending_connect_verdict(
+                                            instance_id,
+                                            claimed,
+                                        )
+                                        .await;
+                                    return;
+                                }
                                 RecordOutcome::Retry => {
                                     tracing::warn!(
                                         %instance_id,
@@ -686,7 +732,7 @@ impl MCPStore {
                             if std::time::Instant::now() >= replay_deadline {
                                 tracing::error!(
                                     %instance_id,
-                                    "[CONNECT] hard-timeout failure record never landed within the replay window"
+                                    "[CONNECT] hard-timeout failure record never landed within the replay window; the parked verdict stays queryable for the next backfill"
                                 );
                                 return;
                             }
@@ -956,6 +1002,39 @@ impl MCPStore {
     /// this span becomes the instance's current attempt, and stamped with
     /// the lifecycle phase before each long await so a hard timeout reports
     /// the phase it actually cancelled.
+    /// One state write inside the budgeted connect span. A write that gives
+    /// up at its per-op deadline (the lock is already released, so a wedged
+    /// backend cannot queue the successor's traffic behind it) is a stall of
+    /// the STATE column, not a verdict for this connection: park until the
+    /// hard budget elapses so the boundary adjudicates the attempt — teardown
+    /// plus a recorded failure when uncommitted, a spared live connection
+    /// when committed — exactly as a pre-deadline stall would have. The park
+    /// never resolves; the budget timeout drops this span and rules.
+    async fn dispatch_state_in_budget(
+        &self,
+        instance_id: InstanceId,
+        event: ServiceStateEvent,
+    ) -> Result<()> {
+        match self
+            .kernel
+            .control
+            .state
+            .dispatch(instance_id, event, Self::now_timestamp())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(crate::state::ServiceStateManagerError::Deadline) => {
+                tracing::error!(
+                    %instance_id,
+                    "[CONNECT] state write stalled past its per-op deadline; parking for the budget boundary to adjudicate"
+                );
+                std::future::pending::<()>().await;
+                unreachable!("pending never resolves")
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn connect_wired_instance(
         &self,
         instance_id: InstanceId,
@@ -965,6 +1044,16 @@ impl MCPStore {
     ) -> Result<()> {
         let connect_gate = self.kernel.execution.pool.connect_guard(instance_id).await;
         let _connect_gate = connect_gate.lock().await;
+        // Before the floor read: a verdict parked by a dead predecessor (its
+        // replay task died with the runtime) lands HERE if boot missed it, so
+        // the persisted state already follows that attempt when the floor is
+        // taken — the claim above it then stays consistent with the verdict.
+        if let Err(error) = self.backfill_pending_connect_verdicts().await {
+            tracing::warn!(
+                %instance_id,
+                "pending connect-verdict backfill failed: {error}"
+            );
+        }
         // This span now owns the instance's connect state: later timeout
         // cleanups compare against this number. The claim floors at the
         // attempt the persisted state already follows — after a reload the
@@ -1007,17 +1096,13 @@ impl MCPStore {
             && self.connect_instance_committed(instance_id).await
         {
             if service_state.phase != RuntimePhase::Running {
-                self.kernel
-                    .control
-                    .state
-                    .dispatch(
-                        instance_id,
-                        ServiceStateEvent::TransportConnected {
-                            attempt: attempt.claimed(),
-                        },
-                        Self::now_timestamp(),
-                    )
-                    .await?;
+                self.dispatch_state_in_budget(
+                    instance_id,
+                    ServiceStateEvent::TransportConnected {
+                        attempt: attempt.claimed(),
+                    },
+                )
+                .await?;
             }
             // Heal a tools.status a concurrent refresh left in Syncing: the
             // connection is committed, so the tools are already in the
@@ -1030,15 +1115,11 @@ impl MCPStore {
                     .list_instance_tools(instance_id)
                     .await;
                 if let Err(error) = self
-                    .kernel
-                    .control
-                    .state
-                    .dispatch(
+                    .dispatch_state_in_budget(
                         instance_id,
                         ServiceStateEvent::ToolSyncSucceeded {
                             tools: synced.iter().map(|tool| tool.name.clone()).collect(),
                         },
-                        Self::now_timestamp(),
                     )
                     .await
                 {
@@ -1067,30 +1148,22 @@ impl MCPStore {
         if automatic_retry {
             match service_state.recovery {
                 RecoveryState::Waiting { attempt, .. } => {
-                    self.kernel
-                        .control
-                        .state
-                        .dispatch(
-                            instance_id,
-                            ServiceStateEvent::RecoveryProbeStarted { attempt },
-                            Self::now_timestamp(),
-                        )
-                        .await?;
+                    self.dispatch_state_in_budget(
+                        instance_id,
+                        ServiceStateEvent::RecoveryProbeStarted { attempt },
+                    )
+                    .await?;
                 }
                 RecoveryState::Idle
                     if service_state.desired == crate::state::DesiredState::Stopped =>
                 {
-                    self.kernel
-                        .control
-                        .state
-                        .dispatch(
-                            instance_id,
-                            ServiceStateEvent::StartRequested {
-                                attempt: attempt.claimed(),
-                            },
-                            Self::now_timestamp(),
-                        )
-                        .await?;
+                    self.dispatch_state_in_budget(
+                        instance_id,
+                        ServiceStateEvent::StartRequested {
+                            attempt: attempt.claimed(),
+                        },
+                    )
+                    .await?;
                 }
                 RecoveryState::Idle | RecoveryState::Probing { .. } => {}
                 RecoveryState::Exhausted { .. } => {
@@ -1098,17 +1171,13 @@ impl MCPStore {
                 }
             }
         } else {
-            self.kernel
-                .control
-                .state
-                .dispatch(
-                    instance_id,
-                    ServiceStateEvent::StartRequested {
-                        attempt: attempt.claimed(),
-                    },
-                    Self::now_timestamp(),
-                )
-                .await?;
+            self.dispatch_state_in_budget(
+                instance_id,
+                ServiceStateEvent::StartRequested {
+                    attempt: attempt.claimed(),
+                },
+            )
+            .await?;
         }
 
         let probe_runner = std::sync::Arc::new(self.kernel.execution.pool.clone());
@@ -1249,20 +1318,16 @@ impl MCPStore {
                 .await);
         }
         if let Err(error) = self
-            .kernel
-            .control
-            .state
-            .dispatch(
+            .dispatch_state_in_budget(
                 instance_id,
                 ServiceStateEvent::TransportConnected {
                     attempt: attempt.claimed(),
                 },
-                Self::now_timestamp(),
             )
             .await
         {
             return Err(self
-                .abandon_partial_connection(instance_id, error.into(), attempt.current_phase(), attempt)
+                .abandon_partial_connection(instance_id, error, attempt.current_phase(), attempt)
                 .await);
         }
 
@@ -1294,22 +1359,18 @@ impl MCPStore {
         }
 
         if let Err(error) = self
-            .kernel
-            .control
-            .state
-            .dispatch(
+            .dispatch_state_in_budget(
                 instance_id,
                 ServiceStateEvent::HealthObserved {
                     health: HealthState::Healthy,
                     metrics: HealthMetrics::default(),
                     failure: None,
                 },
-                Self::now_timestamp(),
             )
             .await
         {
             return Err(self
-                .abandon_partial_connection(instance_id, error.into(), attempt.current_phase(), attempt)
+                .abandon_partial_connection(instance_id, error, attempt.current_phase(), attempt)
                 .await);
         }
         // The attempt's phase must be Tools BEFORE the first awaitable
@@ -1319,20 +1380,13 @@ impl MCPStore {
         // phase the attempt was actually in, not the stale earlier phase.
         attempt.set_phase(FailurePhase::Tools);
         if let Err(error) = self
-            .kernel
-            .control
-            .state
-            .dispatch(
-                instance_id,
-                ServiceStateEvent::ToolSyncStarted,
-                Self::now_timestamp(),
-            )
+            .dispatch_state_in_budget(instance_id, ServiceStateEvent::ToolSyncStarted)
             .await
         {
             // A direct dispatch error here used to return through `?` and
             // leak the live half-built entry with no failure record at all.
             return Err(self
-                .abandon_partial_connection(instance_id, error.into(), attempt.current_phase(), attempt)
+                .abandon_partial_connection(instance_id, error, attempt.current_phase(), attempt)
                 .await);
         }
 
@@ -1496,17 +1550,13 @@ impl MCPStore {
             .execution
             .pool
             .mark_connection_committed(instance_id);
-        self.kernel
-            .control
-            .state
-            .dispatch(
-                instance_id,
-                ServiceStateEvent::ToolSyncSucceeded {
-                    tools: tool_names,
-                },
-                Self::now_timestamp(),
-            )
-            .await?;
+        self.dispatch_state_in_budget(
+            instance_id,
+            ServiceStateEvent::ToolSyncSucceeded {
+                tools: tool_names,
+            },
+        )
+        .await?;
 
         self.kernel
             .execution

@@ -20,9 +20,17 @@ pub enum ServiceStateManagerError {
     InvalidTransition(#[from] ServiceStateError),
     #[error(transparent)]
     Kv(#[from] KvError),
+    #[error("state operation exceeded its deadline")]
+    Deadline,
     #[error(transparent)]
     Serialization(#[from] serde_json::Error),
 }
+
+/// Bound on ONE state-column operation while the per-instance lock is
+/// held: a wedged backend must release the lock so a successor's state
+/// traffic is never queued behind a stale write, and a replay caller
+/// classifies this error as retryable and comes back later.
+const STATE_OP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Fixed identifier of the control node in the state columns: `instance@control` is the authoritative column.
 pub const CONTROL_NODE_ID: &str = "control";
@@ -56,6 +64,17 @@ impl ServiceStateManager {
         format!("{instance_id}@{CONTROL_NODE_ID}")
     }
 
+    /// Run one state-column operation under the per-op deadline.
+    async fn bounded<T>(
+        &self,
+        op: impl std::future::Future<Output = std::result::Result<T, KvError>>,
+    ) -> std::result::Result<T, ServiceStateManagerError> {
+        match tokio::time::timeout(STATE_OP_DEADLINE, op).await {
+            Ok(result) => result.map_err(Into::into),
+            Err(_) => Err(ServiceStateManagerError::Deadline),
+        }
+    }
+
     pub async fn create(
         &self,
         state: ServiceState,
@@ -64,14 +83,16 @@ impl ServiceStateManager {
         let _guard = lock.lock().await;
         let mut state = state;
         state.node = self.panel_id.clone();
-        self.kv
-            .compare_and_put_state(
-                SERVICE_STATE_TYPE,
-                &self.own_key(state.instance_id),
-                None,
-                serde_json::to_value(&state)?,
-            )
-            .await?;
+        self.bounded(
+            self.kv
+                .compare_and_put_state(
+                    SERVICE_STATE_TYPE,
+                    &self.own_key(state.instance_id),
+                    None,
+                    serde_json::to_value(&state)?,
+                ),
+        )
+        .await?;
         Ok(state)
     }
 
@@ -113,13 +134,20 @@ impl ServiceStateManager {
     ) -> Result<ServiceState, ServiceStateManagerError> {
         let lock = self.instance_lock(instance_id).await;
         let _guard = lock.lock().await;
-        let (previous, seeded_from_control) = match self.get(instance_id).await? {
+        let (previous, seeded_from_control) = match self
+            .bounded(self.kv.get_state(SERVICE_STATE_TYPE, &self.own_key(instance_id)))
+            .await?
+            .map(serde_json::from_value::<ServiceState>)
+            .transpose()?
+        {
             Some(previous) => (previous, false),
             // When this node's column is absent, create it using the control column as the base:
             // local observations get their own home and no longer cross-write the authoritative column.
             None => match self
-                .kv
-                .get_state(SERVICE_STATE_TYPE, &Self::control_key(instance_id))
+                .bounded(
+                    self.kv
+                        .get_state(SERVICE_STATE_TYPE, &Self::control_key(instance_id)),
+                )
                 .await?
                 .map(serde_json::from_value::<ServiceState>)
                 .transpose()?
@@ -141,14 +169,16 @@ impl ServiceStateManager {
         }
         // Column creation uses create-if-absent; updates keep CAS.
         let expected = (!seeded_from_control).then_some(previous.version);
-        self.kv
-            .compare_and_put_state(
-                SERVICE_STATE_TYPE,
-                &self.own_key(instance_id),
-                expected,
-                serde_json::to_value(&current)?,
-            )
-            .await?;
+        self.bounded(
+            self.kv
+                .compare_and_put_state(
+                    SERVICE_STATE_TYPE,
+                    &self.own_key(instance_id),
+                    expected,
+                    serde_json::to_value(&current)?,
+                ),
+        )
+        .await?;
         // Detached fan-out, never on the state critical path: the KV write
         // above is the commit, so subscribers still observe a committed state
         // (each event carries its own previous/current payload), but a slow
@@ -386,5 +416,40 @@ mod tests {
             result,
             Err(ServiceStateManagerError::Kv(KvError::Conflict(_)))
         ));
+    }
+
+    /// A wedged backend must not hold the per-instance lock forever: the
+    /// write gives up inside the per-op deadline, surfaces the deadline
+    /// error (a replay classifies it retryable), and the lock is released
+    /// for the successor's traffic.
+    #[tokio::test]
+    async fn wedged_state_write_returns_inside_the_per_op_deadline() {
+        let (manager, _) = manager();
+        let state = manager.create(initial()).await.unwrap();
+        let _fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+            store_namespace: "state-test".to_string(),
+            kind: "state",
+            write_type: "service_state",
+            key_contains: String::new(),
+            value_contains: String::new(),
+            action: crate::kv::test_hooks::FaultAction::Delay(2000),
+        });
+        let started = std::time::Instant::now();
+        let result = manager
+            .dispatch(
+                state.instance_id,
+                ServiceStateEvent::StartRequested { attempt: 1 },
+                2,
+            )
+            .await;
+        assert!(
+            matches!(result, Err(ServiceStateManagerError::Deadline)),
+            "a wedged state write must surface as the deadline error: {result:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "the deadline must fire inside the per-op bound, took {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -89,6 +89,12 @@ impl MCPStore {
         ) {
             self.load_from_db().await?;
             self.spawn_registry_reconcile_from_ref();
+            // A verdict parked by a runtime that died before its state write
+            // landed is picked up at hydration, by attribution — after the
+            // registry exists, before anything decides from the state.
+            if let Err(error) = self.backfill_pending_connect_verdicts().await {
+                tracing::warn!("pending connect-verdict backfill failed: {error}");
+            }
             return Ok(());
         }
 
@@ -99,6 +105,13 @@ impl MCPStore {
         self.spawn_service_event_feed_from_ref();
         self.spawn_tool_call_request_feed_from_ref();
         self.spawn_registry_reconcile_from_ref();
+        // Same recovery point on the control panel — and critically BEFORE
+        // the resume below: the resume must decide from the state the
+        // parked verdict already landed into, never reconnect over an
+        // unrecorded failure.
+        if let Err(error) = self.backfill_pending_connect_verdicts().await {
+            tracing::warn!("pending connect-verdict backfill failed: {error}");
+        }
         self.connect_desired_running_instances(None).await;
         Ok(())
     }

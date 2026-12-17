@@ -4,6 +4,23 @@ use crate::state::ServiceStateManagerError;
 use crate::store::prelude::*;
 use serde_json::Value;
 
+/// The durable vehicle of a terminal verdict whose state write could not
+/// land yet: parked the instant the budget fires, queryable from that
+/// moment, and backfilled by attribution at boot or before the instance's
+/// next connect. Keyed per attempt — one verdict per attempt.
+const CONNECT_VERDICT_ENTITY: &str = "connect_verdicts";
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PendingConnectVerdict {
+    instance_id: InstanceId,
+    connect_attempt: u64,
+    failure: crate::state::FailureInfo,
+}
+
+fn connect_verdict_key(instance_id: InstanceId, attempt: u64) -> String {
+    format!("{instance_id}:{attempt}")
+}
+
 /// What [`MCPStore::record_failure_owned`] did with a terminal verdict.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RecordOutcome {
@@ -168,6 +185,126 @@ impl MCPStore {
             .control
             .record_failure(self, instance_id, error, phase, connect_attempt)
             .await
+    }
+
+    /// Park a terminal verdict durably before any slow write carries it.
+    /// A replay task dies with its runtime; this record does not — the
+    /// boot or the instance's next connect picks it up by attribution.
+    pub(crate) async fn park_pending_connect_verdict(
+        &self,
+        instance_id: InstanceId,
+        error: &Error,
+        phase: crate::state::FailurePhase,
+        connect_attempt: u64,
+    ) -> Result<()> {
+        let failure = crate::state::FailureInfo::from_error(phase, error);
+        self.kernel
+            .persistence
+            .kv
+            .put_entity(
+                CONNECT_VERDICT_ENTITY,
+                &connect_verdict_key(instance_id, connect_attempt),
+                serde_json::json!({
+                    "instance_id": instance_id,
+                    "connect_attempt": connect_attempt,
+                    "failure": failure,
+                }),
+            )
+            .await
+            .map_err(crate::error::Error::from)
+    }
+
+    pub(crate) async fn clear_pending_connect_verdict(
+        &self,
+        instance_id: InstanceId,
+        connect_attempt: u64,
+    ) -> Result<()> {
+        self.kernel
+            .persistence
+            .kv
+            .delete_entity(
+                CONNECT_VERDICT_ENTITY,
+                &connect_verdict_key(instance_id, connect_attempt),
+            )
+            .await
+            .map_err(crate::error::Error::from)
+    }
+
+    /// Backfill every parked verdict whose state write never landed. The
+    /// state machine's own ownership rules decide each landing — a verdict
+    /// the state already follows, refuses as stale, or has no instance for
+    /// is obsolete and its pending record is cleared; a verdict state
+    /// writes cannot carry yet stays parked for the next boot. Racing
+    /// backfills are safe: the machine's duplicate ruling makes the second
+    /// application a no-op, and the clear is idempotent.
+    pub(crate) async fn backfill_pending_connect_verdicts(&self) -> Result<()> {
+        let pending = self
+            .kernel
+            .persistence
+            .kv
+            .get_all_entities(CONNECT_VERDICT_ENTITY)
+            .await?;
+        for (key, value) in pending {
+            let parsed = match serde_json::from_value::<PendingConnectVerdict>(value) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    tracing::warn!(key, "dropping an unreadable pending connect verdict: {error}");
+                    let _ = self.kernel.persistence.kv.delete_entity(
+                        CONNECT_VERDICT_ENTITY,
+                        &key,
+                    );
+                    continue;
+                }
+            };
+            let error = Error::new(
+                parsed.failure.code,
+                parsed.failure.message.clone(),
+            );
+            let outcome = self
+                .record_failure_in_phase(
+                    parsed.instance_id,
+                    &error,
+                    parsed.failure.phase,
+                    parsed.connect_attempt,
+                )
+                .await;
+            match outcome {
+                Ok(()) => {
+                    let _ = self
+                        .clear_pending_connect_verdict(
+                            parsed.instance_id,
+                            parsed.connect_attempt,
+                        )
+                        .await;
+                }
+                Err(record_error) => {
+                    let obsolete = record_error.code() == crate::error::FailureCode::ServiceNotFound
+                        || std::error::Error::source(&record_error)
+                            .and_then(|cause| cause.downcast_ref::<ServiceStateManagerError>())
+                            .is_some_and(|inner| {
+                                matches!(
+                                    inner,
+                                    ServiceStateManagerError::InvalidTransition(_)
+                                        | ServiceStateManagerError::NotFound(_)
+                                )
+                            });
+                    if obsolete {
+                        let _ = self
+                            .clear_pending_connect_verdict(
+                                parsed.instance_id,
+                                parsed.connect_attempt,
+                            )
+                            .await;
+                    } else {
+                        tracing::warn!(
+                            %key,
+                            "pending connect verdict stays parked for the next backfill: {record_error}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The hard-timeout boundary's failure record, with the ownership

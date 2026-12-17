@@ -150,6 +150,17 @@ impl KvLayerManager {
         }
     }
 
+    /// Every entity of one type, keyed by entity key. Read-side bulk for
+    /// boot-time backfills; the collection is expected to be small (the
+    /// callers read pending work, not catalogs).
+    pub(crate) async fn get_all_entities(
+        &self,
+        entity_type: &str,
+    ) -> Result<HashMap<String, serde_json::Value>> {
+        self.get_all_from_collection(&self.entity_collection(entity_type))
+            .await
+    }
+
     pub(in crate::kv) async fn get_all_from_collection(
         &self,
         collection: &str,

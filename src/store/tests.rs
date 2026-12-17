@@ -7025,6 +7025,264 @@ async fn late_failure_record_skips_a_newer_attempt() {
     std::fs::remove_dir_all(fixture_dir).ok();
 }
 
+/// The verdict parked by a dead runtime must be queryable and land by
+/// attribution on the next boot: the failure write is wedged past the
+/// runtime's death, so the replay task dies with it — the parked record in
+/// the shared KV is the only copy of the verdict, and a fresh store over
+/// the same KV backfills it into the state at boot.
+#[tokio::test]
+#[cfg(unix)]
+async fn hard_timeout_parks_a_verdict_that_survives_the_runtime() {
+    let _shared_store = super::shared_store_test_guard().lock().await;
+    let namespace = format!("test-verdict-replay-{}", uuid::Uuid::new_v4());
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-verdict-replay-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let path = fixture_dir.join("mcp.json").to_string_lossy().to_string();
+    let app_path = fixture_dir.join("config.toml");
+    // A 300s recovery backoff keeps the supervisor's retry ladder from
+    // firing inside the assert window — the landed verdict must stay
+    // observable as the terminal state.
+    std::fs::write(
+        &app_path,
+        "[health_check]\nconnect_hard_timeout = 2\nbackoff_base = 300\nbackoff_max = 300\n",
+    )
+    .unwrap();
+    let pid_path = fixture_dir.join("server.pid");
+
+    // A doomed runtime on its own OS thread plays the dead process: tokio
+    // forbids block_on inside a runtime, so the thread owns rt1 — when the
+    // block_on body returns, the thread drops rt1 and every task it spawned
+    // (the replay task holding the wedged write included) dies with it.
+    // The fault guard lives on the TEST side across the join: while armed,
+    // the replay's wedged write can never pass the gate, not even in the
+    // window between block_on returning and rt1 finishing its shutdown.
+    let pid_path_for_r1 = pid_path.clone();
+    let namespace_for_r1 = namespace.clone();
+    let path_for_r1 = path.clone();
+    let instance_id = store_instance_id("heir");
+    let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+        store_namespace: namespace.clone(),
+        kind: "state",
+        write_type: "service_state",
+        key_contains: instance_id.to_string(),
+        value_contains: "connect hard timeout".to_string(),
+        action: crate::kv::test_hooks::FaultAction::Delay(60_000),
+    });
+    std::thread::spawn(move || {
+        let rt1 = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt1.block_on(async move {
+            let store = MCPStore::setup_with_options(StoreOptions {
+                config_path: Some(path_for_r1),
+                store: Some(JsonStoreConfig::shared_memory()),
+                namespace: Some(namespace_for_r1.clone()),
+                diagnostics: None,
+                panel: PanelRole::ControlPanel,
+            })
+            .unwrap();
+            let stalled = execution_stdio_config_with_pid(&pid_path_for_r1, &[]);
+            store.add_service("heir", stalled).await.unwrap();
+            let instance_id = store_instance_id("heir");
+
+            let tools_hold = crate::service::connection::budget_holds::hold(
+                crate::service::connection::budget_holds::Lane::Tools,
+                &namespace_for_r1,
+                instance_id,
+                8_000,
+            );
+            store
+                .connect_service(instance_id)
+                .await
+                .expect_err("the wedged first attempt must hit the hard budget");
+            drop(tools_hold);
+            // The boundary's park must already be durable: the record exists
+            // even though the failure write never returned.
+            assert!(
+                store
+                    .kv()
+                    .get_entity("connect_verdicts", &format!("{instance_id}:1"))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "the hard-timeout boundary must park its verdict before any replay"
+            );
+            let survived = store
+                .kv()
+                .get_state("service_state", &format!("{instance_id}@control"))
+                .await
+                .unwrap()
+                .expect("the state column must exist");
+            assert_ne!(
+                survived["phase"], "stopped",
+                "the wedged failure write must not have landed before the runtime died: {survived}"
+            );
+        });
+        // rt1 drops here: the replay task dies holding the wedged write.
+    })
+    .join()
+    .unwrap();
+    drop(fault);
+
+    // The restart: a fresh control panel over the same shared KV. Its own
+    // column IS the authoritative control column, so the backfill lands the
+    // verdict into the state the dead predecessor left behind; the boot
+    // resume (desired=Running) then reconnects ON TOP of the landed
+    // verdict — which is the contract: the verdict is recorded before
+    // anything decides from the state.
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path),
+        store: Some(JsonStoreConfig::shared_memory()),
+        namespace: Some(namespace),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    store.load_from_source().await.unwrap();
+    let instance_id = store_instance_id("heir");
+
+    // Positive landing evidence, immune to the resume's later writes: the
+    // store's own event fan-out carried the verdict's state commit.
+    let verdict_landed = store
+        .event_bus()
+        .get_history(1000)
+        .await
+        .iter()
+        .any(|event| {
+            event.event_type == crate::events::types::EventKind::ServiceStateChanged.as_str()
+                && event.payload["current"]["failure"]["code"] == "connection_timed_out"
+                && event.payload["current"]["connect_attempt"] == 1
+        });
+    assert!(
+        verdict_landed,
+        "the boot backfill must commit the parked verdict into the state"
+    );
+    // The pending record is consumed. Obsolete-refusal is impossible here by
+    // construction (the hydrating column is desired=Running and follows the
+    // verdict's attempt), so a cleared record proves the landing.
+    assert!(
+        store
+            .kv()
+            .get_entity("connect_verdicts", &format!("{instance_id}:1"))
+            .await
+            .unwrap()
+            .is_none(),
+        "a landed verdict's pending record must be cleared"
+    );
+    // The resume decided AFTER the verdict: it reconnected (desired is
+    // still Running) and floored its claim at the landed attempt.
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .expect("the restarted panel must see the state column");
+    assert_eq!(
+        state.connect_attempt, 2,
+        "the resume must claim above the backfilled verdict's attempt: {state:?}"
+    );
+    assert_eq!(
+        state.phase,
+        crate::state::RuntimePhase::Running,
+        "the resume reconnects on top of the recorded verdict: {state:?}"
+    );
+    store.disconnect_service(instance_id).await.unwrap();
+    let pid = fixture_pid(&pid_path);
+    assert!(pid_gone(pid).await, "the fixture must retire cleanly");
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// The instance's next connect is a backfill point too: a verdict parked by
+/// a predecessor lands under the connect gate BEFORE the ownership floor is
+/// read, so the fresh claim is consistent with the verdict instead of
+/// re-issuing a number the state already follows.
+#[tokio::test]
+#[cfg(unix)]
+async fn connect_backfills_the_parked_verdict_before_claiming() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-connect-backfill-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let path = fixture_dir.join("mcp.json").to_string_lossy().to_string();
+    let app_path = fixture_dir.join("config.toml");
+    std::fs::write(&app_path, "[health_check]\nconnect_hard_timeout = 5\n").unwrap();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some(format!("test-connect-backfill-{}", uuid::Uuid::new_v4())),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let pid_path = fixture_dir.join("server.pid");
+    let config = execution_stdio_config_with_pid(&pid_path, &[]);
+    store.add_service("heir", config).await.unwrap();
+    let instance_id = store_instance_id("heir");
+
+    // A predecessor died mid-connect: the state follows attempt 3, and the
+    // verdict it never got to write is parked in the KV.
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            instance_id,
+            crate::state::ServiceStateEvent::StartRequested { attempt: 3 },
+            MCPStore::now_timestamp(),
+        )
+        .await
+        .unwrap();
+    store
+        .park_pending_connect_verdict(
+            instance_id,
+            &crate::error::Error::new(
+                crate::error::FailureCode::ConnectionTimedOut,
+                "hard timeout mid-connect".to_string(),
+            ),
+            crate::state::FailurePhase::Start,
+            3,
+        )
+        .await
+        .unwrap();
+
+    // The successor's connect must consume the parked verdict (floor at its
+    // attempt) and still connect cleanly.
+    store.connect_service(instance_id).await.unwrap();
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.connect_attempt, 4,
+        "the claim must floor at the backfilled verdict's attempt: {state:?}"
+    );
+    assert_eq!(
+        state.phase,
+        crate::state::RuntimePhase::Running,
+        "the successor must connect past the backfilled verdict: {state:?}"
+    );
+    assert!(
+        store
+            .kv()
+            .get_entity("connect_verdicts", &format!("{instance_id}:3"))
+            .await
+            .unwrap()
+            .is_none(),
+        "the consumed verdict's pending record must be cleared"
+    );
+    store.disconnect_service(instance_id).await.unwrap();
+    let pid = fixture_pid(&pid_path);
+    assert!(pid_gone(pid).await, "the fixture must retire cleanly");
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
 /// A commit-sequence write that fails must undo the whole half-applied commit
 /// and surface the ORIGINAL error: registry tool surface restored, tools
 /// relation and entities gone, pool empty, failure recorded in the Tools
@@ -7803,11 +8061,11 @@ async fn commit_rollback_abandons_once_a_newer_attempt_owns_the_instance() {
 }
 
 /// The failure record must survive a state-write outage far longer than the
-/// old inline window: the hard timeout fires, the record write stalls
-/// seconds past it, and the detached replay keeps re-writing until the KV
-/// recovers — landing failure and recovery in one version. The storm of
-/// delayed duplicates the outage piles up must stay idempotent: every
-/// completing backlog entry is verdict-checked, and none may count a
+/// old inline window: the hard timeout fires, every record write during the
+/// outage gives up at its per-op deadline (retryable, never landing), and
+/// the detached replay keeps re-writing until the store recovers — landing
+/// failure and recovery in one version. The storm of retries the outage
+/// piled up must stay idempotent: no completing duplicate may count a
 /// second recovery attempt.
 #[tokio::test]
 #[cfg(unix)]
@@ -7838,7 +8096,8 @@ async fn failure_record_replay_survives_a_persistent_write_outage_beyond_the_old
         value_contains: "connect hard timeout".to_string(),
         // Far beyond the inline window: every failure-record write issued
         // during the outage — the inline give-up and every replay poll —
-        // completes 8.5s later, out of order.
+        // gives up at its per-op deadline instead of landing, so the record
+        // cannot land while the fault is armed.
         action: crate::kv::test_hooks::FaultAction::Delay(8500),
     });
 
@@ -7849,7 +8108,32 @@ async fn failure_record_replay_survives_a_persistent_write_outage_beyond_the_old
         .expect_err("the hanging fixture must hit the hard budget");
     assert_eq!(err.code(), crate::error::FailureCode::ConnectionTimedOut);
 
-    // The replay lands only when the outage ends: poll past the delay.
+    // Hold the outage past several replay cycles: the record stays parked
+    // off the state column the whole time, surviving far beyond the inline
+    // window it used to be capped by.
+    while started.elapsed() < std::time::Duration::from_secs(6) {
+        let state = store
+            .kernel
+            .control
+            .state
+            .get(instance_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let landed = state
+            .failure
+            .as_ref()
+            .map(|failure| failure.message.contains("connect hard timeout"))
+            .unwrap_or(false);
+        assert!(
+            !landed,
+            "no failure-record write may land while the store is down: {state:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    drop(fault);
+
+    // The replay lands as soon as the outage ends: poll for it.
     let deadline = started + std::time::Duration::from_secs(16);
     loop {
         let state = store
@@ -7878,7 +8162,6 @@ async fn failure_record_replay_survives_a_persistent_write_outage_beyond_the_old
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    drop(fault);
 
     // The write storm the outage stacked must settle idempotent: no
     // completing duplicate may count a second recovery attempt.
