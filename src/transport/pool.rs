@@ -404,6 +404,61 @@ impl ConnectionPool {
             .await
     }
 
+    /// Remove the instance's entry only while it is still the connection
+    /// generation `expected_epoch`. A hard-timeout boundary adjudicates on
+    /// facts it read moments earlier; a successor may claim and connect in
+    /// the window between that adjudication and the teardown, and a removal
+    /// by instance would kill the successor's just-built connection and
+    /// revoke its commit stamp. The generation check inside the write guard
+    /// makes the removal atomic with `add`'s stamp-then-insert sequence:
+    /// once a successor's stamp is visible, this removal withdraws and the
+    /// entry — old or new — is left to its real owner. Returns whether this
+    /// call removed an entry.
+    pub(crate) async fn remove_if_current_epoch_is(
+        &self,
+        instance_id: InstanceId,
+        expected_epoch: u64,
+    ) -> bool {
+        let conn = {
+            let mut entries = self.connections.write().await;
+            let current = self
+                .connection_epochs
+                .lock()
+                .unwrap()
+                .get(&instance_id)
+                .copied();
+            if current != Some(expected_epoch) {
+                None
+            } else {
+                entries.remove(&instance_id)
+            }
+        };
+        // Clear only the generation facts this removal owns: a successor's
+        // stamp (or commit mark) written while we awaited the write guard
+        // must survive untouched.
+        {
+            let mut epochs = self.connection_epochs.lock().unwrap();
+            if epochs.get(&instance_id).copied() == Some(expected_epoch) {
+                epochs.remove(&instance_id);
+            }
+        }
+        {
+            let mut committed = self.committed_epochs.lock().unwrap();
+            if committed.get(&instance_id).copied() == Some(expected_epoch) {
+                committed.remove(&instance_id);
+            }
+        }
+        let removed = conn.is_some();
+        if let Some(conn) = conn {
+            conn.lock().await.disconnect().await.ok();
+        }
+        if removed {
+            self.mark_tasks_disconnected(instance_id, "connection removed")
+                .await;
+        }
+        removed
+    }
+
     pub async fn clear(&self) {
         let instance_ids: Vec<InstanceId> = self.connections.read().await.keys().copied().collect();
         for instance_id in instance_ids {

@@ -5959,6 +5959,115 @@ async fn connect_budget_cleanup_tears_down_an_uncommitted_transport() {
     std::fs::remove_file(path).ok();
 }
 
+/// A hard-timeout teardown adjudicates on facts read moments earlier; a
+/// successor can claim and connect inside that window. The removal is
+/// generation-atomic: an entry that now belongs to a newer connection is
+/// left alone with its commit stamp, and only the teardown's own
+/// generation is removed — by the entry AND its stamps together.
+#[tokio::test]
+async fn timed_out_teardown_cannot_remove_a_newer_generations_entry() {
+    let store = budget_cleanup_store("test-epoch-teardown");
+    let path = store.config_manager().path().to_path_buf();
+    let pool = &store.kernel.execution.pool;
+    let instance_id = store_instance_id("epochteardown");
+    // The timed-out attempt's residue...
+    pool.add(instance_id, "epochteardown", working_stdio_config())
+        .await;
+    let stale_epoch = pool.current_connection_epoch(instance_id).unwrap();
+    // ...and the successor that replaced it inside the cleanup window:
+    // fresh entry, stamped committed.
+    pool.add(instance_id, "epochteardown", working_stdio_config())
+        .await;
+    let successor_epoch = pool.current_connection_epoch(instance_id).unwrap();
+    assert_ne!(stale_epoch, successor_epoch);
+    pool.mark_connection_committed(instance_id);
+
+    // The stale teardown must withdraw, not kill the successor.
+    assert!(
+        !pool
+            .remove_if_current_epoch_is(instance_id, stale_epoch)
+            .await,
+        "a removal whose generation was replaced must leave the entry alone"
+    );
+    assert!(
+        pool.contains(instance_id).await,
+        "the successor's entry must survive the stale teardown"
+    );
+    assert!(
+        pool.connection_committed(instance_id),
+        "the successor's commit stamp must survive the stale teardown"
+    );
+
+    // The right generation removes exactly its own entry and stamps.
+    assert!(
+        pool.remove_if_current_epoch_is(instance_id, successor_epoch)
+            .await,
+        "the owner generation's removal must proceed"
+    );
+    assert!(!pool.contains(instance_id).await);
+    assert!(pool.current_connection_epoch(instance_id).is_none());
+    assert!(
+        !pool.connection_committed(instance_id),
+        "removing an entry revokes its own commit stamp"
+    );
+    std::fs::remove_file(path).ok();
+}
+
+/// A teardown whose attempt left no pool entry (cancelled before the
+/// transport was added) removes nothing — and a successor connecting
+/// afterwards is untouched.
+#[tokio::test]
+async fn timed_out_teardown_without_an_entry_removes_nothing() {
+    let store = budget_cleanup_store("test-epoch-teardown-empty");
+    let path = store.config_manager().path().to_path_buf();
+    let pool = &store.kernel.execution.pool;
+    let instance_id = store_instance_id("emptyteardown");
+    store
+        .add_service("emptyteardown", working_stdio_config())
+        .await
+        .unwrap();
+    // No pool entry for this attempt at all: the boundary adjudicates a
+    // terminal failure and its removal finds nothing to act on.
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            instance_id,
+            crate::state::ServiceStateEvent::StartRequested { attempt: 0 },
+            MCPStore::now_timestamp(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pool.claim_connect_attempt(instance_id, 0), 1);
+    store
+        .record_connect_budget_failure(
+            instance_id,
+            &budget_timeout_error(),
+            Duration::from_secs(5),
+            attempt_slot(1),
+        )
+        .await;
+    let state = store
+        .kernel
+        .control
+        .state
+        .get(instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.failure.as_ref().map(|failure| failure.code),
+        Some(crate::error::FailureCode::ConnectionTimedOut)
+    );
+    assert!(!pool.contains(instance_id).await);
+    // A successor connecting after the empty teardown owns its entry.
+    pool.add(instance_id, "emptyteardown", working_stdio_config())
+        .await;
+    assert!(pool.contains(instance_id).await);
+    std::fs::remove_file(path).ok();
+}
+
 /// The phase a hard timeout reports is the one the span was parked in —
 /// stamped on the attempt slot right before each long await — never a guess
 /// derived from the caller's flags. A span cancelled inside tool sync must

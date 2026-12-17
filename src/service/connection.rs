@@ -544,6 +544,13 @@ impl MCPStore {
                 .await;
             return;
         }
+        // The generation this teardown may remove: adjudication read these
+        // facts moments ago, and a successor can claim and connect before
+        // the removal runs — a removal by instance would kill the
+        // successor's just-built connection. The removal re-verifies the
+        // generation inside the pool's write guard and withdraws if the
+        // entry now belongs to a newer connection.
+        let entry_epoch = self.kernel.execution.pool.current_connection_epoch(instance_id);
         // Terminal failure. Teardown FIRST: every launch this attempt still
         // owns is cancelled and its receipt awaited under one absolute
         // deadline, together with the pool removal (bounded on its own so a
@@ -554,18 +561,35 @@ impl MCPStore {
         attempt.launch_receipts().request_cancel_all();
         let removal = tokio::time::timeout(
             budget,
-            self.kernel.execution.pool.remove(instance_id),
+            async {
+                match entry_epoch {
+                    Some(epoch) => {
+                        if !self
+                            .kernel
+                            .execution
+                            .pool
+                            .remove_if_current_epoch_is(instance_id, epoch)
+                            .await
+                        {
+                            tracing::info!(
+                                %instance_id,
+                                "[CONNECT] hard-timeout teardown left the entry alone: it now belongs to a newer connection"
+                            );
+                        }
+                    }
+                    None => {
+                        tracing::info!(
+                            %instance_id,
+                            "[CONNECT] hard-timeout teardown found no pool entry to remove"
+                        );
+                    }
+                }
+            },
         );
         let settlement = attempt.launch_receipts().settle_all(cleanup_deadline);
         let (removal_result, outcomes) = tokio::join!(removal, settlement);
         match removal_result {
-            Ok(Ok(())) => {}
-            Ok(Err(remove_error)) => {
-                tracing::error!(
-                    %instance_id,
-                    "[CONNECT] hard-timeout teardown failed: {remove_error}"
-                );
-            }
+            Ok(()) => {}
             Err(_) => {
                 tracing::error!(
                     %instance_id,
