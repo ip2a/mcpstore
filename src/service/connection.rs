@@ -3,6 +3,8 @@ use crate::store::prelude::*;
 
 use std::sync::Arc;
 
+use crate::store::RecordOutcome;
+
 /// Per-attempt slot shared between the connect span and the hard-timeout
 /// handler: the attempt number claimed under the same-instance gate, plus
 /// the lifecycle phase the span is currently inside. The phase a timeout
@@ -23,10 +25,12 @@ pub(crate) struct ConnectAttemptSlot {
 }
 
 /// What a cancelled or failed commit puts back: the instance as it was
-/// before the commit re-registered it, tools included.
+/// before the commit re-registered it, plus the tools-surface undo (pre-
+/// write snapshot + what the write itself landed).
 #[derive(Debug)]
 struct InstanceRestorePoint {
     instance: crate::registry::ServiceInstance,
+    tools: std::sync::Arc<crate::kv::ToolsProjectionUndo>,
 }
 
 impl ConnectAttemptSlot {
@@ -60,13 +64,28 @@ impl ConnectAttemptSlot {
         &self.launches
     }
 
-    /// Snapshot taken just before the commit block rewrites the registry.
-    fn store_restore(&self, instance: crate::registry::ServiceInstance) {
+    /// Snapshot taken just before the commit block rewrites anything: the
+    /// registry as it was, plus the shared tools-surface undo the commit's
+    /// writes record into.
+    fn store_restore(
+        &self,
+        instance: crate::registry::ServiceInstance,
+        tools: std::sync::Arc<crate::kv::ToolsProjectionUndo>,
+    ) {
         *self
             .restore
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(InstanceRestorePoint { instance });
+            Some(InstanceRestorePoint { instance, tools });
+    }
+
+    /// The commit landed: nothing left to undo — the boundary must never
+    /// roll back a committed connection.
+    fn clear_restore(&self) {
+        *self
+            .restore
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     fn take_restore(&self) -> Option<InstanceRestorePoint> {
@@ -86,28 +105,98 @@ impl ConnectAttemptSlot {
     }
 }
 
-/// Test-only hold (milliseconds) between the restart announcement and the
-/// pool entry rebuild; the natural-exit barrier regression parks the connect
-/// span here so its hard budget fires at that exact window.
+/// Test-only holds that park a connect span at a chosen lane (between the
+/// restart announcement and the pool entry rebuild; inside the tools span
+/// after the sync announcement) so the hard-budget and natural-exit
+/// regressions can fire the clock at that exact window. Scoped to one
+/// store namespace + instance: a concurrent test's connect is never
+/// parked, and dropping the guard revokes the hold.
 #[cfg(test)]
-pub(crate) static PRE_REBUILD_DELAY_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+pub(crate) mod budget_holds {
+    use std::sync::Mutex;
 
-/// Test-only hold (milliseconds) inside the tools span, after the sync
-/// announcement: the slow-write regressions park the span here so the hard
-/// budget fires in the Tools phase despite the lib-test protocol timeout.
-#[cfg(test)]
-pub(crate) static PRE_TOOLS_DELAY_MS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Lane {
+        Rebuild,
+        Tools,
+    }
 
-/// One hard-timeout failure-record write gets this long before the record is
-/// treated as "state writes unavailable" and queued for replay.
-const RECORD_TRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+    type Hold = (Lane, String, crate::identity::InstanceId, u64);
+
+    static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
+
+    pub(crate) struct HoldGuard((Lane, String, crate::identity::InstanceId));
+
+    impl Drop for HoldGuard {
+        fn drop(&mut self) {
+            let (lane, namespace, instance_id) = &self.0;
+            HOLDS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|(held_lane, held_ns, held_id, _)| {
+                    held_lane != lane || held_ns != namespace || held_id != instance_id
+                });
+        }
+    }
+
+    pub(crate) fn hold(
+        lane: Lane,
+        namespace: &str,
+        instance_id: crate::identity::InstanceId,
+        ms: u64,
+    ) -> HoldGuard {
+        HOLDS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((lane, namespace.to_string(), instance_id, ms));
+        HoldGuard((lane, namespace.to_string(), instance_id))
+    }
+
+    pub(crate) fn hold_ms(
+        lane: Lane,
+        namespace: &str,
+        instance_id: crate::identity::InstanceId,
+    ) -> u64 {
+        HOLDS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|(held_lane, held_ns, held_id, _)| {
+                *held_lane == lane && held_ns == namespace && *held_id == instance_id
+            })
+            .map(|(_, _, _, ms)| *ms)
+            .unwrap_or(0)
+    }
+}
 
 /// Total window a hard-timeout failure record may replay for before giving
-/// up: long enough to outlive a KV hiccup, short enough that a permanent
+/// up: long enough to outlive an extended KV outage (a persistently slow
+/// store must not permanently swallow a terminal verdict — the record keeps
+/// replaying until the store recovers), short enough that a permanent
 /// outage surfaces in logs instead of lurking forever.
-const RECORD_REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+const RECORD_REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long an abandon or boundary settle may wait for a cancelled launch's
+/// disposal receipt. A healthy monitor kills and reaps within milliseconds;
+/// the cap only bounds a wedged child or monitor so the failure still
+/// surfaces with its original cause.
+const LAUNCH_DISPOSE_SETTLE_CAP: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The first failure-record write of a hard-timeout boundary runs INLINE
+/// under this short cap before the boundary returns: with a healthy KV the
+/// terminal verdict is queryable at the instant the timeout error surfaces,
+/// and only a genuinely slow store hands the record to the replay task.
+const RECORD_INLINE_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The first projection-restore of a hard-timeout boundary runs INLINE
+/// under this short cap before the boundary returns; a restore the cap
+/// cuts off is handed to a detached task that keeps retrying.
+const RESTORE_INLINE_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Total window the detached projection restore may retry for before
+/// surfacing the failure in logs: long enough to outlive an extended KV
+/// outage, short enough that a permanent outage is visible.
+const RESTORE_REPLAY_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl MCPStore {
     pub(crate) async fn connect_service_internal(
@@ -161,7 +250,7 @@ impl MCPStore {
                     .state
                     .dispatch(
                         instance_id,
-                        ServiceStateEvent::StartRequested,
+                        ServiceStateEvent::StartRequested { attempt: 0 },
                         Self::now_timestamp(),
                     )
                     .await?;
@@ -182,7 +271,7 @@ impl MCPStore {
                 .state
                 .dispatch(
                     instance_id,
-                    ServiceStateEvent::TransportConnected,
+                    ServiceStateEvent::TransportConnected { attempt: 0 },
                     Self::now_timestamp(),
                 )
                 .await?;
@@ -207,7 +296,7 @@ impl MCPStore {
                 )
                 .await?;
             let mut updated = instance.clone();
-            updated.tools = tools;
+            updated.tools = tools.clone();
             self.kernel
                 .runtime
                 .applied_openapi_configs
@@ -222,7 +311,23 @@ impl MCPStore {
             // Same one-transaction rule as the wired path: a failed apply or
             // projection write rolls the registry back to the pre-update
             // snapshot, drops the local ownership entry and the applied-config
-            // marker, and records the failure in the Tools phase.
+            // marker, rewinds the readable tools surface (only bytes this
+            // write actually landed), and records the failure in the Tools
+            // phase.
+            let undo = match crate::kv::ToolsProjectionUndo::capture(self, instance_id, &tools)
+                .await
+            {
+                Ok(undo) => undo,
+                Err(error) => {
+                    // The snapshot precedes every commit write: nothing to
+                    // undo but the pre-commit writes above.
+                    tracing::warn!("snapshotting OpenAPI instance {instance_id} tools failed; rolling back the half-built connection: {error}");
+                    self.unwind_openapi_precommit(instance_id, &instance).await;
+                    self.record_failure_in_phase(instance_id, &error, FailurePhase::Tools, 0)
+                        .await?;
+                    return Err(error);
+                }
+            };
             let committed = async {
                 self.mark_instance_applied(instance_id).await?;
                 self.kernel
@@ -231,38 +336,24 @@ impl MCPStore {
                     .write()
                     .await
                     .insert(instance_id);
-                let tools = self
-                    .kernel
-                    .control
-                    .registry
-                    .list_instance_tools(instance_id)
-                    .await;
-                self.upsert_instance_tools_projection(instance_id, &tools)
+                self.write_instance_tool_surface(instance_id, &tools, true, &undo)
                     .await?;
                 Ok(())
             }
             .await;
             if let Err(error) = committed {
                 tracing::warn!("committing OpenAPI instance {instance_id} failed; rolling back the half-built connection: {error}");
-                self.kernel
-                    .control
-                    .registry
-                    .register_instance(instance.clone())
-                    .await;
-                self.kernel
-                    .runtime
-                    .local_connections
-                    .write()
+                self.unwind_openapi_precommit(instance_id, &instance).await;
+                if let Err(restore_error) = self
+                    .restore_instance_tools_projection(instance_id, &undo)
                     .await
-                    .remove(&instance_id);
-                self.kernel
-                    .runtime
-                    .applied_openapi_configs
-                    .write()
-                    .await
-                    .remove(&instance_id);
-                self.kernel.execution.pool.remove(instance_id).await.ok();
-                self.record_failure_in_phase(instance_id, &error, FailurePhase::Tools)
+                {
+                    tracing::error!(
+                        %instance_id,
+                        "[CONNECT] OpenAPI commit rollback projection restore failed: {restore_error}"
+                    );
+                }
+                self.record_failure_in_phase(instance_id, &error, FailurePhase::Tools, 0)
                     .await?;
                 return Err(error);
             }
@@ -410,187 +501,294 @@ impl MCPStore {
         // on when the budget elapsed updated the slot before parking.
         let phase = attempt.current_phase();
         let cleanup_deadline = std::time::Instant::now() + budget;
-        let cleanup = tokio::time::timeout(budget, async {
-            let gate = self.kernel.execution.pool.connect_guard(instance_id).await;
-            let _gate = gate.lock().await;
-            if self.kernel.execution.pool.connect_attempt(instance_id) != claimed {
-                tracing::info!(
-                    %instance_id,
-                    "[CONNECT] hard timeout's attempt was superseded; leaving the state to the current attempt"
-                );
-                return;
-            }
-            // Exemption needs BOTH facts of a fully-started connection: the
-            // current generation's commit stamp AND a transport that is
-            // still alive. The pool's own fast-reuse check uses the same
-            // pair; a cleanup that only trusted the stamp spared a dead
-            // entry behind a naturally-exited transport.
-            let committed = self.connect_instance_committed(instance_id).await;
-            let live = self.kernel.execution.pool.is_connected(instance_id).await;
-            if committed && live {
-                tracing::info!(
-                    %instance_id,
-                    "[CONNECT] hard timeout was the waiter's budget; a coalesced attempt completed this instance — leaving it running"
-                );
-                return;
-            }
-            // Terminal failure. Accounting leaves FIRST, on its own task: a
-            // state write stalled behind a slow KV must not delay (or be
-            // dropped with) the teardown, and must not hold the instance's
-            // state lock while it waits. Each replay re-checks the attempt
-            // number and the stop desire, and the state machine's versioned
-            // conditional write arbitrates the final landing — a record
-            // replayed after a successor claimed the instance skips, and a
-            // CAS lost to an interleaved write re-reads before deciding.
-            let store = self.kernel.runtime.self_weak.get().and_then(std::sync::Weak::upgrade);
-            if let Some(store) = store {
-                // Rebuilt rather than cloned: the boundary's error is always
-                // the plain ConnectionTimedOut envelope, and `Error` carries
-                // no Clone. Code + message are all the record needs.
-                let error = Error::new(error.code(), error.to_string());
-                tokio::spawn(async move {
-                    let replay_deadline = std::time::Instant::now() + RECORD_REPLAY_WINDOW;
-                    loop {
-                        if store.kernel.execution.pool.connect_attempt(instance_id) != claimed {
-                            tracing::info!(
-                                %instance_id,
-                                "[CONNECT] late hard-timeout record skipped: a newer attempt owns the instance"
-                            );
-                            return;
-                        }
-                        // A stop requested while the record waited must not
-                        // be answered with a failure verdict of its own.
-                        match store.kernel.control.state.get(instance_id).await {
-                            Ok(Some(state))
-                                if state.desired != crate::state::DesiredState::Running =>
-                            {
-                                tracing::info!(
-                                    %instance_id,
-                                    "[CONNECT] late hard-timeout record skipped: the instance was stopped while the record waited"
-                                );
-                                return;
-                            }
-                            Ok(Some(_)) | Ok(None) => {}
-                            Err(_) => {}
-                        }
-                        let recorded = tokio::time::timeout(
-                            RECORD_TRY_WINDOW,
-                            store.record_failure_in_phase(instance_id, &error, phase),
-                        )
-                        .await;
-                        let landed = match recorded {
-                            Ok(Ok(())) => true,
-                            Ok(Err(record_error)) => {
-                                tracing::warn!(
-                                    %instance_id,
-                                    "[CONNECT] hard-timeout failure record rejected, replaying: {record_error}"
-                                );
-                                false
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    %instance_id,
-                                    "[CONNECT] hard-timeout failure record unavailable, replaying once state writes recover"
-                                );
-                                false
-                            }
-                        };
-                        if landed {
-                            return;
-                        }
-                        if std::time::Instant::now() >= replay_deadline {
-                            tracing::error!(
-                                %instance_id,
-                                "[CONNECT] hard-timeout failure record never landed within the replay window"
-                            );
-                            return;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    }
-                });
-            } else {
-                tracing::warn!(
-                    %instance_id,
-                    "[CONNECT] store handle gone before the hard-timeout failure could be recorded"
-                );
-            }
-            // Teardown and receipt settlement run together under one absolute
-            // deadline: pool.remove hands the entry's termination to its
-            // launch owner (the monitor), and the receipts report when the
-            // kill, the reap and the handle release have landed — including
-            // for a spawn whose handshake was cancelled before it ever
-            // produced a StdioProcess. A missing receipt is logged, never
-            // assumed.
-            let removal = self.kernel.execution.pool.remove(instance_id);
-            let settlement = attempt.launch_receipts().settle_all(cleanup_deadline);
-            let (removal_result, outcomes) = tokio::join!(removal, settlement);
-            if let Err(remove_error) = removal_result {
+        // Adjudicate on the pool's attempt counter — an atomic fact — not
+        // under the connect gate: a fresh attempt holding the gate must not
+        // delay this attempt's disposal, and the exemption verdict below is
+        // about this attempt's own timeout, not gate-serialized state.
+        if self.kernel.execution.pool.connect_attempt(instance_id) != claimed {
+            tracing::info!(
+                %instance_id,
+                "[CONNECT] hard timeout's attempt was superseded; settling its launches and leaving the state to the current attempt"
+            );
+            self.settle_attempt_launches(instance_id, &attempt, cleanup_deadline)
+                .await;
+            return;
+        }
+        // Exemption needs BOTH facts of a fully-started connection: the
+        // current generation's commit stamp AND a transport that is
+        // still alive. The pool's own fast-reuse check uses the same
+        // pair; a cleanup that only trusted the stamp spared a dead
+        // entry behind a naturally-exited transport. The exemption still
+        // settles this attempt's UNCLAIMED launches — a fallback or
+        // displaced launch nobody took over must not outlive the attempt;
+        // only the claimed live connection is spared.
+        let committed = self.connect_instance_committed(instance_id).await;
+        let live = self.kernel.execution.pool.is_connected(instance_id).await;
+        if committed && live {
+            tracing::info!(
+                %instance_id,
+                "[CONNECT] hard timeout was the waiter's budget; a coalesced attempt completed this instance — leaving it running"
+            );
+            self.settle_attempt_launches(instance_id, &attempt, cleanup_deadline)
+                .await;
+            return;
+        }
+        // Terminal failure. Teardown FIRST: every launch this attempt still
+        // owns is cancelled and its receipt awaited under one absolute
+        // deadline, together with the pool removal (bounded on its own so a
+        // wedged removal cannot eat the settlement — the receipts still
+        // finish). Per-launch outcomes are kept even when the deadline
+        // expires: a missing receipt is logged, never assumed, and never
+        // discarded wholesale with an outer timeout.
+        attempt.launch_receipts().request_cancel_all();
+        let removal = tokio::time::timeout(
+            budget,
+            self.kernel.execution.pool.remove(instance_id),
+        );
+        let settlement = attempt.launch_receipts().settle_all(cleanup_deadline);
+        let (removal_result, outcomes) = tokio::join!(removal, settlement);
+        match removal_result {
+            Ok(Ok(())) => {}
+            Ok(Err(remove_error)) => {
                 tracing::error!(
                     %instance_id,
                     "[CONNECT] hard-timeout teardown failed: {remove_error}"
                 );
             }
-            for (launch, outcome) in outcomes {
-                if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
-                    tracing::error!(
-                        %instance_id,
-                        attempt = claimed,
-                        launch,
-                        %detail,
-                        "[CONNECT] launch disposal failed at the hard-timeout boundary"
-                    );
-                }
-            }
-            // A commit block the span never got to unwind (cancel mid-write)
-            // never reached its own error branch: restore its registry,
-            // ownership and readable projections here, from the snapshot it
-            // stored before touching anything.
-            if let Some(restore) = attempt.take_restore() {
-                tracing::warn!(
+            Err(_) => {
+                tracing::error!(
                     %instance_id,
-                    "[CONNECT] restoring registry and projections for a commit cancelled by the hard budget"
+                    "[CONNECT] hard-timeout teardown wedged past the cleanup budget; the launches keep settling on their monitors"
                 );
-                self.kernel
-                    .control
-                    .registry
-                    .register_instance(restore.instance)
-                    .await;
-                self.kernel
-                    .runtime
-                    .local_connections
-                    .write()
-                    .await
-                    .remove(&instance_id);
-                let tools = self
+            }
+        }
+        for (launch, outcome) in &outcomes {
+            if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
+                tracing::error!(
+                    %instance_id,
+                    attempt = claimed,
+                    launch,
+                    %detail,
+                    "[CONNECT] launch disposal failed at the hard-timeout boundary"
+                );
+            }
+        }
+        // A commit block the span never got to unwind (cancel mid-write)
+        // never reached its own error branch: restore its registry,
+        // ownership and readable projections here, from the snapshot it
+        // stored before touching anything. Bounded inline — a restore the
+        // cap cuts off hands its snapshot to a detached task that keeps
+        // retrying (the restore only undoes writes it can recognize as its
+        // own), so the boundary's return never waits on a slow store and a
+        // dropped boundary never drops the undo.
+        if let Some(restore) = attempt.take_restore() {
+            tracing::warn!(
+                %instance_id,
+                "[CONNECT] restoring registry and projections for a commit cancelled by the hard budget"
+            );
+            let restored = tokio::time::timeout(
+                RESTORE_INLINE_WINDOW,
+                self.restore_instance_commit(&instance_id, &restore),
+            )
+            .await;
+            let detail = match &restored {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(_) => Some("restore exceeded its inline cap".to_string()),
+            };
+            if let Some(detail) = detail {
+                tracing::error!(
+                    %instance_id,
+                    "[CONNECT] inline projection restore did not complete ({detail}); \
+                     handing the snapshot to a detached retry"
+                );
+                let store = self
                     .kernel
-                    .control
-                    .registry
-                    .list_instance_tools(instance_id)
-                    .await;
-                if let Err(restore_error) = self
-                    .restore_instance_tools_projection(instance_id, &tools)
-                    .await
-                {
-                    tracing::error!(
-                        %instance_id,
-                        "[CONNECT] hard-timeout projection restore failed: {restore_error}"
-                    );
-                }
-                if let Err(restore_error) = self.upsert_instance_projection(instance_id).await {
-                    tracing::error!(
-                        %instance_id,
-                        "[CONNECT] hard-timeout applied-entity restore failed: {restore_error}"
-                    );
+                    .runtime
+                    .self_weak
+                    .get()
+                    .and_then(std::sync::Weak::upgrade);
+                if let Some(store) = store {
+                    tokio::spawn(async move {
+                        let deadline =
+                            std::time::Instant::now() + RESTORE_REPLAY_WINDOW;
+                        while let Err(restore_error) = store
+                            .restore_instance_commit(&instance_id, &restore)
+                            .await
+                        {
+                            if std::time::Instant::now() >= deadline {
+                                tracing::error!(
+                                    %instance_id,
+                                    "[CONNECT] detached projection restore never completed within the replay window: {restore_error}"
+                                );
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                    });
                 }
             }
-        })
-        .await;
-        if cleanup.is_err() {
-            tracing::error!(
+        }
+        // The failure record: first attempt INLINE under a short cap, so a
+        // healthy KV answers before this boundary returns and the terminal
+        // verdict is queryable at the instant the timeout error surfaces.
+        // Only a genuinely slow store hands the record to its own replay
+        // task — a stalled state write can neither eat the cleanup budget
+        // nor be dropped with it, and each replay re-checks the attempt
+        // number and the stop desire while the state machine's
+        // attempt-bound conditional write arbitrates the final landing.
+        let store = self
+            .kernel
+            .runtime
+            .self_weak
+            .get()
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(store) = store {
+            // Rebuilt per write rather than cloned: the boundary's error is
+            // always the plain ConnectionTimedOut envelope (code + message
+            // is all the record needs), and `Error` carries no Clone.
+            let error_code = error.code();
+            let error_message = error.message().to_string();
+            let inline = tokio::time::timeout(
+                RECORD_INLINE_WINDOW,
+                store.record_failure_owned(
+                    instance_id,
+                    Error::new(error_code, error_message.clone()),
+                    phase,
+                    claimed,
+                ),
+            )
+            .await;
+            match inline {
+                Ok(RecordOutcome::Landed) | Ok(RecordOutcome::Superseded) => {}
+                outcome => {
+                    tracing::warn!(
+                        %instance_id,
+                        "[CONNECT] hard-timeout failure record did not land inline \
+                         ({outcome:?}); handing it to the replay task"
+                    );
+                    tokio::spawn(async move {
+                        let replay_deadline =
+                            std::time::Instant::now() + RECORD_REPLAY_WINDOW;
+                        loop {
+                            match store
+                                .record_failure_owned(
+                                    instance_id,
+                                    Error::new(error_code, error_message.clone()),
+                                    phase,
+                                    claimed,
+                                )
+                                .await
+                            {
+                                RecordOutcome::Landed | RecordOutcome::Superseded => return,
+                                RecordOutcome::Retry => {
+                                    tracing::warn!(
+                                        %instance_id,
+                                        "[CONNECT] hard-timeout failure record rejected, replaying once state writes recover"
+                                    );
+                                }
+                            }
+                            if std::time::Instant::now() >= replay_deadline {
+                                tracing::error!(
+                                    %instance_id,
+                                    "[CONNECT] hard-timeout failure record never landed within the replay window"
+                                );
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                    });
+                }
+            }
+        } else {
+            tracing::warn!(
                 %instance_id,
-                "[CONNECT] hard-timeout cleanup itself exceeded the budget; terminal failure returned without state record"
+                "[CONNECT] store handle gone before the hard-timeout failure could be recorded"
             );
         }
+    }
+
+    /// Cancel and settle every launch an attempt still owns, under one
+    /// absolute deadline. Claimed launches — live pool connections — are
+    /// spared by the cancellation; their receipts settle at their owner's
+    /// own shutdown.
+    async fn settle_attempt_launches(
+        &self,
+        instance_id: InstanceId,
+        attempt: &ConnectAttemptSlot,
+        deadline: std::time::Instant,
+    ) {
+        attempt.launch_receipts().request_cancel_all();
+        let outcomes = attempt.launch_receipts().settle_all(deadline).await;
+        for (launch, outcome) in outcomes {
+            if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
+                tracing::error!(
+                    %instance_id,
+                    attempt = attempt.claimed(),
+                    launch,
+                    %detail,
+                    "[CONNECT] launch disposal failed at the hard-timeout boundary"
+                );
+            }
+        }
+    }
+
+    /// Unwind the writes that precede the OpenAPI commit transaction: the
+    /// registry back to its snapshot, the local ownership entry and the
+    /// applied-config marker dropped, the pool shell removed.
+    async fn unwind_openapi_precommit(
+        &self,
+        instance_id: InstanceId,
+        instance: &crate::registry::ServiceInstance,
+    ) {
+        self.kernel
+            .control
+            .registry
+            .register_instance(instance.clone())
+            .await;
+        self.kernel
+            .runtime
+            .local_connections
+            .write()
+            .await
+            .remove(&instance_id);
+        self.kernel
+            .runtime
+            .applied_openapi_configs
+            .write()
+            .await
+            .remove(&instance_id);
+        self.kernel.execution.pool.remove(instance_id).await.ok();
+        if let Err(error) = self.upsert_instance_projection(instance_id).await {
+            tracing::error!(
+                %instance_id,
+                "[CONNECT] OpenAPI commit rollback applied-entity restore failed: {error}"
+            );
+        }
+    }
+
+    /// The registry, ownership and projection writes of a cancelled or
+    /// failed commit, undone from the snapshot the commit stored before it
+    /// touched anything.
+    async fn restore_instance_commit(
+        &self,
+        instance_id: &InstanceId,
+        restore: &InstanceRestorePoint,
+    ) -> Result<()> {
+        self.kernel
+            .control
+            .registry
+            .register_instance(restore.instance.clone())
+            .await;
+        self.kernel
+            .runtime
+            .local_connections
+            .write()
+            .await
+            .remove(instance_id);
+        self.restore_instance_tools_projection(*instance_id, &restore.tools)
+            .await?;
+        self.upsert_instance_projection(*instance_id).await
     }
 
     /// True when the pool entry is a fully-started connection: the commit
@@ -607,17 +805,39 @@ impl MCPStore {
 
     /// Tear down a half-built connection and record the failure in `phase`,
     /// keeping `error` as the attempt's result: the pool entry (and its
-    /// launches, through the disconnect) is disposed, and a failed record is
-    /// logged, never allowed to replace the original cause.
+    /// launches, through the disconnect) is disposed, every launch the
+    /// attempt still owns is cancelled and its receipt awaited, and a failed
+    /// record is logged, never allowed to replace the original cause.
+    /// Without the explicit cancellation an inner connect timeout returned
+    /// while the still-running monitor polled on — the handshake never
+    /// delivered a `StdioProcess`, so nothing had ever asked the launch to
+    /// die, and the whole process group outlived the failed attempt.
     async fn abandon_partial_connection(
         &self,
         instance_id: InstanceId,
         error: Error,
         phase: FailurePhase,
+        attempt: &ConnectAttemptSlot,
     ) -> Error {
         self.kernel.execution.pool.remove(instance_id).await.ok();
+        attempt.launch_receipts().request_cancel_all();
+        let outcomes = attempt
+            .launch_receipts()
+            .settle_all(std::time::Instant::now() + LAUNCH_DISPOSE_SETTLE_CAP)
+            .await;
+        for (launch, outcome) in outcomes {
+            if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
+                tracing::error!(
+                    %instance_id,
+                    attempt = attempt.claimed(),
+                    launch,
+                    %detail,
+                    "[CONNECT] launch disposal failed while abandoning a half-built connection"
+                );
+            }
+        }
         if let Err(record_error) = self
-            .record_failure_in_phase(instance_id, &error, phase)
+            .record_failure_in_phase(instance_id, &error, phase, attempt.claimed())
             .await
         {
             // A rejected transition (e.g. desired stopped) must not mask
@@ -678,7 +898,9 @@ impl MCPStore {
                     .state
                     .dispatch(
                         instance_id,
-                        ServiceStateEvent::TransportConnected,
+                        ServiceStateEvent::TransportConnected {
+                            attempt: attempt.claimed(),
+                        },
                         Self::now_timestamp(),
                     )
                     .await?;
@@ -749,7 +971,9 @@ impl MCPStore {
                         .state
                         .dispatch(
                             instance_id,
-                            ServiceStateEvent::StartRequested,
+                            ServiceStateEvent::StartRequested {
+                                attempt: attempt.claimed(),
+                            },
                             Self::now_timestamp(),
                         )
                         .await?;
@@ -765,7 +989,9 @@ impl MCPStore {
                 .state
                 .dispatch(
                     instance_id,
-                    ServiceStateEvent::StartRequested,
+                    ServiceStateEvent::StartRequested {
+                        attempt: attempt.claimed(),
+                    },
                     Self::now_timestamp(),
                 )
                 .await?;
@@ -842,7 +1068,7 @@ impl MCPStore {
                     ),
                 );
                 return Err(self
-                    .abandon_partial_connection(instance_id, error, lifecycle_phase)
+                    .abandon_partial_connection(instance_id, error, lifecycle_phase, attempt)
                     .await);
             }
         };
@@ -868,7 +1094,11 @@ impl MCPStore {
         // present, dead, and carrying its stale commit stamp.
         #[cfg(test)]
         {
-            let hold_ms = PRE_REBUILD_DELAY_MS.load(std::sync::atomic::Ordering::Acquire);
+            let hold_ms = budget_holds::hold_ms(
+                budget_holds::Lane::Rebuild,
+                &self.kernel.persistence.kv.namespace(),
+                instance_id,
+            );
             if hold_ms > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
             }
@@ -901,7 +1131,7 @@ impl MCPStore {
         };
         if let Err(error) = connect_result {
             return Err(self
-                .abandon_partial_connection(instance_id, error, attempt.current_phase())
+                .abandon_partial_connection(instance_id, error, attempt.current_phase(), attempt)
                 .await);
         }
         if let Err(error) = self
@@ -910,13 +1140,15 @@ impl MCPStore {
             .state
             .dispatch(
                 instance_id,
-                ServiceStateEvent::TransportConnected,
+                ServiceStateEvent::TransportConnected {
+                    attempt: attempt.claimed(),
+                },
                 Self::now_timestamp(),
             )
             .await
         {
             return Err(self
-                .abandon_partial_connection(instance_id, error.into(), attempt.current_phase())
+                .abandon_partial_connection(instance_id, error.into(), attempt.current_phase(), attempt)
                 .await);
         }
 
@@ -940,7 +1172,7 @@ impl MCPStore {
                             format!("service instance startup probe timed out: {instance_id}"),
                         );
                         return Err(self
-                            .abandon_partial_connection(instance_id, error, FailurePhase::Health)
+                            .abandon_partial_connection(instance_id, error, FailurePhase::Health, attempt)
                             .await);
                     }
                 }
@@ -963,7 +1195,7 @@ impl MCPStore {
             .await
         {
             return Err(self
-                .abandon_partial_connection(instance_id, error.into(), attempt.current_phase())
+                .abandon_partial_connection(instance_id, error.into(), attempt.current_phase(), attempt)
                 .await);
         }
         // The attempt's phase must be Tools BEFORE the first awaitable
@@ -986,7 +1218,7 @@ impl MCPStore {
             // A direct dispatch error here used to return through `?` and
             // leak the live half-built entry with no failure record at all.
             return Err(self
-                .abandon_partial_connection(instance_id, error.into(), attempt.current_phase())
+                .abandon_partial_connection(instance_id, error.into(), attempt.current_phase(), attempt)
                 .await);
         }
 
@@ -1003,7 +1235,11 @@ impl MCPStore {
                 // request timeout, inside the phase the budget must report.
                 #[cfg(test)]
                 {
-                    let hold_ms = PRE_TOOLS_DELAY_MS.load(std::sync::atomic::Ordering::Acquire);
+                    let hold_ms = budget_holds::hold_ms(
+                        budget_holds::Lane::Tools,
+                        &self.kernel.persistence.kv.namespace(),
+                        instance_id,
+                    );
                     if hold_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
                     }
@@ -1023,7 +1259,7 @@ impl MCPStore {
                 // A failed sync means the commit never happened: leave no
                 // half-built entry (and no parked child) behind.
                 return Err(self
-                    .abandon_partial_connection(instance_id, error, FailurePhase::Tools)
+                    .abandon_partial_connection(instance_id, error, FailurePhase::Tools, attempt)
                     .await);
             }
         };
@@ -1041,23 +1277,39 @@ impl MCPStore {
         // exist yet — a caller in that window saw zero tools and a hard
         // timeout's cleanup spared a hollow connection.
         let mut updated = instance.clone();
-        updated.tools = tool_infos;
-        // Snapshot BEFORE the commit block rewrites anything: a commit the
-        // span never got to unwind (hard budget cancels it mid-write) is
-        // restored by the timeout's cleanup from this point.
-        attempt.store_restore(instance.clone());
+        updated.tools = tool_infos.clone();
+        // Snapshot BEFORE the commit block rewrites anything: the registry
+        // as it was in `instance`, the readable tools surface bytes in
+        // `undo`. A commit the span never got to unwind (hard budget
+        // cancels it mid-write) is restored by the timeout's cleanup from
+        // this point; an inline commit error unwinds through the same
+        // restore point.
+        let undo = match crate::kv::ToolsProjectionUndo::capture(self, instance_id, &tool_infos)
+            .await
+        {
+            Ok(undo) => undo,
+            Err(error) => {
+                // The snapshot is taken before any commit write: with it
+                // gone there is nothing to undo — fail before touching
+                // anything.
+                return Err(self
+                    .abandon_partial_connection(instance_id, error, FailurePhase::Tools, attempt)
+                    .await);
+            }
+        };
+        attempt.store_restore(instance.clone(), std::sync::Arc::clone(&undo));
         self.kernel
             .control
             .registry
             .register_instance(updated)
             .await;
         // The three durable writes below are one transaction. A failure in
-        // any of them must not strand a half-built connection: the registry
-        // is rolled back to the PRE-update snapshot, the readable tool
-        // surface and the applied entity are rewritten from it, the local
-        // ownership entry is removed, and the pool entry is dropped (it was
-        // never stamped, so no fast path can reuse it). The attempt ends in
-        // the Tools phase carrying the original error; a failed restore or
+        // any of them must not strand a half-built connection: the restore
+        // point above unwinds the registry, local ownership and the tools
+        // surface (only bytes this write actually landed, never a
+        // successor's), and the pool entry is dropped (it was never
+        // stamped, so no fast path can reuse it). The attempt ends in the
+        // Tools phase carrying the original error; a failed restore or
         // record is logged, never allowed to replace that error.
         let committed = async {
             self.mark_instance_applied(instance_id).await?;
@@ -1067,59 +1319,31 @@ impl MCPStore {
                 .write()
                 .await
                 .insert(instance_id);
-            let tools = self
-                .kernel
-                .control
-                .registry
-                .list_instance_tools(instance_id)
-                .await;
-            self.upsert_instance_tools_projection(instance_id, &tools)
+            self.write_instance_tool_surface(instance_id, &tool_infos, true, &undo)
                 .await?;
             Ok(())
         }
         .await;
         if let Err(error) = committed {
             tracing::warn!("committing {instance_id} failed; rolling back the half-built connection: {error}");
-            self.kernel
-                .control
-                .registry
-                .register_instance(instance.clone())
-                .await;
-            self.kernel
-                .runtime
-                .local_connections
-                .write()
-                .await
-                .remove(&instance_id);
-            // The failed attempt may have already written durable tool
-            // entities, the relation and the applied entity; rewrite the
-            // readable surface from the restored registry so no half
-            // projection outlives the rollback.
-            let previous_tools = self
-                .kernel
-                .control
-                .registry
-                .list_instance_tools(instance_id)
-                .await;
-            if let Err(restore_error) = self
-                .restore_instance_tools_projection(instance_id, &previous_tools)
-                .await
-            {
-                tracing::error!(
-                    %instance_id,
-                    "[CONNECT] commit rollback projection restore failed: {restore_error}"
-                );
-            }
-            if let Err(restore_error) = self.upsert_instance_projection(instance_id).await {
-                tracing::error!(
-                    %instance_id,
-                    "[CONNECT] commit rollback applied-entity restore failed: {restore_error}"
-                );
+            if let Some(restore) = attempt.take_restore() {
+                if let Err(restore_error) =
+                    self.restore_instance_commit(&instance_id, &restore).await
+                {
+                    tracing::error!(
+                        %instance_id,
+                        "[CONNECT] commit rollback restore failed: {restore_error}"
+                    );
+                }
             }
             return Err(self
-                .abandon_partial_connection(instance_id, error, FailurePhase::Tools)
+                .abandon_partial_connection(instance_id, error, FailurePhase::Tools, attempt)
                 .await);
         }
+        // The commit landed: nothing left to undo, whatever happens to the
+        // span after this point — a hard budget that fires between here and
+        // the pool stamp must not roll back a committed connection.
+        attempt.clear_restore();
 
         // route.toml tool/policy entries skip never-connected instances at
         // boot ("no synced tools yet"), which made override persistence

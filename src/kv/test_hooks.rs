@@ -1,23 +1,27 @@
-//! Test-only write faults for the connection-lifecycle regressions: a
-//! single armed fault, consumed by the first matching write at the KV
-//! facade. Tests arm exactly one fault, run the scenario, and clear the
-//! hook afterwards — production code never sees this module.
+//! Test-only write faults for the connection-lifecycle regressions: armed
+//! faults, consumed by the first matching write at the KV facade. Each
+//! fault is scoped to one store (namespace) so concurrent tests never steal
+//! each other's fault, and the [`ArmedWriteFault`] guard revokes it on
+//! drop — panic or early return included. Production code never sees this
+//! module.
 
 use std::sync::Mutex;
 use std::time::Duration;
 
+use super::layer::KvLayerManager;
 use super::{KvError, Result};
 
-/// Where a fault lands: kind is the facade ("entity" / "relation" / "event"
-/// / "state"), write_type the collection's source type, and the two
-/// `contains` fields match key and serialized value (empty = any). State
-/// writes are told apart by value so a fault can target one event (e.g. the
-/// failure write) without stalling unrelated state traffic. The consumed-once
-/// fault is process-global, so tests must scope `key_contains` to their own
-/// instance id — a broad matcher would let any concurrent test's write
-/// consume the fault first.
-#[derive(Debug, Clone)]
+/// Where a fault lands: `store_namespace` pins it to one store (two stores
+/// can host the same service name + scope — those collide into one
+/// instance id, so the namespace is the only reliable discriminator),
+/// kind is the facade ("entity" / "relation" / "event" / "state"),
+/// write_type the collection's source type, and the two `contains` fields
+/// match key and serialized value (empty = any). State writes are told
+/// apart by value so a fault can target one event (e.g. the failure write)
+/// without stalling unrelated state traffic.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WriteFault {
+    pub store_namespace: String,
     pub kind: &'static str,
     pub write_type: &'static str,
     pub key_contains: String,
@@ -27,51 +31,79 @@ pub(crate) struct WriteFault {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum FaultAction {
-    /// Fail the first matching write.
+    /// Fail the first matching write, consuming itself.
     Error,
-    /// Hold the first matching write for `ms` before letting it through.
+    /// Hold EVERY matching write for `ms` while armed — a persistent outage
+    /// a replay loop must outlast, with each held write completing later,
+    /// out of order.
     Delay(u64),
 }
 
-static FAULT: Mutex<Option<WriteFault>> = Mutex::new(None);
+static FAULTS: Mutex<Vec<WriteFault>> = Mutex::new(Vec::new());
 
-pub(crate) fn arm(fault: WriteFault) {
-    *FAULT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fault);
+/// An armed fault; dropping the guard revokes it, so a test's fault
+/// outlives neither the test nor its happy path.
+#[derive(Debug)]
+pub(crate) struct ArmedWriteFault(WriteFault);
+
+impl Drop for ArmedWriteFault {
+    fn drop(&mut self) {
+        FAULTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|fault| fault != &self.0);
+    }
 }
 
-pub(crate) fn clear() {
-    *FAULT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+/// Arm one scoped fault; hold the returned guard for as long as the fault
+/// should stay armed (`drop(_fault)` revokes early).
+pub(crate) fn arm(fault: WriteFault) -> ArmedWriteFault {
+    FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(fault.clone());
+    ArmedWriteFault(fault)
 }
 
-/// Applied first thing by every write facade: consumes and executes a
-/// matching armed fault (sleep for a delay, error for an error), leaves
-/// non-matching faults armed untouched.
+/// Applied first thing by every write facade: runs the first fault matching
+/// this store's namespace and the write's shape — an Error consumes itself
+/// (exactly one write fails), a Delay stays armed and holds every matching
+/// write for its duration. The emptiness short-circuit keeps the un-faulted
+/// path to one lock read.
 pub(crate) async fn fault_gate(
+    layer: &KvLayerManager,
     kind: &str,
     write_type: &str,
     key: &str,
     value: &serde_json::Value,
 ) -> Result<()> {
-    let fault = {
-        let mut guard = FAULT
+    let action = {
+        let mut guard = FAULTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(fault) = guard.as_ref() else {
-            return Ok(());
-        };
-        if fault.kind != kind
-            || fault.write_type != write_type
-            || !key.contains(&fault.key_contains)
-            || (!fault.value_contains.is_empty()
-                && !serde_json::to_string(value)
-                    .unwrap_or_default()
-                    .contains(&fault.value_contains))
-        {
+        if guard.is_empty() {
             return Ok(());
         }
-        guard.take().expect("fault checked above").action
+        let namespace = layer.namespace();
+        let Some(index) = guard.iter().position(|fault| {
+            fault.store_namespace == namespace
+                && fault.kind == kind
+                && fault.write_type == write_type
+                && key.contains(&fault.key_contains)
+                && (fault.value_contains.is_empty()
+                    || serde_json::to_string(value)
+                        .unwrap_or_default()
+                        .contains(&fault.value_contains))
+        }) else {
+            return Ok(());
+        };
+        if matches!(guard[index].action, FaultAction::Delay(_)) {
+            guard[index].action.clone()
+        } else {
+            guard.remove(index).action
+        }
     };
-    match fault {
+    match action {
         FaultAction::Delay(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
         FaultAction::Error => {
             return Err(KvError::Store(format!(

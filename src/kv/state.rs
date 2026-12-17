@@ -41,7 +41,7 @@ impl KvLayerManager {
         value: serde_json::Value,
     ) -> Result<()> {
         #[cfg(test)]
-        super::test_hooks::fault_gate("state", state_type, key, &value).await?;
+        super::test_hooks::fault_gate(self, "state", state_type, key, &value).await?;
         self.ensure_current_schema().await?;
         if !value.is_object() {
             return Err(KvError::NotAnObject(format!(

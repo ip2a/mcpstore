@@ -1,7 +1,20 @@
 use crate::auth::{AuthStatus, AuthStatusView, AuthorizationStart};
 use crate::config::ScopeDescriptor;
+use crate::state::ServiceStateManagerError;
 use crate::store::prelude::*;
 use serde_json::Value;
+
+/// What [`MCPStore::record_failure_owned`] did with a terminal verdict.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RecordOutcome {
+    /// The verdict is in the state store, queryable now.
+    Landed,
+    /// The verdict lost its ownership (newer attempt, explicit stop, stale
+    /// rejection at the state commit) — final, never replay.
+    Superseded,
+    /// State writes are unavailable; the caller may replay.
+    Retry,
+}
 
 impl MCPStore {
     pub async fn add_service(&self, service_name: &str, config: ServerConfig) -> Result<()> {
@@ -140,7 +153,7 @@ impl MCPStore {
     ) -> Result<()> {
         // Entry point shared by tool-invocation paths and tests; connect-path
         // callers use `record_failure_in_phase` to name where they failed.
-        self.record_failure_in_phase(instance_id, error, crate::state::FailurePhase::Recovery)
+        self.record_failure_in_phase(instance_id, error, crate::state::FailurePhase::Recovery, 0)
             .await
     }
 
@@ -149,11 +162,55 @@ impl MCPStore {
         instance_id: InstanceId,
         error: &Error,
         phase: crate::state::FailurePhase,
+        connect_attempt: u64,
     ) -> Result<()> {
         self.kernel
             .control
-            .record_failure(self, instance_id, error, phase)
+            .record_failure(self, instance_id, error, phase, connect_attempt)
             .await
+    }
+
+    /// The hard-timeout boundary's failure record, with the ownership
+    /// adjudication folded in so every replay re-checks it:
+    /// - `Superseded` — a newer attempt owns the pool entry, or the instance
+    ///   was explicitly stopped, or the state machine refused the verdict as
+    ///   stale. Final; a replay can never win these.
+    /// - `Retry` — state writes are unavailable; the caller may replay.
+    pub(crate) async fn record_failure_owned(
+        &self,
+        instance_id: InstanceId,
+        error: Error,
+        phase: crate::state::FailurePhase,
+        connect_attempt: u64,
+    ) -> RecordOutcome {
+        if connect_attempt != 0
+            && self.kernel.execution.pool.connect_attempt(instance_id) != connect_attempt
+        {
+            return RecordOutcome::Superseded;
+        }
+        if let Ok(Some(state)) = self.kernel.control.state.get(instance_id).await {
+            if state.desired == crate::state::DesiredState::Stopped {
+                return RecordOutcome::Superseded;
+            }
+        }
+        match self
+            .record_failure_in_phase(instance_id, &error, phase, connect_attempt)
+            .await
+        {
+            Ok(()) => RecordOutcome::Landed,
+            Err(record_error) => {
+                let stale = std::error::Error::source(&record_error)
+                    .and_then(|cause| cause.downcast_ref::<ServiceStateManagerError>())
+                    .is_some_and(|inner| {
+                        matches!(inner, ServiceStateManagerError::InvalidTransition(_))
+                    });
+                if stale {
+                    RecordOutcome::Superseded
+                } else {
+                    RecordOutcome::Retry
+                }
+            }
+        }
     }
     pub async fn auth_status(&self, instance_id: InstanceId) -> AuthStatus {
         self.kernel.control.auth_status(self, instance_id).await

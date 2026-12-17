@@ -325,6 +325,7 @@ impl InstanceSupervisor {
                                 format!("health check failed: {failure_reason}"),
                             ),
                             crate::state::FailurePhase::Health,
+                            0,
                         )
                         .await
                     {
@@ -388,11 +389,11 @@ mod tests {
             .await
             .unwrap();
         manager
-            .dispatch(id, ServiceStateEvent::StartRequested, 2)
+            .dispatch(id, ServiceStateEvent::StartRequested { attempt: 0 }, 2)
             .await
             .unwrap();
         manager
-            .dispatch(id, ServiceStateEvent::TransportConnected, 3)
+            .dispatch(id, ServiceStateEvent::TransportConnected { attempt: 0 }, 3)
             .await
             .unwrap();
         (Arc::new(InstanceSupervisor::new(policy(), manager)), id)

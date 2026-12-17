@@ -115,6 +115,9 @@ pub struct ConnectionPool {
     /// parallel batch boot must drain as a bounded queue, not stampede the
     /// machine with concurrent child-process spawns and handshakes.
     connect_window: Arc<tokio::sync::Semaphore>,
+    /// This store's KV namespace: the discriminator test-only transport
+    /// faults are scoped by (two stores can host colliding instance ids).
+    store_namespace: String,
     resource_subscriptions: Arc<RwLock<HashMap<InstanceId, HashSet<String>>>>,
     auth_coordinator: AuthCoordinator,
     registry: ServiceRegistry,
@@ -141,6 +144,7 @@ impl Clone for ConnectionPool {
             connection_seq: Arc::clone(&self.connection_seq),
             committed_epochs: Arc::clone(&self.committed_epochs),
             connect_window: Arc::clone(&self.connect_window),
+            store_namespace: self.store_namespace.clone(),
             resource_subscriptions: Arc::clone(&self.resource_subscriptions),
             auth_coordinator: self.auth_coordinator.clone(),
             registry: self.registry.clone(),
@@ -173,6 +177,7 @@ impl ConnectionPool {
             committed_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connect_window: Arc::new(tokio::sync::Semaphore::const_new(CONNECT_MAX_PARALLEL)),
             resource_subscriptions: Arc::new(RwLock::new(HashMap::new())),
+            store_namespace: kv.namespace(),
             auth_coordinator,
             registry,
             event_bus,
@@ -337,7 +342,7 @@ impl ConnectionPool {
         self.connections.read().await.get(&instance_id).cloned()
     }
 
-    pub(crate) async fn connect(
+    pub async fn connect(
         &self,
         instance_id: InstanceId,
         launches: &crate::transport::LaunchReceipts,
@@ -356,7 +361,7 @@ impl ConnectionPool {
             if conn.is_connected() {
                 true
             } else {
-                conn.connect(supervisor, launches).await?;
+                conn.connect(supervisor, launches, &self.store_namespace).await?;
                 conn.refresh_subscription(&subscriptions).await?;
                 false
             }

@@ -27,9 +27,10 @@ mod tasks;
 mod telemetry_transport;
 mod tools;
 
-pub(crate) use stdio::{LaunchOutcome, LaunchReceipts};
+pub use stdio::{LaunchOutcome, LaunchReceipts};
 #[cfg(test)]
-pub(crate) use stdio::MONITOR_SPAWN_FAULT;
+#[cfg(test)]
+pub(crate) use stdio::arm_monitor_fault;
 
 pub(crate) use elicitation::McpElicitationController;
 pub use elicitation::{
@@ -117,9 +118,10 @@ pub(crate) fn pinned_protocol_version(
 /// child's stdin, so an exit observed during the error handling is the
 /// teardown, not a startup crash — the "exited during startup" detail must
 /// only be claimed when the raw error is transport-shaped (no response ever
-/// arrived). An error reply (`JsonRpcError`) stays on the exit-claiming side
-/// on purpose: the discover probe contract is reply-then-exit, so the server
-/// may legitimately answer and die.
+/// arrived). A JSON-RPC error reply (`JsonRpcError` — a plain `-32601` from
+/// a non-MCP server, for example) is itself a response: it proves the peer
+/// spoke the protocol, so the real rejection leads and any exit is a
+/// secondary fact.
 pub(crate) fn handshake_peer_responded(error: &rmcp::service::ClientInitializeError) -> bool {
     use rmcp::service::ClientInitializeError;
     match error {
@@ -127,7 +129,8 @@ pub(crate) fn handshake_peer_responded(error: &rmcp::service::ClientInitializeEr
         | ClientInitializeError::ExpectedInitResponse(_)
         | ClientInitializeError::ConflictInitResponseId(..)
         | ClientInitializeError::UncorrelatedErrorResponse { .. }
-        | ClientInitializeError::NoCompatibleProtocolVersion { .. } => true,
+        | ClientInitializeError::NoCompatibleProtocolVersion { .. }
+        | ClientInitializeError::JsonRpcError(_) => true,
         ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
             handshake_peer_responded(fallback)
         }

@@ -331,6 +331,7 @@ impl ControlPlane {
         instance_id: InstanceId,
         error: &Error,
         phase: FailurePhase,
+        connect_attempt: u64,
     ) -> Result<()> {
         match error.code() {
             FailureCode::ConnectionAuthRequired => {
@@ -360,7 +361,7 @@ impl ControlPlane {
         }
 
         store
-            .record_instance_failure(instance_id, error, phase)
+            .record_instance_failure(instance_id, error, phase, connect_attempt)
             .await?;
         Ok(())
     }

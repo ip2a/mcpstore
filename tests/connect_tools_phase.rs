@@ -144,12 +144,18 @@ fn logged_pids(pid_log: &Path) -> Vec<u32> {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    let stat = std::process::Command::new("ps")
+    // A failed `ps` invocation proves nothing: treating its empty output as
+    // "gone" would let a broken query fake every liveness assertion in the
+    // suite. Only a successful query with no matching process (or a zombie,
+    // whose kill landed and only the reap is pending) reads as gone.
+    let output = std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
-        .ok()
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-        .unwrap_or_default();
+        .expect("the ps query itself must work for liveness to be observable");
+    let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() && !stat.is_empty() {
+        panic!("ps -p {pid} failed: {}", String::from_utf8_lossy(&output.stderr));
+    }
     !stat.is_empty() && !stat.starts_with('Z')
 }
 
@@ -453,24 +459,44 @@ async fn hard_timeout_host_exits_immediately_with_no_orphans() {
     .expect("write tree fixture script");
 
     let exe = std::env::current_exe().expect("test binary path");
-    let host = tokio::process::Command::new(exe)
-        .args([
-            "--exact",
-            "--test-threads=1",
-            "--nocapture",
-            "hard_timeout_host_exits_immediately_with_no_orphans",
-        ])
-        .env(HOST_ROLE_ENV, "hard-timeout")
-        .env(
-            "MCPSTORE_RR_HOST_DIR",
-            fixture_dir.display().to_string(),
-        )
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn host process");
+    let mut host = Some(
+        tokio::process::Command::new(exe)
+            .args([
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+                "hard_timeout_host_exits_immediately_with_no_orphans",
+            ])
+            .env(HOST_ROLE_ENV, "hard-timeout")
+            .env(
+                "MCPSTORE_RR_HOST_DIR",
+                fixture_dir.display().to_string(),
+            )
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn host process"),
+    );
     let started = std::time::Instant::now();
-    let output = host.wait_with_output().await.expect("host run");
+    // The host must exit on its own shortly after the budget return. A hung
+    // host is a finding, not a test that waits forever: bound the wait and
+    // kill the host if the deadline passes. The child sits in an Option so
+    // the timeout branch still owns it (wait_with_output consumes the
+    // child only when the future is actually polled to completion).
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        async { host.take().expect("host present").wait_with_output().await },
+    )
+    .await
+    {
+        Ok(output) => output.expect("host run"),
+        Err(_) => {
+            if let Some(child) = host.as_mut() {
+                let _ = child.start_kill();
+            }
+            panic!("the host never exited; the budget return must not be followed by an unbounded cleanup wait");
+        }
+    };
     let elapsed = started.elapsed();
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(

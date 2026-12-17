@@ -7,8 +7,9 @@ impl MCPStore {
         instance_id: InstanceId,
         error: &Error,
         phase: FailurePhase,
+        connect_attempt: u64,
     ) -> Result<ServiceState> {
-        self.mark_instance_retryable_failure(instance_id, error, phase)
+        self.mark_instance_retryable_failure(instance_id, error, phase, connect_attempt)
             .await
     }
 
@@ -71,11 +72,18 @@ impl MCPStore {
         std::time::Duration::from_millis(300)
     }
 
+    /// Record a failed attempt and its recovery verdict as one state write.
+    /// `connect_attempt` is the attribution: connect paths pass the attempt
+    /// they claimed, every other path passes 0 (unattributed). Typed in the
+    /// state-manager error so the hard-timeout boundary can tell "the
+    /// verdict lost the race to a newer state" (final) from "state writes
+    /// unavailable" (retryable).
     pub(crate) async fn mark_instance_retryable_failure(
         &self,
         instance_id: InstanceId,
         error: &Error,
         phase: FailurePhase,
+        connect_attempt: u64,
     ) -> Result<ServiceState> {
         let now = Self::now_timestamp();
         let now_f64 = now as f64;
@@ -118,12 +126,20 @@ impl MCPStore {
                 self.kernel
                     .control
                     .state
-                    .dispatch(instance_id, ServiceStateEvent::StartRequested, now)
+                    .dispatch(
+                        instance_id,
+                        ServiceStateEvent::StartRequested { attempt: 0 },
+                        now,
+                    )
                     .await?;
                 self.kernel
                     .control
                     .state
-                    .dispatch(instance_id, ServiceStateEvent::TransportConnected, now)
+                    .dispatch(
+                        instance_id,
+                        ServiceStateEvent::TransportConnected { attempt: 0 },
+                        now,
+                    )
                     .await?;
                 self.kernel
                     .control
@@ -135,6 +151,20 @@ impl MCPStore {
                     })?
             }
         };
+        // One terminal verdict per connect attempt: a replay (or the rare
+        // abandon/boundary overlap of one cancelled span) re-dispatches a
+        // verdict that already landed — re-applying would double-count the
+        // retry ladder. Unattributed records (connect_attempt == 0) keep
+        // the legacy always-apply behavior.
+        if connect_attempt != 0
+            && current.connect_attempt == connect_attempt
+            && matches!(
+                current.recovery,
+                RecoveryState::Waiting { .. } | RecoveryState::Exhausted { .. }
+            )
+        {
+            return Ok(current);
+        }
         let attempts = match current.recovery {
             RecoveryState::Waiting { attempt, .. }
             | RecoveryState::Probing { attempt, .. }
@@ -188,10 +218,11 @@ impl MCPStore {
                 ServiceStateEvent::AttemptFailed {
                     failure,
                     recovery,
+                    connect_attempt,
                 },
                 now,
             )
             .await
-            .map_err(Into::into)
+            .map_err(crate::error::Error::from)
     }
 }

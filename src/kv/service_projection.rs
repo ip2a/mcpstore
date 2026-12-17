@@ -12,6 +12,86 @@ use crate::routing::ToolRouteRule;
 use crate::state::{AuthState, DesiredState, ServiceState};
 use crate::store::prelude::*;
 
+/// The pre-write KV state of an instance's tools surface: whether the
+/// relation existed (and its exact bytes) and the old bytes of every
+/// entity key the write is about to touch. Captured before any write so a
+/// failed write can be rolled back byte-exactly — a `None` relation
+/// restores to nonexistence, keeping "never synced" distinct from
+/// "synced with zero tools".
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ToolsProjectionSnapshot {
+    relation: Option<serde_json::Value>,
+    entities: Vec<(String, Option<serde_json::Value>)>,
+}
+
+/// What one tools-surface write landed: each entity put that succeeded
+/// (key + exact value, in write order) and the relation bytes if its put
+/// succeeded. Filled DURING the write through interior mutability, so the
+/// paired snapshot knows the partial prefix even when the write future is
+/// dropped mid-way by a cancelled span.
+#[derive(Debug, Default)]
+pub(crate) struct ToolsProjectionWritten {
+    entities: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    relation: std::sync::Mutex<Option<serde_json::Value>>,
+}
+
+impl ToolsProjectionWritten {
+    fn record_entity(&self, key: String, value: serde_json::Value) {
+        self.entities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((key, value));
+    }
+
+    fn record_relation(&self, value: serde_json::Value) {
+        *self
+            .relation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value);
+    }
+
+    fn entities(&self) -> Vec<(String, serde_json::Value)> {
+        self.entities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn relation(&self) -> Option<serde_json::Value> {
+        self.relation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// Snapshot + written record of one tools-surface write: everything a
+/// rollback needs. Shared with the commit's restore point, so both the
+/// inline error branch and the hard-timeout boundary unwind from the same
+/// facts.
+#[derive(Debug, Default)]
+pub(crate) struct ToolsProjectionUndo {
+    snapshot: ToolsProjectionSnapshot,
+    written: ToolsProjectionWritten,
+}
+
+impl ToolsProjectionUndo {
+    /// Build the undo for a write about to touch `tools`: snapshot first,
+    /// write second.
+    pub(crate) async fn capture(
+        store: &MCPStore,
+        instance_id: InstanceId,
+        tools: &[ToolInfo],
+    ) -> Result<std::sync::Arc<Self>> {
+        Ok(std::sync::Arc::new(Self {
+            snapshot: store
+                .snapshot_instance_tools_projection(instance_id, tools)
+                .await?,
+            written: ToolsProjectionWritten::default(),
+        }))
+    }
+}
+
 impl MCPStore {
     pub(crate) async fn upsert_instance_projection(&self, instance_id: InstanceId) -> Result<()> {
         let instance = self
@@ -119,56 +199,108 @@ impl MCPStore {
         instance_id: InstanceId,
         tools: &[ToolInfo],
     ) -> Result<()> {
-        self.write_instance_tool_surface(instance_id, tools, true)
-            .await
+        self.write_instance_tool_surface(
+            instance_id,
+            tools,
+            true,
+            &ToolsProjectionUndo::default(),
+        )
+        .await
     }
 
-    /// Rewrite the instance's readable tool surface back to `previous` after
-    /// a failed or cancelled connect: drop whatever the failed attempt's
-    /// relation names, then re-assert the previous surface (empty for a
-    /// first connect). Emits no connect event — a restore is not a connect.
+    /// Capture the pre-write KV state of the instance's tools surface: the
+    /// relation as it was (None = the instance was never synced) and the
+    /// old bytes of every entity key the write is about to touch. Pair the
+    /// result with the write through [`ToolsProjectionUndo`] and the failed
+    /// write can be rolled back byte-exactly.
+    pub(crate) async fn snapshot_instance_tools_projection(
+        &self,
+        instance_id: InstanceId,
+        tools: &[ToolInfo],
+    ) -> Result<ToolsProjectionSnapshot> {
+        let kv = &self.kernel.persistence.kv;
+        let keys: Vec<String> = tools
+            .iter()
+            .map(|tool| Self::instance_tool_key(instance_id, &tool.name))
+            .collect();
+        let entities: Vec<(String, Option<serde_json::Value>)> = keys
+            .clone()
+            .into_iter()
+            .zip(kv.get_entities_many("tools", &keys).await?.into_iter())
+            .collect();
+        let relation = kv
+            .get_relation("instance_tools", &instance_id.to_string())
+            .await?;
+        Ok(ToolsProjectionSnapshot { relation, entities })
+    }
+
+    /// Roll the tools surface back to the exact bytes `undo.snapshot`
+    /// captured before the failed write. Only what `undo.written` shows
+    /// this write actually put is undone, and only while the current bytes
+    /// still equal what this write left: a successor that already rewrote
+    /// a key keeps its value. A relation that did not exist before goes
+    /// back to not existing — discovery keeps treating the instance as
+    /// never synced, so an on-demand connect can start over. Emits no
+    /// connect event — a restore is not a connect.
     pub(crate) async fn restore_instance_tools_projection(
         &self,
         instance_id: InstanceId,
-        previous: &[ToolInfo],
+        undo: &ToolsProjectionUndo,
     ) -> Result<()> {
-        if let Some(value) = self
-            .kernel
-            .persistence
-            .kv
-            .get_relation("instance_tools", &instance_id.to_string())
-            .await?
-        {
-            let stale: InstanceToolRelation = serde_json::from_value(value).map_err(|error| {
-                Error::new(
-                    FailureCode::Internal,
-                    format!("Instance tool relation deserialization failed: {error}"),
-                )
-            })?;
-            for tool_name in stale.tools {
-                self.kernel
-                    .persistence
-                    .kv
-                    .delete_entity("tools", &Self::instance_tool_key(instance_id, &tool_name))
-                    .await?;
+        let kv = &self.kernel.persistence.kv;
+        for (key, new_value) in undo.written.entities() {
+            let Some((_, old_value)) = undo
+                .snapshot
+                .entities
+                .iter()
+                .find(|(snapshot_key, _)| snapshot_key == &key)
+            else {
+                continue;
+            };
+            if kv.get_entity("tools", &key).await?.as_ref() != Some(&new_value) {
+                continue;
             }
-            self.kernel
-                .persistence
-                .kv
-                .delete_relation("instance_tools", &instance_id.to_string())
-                .await?;
+            match old_value {
+                Some(old) => kv.put_entity("tools", &key, old.clone()).await?,
+                None => kv.delete_entity("tools", &key).await?,
+            }
         }
-        self.write_instance_tool_surface(instance_id, previous, false)
-            .await
+        if let Some(new_relation) = undo.written.relation() {
+            if kv
+                .get_relation("instance_tools", &instance_id.to_string())
+                .await?
+                .as_ref()
+                == Some(&new_relation)
+            {
+                match &undo.snapshot.relation {
+                    Some(old) => {
+                        kv.put_relation(
+                            "instance_tools",
+                            &instance_id.to_string(),
+                            old.clone(),
+                        )
+                        .await?
+                    }
+                    None => {
+                        kv.delete_relation("instance_tools", &instance_id.to_string())
+                            .await?
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The one writer of the tools entity + relation surface; `emit_event`
     /// appends the instance_connected event (restore rewrites must not).
-    async fn write_instance_tool_surface(
+    /// Every successful put is recorded into `undo.written` — the paired
+    /// snapshot then knows exactly which bytes a rollback may undo.
+    pub(crate) async fn write_instance_tool_surface(
         &self,
         instance_id: InstanceId,
         tools: &[ToolInfo],
         emit_event: bool,
+        undo: &ToolsProjectionUndo,
     ) -> Result<()> {
         let instance = self
             .kernel
@@ -195,15 +327,14 @@ impl MCPStore {
                 created_time: now,
                 tool_hash: Self::tool_content_hash(instance_id, tool),
             };
+            let key = Self::instance_tool_key(instance_id, &tool.name);
+            let value = serde_json::to_value(entity).unwrap_or_default();
             self.kernel
                 .persistence
                 .kv
-                .put_entity(
-                    "tools",
-                    &Self::instance_tool_key(instance_id, &tool.name),
-                    serde_json::to_value(entity).unwrap_or_default(),
-                )
+                .put_entity("tools", &key, value.clone())
                 .await?;
+            undo.written.record_entity(key, value);
             relation_tools.push(tool.name.clone());
         }
 
@@ -213,15 +344,17 @@ impl MCPStore {
             scope: instance.scope.clone(),
             tools: relation_tools,
         };
+        let relation_value = serde_json::to_value(relation).unwrap_or_default();
         self.kernel
             .persistence
             .kv
             .put_relation(
                 "instance_tools",
                 &instance_id.to_string(),
-                serde_json::to_value(relation).unwrap_or_default(),
+                relation_value.clone(),
             )
             .await?;
+        undo.written.record_relation(relation_value);
         if emit_event {
             self.kernel
                 .persistence
