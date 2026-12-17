@@ -707,12 +707,13 @@ impl MCPStore {
                 );
             }
         }
-        for (launch, outcome) in &outcomes {
+        for (launch, epoch, outcome) in &outcomes {
             if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
                 tracing::error!(
                     %instance_id,
                     attempt = claimed,
                     launch,
+                    epoch,
                     %detail,
                     "[CONNECT] launch disposal failed at the hard-timeout boundary"
                 );
@@ -895,12 +896,13 @@ impl MCPStore {
     ) {
         attempt.launch_receipts().request_cancel_all();
         let outcomes = attempt.launch_receipts().settle_all(deadline).await;
-        for (launch, outcome) in outcomes {
+        for (launch, epoch, outcome) in outcomes {
             if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
                 tracing::error!(
                     %instance_id,
                     attempt = attempt.claimed(),
                     launch,
+                    epoch,
                     %detail,
                     "[CONNECT] launch disposal failed at the hard-timeout boundary"
                 );
@@ -1104,12 +1106,13 @@ impl MCPStore {
             .launch_receipts()
             .settle_all(std::time::Instant::now() + LAUNCH_DISPOSE_SETTLE_CAP)
             .await;
-        for (launch, outcome) in outcomes {
+        for (launch, epoch, outcome) in outcomes {
             if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
                 tracing::error!(
                     %instance_id,
                     attempt = attempt.claimed(),
                     launch,
+                    epoch,
                     %detail,
                     "[CONNECT] launch disposal failed while abandoning a half-built connection"
                 );
@@ -1682,12 +1685,13 @@ impl MCPStore {
             .launch_receipts()
             .settle_unclaimed(std::time::Instant::now() + LAUNCH_DISPOSE_SETTLE_CAP)
             .await;
-        for (launch, outcome) in outcomes {
+        for (launch, epoch, outcome) in outcomes {
             if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
                 tracing::error!(
                     %instance_id,
                     attempt = attempt.claimed(),
                     launch,
+                    epoch,
                     %detail,
                     "[CONNECT] a failed handshake predecessor's disposal did not settle cleanly"
                 );

@@ -240,33 +240,54 @@ pub enum LaunchOutcome {
 /// boundary cancellations.
 pub(crate) struct LaunchReceiptSender {
     index: usize,
-    sender: tokio::sync::oneshot::Sender<LaunchOutcome>,
+    core: std::sync::Arc<ReceiptCore>,
 }
 
 impl LaunchReceiptSender {
     fn send(self, outcome: LaunchOutcome) {
-        let _ = self.sender.send(outcome);
-    }
-
-    /// Test twin of `send` that reports whether the receiver was still
-    /// listening — the assertion behind "settlement spared the claimed
-    /// winner's receiver".
-    #[cfg(test)]
-    fn send_reporting_delivery(self, outcome: LaunchOutcome) -> bool {
-        self.sender.send(outcome).is_ok()
+        self.core.record(outcome);
     }
 }
 
-/// One registered launch: its termination slot (so a boundary cancellation
-/// can reach a launch whose `StdioProcess` was never constructed), its
-/// receipt receiver, and whether a live connection has taken the launch
-/// over — a claimed launch dies only through its own owner's shutdown, and
-/// a boundary cancellation must leave it running.
+/// One registered launch: its real identity (the owning instance and the
+/// connection generation the process was started for), its termination
+/// slot (so a boundary cancellation can reach a launch whose
+/// `StdioProcess` was never constructed), whether a live connection has
+/// taken the launch over — a claimed launch dies only through its own
+/// owner's shutdown, a boundary cancellation must leave it running — and
+/// its completed disposal, written by the owner exactly once with the
+/// monotonic completion time.
+///
+/// The completion slot is the delivery channel. A settlement reads it in
+/// place without taking it, so a consumer cancelled mid-settlement loses
+/// nothing: the outcome stays visible to the next reader, and the recorded
+/// completion time lets a late disposal be told apart from an on-time one.
 #[derive(Debug)]
-struct LaunchReceipt {
+struct ReceiptCore {
+    instance: InstanceId,
+    epoch: u64,
     terminate: std::sync::Arc<TerminationSlot>,
-    receiver: tokio::sync::oneshot::Receiver<LaunchOutcome>,
     claimed: std::sync::atomic::AtomicBool,
+    completed: std::sync::Mutex<Option<(std::time::Instant, LaunchOutcome)>>,
+}
+
+impl ReceiptCore {
+    fn record(&self, outcome: LaunchOutcome) {
+        let mut completed = self
+            .completed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if completed.is_none() {
+            *completed = Some((std::time::Instant::now(), outcome));
+        }
+    }
+
+    fn outcome(&self) -> Option<(std::time::Instant, LaunchOutcome)> {
+        self.completed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 /// Per-connect receipts for every real spawn, filled by `stdio::connect`
@@ -276,7 +297,7 @@ struct LaunchReceipt {
 /// owes, so a host that returns immediately never orphans a tree.
 #[derive(Debug, Default)]
 pub struct LaunchReceipts {
-    launches: std::sync::Mutex<Vec<LaunchReceipt>>,
+    launches: std::sync::Mutex<Vec<std::sync::Arc<ReceiptCore>>>,
 }
 
 impl LaunchReceipts {
@@ -285,25 +306,30 @@ impl LaunchReceipts {
         Self::default()
     }
 
-    /// Register a launch under `terminate` as its cancellation point.
-    /// Returns the receipt sender; the launch's owner completes it exactly
-    /// once.
+    /// Register a launch under `terminate` as its cancellation point,
+    /// tagged with its real identity: the owning instance and the
+    /// connection generation the process was started for. Returns the
+    /// receipt sender; the launch's owner completes it exactly once.
     fn register(
         &self,
         terminate: std::sync::Arc<TerminationSlot>,
+        instance: InstanceId,
+        epoch: u64,
     ) -> LaunchReceiptSender {
         let mut launches = self
             .launches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let index = launches.len();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        launches.push(LaunchReceipt {
+        launches.push(std::sync::Arc::new(ReceiptCore {
+            instance,
+            epoch,
             terminate,
-            receiver,
             claimed: std::sync::atomic::AtomicBool::new(false),
-        });
-        LaunchReceiptSender { index, sender }
+            completed: std::sync::Mutex::new(None),
+        }));
+        let core = std::sync::Arc::clone(launches.last().expect("just pushed"));
+        LaunchReceiptSender { index, core }
     }
 
     /// A live connection took the launch over: its `StdioProcess` owns the
@@ -339,82 +365,93 @@ impl LaunchReceipts {
     }
 
     /// Await every launch registered so far, all under one absolute
-    /// deadline, and return the per-launch outcomes in spawn order. The
-    /// deadline fails every receipt that has NOT arrived by then — and only
-    /// those: a receipt that has arrived reports its true outcome even when
-    /// settlement reads it after the deadline (tokio accepts an already-ready
-    /// result at zero remaining time), so a completed disposal is never
-    /// rewritten into a failure by a caller that arrives late. A sender
-    /// dropped without sending (its owner died before settling) reports as
-    /// `Failed` — a missing receipt is a disposal that must not be assumed.
+    /// deadline, and return the per-launch verdicts in spawn order, each
+    /// carrying the launch's real identity (spawn index and connection
+    /// generation). Settlement reads completion slots in place and never
+    /// takes them: a consumer cancelled mid-settlement loses nothing, and
+    /// a later reader sees the same recorded outcome. A disposal whose
+    /// recorded completion time is past the deadline reports as failed
+    /// with the lateness named — a late completion must not pass for an
+    /// on-time success just because the reader arrived after it. An
+    /// owner that never recorded (wedged or dropped without settling)
+    /// reports as `Failed` at the deadline — a missing receipt is a
+    /// disposal that must not be assumed.
     pub(crate) async fn settle_all(
         &self,
         deadline: std::time::Instant,
-    ) -> Vec<(usize, LaunchOutcome)> {
-        let receivers: Vec<(usize, tokio::sync::oneshot::Receiver<LaunchOutcome>)> = self
+    ) -> Vec<(usize, u64, LaunchOutcome)> {
+        let cores: Vec<(usize, std::sync::Arc<ReceiptCore>)> = self
             .launches
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain(..)
+            .iter()
             .enumerate()
-            .map(|(index, receipt)| (index, receipt.receiver))
+            .map(|(index, core)| (index, std::sync::Arc::clone(core)))
             .collect();
-        self.await_receipts(receivers, deadline).await
+        self.await_receipts(cores, deadline).await
     }
 
     /// The success-path twin of `settle_all`: consume what the attempt
     /// still owns — a handshake fallback's failed predecessors chief among
     /// them — while leaving claimed launches to their long-term owner (the
     /// live connection), whose disposal receipt belongs to the connection's
-    /// own lifecycle, not to the connect that built it. Returned outcomes
-    /// carry the spawn index so a caller can name the anomaly.
+    /// own lifecycle, not to the connect that built it. Like `settle_all`,
+    /// nothing is taken from the container: a second pass finds only the
+    /// survivors.
     pub(crate) async fn settle_unclaimed(
         &self,
         deadline: std::time::Instant,
-    ) -> Vec<(usize, LaunchOutcome)> {
-        // The guard lives only inside this block: an async fn generator
-        // captures a drop type through an explicit `drop()` call, and a
-        // guard held across the await below would make this future !Send.
-        let receivers = {
-            let mut launches = self
-                .launches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut receivers = Vec::new();
-            let mut survivors = Vec::new();
-            for (index, receipt) in launches.drain(..).enumerate() {
-                if receipt.claimed.load(Ordering::Acquire) {
-                    survivors.push(receipt);
-                } else {
-                    receivers.push((index, receipt.receiver));
-                }
-            }
-            *launches = survivors;
-            receivers
-        };
-        self.await_receipts(receivers, deadline).await
+    ) -> Vec<(usize, u64, LaunchOutcome)> {
+        // Enumerate BEFORE the claim filter: the spawn index in the verdict
+        // is the launch's real registration number, not a position in the
+        // filtered remainder.
+        let cores: Vec<(usize, std::sync::Arc<ReceiptCore>)> = self
+            .launches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .enumerate()
+            .filter(|(_, core)| !core.claimed.load(Ordering::Acquire))
+            .map(|(index, core)| (index, std::sync::Arc::clone(core)))
+            .collect();
+        self.await_receipts(cores, deadline).await
     }
 
     async fn await_receipts(
         &self,
-        receivers: Vec<(usize, tokio::sync::oneshot::Receiver<LaunchOutcome>)>,
+        cores: Vec<(usize, std::sync::Arc<ReceiptCore>)>,
         deadline: std::time::Instant,
-    ) -> Vec<(usize, LaunchOutcome)> {
-        let mut outcomes = Vec::with_capacity(receivers.len());
-        for (index, receiver) in receivers {
+    ) -> Vec<(usize, u64, LaunchOutcome)> {
+        let mut outcomes = Vec::with_capacity(cores.len());
+        for (index, core) in &cores {
             let launch = index + 1;
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let outcome = match tokio::time::timeout(remaining, receiver).await {
-                Ok(Ok(outcome)) => outcome,
-                Ok(Err(_)) => {
-                    LaunchOutcome::Failed("launch owner dropped the receipt".into())
-                }
-                Err(_) => {
-                    LaunchOutcome::Failed("disposal did not settle before the deadline".into())
+            let outcome = loop {
+                match core.outcome() {
+                    Some((completed_at, outcome)) => {
+                        if completed_at > deadline {
+                            let lateness = completed_at - deadline;
+                            break LaunchOutcome::Failed(format!(
+                                "disposal settled {lateness:?} past the deadline                                  (recorded outcome {outcome:?})"
+                            ));
+                        }
+                        break outcome;
+                    }
+                    None if std::time::Instant::now() >= deadline => {
+                        break LaunchOutcome::Failed(
+                            "disposal did not settle before the deadline".into(),
+                        );
+                    }
+                    None => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
                 }
             };
-            tracing::debug!(launch, ?outcome, "[STDIO] launch disposal settled");
-            outcomes.push((launch, outcome));
+            tracing::debug!(
+                launch,
+                instance = %core.instance,
+                epoch = core.epoch,
+                ?outcome,
+                "[STDIO] launch disposal settled"
+            );
+            outcomes.push((launch, core.epoch, outcome));
         }
         outcomes
     }
@@ -950,7 +987,7 @@ pub(super) async fn connect(
     // The launch's termination slot rides with the receipt, so a boundary
     // cancellation can reach the launch even before the monitor thread
     // exists.
-    let receipt = receipts.register(Arc::clone(&terminate));
+    let receipt = receipts.register(Arc::clone(&terminate), instance_id.clone(), connection_epoch);
     let launch_index = receipt.index;
     let mut guard = SpawnGuard {
         exited: Arc::clone(&exited),
@@ -1360,21 +1397,21 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    /// One shared absolute deadline judges every receipt: delivered receipts
-    /// report their own outcome, an undelivered one reports failed at the
-    /// deadline, and an owner that died before sending is a failed disposal —
-    /// never an assumption of success.
+    /// One shared absolute deadline judges every receipt: an on-time
+    /// disposal reports its own outcome, a disposal that never recorded by
+    /// the deadline fails — never an assumption of success — and every
+    /// verdict names the launch's real identity (spawn index and the
+    /// connection generation the process was started for).
     #[tokio::test]
     async fn launch_receipt_settlement_keeps_per_launch_outcomes_under_one_deadline() {
         let receipts = LaunchReceipts::new();
-        // #1 hangs; #2 delivers; #3's owner dies without ever sending.
-        let _hangs = receipts.register(Arc::new(AtomicU8::new(0)));
-        let settles = receipts.register(Arc::new(AtomicU8::new(0)));
-        let dropped = receipts.register(Arc::new(AtomicU8::new(0)));
+        let instance = instance();
+        // #1 hangs; #2 delivers; #3's owner never records.
+        let _hangs = receipts.register(Arc::new(AtomicU8::new(0)), instance.clone(), 7);
+        let settles = receipts.register(Arc::new(AtomicU8::new(0)), instance.clone(), 8);
+        let silent = receipts.register(Arc::new(AtomicU8::new(0)), instance, 9);
         settles.send(LaunchOutcome::Settled);
-        // The dropped sender is the "launch owner dropped the receipt"
-        // outcome, not a silent success.
-        drop(dropped);
+        drop(silent);
 
         let outcomes = receipts
             .settle_all(Instant::now() + Duration::from_millis(150))
@@ -1384,52 +1421,82 @@ mod tests {
             vec![
                 (
                     1,
+                    7,
                     LaunchOutcome::Failed("disposal did not settle before the deadline".into())
                 ),
-                (2, LaunchOutcome::Settled),
-                (3, LaunchOutcome::Failed("launch owner dropped the receipt".into())),
+                (2, 8, LaunchOutcome::Settled),
+                (
+                    3,
+                    9,
+                    LaunchOutcome::Failed("disposal did not settle before the deadline".into())
+                ),
             ]
         );
     }
 
-    /// Settlement reads receipts, it does not judge completion times: a
-    /// disposal that has already arrived reports its true outcome even when
-    /// the deadline has passed (never rewritten into a failure by a caller
-    /// that arrives late), while one that never arrived by the deadline
-    /// fails — and a drained receipt cannot be judged a second time.
+    /// Completion times make lateness observable: a disposal recorded after
+    /// the deadline reads as failed-with-lateness (a late completion must
+    /// not pass for an on-time success just because the reader arrived
+    /// late), while an on-time completion reads clean. Recorded results
+    /// persist in place — a second settlement re-reports the same verdicts
+    /// instead of finding an emptied container.
     #[tokio::test]
-    async fn an_expired_deadline_reports_failures_and_never_re_judges_a_late_delivery() {
-        // A completed disposal read after the deadline stays a completion.
+    async fn late_completions_report_their_lateness_and_results_persist_for_re_reading() {
         let receipts = LaunchReceipts::new();
-        let sender = receipts.register(Arc::new(AtomicU8::new(0)));
-        sender.send(LaunchOutcome::Settled);
-        let outcomes = receipts
-            .settle_all(Instant::now() - Duration::from_millis(1))
-            .await;
-        assert_eq!(outcomes, vec![(1, LaunchOutcome::Settled)]);
+        let instance = instance();
+        let on_time = receipts.register(Arc::new(AtomicU8::new(0)), instance.clone(), 3);
+        let late = receipts.register(Arc::new(AtomicU8::new(0)), instance, 4);
+        on_time.send(LaunchOutcome::Settled);
+        // The deadline must sit between the two completions: settle 10ms
+        // after the first, then judge with a deadline 5ms in the past.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        late.send(LaunchOutcome::Settled);
 
-        // A disposal that never arrived fails at the deadline; sending
-        // afterwards lands nowhere (the settlement consumed the receiver),
-        // and the drained set cannot be re-judged into anything.
-        let receipts = LaunchReceipts::new();
-        let sender = receipts.register(Arc::new(AtomicU8::new(0)));
-        let outcomes = receipts
-            .settle_all(Instant::now() - Duration::from_millis(1))
-            .await;
-        assert_eq!(
-            outcomes,
-            vec![(
-                1,
-                LaunchOutcome::Failed("disposal did not settle before the deadline".into())
-            )]
-        );
-        sender.send(LaunchOutcome::Settled);
+        let deadline = Instant::now() - Duration::from_millis(5);
+        let outcomes = receipts.settle_all(deadline).await;
+        assert_eq!(outcomes[0], (1, 3, LaunchOutcome::Settled));
+        let LaunchOutcome::Failed(detail) = &outcomes[1].2 else {
+            panic!("a completion recorded past the deadline must not read as success");
+        };
         assert!(
-            receipts
-                .settle_all(Instant::now() + Duration::from_secs(1))
-                .await
-                .is_empty()
+            detail.contains("past the deadline") && detail.contains("Settled"),
+            "the lateness and the real outcome must both be named: {detail}"
         );
+
+        // Results persist: the same verdicts come back on a re-read.
+        let again = receipts
+            .settle_all(Instant::now() + Duration::from_secs(1))
+            .await;
+        assert_eq!(again[0], (1, 3, LaunchOutcome::Settled));
+        assert_eq!(again[1].0, 2);
+    }
+
+    /// Settlement does not take what it reads: a consumer cancelled
+    /// mid-settlement loses nothing — the recorded outcome stays visible to
+    /// the next reader, and an outcome recorded while nobody settles is
+    /// still there for the settlement that comes after.
+    #[tokio::test]
+    async fn a_cancelled_settlement_loses_no_ownership_of_receipts() {
+        let receipts = LaunchReceipts::new();
+        let instance = instance();
+        let sender = receipts.register(Arc::new(AtomicU8::new(0)), instance, 5);
+
+        // A settlement that gets cancelled before the owner records: the
+        // deadline has not passed, the outcome is still owed.
+        let first = tokio::time::timeout(
+            Duration::from_millis(30),
+            receipts.settle_all(Instant::now() + Duration::from_secs(5)),
+        )
+        .await;
+        assert!(first.is_err(), "an unsettled receipt outwaits a short consumer");
+
+        // The owner records while nobody is settling; the next settlement
+        // reads it — nothing was lost to the cancelled consumer.
+        sender.send(LaunchOutcome::Settled);
+        let outcomes = receipts
+            .settle_all(Instant::now() + Duration::from_secs(1))
+            .await;
+        assert_eq!(outcomes, vec![(1, 5, LaunchOutcome::Settled)]);
     }
 
     /// A live connection claims its launch: the boundary cancellation that
@@ -1440,8 +1507,9 @@ mod tests {
         let receipts = LaunchReceipts::new();
         let live_slot = Arc::new(AtomicU8::new(0));
         let orphan_slot = Arc::new(AtomicU8::new(0));
-        let live = receipts.register(Arc::clone(&live_slot));
-        let _orphan = receipts.register(Arc::clone(&orphan_slot));
+        let instance = instance();
+        let live = receipts.register(Arc::clone(&live_slot), instance.clone(), 1);
+        let _orphan = receipts.register(Arc::clone(&orphan_slot), instance, 2);
 
         receipts.claim(live.index);
         receipts.request_cancel_all();
@@ -1992,12 +2060,13 @@ Node.js v24.13.0
     #[tokio::test]
     async fn success_settlement_reads_predecessors_and_spares_the_claimed_winner() {
         let receipts = LaunchReceipts::new();
-        // Launch 2 is the delivered winner; launches 1 and 3 are fallback
-        // predecessors. Owner 1 settled cleanly, owner 3 died before
-        // sending.
-        let claimed = receipts.register(Arc::new(AtomicU8::new(0)));
-        let settled_predecessor = receipts.register(Arc::new(AtomicU8::new(0)));
-        let dead_owner = receipts.register(Arc::new(AtomicU8::new(0)));
+        let instance = instance();
+        // Launch 1 is the delivered winner; launches 2 and 3 are fallback
+        // predecessors. Predecessor 2 settled cleanly, 3's owner never
+        // recorded.
+        let claimed = receipts.register(Arc::new(AtomicU8::new(0)), instance.clone(), 11);
+        let settled_predecessor = receipts.register(Arc::new(AtomicU8::new(0)), instance.clone(), 12);
+        let dead_owner = receipts.register(Arc::new(AtomicU8::new(0)), instance, 13);
         receipts.claim(claimed.index);
         settled_predecessor.send(LaunchOutcome::Settled);
         drop(dead_owner);
@@ -2006,18 +2075,34 @@ Node.js v24.13.0
         assert_eq!(
             outcomes,
             vec![
-                (2, LaunchOutcome::Settled),
-                (3, LaunchOutcome::Failed("launch owner dropped the receipt".into())),
+                (2, 12, LaunchOutcome::Settled),
+                (
+                    3,
+                    13,
+                    LaunchOutcome::Failed("disposal did not settle before the deadline".into())
+                ),
             ]
         );
-        // The claimed winner's receiver survived the pass: its owner can
-        // still complete the receipt when the connection itself dies.
-        assert!(
-            claimed.send_reporting_delivery(LaunchOutcome::Settled),
-            "the claimed receiver must stay alive after settlement"
+        // And the survivor stays manageable by its long-term owner: the
+        // claimed launch can still complete its receipt, and a full
+        // settlement reads it — nothing was consumed behind the owner's
+        // back.
+        claimed.send(LaunchOutcome::Settled);
+        let all = receipts
+            .settle_all(Instant::now() + Duration::from_secs(1))
+            .await;
+        assert_eq!(
+            all,
+            vec![
+                (1, 11, LaunchOutcome::Settled),
+                (2, 12, LaunchOutcome::Settled),
+                (
+                    3,
+                    13,
+                    LaunchOutcome::Failed("disposal did not settle before the deadline".into())
+                ),
+            ],
+            "the claimed winner completes through its own owner; recorded results persist"
         );
-        // And the vec holds only the survivor: a second pass is empty.
-        let again = receipts.settle_unclaimed(Instant::now() + Duration::from_secs(1)).await;
-        assert!(again.is_empty(), "the claimed winner must not be drained: {again:?}");
     }
 }
