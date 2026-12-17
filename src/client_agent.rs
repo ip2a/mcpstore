@@ -58,8 +58,10 @@ pub fn save_client_agent_registry(path: &Path, registry: &ClientAgentRegistry) -
 }
 
 /// Get or assign an agent_id for a client. If the client has no binding yet, creates one
-/// with agent_id = client_id and persists it.
-pub fn ensure_client_agent_binding(registry_path: &Path, client_id: &str) -> Result<String> {
+/// with agent_id = client_id and persists it. Returns whether the registry was
+/// modified: an already-correct binding writes nothing, so a caller rolling a
+/// failed multi-file commit back has nothing to undo for it.
+pub fn ensure_client_agent_binding(registry_path: &Path, client_id: &str) -> Result<(String, bool)> {
     let mut registry = load_client_agent_registry(registry_path)?;
 
     if registry
@@ -67,7 +69,7 @@ pub fn ensure_client_agent_binding(registry_path: &Path, client_id: &str) -> Res
         .get(client_id)
         .is_some_and(|binding| binding.agent_id == client_id)
     {
-        return Ok(client_id.to_owned());
+        return Ok((client_id.to_owned(), false));
     }
 
     let agent_id = client_id.to_string();
@@ -80,7 +82,7 @@ pub fn ensure_client_agent_binding(registry_path: &Path, client_id: &str) -> Res
     };
     registry.bindings.insert(client_id.to_string(), binding);
     save_client_agent_registry(registry_path, &registry)?;
-    Ok(agent_id)
+    Ok((agent_id, true))
 }
 
 /// A plugin owns only its same-id agent scope, never a shared/custom mount
@@ -141,15 +143,17 @@ mod tests {
     #[test]
     fn ensure_binding_creates_and_persists_on_first_call() {
         let path = std::env::temp_dir().join(format!("mcpstore-agent-{}", std::process::id()));
-        let agent_id = ensure_client_agent_binding(&path, "claude").unwrap();
+        let (agent_id, modified) = ensure_client_agent_binding(&path, "claude").unwrap();
         assert_eq!(agent_id, "claude");
+        assert!(modified, "the first call creates the binding");
 
         let registry = load_client_agent_registry(&path).unwrap();
         assert_eq!(registry.bindings.len(), 1);
         assert_eq!(registry.bindings["claude"].agent_id, "claude");
 
-        let again = ensure_client_agent_binding(&path, "claude").unwrap();
+        let (again, modified_again) = ensure_client_agent_binding(&path, "claude").unwrap();
         assert_eq!(again, "claude");
+        assert!(!modified_again, "an already-correct binding writes nothing");
         let _ = fs::remove_file(path);
     }
 }

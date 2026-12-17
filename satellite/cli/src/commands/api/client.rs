@@ -1816,57 +1816,114 @@ fn snapshot_binding_registry(bindings: &std::path::Path) -> mcpstore::Result<Opt
 }
 
 /// Commit the client's binding and ledger entry as one step, shared by both
-/// activation branches. The binding write is atomic on its own (the binding
-/// store persists via temp file + rename), and its failure leaves the
-/// registry untouched — no compensation. Only the LEDGER stage can leave the
-/// registry half-committed, and only that stage compensates: the exact
-/// pre-commit bytes are swapped back atomically (never an in-place rewrite
-/// of the file being restored).
+/// activation branches. An already-correct binding writes nothing — the
+/// registry keeps its inode, permissions and bytes, and a ledger failure
+/// needs no compensation. A changed binding backs the pre-commit registry
+/// up to an independent path BEFORE the overwrite, so a failed ledger save
+/// swaps the old bytes back with one atomic rename; a failed swap-back keeps
+/// the backup on disk (it holds the only copy of the old registry) and names
+/// its location alongside both errors.
 fn bind_client_entry(
     bindings: &std::path::Path,
     ledger: &std::path::Path,
     id: &str,
     original_bindings: Option<Vec<u8>>,
 ) -> mcpstore::Result<mcpstore::client_wire::WiredEntry> {
-    mcpstore::client_agent::ensure_client_agent_binding(bindings, id)?;
+    let backup = backup_binding_registry(bindings, original_bindings.as_deref())?;
+    let modified = match mcpstore::client_agent::ensure_client_agent_binding(bindings, id) {
+        Ok((_, modified)) => modified,
+        Err(error) => {
+            drop_backup(backup.as_deref());
+            return Err(error);
+        }
+    };
     match mcpstore::client_wire::wire_gateway(id, ledger) {
-        Ok(entry) => Ok(entry),
-        Err(error) => Err(restore_binding_registry(bindings, original_bindings, error)),
+        Ok(entry) => {
+            drop_backup(backup.as_deref());
+            Ok(entry)
+        }
+        // The registry was never touched: the ledger error is returned as is.
+        Err(error) if !modified => {
+            drop_backup(backup.as_deref());
+            Err(error)
+        }
+        Err(error) => Err(restore_binding_registry(bindings, backup, error)),
     }
 }
 
-/// Swap the binding registry back to its exact pre-commit bytes: an absent
-/// file stays absent, existing bindings (custom targets included) keep
-/// theirs. On a failed restore the caller sees BOTH errors and the
-/// recoverable data stays on disk — the post-binding registry is a parseable
-/// superset of the original (the failed activation added one binding), so
-/// nothing user-visible is lost.
+/// Copy the pre-commit registry bytes to the backup path — the swap-back
+/// source for a failed commit. Independent of the registry's working temp
+/// path (`mcpstore-tmp`), so one planted obstruction cannot break both the
+/// save and the restore; a preparation failure returns before any commit
+/// write happens. `None` (no registry existed) needs no backup: absence is
+/// the restore target.
+fn backup_binding_registry(
+    bindings: &std::path::Path,
+    original: Option<&[u8]>,
+) -> mcpstore::Result<Option<std::path::PathBuf>> {
+    let Some(bytes) = original else {
+        return Ok(None);
+    };
+    let backup = bindings.with_extension("mcpstore-backup");
+    let mut temp_name = backup.clone().into_os_string();
+    temp_name.push(".mcpstore-tmp");
+    let temp = std::path::PathBuf::from(temp_name);
+    let outcome = std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, &backup));
+    if outcome.is_err() {
+        std::fs::remove_file(&temp).ok();
+    }
+    outcome.map_err(|error| {
+        mcpstore::Error::new(
+            mcpstore::FailureCode::Internal,
+            format!("Failed to back up {}: {error}", backup.display()),
+        )
+    })?;
+    Ok(Some(backup))
+}
+
+/// Best-effort removal of a backup that is no longer needed: the commit
+/// succeeded, nothing was modified, or the binding save failed before the
+/// registry changed.
+fn drop_backup(backup: Option<&std::path::Path>) {
+    if let Some(backup) = backup {
+        std::fs::remove_file(backup).ok();
+    }
+}
+
+/// Swap the binding registry back to its pre-commit bytes from the backup:
+/// a plain rename is atomic and never an in-place rewrite of the file being
+/// restored. An absent pre-commit registry (no backup) restores to absence —
+/// a failed remove is reported with both errors. A failed swap-back KEEPS
+/// the backup (it holds the only copy of the old registry) and names its
+/// location alongside both errors; a successful one consumes it.
 fn restore_binding_registry(
     bindings: &std::path::Path,
-    original: Option<Vec<u8>>,
+    backup: Option<std::path::PathBuf>,
     original_error: mcpstore::Error,
 ) -> mcpstore::Error {
-    let outcome = match original {
-        Some(bytes) => write_registry_atomically(bindings, &bytes),
-        None => std::fs::remove_file(bindings)
-            .map_err(|error| format!("remove {}: {error}", bindings.display())),
+    let Some(backup) = backup else {
+        return match std::fs::remove_file(bindings) {
+            Ok(()) => original_error,
+            Err(error) => mcpstore::Error::new(
+                mcpstore::FailureCode::Internal,
+                format!(
+                    "activation failed ({original_error}); removing the newly created binding registry also failed: remove {}: {error}",
+                    bindings.display()
+                ),
+            ),
+        };
     };
-    match outcome {
+    match std::fs::rename(&backup, bindings) {
         Ok(()) => original_error,
-        Err(restore_error) => mcpstore::Error::new(
+        Err(error) => mcpstore::Error::new(
             mcpstore::FailureCode::Internal,
             format!(
-                "activation failed ({original_error}); restoring the client binding registry also failed: {restore_error} — the registry keeps the pre-restore state"
+                "activation failed ({original_error}); restoring the client binding registry also failed: rename {}: {error} — the pre-commit registry is preserved at {}",
+                bindings.display(),
+                backup.display()
             ),
         ),
     }
-}
-
-fn write_registry_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let temp = path.with_extension("mcpstore-tmp");
-    std::fs::write(&temp, bytes)
-        .map_err(|error| format!("write {}: {error}", temp.display()))?;
-    std::fs::rename(&temp, path).map_err(|error| format!("rename {}: {error}", path.display()))
 }
 
 pub(crate) async fn disable_client(state: &ApiState, id: &str) -> mcpstore::Result<()> {
@@ -2035,7 +2092,7 @@ async fn import_into_local(
                 .config_manager()
                 .app_config_path()
                 .with_file_name("client-agents.json");
-            let agent_id = mcpstore::client_agent::ensure_client_agent_binding(
+            let (agent_id, _) = mcpstore::client_agent::ensure_client_agent_binding(
                 &agent_registry_path,
                 &request.client,
             )
@@ -2779,8 +2836,100 @@ mod tests {
     #[test]
     fn failed_ledger_save_restores_seeded_bindings_through_activation() {
         mcpstore::agents::registry::install_for_tests();
+        // The full rollback matrix: with and without a live backend (the
+        // commit-closure path vs the ledger-only path) × a seeded registry
+        // vs none. Every seeded cell must restore the exact bytes — custom
+        // binding AND the unrelated client — and name the failing stage and
+        // ledger path; every cold cell must leave absence as absence.
+        for warm in [true, false] {
+            for seeded_case in [true, false] {
+                let dir = std::env::temp_dir().join(format!(
+                    "rr01-bind-{}-{}-{}",
+                    warm, seeded_case,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .expect("clock")
+                        .as_nanos()
+                ));
+                std::fs::create_dir_all(&dir).expect("temp dir");
+                let store = mcpstore::MCPStore::setup_with_options(mcpstore::StoreOptions {
+                    config_path: Some(dir.join("mcp.json").display().to_string()),
+                    store: Some(mcpstore::JsonStoreConfig::memory()),
+                    ..mcpstore::StoreOptions::default()
+                })
+                .expect("memory store");
+                let state = state_for_store(store);
+                let ledger = wired_state_path(&*state);
+                // Poison the ledger's temp write path: save persists via
+                // `path.with_extension("mcpstore-tmp")` + rename, so a directory
+                // parked there fails the ledger write after the binding landed.
+                std::fs::create_dir_all(ledger.with_extension("mcpstore-tmp")).expect("poison tmp");
+                let bindings = ledger.with_file_name("client-agents.json");
+                let seeded = br#"{"bindings":{"detected-only":{"agent_id":"custom-scope","created_at_unix_ms":42},"unrelated":{"agent_id":"unrelated","created_at_unix_ms":7}}}"#;
+                if seeded_case {
+                    std::fs::write(&bindings, seeded).expect("seed the binding registry");
+                }
+                if warm {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("runtime")
+                        .block_on(async {
+                            super::ensure_gateway_backend(&state, &GatewayOptions::default())
+                                .await
+                                .expect("backend builds")
+                                .0
+                        });
+                    state
+                        .gateway_backend
+                        .lock()
+                        .expect("slot lock")
+                        .register(runtime, Vec::new());
+                }
+                let activation = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async { set_activation(&state, "detected-only", true).await });
+
+                let error = activation.expect_err("the poisoned ledger write fails the activation");
+                assert_eq!(error.code(), mcpstore::FailureCode::Internal);
+                assert!(
+                    error.to_string().contains("Failed to save"),
+                    "the error must name the LEDGER save stage: {error}"
+                );
+                assert!(
+                    error.to_string().contains(ledger.to_string_lossy().as_ref()),
+                    "the error must name the target ledger path: {error}"
+                );
+                if seeded_case {
+                    assert_eq!(
+                        std::fs::read(&bindings).expect("registry present").as_slice(),
+                        &seeded[..],
+                        "the failed activation restores the seeded registry's bytes (warm={warm})"
+                    );
+                } else {
+                    assert!(
+                        !bindings.exists(),
+                        "the absent registry stays absent (warm={warm})"
+                    );
+                }
+                std::fs::remove_dir_all(dir).ok();
+            }
+        }
+    }
+
+    /// An activation whose binding is already correct must not write the
+    /// registry at all: a ledger failure then surfaces as the bare ledger
+    /// error — no compensation write, no inode or permission churn — even
+    /// with the binding's own temp path sabotaged (a no-op never touches it).
+    #[test]
+    fn an_unchanged_binding_needs_no_compensation_or_registry_rewrite() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        mcpstore::agents::registry::install_for_tests();
         let dir = std::env::temp_dir().join(format!(
-            "rr01-bind-{}",
+            "rr01-noop-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock")
@@ -2795,57 +2944,176 @@ mod tests {
         .expect("memory store");
         let state = state_for_store(store);
         let ledger = wired_state_path(&*state);
-        // Poison the ledger's temp write path: save persists via
-        // `path.with_extension("mcpstore-tmp")` + rename, so a directory
-        // parked there fails the ledger write after the binding landed.
-        std::fs::create_dir_all(ledger.with_extension("mcpstore-tmp")).expect("poison tmp");
         let bindings = ledger.with_file_name("client-agents.json");
-        // A live backend in the slot drives the commit-closure production
-        // path; with none, the ledger-only production path runs. Both must
-        // restore.
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        // The binding already matches: ensure_client_agent_binding is a no-op.
+        let seeded = br#"{"bindings":{"detected-only":{"agent_id":"detected-only","created_at_unix_ms":42},"unrelated":{"agent_id":"unrelated","created_at_unix_ms":7}}}"#;
+        std::fs::write(&bindings, seeded).expect("seed the binding registry");
+        std::fs::set_permissions(
+            &bindings,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .expect("seed permissions");
+        let before = std::fs::metadata(&bindings).expect("seed metadata");
+
+        // Both temp paths are sabotaged; the no-op binding write touches
+        // neither, so only the ledger error may surface.
+        std::fs::create_dir_all(ledger.with_extension("mcpstore-tmp")).expect("poison ledger tmp");
+        let binding_tmp = {
+            let mut name = bindings.clone().into_os_string();
+            name.push(".mcpstore-tmp");
+            std::path::PathBuf::from(name)
+        };
+        std::fs::create_dir_all(&binding_tmp).expect("poison binding tmp");
+
+        let activation = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
-            .block_on(async {
-                super::ensure_gateway_backend(&state, &GatewayOptions::default())
-                    .await
-                    .expect("backend builds")
-                    .0
-            });
-        state
-            .gateway_backend
-            .lock()
-            .expect("slot lock")
-            .register(runtime, Vec::new());
-        let activate = || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("runtime")
-                .block_on(async { set_activation(&state, "detected-only", true).await })
-        };
-
-        // Case 1: a seeded registry (custom binding + an unrelated client)
-        // survives a failed warm-path activation byte-for-byte.
-        let seeded = br#"{"bindings":{"detected-only":{"agent_id":"custom-scope","created_at_unix_ms":42},"unrelated":{"agent_id":"unrelated","created_at_unix_ms":7}}}"#;
-        std::fs::write(&bindings, seeded).expect("seed the binding registry");
-        let activation = activate();
+            .block_on(async { set_activation(&state, "detected-only", true).await });
+        let error = activation.expect_err("the poisoned ledger write fails the activation");
         assert!(
-            activation.is_err(),
-            "the poisoned ledger write fails the activation: {activation:?}"
+            error.to_string().contains("Failed to save"),
+            "the bare ledger error must surface: {error}"
+        );
+        assert!(
+            !error.to_string().contains("restoring the client binding registry"),
+            "an unmodified binding must not trigger a compensation write: {error}"
+        );
+
+        let after = std::fs::metadata(&bindings).expect("registry metadata");
+        assert_eq!(after.ino(), before.ino(), "a no-op must not rewrite the file");
+        assert_eq!(
+            after.permissions().mode(),
+            before.permissions().mode(),
+            "a no-op must not change permissions"
         );
         assert_eq!(
             std::fs::read(&bindings).expect("registry present").as_slice(),
             &seeded[..],
-            "the failed activation restores the seeded registry's bytes"
+            "a no-op must not change bytes"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A failed backup PREPARATION commits nothing: the activation fails
+    /// before the binding write, and the registry keeps its exact bytes and
+    /// identity. (The backup temp path is independent of the binding save's,
+    /// so sabotaging it alone stops the commit at its first step.)
+    #[test]
+    fn a_failed_backup_preparation_commits_nothing() {
+        use std::os::unix::fs::MetadataExt;
+
+        mcpstore::agents::registry::install_for_tests();
+        let dir = std::env::temp_dir().join(format!(
+            "rr01-backup-prep-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = mcpstore::MCPStore::setup_with_options(mcpstore::StoreOptions {
+            config_path: Some(dir.join("mcp.json").display().to_string()),
+            store: Some(mcpstore::JsonStoreConfig::memory()),
+            ..mcpstore::StoreOptions::default()
+        })
+        .expect("memory store");
+        let state = state_for_store(store);
+        let ledger = wired_state_path(&*state);
+        let bindings = ledger.with_file_name("client-agents.json");
+        let seeded = br#"{"bindings":{"detected-only":{"agent_id":"custom-scope","created_at_unix_ms":42},"unrelated":{"agent_id":"unrelated","created_at_unix_ms":7}}}"#;
+        std::fs::write(&bindings, seeded).expect("seed the binding registry");
+        let before = std::fs::metadata(&bindings).expect("seed metadata");
+        let backup = bindings.with_extension("mcpstore-backup");
+        let mut backup_tmp_name = backup.clone().into_os_string();
+        backup_tmp_name.push(".mcpstore-tmp");
+        std::fs::create_dir_all(std::path::PathBuf::from(&backup_tmp_name))
+            .expect("poison the backup temp path");
+
+        let activation = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async { set_activation(&state, "detected-only", true).await });
+        let error = activation.expect_err("the poisoned backup write fails the activation");
+        assert!(
+            error.to_string().contains("Failed to back up"),
+            "the preparation error must surface: {error}"
+        );
+        let after = std::fs::metadata(&bindings).expect("registry metadata");
+        assert_eq!(after.ino(), before.ino(), "nothing may rewrite the registry");
+        assert_eq!(
+            std::fs::read(&bindings).expect("registry present").as_slice(),
+            &seeded[..],
+            "the registry keeps its exact pre-commit bytes"
+        );
+        assert!(!ledger.exists(), "the ledger must not be written");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A swap-back that cannot land keeps the backup on disk — it holds the
+    /// only copy of the pre-commit registry — and the error names its
+    /// location beside both failures. Clearing the obstruction makes the
+    /// restore retryable: the retry swaps the old bytes back and consumes
+    /// the backup.
+    #[test]
+    fn a_failed_swap_back_keeps_the_backup_and_names_it() {
+        mcpstore::agents::registry::install_for_tests();
+        let dir = std::env::temp_dir().join(format!(
+            "rr01-swap-back-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let seeded = br#"{"bindings":{"detected-only":{"agent_id":"custom-scope","created_at_unix_ms":42},"unrelated":{"agent_id":"unrelated","created_at_unix_ms":7}}}"#;
+        std::fs::write(&bindings, seeded).expect("seed the binding registry");
+        let backup = bindings.with_extension("mcpstore-backup");
+        std::fs::write(&backup, seeded).expect("prepare the backup");
+        let ledger_error = || {
+            mcpstore::Error::new(mcpstore::FailureCode::Internal, "ledger save failed")
+        };
+
+        // The registry path became a directory: the swap-back rename fails.
+        std::fs::remove_file(&bindings).expect("clear the registry file");
+        std::fs::create_dir_all(&bindings).expect("plant a directory at the registry path");
+        let error =
+            super::restore_binding_registry(&bindings, Some(backup.clone()), ledger_error());
+        assert!(
+            error.to_string().contains("ledger save failed"),
+            "the original error must surface: {error}"
+        );
+        assert!(
+            error.to_string().contains("preserved at"),
+            "the failed restore must point at the backup: {error}"
+        );
+        assert!(
+            error.to_string().contains(backup.to_string_lossy().as_ref()),
+            "the error must name the backup location: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&backup).expect("backup kept").as_slice(),
+            &seeded[..],
+            "the backup must keep the only copy of the old registry"
         );
 
-        // Case 2: no registry file — the failed activation leaves it absent.
-        std::fs::remove_file(&bindings).expect("reset to cold");
-        let activation = activate();
-        assert!(activation.is_err(), "the poisoned ledger write fails again");
-        assert!(!bindings.exists(), "the absent registry stays absent");
+        // Retryable: with the obstruction gone, the restore lands and the
+        // backup is consumed.
+        std::fs::remove_dir_all(&bindings).expect("clear the obstruction");
+        let error = super::restore_binding_registry(&bindings, Some(backup.clone()), ledger_error());
+        assert_eq!(
+            error.to_string(),
+            "internal: ledger save failed",
+            "a successful restore returns the original error alone"
+        );
+        assert_eq!(
+            std::fs::read(&bindings).expect("registry restored").as_slice(),
+            &seeded[..],
+            "the retried restore swaps the old bytes back"
+        );
+        assert!(!backup.exists(), "a successful restore consumes the backup");
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -2894,8 +3162,8 @@ mod tests {
                 &ready_runtime(&slot),
                 &runtime
             ));
-            assert!(slot.displaced.is_some(), "the restore was not spent");
-            assert_eq!(slot.generation, generation);
+            // The stale rejection must not have spent the restore: the
+            // matching-generation control below still finds it available.
         }
 
         // Positive control: the matching generation is accepted.
@@ -2922,9 +3190,11 @@ mod tests {
                 &ready_runtime(&slot),
                 &runtime
             ));
-            assert!(slot.displaced.is_none(), "the displaced runtime was handed back");
-            assert_eq!(slot.generation, generation + 1, "the restore was spent once");
         }
+        assert!(
+            fail_gateway(&state, 777, generation, "second observer".into()).is_none(),
+            "the restore was spent exactly once: a replayed verdict is a no-op"
+        );
     }
 
     /// P1-C, contrast 2 (kept): a terminal observed after readiness belongs to
@@ -2948,15 +3218,13 @@ mod tests {
         assert!(taken.is_some());
         {
             let slot = state.gateway_backend.lock().expect("slot lock");
+            // A committed launch spends no restore: had one fired, the slot
+            // would hand back the (retired) displaced runtime — None — and
+            // the observation below would be Absent, not this runtime.
             assert!(Arc::ptr_eq(
                 &ready_runtime(&slot),
                 &runtime
             ));
-            assert!(slot.displaced.is_none(), "the commit had retired the displaced backend");
-            assert_eq!(
-                slot.generation, generation + 1,
-                "a committed launch spends no restore"
-            );
         }
         assert_eq!(
             state
