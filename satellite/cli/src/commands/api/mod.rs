@@ -71,7 +71,7 @@ pub struct ApiState {
     gateway: Arc<Mutex<Option<GatewayProcess>>>,
     /// The only MCP backend. Proxy children borrow it through the internal
     /// authenticated HTTP face; their lifetime never owns this runtime.
-    gateway_backend: Arc<Mutex<Option<Arc<crate::commands::gateway_cmd::GatewayRuntime>>>>,
+    gateway_backend: Arc<Mutex<GatewayBackendSlot>>,
     gateway_token: Arc<String>,
     /// Boot progress outlives the child handle so failures remain visible to status polls.
     gateway_boot: Arc<Mutex<Option<GatewayBoot>>>,
@@ -157,12 +157,73 @@ fn host_http_client() -> reqwest::Client {
 struct GatewayProcess {
     child: tokio::process::Child,
     pid: u32,
+    /// The launch generation this child was spawned under: stop/failure
+    /// bookkeeping uses it to undo exactly its own backend registration.
+    generation: u64,
     /// Management URL of the child's /calls route.
     calls_url: String,
     /// Management URL of the child's /projection route.
     projection_url: String,
     descriptor: GatewayLaunchDescriptor,
     summary: serde_json::Value,
+}
+
+/// The backend slot plus what a still-uncommitted launch displaced. A child
+/// reaches its backend only through this slot, so a launch must publish its
+/// candidate before the proxy can bind — and one that never becomes ready
+/// gives the displaced runtime back instead of leaving its own half-built
+/// state in the slot.
+#[derive(Default)]
+pub(super) struct GatewayBackendSlot {
+    runtime: Option<Arc<crate::commands::gateway_cmd::GatewayRuntime>>,
+    /// Bumped on every launch registration. A watcher retires or restores
+    /// only against the generation it launched, so a stale watcher cannot
+    /// undo a newer launch's registration.
+    generation: u64,
+    /// The runtime the pending launch displaced: retired when the launch
+    /// becomes ready, restored when it fails or is stopped before that.
+    displaced: Option<Arc<crate::commands::gateway_cmd::GatewayRuntime>>,
+}
+
+impl GatewayBackendSlot {
+    /// The runtime later requests and internal routes serve against.
+    pub(super) fn runtime(&self) -> Option<Arc<crate::commands::gateway_cmd::GatewayRuntime>> {
+        self.runtime.clone()
+    }
+
+    /// Publish the verified candidate, keeping what it displaced. Returns
+    /// the launch's generation for the ready/failure bookkeeping.
+    pub(super) fn register(
+        &mut self,
+        candidate: Arc<crate::commands::gateway_cmd::GatewayRuntime>,
+    ) -> u64 {
+        self.generation += 1;
+        self.displaced = self.runtime.take();
+        self.runtime = Some(candidate);
+        self.generation
+    }
+
+    /// The launch became ready: its state is the committed one and whatever
+    /// it displaced is retired. A stale generation is ignored.
+    pub(super) fn commit(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.displaced = None;
+        }
+    }
+
+    /// The launch failed before readiness: hand the displaced runtime back.
+    /// The candidate dies here — its child is gone, and mounts a start-up
+    /// window activation added to it are discarded with it (the ledger
+    /// stays authoritative and reconcile rebuilds what still applies).
+    /// Retiring the generation makes the restore consume-once: a second
+    /// caller observing the same failed launch (the watcher and an explicit
+    /// stop) cannot restore twice and clear the restored runtime.
+    pub(super) fn restore(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.runtime = self.displaced.take();
+            self.generation += 1;
+        }
+    }
 }
 
 /// Resolve `(service_name, scope)` to an instance_id; 404 when the service isn't declared in that scope.
@@ -199,7 +260,7 @@ pub fn state_for_store(store: Arc<MCPStore>) -> Arc<ApiState> {
         callback_ports: Default::default(),
         store,
         gateway: Arc::new(Mutex::new(None)),
-        gateway_backend: Arc::new(Mutex::new(None)),
+        gateway_backend: Arc::new(Mutex::new(GatewayBackendSlot::default())),
         gateway_token: Arc::new(random_gateway_token()),
         gateway_boot: Arc::new(Mutex::new(None)),
         gateway_launch: Arc::new(tokio::sync::Mutex::new(())),

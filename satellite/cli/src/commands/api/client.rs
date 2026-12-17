@@ -229,6 +229,22 @@ pub(super) async fn gateway_stop(State(state): State<Arc<ApiState>>) -> ApiResul
             .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?;
         gateway.take()
     };
+    // An explicit stop of a launch that never became ready is a launch
+    // failure: give the slot its displaced runtime back. Stopping a ready
+    // gateway deliberately keeps the backend for the next launch.
+    if let Some(process) = process.as_ref() {
+        let ready = state
+            .gateway_boot
+            .lock()
+            .ok()
+            .and_then(|boot| boot.as_ref().map(|boot| boot.phase))
+            .is_some_and(|phase| phase == GatewayBootPhase::Ready);
+        if !ready {
+            if let Ok(mut slot) = state.gateway_backend.lock() {
+                slot.restore(process.generation);
+            }
+        }
+    }
     clear_gateway_boot(&state)?;
     let Some(mut process) = process else {
         return Ok(success(
@@ -265,9 +281,8 @@ pub(super) async fn ensure_gateway_backend(
         .gateway_backend
         .lock()
         .map_err(|_| ApiError::internal("Gateway backend unavailable"))?
-        .as_ref()
+        .runtime()
         .filter(|runtime| runtime.matches(options))
-        .cloned()
     {
         return Ok(runtime);
     }
@@ -297,7 +312,7 @@ async fn hot_ensure_scopes(state: &ApiState, options: &GatewayOptions) -> Result
         .gateway_backend
         .lock()
         .map_err(|_| ApiError::internal("Gateway backend unavailable"))?
-        .clone()
+        .runtime()
         .ok_or_else(|| {
             ApiError::invalid_request("Gateway backend is not running; start the gateway first")
         })?;
@@ -560,14 +575,16 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
         let _ = set_gateway_boot(state, GatewayBoot::failed(error.message().to_string()));
         error
     })?;
-    // The launch verified: share the backend with later requests. A failed
-    // launch drops its candidate instead — a half-built runtime would keep
-    // reconciling later activations against the failed launch's exposure.
-    *state
+    // The launch verified: share the backend with later requests. The child
+    // reaches the runtime only through the slot, so the candidate must be
+    // published before the proxy binds — and whatever it displaced is kept
+    // in the slot until the launch proves itself, so a never-ready launch
+    // can hand the previous backend back.
+    let generation = state
         .gateway_backend
         .lock()
-        .map_err(|_| ApiError::internal("Gateway backend unavailable"))? =
-        Some(Arc::clone(&runtime));
+        .map_err(|_| ApiError::internal("Gateway backend unavailable"))?
+        .register(Arc::clone(&runtime));
     set_gateway_boot(state, GatewayBoot::new(GatewayBootPhase::Spawning))?;
     let mut command = tokio::process::Command::new(exe);
     command
@@ -577,17 +594,21 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
         .args(["--path", &options.path])
         .args(["--upstream-url", &upstream_url])
         .env("MCPSTORE_GATEWAY_TOKEN", state.gateway_token.as_str());
-    let mut child = command
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| {
+    let mut child = match command.stderr(Stdio::piped()).kill_on_drop(true).spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            // No child exists: the candidate can never become ready, so the
+            // slot goes back to what this launch displaced.
+            if let Ok(mut slot) = state.gateway_backend.lock() {
+                slot.restore(generation);
+            }
             let api_error = ApiError::invalid_request(format!(
                 "Failed to start gateway child process: {error}"
             ));
             let _ = set_gateway_boot(state, GatewayBoot::failed(api_error.message().to_string()));
-            api_error
-        })?;
+            return Err(api_error);
+        }
+    };
     let pid = child.id().unwrap_or_default();
     let stderr = child.stderr.take();
     let probe_host = match options.host.as_str() {
@@ -603,6 +624,7 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
         .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?
         .replace(GatewayProcess {
             pid,
+            generation,
             calls_url,
             projection_url,
             descriptor: options.launch_descriptor(),
@@ -615,6 +637,7 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
     tokio::spawn(wait_for_gateway_ready(
         Arc::new(state.clone()),
         pid,
+        generation,
         options.host.clone(),
         options.port,
     ));
@@ -715,7 +738,7 @@ async fn gateway_internal(
         .gateway_backend
         .lock()
         .ok()
-        .and_then(|backend| backend.clone());
+        .and_then(|backend| backend.runtime());
     match runtime {
         Some(runtime) => runtime.handle(request).await,
         None => (
@@ -863,10 +886,31 @@ fn update_gateway_boot(state: &ApiState, pid: u32, boot: GatewayBoot) {
 }
 
 /// Mark a launch failed and take its child for an async kill outside the locks.
-fn fail_gateway(state: &ApiState, pid: u32, error: String) -> Option<GatewayProcess> {
+fn fail_gateway(
+    state: &ApiState,
+    pid: u32,
+    generation: u64,
+    error: String,
+) -> Option<GatewayProcess> {
     let mut gateway = state.gateway.lock().ok()?;
     if !gateway.as_ref().is_some_and(|process| process.pid == pid) {
         return None;
+    }
+    // A launch that never became ready must not keep the slot: its candidate
+    // goes back to whatever the launch displaced. A terminal observed after
+    // readiness (the child died once ready) belongs to a committed launch —
+    // its backend stays. The generation guard keeps a stale watcher from
+    // restoring over a newer launch's registration.
+    let committed = state
+        .gateway_boot
+        .lock()
+        .ok()
+        .and_then(|boot| boot.as_ref().map(|boot| boot.phase))
+        .is_some_and(|phase| phase == GatewayBootPhase::Ready);
+    if !committed {
+        if let Ok(mut slot) = state.gateway_backend.lock() {
+            slot.restore(generation);
+        }
     }
     if let Ok(mut current) = state.gateway_boot.lock() {
         if current
@@ -910,7 +954,13 @@ fn spawn_gateway_stderr_reader(
     });
 }
 
-async fn wait_for_gateway_ready(state: Arc<ApiState>, pid: u32, host: String, port: u16) {
+async fn wait_for_gateway_ready(
+    state: Arc<ApiState>,
+    pid: u32,
+    generation: u64,
+    host: String,
+    port: u16,
+) {
     let probe_host = match host.as_str() {
         "0.0.0.0" => "127.0.0.1",
         "::" => "::1",
@@ -950,7 +1000,7 @@ async fn wait_for_gateway_ready(state: Arc<ApiState>, pid: u32, host: String, po
             }
         };
         if let Some(error) = terminal_error {
-            fail_gateway(&state, pid, error);
+            fail_gateway(&state, pid, generation, error);
             return;
         }
 
@@ -962,12 +1012,17 @@ async fn wait_for_gateway_ready(state: Arc<ApiState>, pid: u32, host: String, po
         .is_ok_and(|result| result.is_ok_and(|response| response.status().is_success()));
         if ready {
             update_gateway_boot(&state, pid, GatewayBoot::new(GatewayBootPhase::Ready));
+            // The launch is the committed one: retire whatever it displaced.
+            if let Ok(mut slot) = state.gateway_backend.lock() {
+                slot.commit(generation);
+            }
             return;
         }
         if tokio::time::Instant::now() >= deadline {
             let process = fail_gateway(
                 &state,
                 pid,
+                generation,
                 format!("Timed out waiting for daemon-backed gateway health at {health_url}"),
             );
             if let Some(mut process) = process {
@@ -993,16 +1048,30 @@ fn gateway_status_inner(
         .lock()
         .map_err(|_| ApiError::invalid_request("Gateway boot status unavailable"))?;
 
-    let terminal_error = if let Some(process) = gateway.as_mut() {
+    let terminal = if let Some(process) = gateway.as_mut() {
         match process.child.try_wait() {
             Ok(None) => None,
-            Ok(Some(status)) => Some(format!("Gateway process exited with status {status}")),
-            Err(error) => Some(format!("Failed to inspect gateway child process: {error}")),
+            Ok(Some(status)) => Some((process.generation, format!("Gateway process exited with status {status}"))),
+            Err(error) => Some((
+                process.generation,
+                format!("Failed to inspect gateway child process: {error}"),
+            )),
         }
     } else {
         None
     };
-    if let Some(error) = terminal_error {
+    if let Some((generation, error)) = terminal {
+        // A launch that never became ready must not keep the slot: its
+        // candidate goes back to whatever it displaced. A child that died
+        // after readiness belongs to a committed launch — its backend stays.
+        let committed = boot
+            .as_ref()
+            .is_some_and(|boot| boot.phase == GatewayBootPhase::Ready);
+        if !committed {
+            if let Ok(mut slot) = state.gateway_backend.lock() {
+                slot.restore(generation);
+            }
+        }
         if boot
             .as_ref()
             .is_none_or(|boot| boot.phase != GatewayBootPhase::Failed)
@@ -1282,7 +1351,7 @@ async fn sync_client_mount(state: &ApiState, id: &str, active: bool) -> mcpstore
                 "Gateway backend unavailable",
             )
         })?
-        .clone();
+        .runtime();
     if let Some(backend) = backend {
         backend.sync_client(id, active).await?;
     }

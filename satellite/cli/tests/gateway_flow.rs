@@ -1347,9 +1347,16 @@ async fn gateway_batch_ensure_failure_unwinds_the_mounts_it_added_inner() -> Tes
     let replay = start(&daemon).await?;
     let replay_status = replay.status();
     let replay_body = replay.text().await.unwrap_or_default();
-    assert!(
-        !replay_status.is_success(),
+    assert_eq!(
+        replay_status,
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
         "the colliding replay must fail: {replay_status} {replay_body}"
+    );
+    assert!(
+        replay_body.contains("internal")
+            && replay_body.contains("collides")
+            && replay_body.contains("mcpstore_tool_route_list"),
+        "the replay must name the colliding surface: {replay_body}"
     );
     // The unwound mount must stop serving immediately: nothing of the failed
     // launch remains routable on the reused backend.
@@ -1394,6 +1401,203 @@ async fn gateway_batch_ensure_failure_unwinds_the_mounts_it_added_inner() -> Tes
     let client = connect_http_client(&mount_url).await?;
     assert_eq!(call_greet(&client, "R").await?, "GOOD: Hello, R!");
     client.cancel().await?;
+    Ok(())
+}
+
+/// A launch whose proxy cannot bind must not keep the backend slot: the
+/// candidate dies with its child, and the runtime it displaced — including
+/// the hot-added mounts only it holds — comes back. The daemon-retained
+/// backend survives bind failure for both the waiting ensure and the
+/// accepted-and-returned start, with and without a previous backend.
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_bind_failure_keeps_the_displaced_backend() -> TestResult {
+    run_test_with_timeout(
+        "gateway_bind_failure_keeps_the_displaced_backend",
+        gateway_bind_failure_keeps_the_displaced_backend_inner(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn gateway_bind_failure_keeps_the_displaced_backend_inner() -> TestResult {
+    use reqwest::StatusCode;
+
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "good-svc",
+            "good",
+            &[("MCPSTORE_FIXTURE_LABEL", "GOOD".to_string())],
+        )),
+        "add good-svc",
+    );
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "hotfail-svc",
+            "hotfail",
+            &[("MCPSTORE_FIXTURE_LABEL", "HOTFAIL".to_string())],
+        )),
+        "add hotfail-svc",
+    );
+    seed_agent_plugin(&config_path, "good")?;
+    seed_agent_plugin(&config_path, "hotfail")?;
+    let daemon =
+        TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
+            .await?;
+    daemon.seed_wired_ledger(&[])?;
+    daemon
+        .connect_service("good-svc", "scope=agent&agent_id=good")
+        .await?;
+    daemon
+        .connect_service("hotfail-svc", "scope=agent&agent_id=hotfail")
+        .await?;
+    let port = reserve_local_port();
+    // Held for the whole test: every launch onto it cannot bind.
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("blocker listener");
+    let blocked_port = blocker.local_addr().expect("blocker port").port();
+    let client = reqwest::Client::new();
+
+    // No backend yet: the failed launch displaces nothing, and the slot ends
+    // empty — the next launch starts from a clean slate.
+    let response = client
+        .post(format!(
+            "{}/gateway/ensure?scope=agent&agent_id=good&port={blocked_port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    assert!(
+        !status.is_success() && body.contains("Failed to bind gateway listener"),
+        "ensure onto an occupied port must fail at bind: {status} {body}"
+    );
+    let status: serde_json::Value = client
+        .get(format!("{}/gateway/status", daemon.core_url()))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        status["data"]["running"], false,
+        "a failed bind must not run: {status}"
+    );
+    assert_eq!(status["data"]["boot"]["phase"], "failed", "{status}");
+
+    // Retained backend with a runtime-owned mount only it holds.
+    let ensure_store = format!(
+        "{}/gateway/ensure?scope=store&port={port}",
+        daemon.core_url()
+    );
+    let response = client.post(&ensure_store).send().await?;
+    assert!(
+        response.status().is_success(),
+        "store launch must succeed: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    let response = client
+        .post(format!(
+            "{}/gateway/ensure?scope=agent&agent_id=good&port={port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    assert!(
+        response.status().is_success(),
+        "hot-adding good must succeed: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    wait_for_catalog_status(&format!("http://127.0.0.1:{port}/mcp/good"), StatusCode::OK).await?;
+    let response = client
+        .post(format!("{}/gateway/stop", daemon.core_url()))
+        .send()
+        .await?;
+    assert!(
+        response.status().is_success(),
+        "stopping the proxy must succeed: {}",
+        response.status()
+    );
+
+    // The bind-failing launch asks for different scopes, so the candidate it
+    // builds is fresh — and at the unfixed ordering it is exactly what stays
+    // in the slot, losing the retained backend and good's mount with it.
+    let response = client
+        .post(format!(
+            "{}/gateway/ensure?scope=agent&agent_id=hotfail&port={blocked_port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    assert!(
+        !status.is_success() && body.contains("Failed to bind gateway listener"),
+        "ensure onto an occupied port must fail at bind: {status} {body}"
+    );
+    let response = client.post(&ensure_store).send().await?;
+    assert!(
+        response.status().is_success(),
+        "the original launch must come back after a failed one: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    wait_for_catalog_status(&format!("http://127.0.0.1:{port}/mcp/good"), StatusCode::OK).await?;
+    let mount_client = connect_http_client(&format!("http://127.0.0.1:{port}/mcp/good")).await?;
+    assert_eq!(call_greet(&mount_client, "R").await?, "GOOD: Hello, R!");
+    mount_client.cancel().await?;
+
+    // The same through the accepted-and-returned start: the answer is 200
+    // before the bind is even attempted, so poll the status until terminal.
+    let response = client
+        .post(format!("{}/gateway/stop", daemon.core_url()))
+        .send()
+        .await?;
+    assert!(response.status().is_success(), "{}", response.status());
+    let response = client
+        .post(format!(
+            "{}/gateway/start?scope=agent&agent_id=hotfail&port={blocked_port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    assert!(
+        response.status().is_success(),
+        "start accepts before the child binds: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let status: serde_json::Value = client
+            .get(format!("{}/gateway/status", daemon.core_url()))
+            .send()
+            .await?
+            .json()
+            .await?;
+        if status["data"]["boot"]["phase"] == "failed" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the accepted start never reached a failed terminal: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let response = client.post(&ensure_store).send().await?;
+    assert!(
+        response.status().is_success(),
+        "the original launch must come back after an async failed one: {} {}",
+        response.status(),
+        response.text().await.unwrap_or_default()
+    );
+    wait_for_catalog_status(&format!("http://127.0.0.1:{port}/mcp/good"), StatusCode::OK).await?;
+    drop(blocker);
     Ok(())
 }
 
