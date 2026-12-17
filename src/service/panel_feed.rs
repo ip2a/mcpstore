@@ -25,14 +25,43 @@ fn retry_delay(attempts: u64) -> Duration {
 /// Errors that can never succeed on retry: the request itself is invalid
 /// against current state (unknown service, undeclared scope, malformed config
 /// or event). Everything else — I/O, KV, internal — is transient.
-fn is_deterministic_rejection(error: &Error) -> bool {
+fn is_deterministic_rejection_code(code: FailureCode) -> bool {
     matches!(
-        error.code(),
+        code,
         FailureCode::InvalidInput
             | FailureCode::ServiceNotFound
             | FailureCode::ConfigInvalid
             | FailureCode::ConfigConflict
     )
+}
+
+fn is_deterministic_rejection(error: &Error) -> bool {
+    is_deterministic_rejection_code(error.code())
+}
+
+/// Stamp a decided terminal outcome into a queued event value. Invariant:
+/// once a decision is stamped, every consumer scan treats the event as
+/// terminal — recovery only backfills the dead letter and cleans up, it never
+/// re-executes the op (a replayed rejected remove_scope would delete a
+/// binding the caller re-established after the rejection).
+fn stamp_decided_outcome(
+    value: &mut Value,
+    outcome: &str,
+    code: FailureCode,
+    message: &str,
+    attempts: u64,
+    finished_unix_ms: i64,
+) {
+    if let Some(object) = value.as_object_mut() {
+        object.insert("outcome".to_string(), serde_json::json!(outcome));
+        object.insert("error_code".to_string(), serde_json::json!(code));
+        object.insert("error_message".to_string(), serde_json::json!(message));
+        object.insert("attempts".to_string(), serde_json::json!(attempts));
+        object.insert(
+            "finished_unix_ms".to_string(),
+            serde_json::json!(finished_unix_ms),
+        );
+    }
 }
 
 impl MCPStore {
@@ -113,6 +142,16 @@ impl MCPStore {
                         // the queue cleanup is pending — honest success.
                         if value.get("outcome").and_then(Value::as_str) == Some("applied") {
                             return Ok(());
+                        }
+                        // A decided rejection/exhaustion answers the initiator
+                        // with the original business reason right away — the
+                        // queue value itself carries the decision, even while
+                        // the dead-letter backfill is still pending.
+                        if matches!(
+                            value.get("outcome").and_then(Value::as_str),
+                            Some("rejected" | "exhausted")
+                        ) {
+                            return Err(event_outcome_error(&value));
                         }
                     }
                     Err(_) => {}
@@ -307,14 +346,24 @@ impl MCPStore {
             }
         };
         // Terminal before work: an event whose outcome is already decided —
-        // success tombstone or dead-letter record — must never execute again.
-        // A crash between the outcome write and the queue delete, or a
-        // duplicate enqueue of the same key, lands here; replaying the op
-        // could undo a newer operation (a replayed remove_scope deleting a
-        // re-established binding). Cleanup is idempotent.
-        if value.get("outcome").and_then(Value::as_str) == Some("applied") {
-            self.cleanup_terminal_event(key).await;
-            return;
+        // success tombstone, a decision stamped into the queue value, or a
+        // dead-letter record — must never execute again. A crash between the
+        // outcome write and the queue delete, or a duplicate enqueue of the
+        // same key, lands here; replaying the op could undo a newer operation
+        // (a replayed remove_scope deleting a re-established binding).
+        // Cleanup and backfill are idempotent.
+        match value.get("outcome").and_then(Value::as_str) {
+            Some("applied") => {
+                self.cleanup_terminal_event(key).await;
+                return;
+            }
+            // A decided rejection/exhaustion stamped into the queue value:
+            // recovery only backfills the dead letter and cleans up.
+            Some("rejected" | "exhausted") => {
+                self.backfill_decided_outcome(key, &value).await;
+                return;
+            }
+            _ => {}
         }
         match self.kv().get_entity(SERVICE_EVENT_FAILURES, key).await {
             Ok(Some(_)) => {
@@ -328,6 +377,53 @@ impl MCPStore {
                 return;
             }
             Ok(None) => {}
+        }
+        // Legacy queue values written by an older binary carry failure
+        // bookkeeping (`last_error_code` + `attempts`) without a decided
+        // `outcome`. A deterministic rejection code or a spent retry budget
+        // means the event was already decided: promote the decision into the
+        // stamped form so the recovery path above owns it, instead of letting
+        // the backoff expiry re-execute an op that was already decided.
+        if value.get("outcome").is_none() {
+            if let Some(last_code) = value.get("last_error_code").cloned() {
+                let code: FailureCode =
+                    serde_json::from_value(last_code).unwrap_or(FailureCode::Internal);
+                let attempts = value.get("attempts").and_then(Value::as_u64).unwrap_or(0);
+                if is_deterministic_rejection_code(code) || attempts >= EVENT_MAX_ATTEMPTS {
+                    let mut stamped = value.clone();
+                    stamp_decided_outcome(
+                        &mut stamped,
+                        if is_deterministic_rejection_code(code) {
+                            "rejected"
+                        } else {
+                            "exhausted"
+                        },
+                        code,
+                        value
+                            .get("last_error_message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("service event closed without a recorded reason"),
+                        attempts,
+                        chrono::Utc::now().timestamp_millis(),
+                    );
+                    match self
+                        .kv()
+                        .put_entity(SERVICE_EVENTS, key, stamped.clone())
+                        .await
+                    {
+                        // Stamped and durable: recover without ever
+                        // re-executing.
+                        Ok(()) => self.backfill_decided_outcome(key, &stamped).await,
+                        // The stamp write failed; leave the entry untouched —
+                        // executing now could replay an already-made decision.
+                        // The next scan retries the promotion.
+                        Err(error) => tracing::warn!(
+                            "[STORE] service event {key} decision promotion failed, will retry: {error}"
+                        ),
+                    }
+                    return;
+                }
+            }
         }
         // Backoff not due yet: leave the event for a later drain tick.
         if let Some(next_attempt) = value.get("next_attempt_unix_ms").and_then(Value::as_i64) {
@@ -413,14 +509,33 @@ impl MCPStore {
                 }
                 Err(record_error) => {
                     // The reason must be readable before the event leaves the
-                    // queue; without the record a delete would strand the
-                    // waiter on an unconfirmable outcome. Keep the event
-                    // queued and fall through to the backoff bookkeeping —
-                    // the next scan retries the record while the (idempotent)
-                    // apply re-derives the same outcome.
+                    // queue, but a failed dead-letter write must NOT downgrade
+                    // a decided outcome back to replayable backoff
+                    // bookkeeping — the backoff expiry would re-execute an op
+                    // that was already decided, and re-reading changed state
+                    // could flip the original rejection into a legal removal.
+                    // Stamp the decision into the queued event instead: from
+                    // here scans only backfill the dead letter and clean up,
+                    // they never re-execute.
                     tracing::warn!(
-                        "[STORE] service event {key} outcome unrecorded, retrying: {record_error}"
+                        "[STORE] service event {key} outcome unrecorded, stamping the decision into the queue: {record_error}"
                     );
+                    let mut stamped = value.clone();
+                    stamp_decided_outcome(
+                        &mut stamped,
+                        if rejection { "rejected" } else { "exhausted" },
+                        error.code(),
+                        error.message(),
+                        attempts,
+                        now_ms,
+                    );
+                    match self.kv().put_entity(SERVICE_EVENTS, key, stamped).await {
+                        Ok(()) => {}
+                        Err(stamp_error) => tracing::warn!(
+                            "[STORE] service event {key} decision stamp also failed, the next scan re-derives: {stamp_error}"
+                        ),
+                    }
+                    return;
                 }
             }
         }
@@ -448,6 +563,65 @@ impl MCPStore {
                 "[STORE] service event {key} attempt {attempts} failed: {}; bookkeeping also failed: {put_error}",
                 error.message()
             ),
+        }
+    }
+
+    /// A queue value whose outcome is already decided (stamped directly, or
+    /// promoted from legacy bookkeeping) must only ever reach the dead-letter
+    /// store and leave the queue — the op never re-executes. Retries here are
+    /// unbounded on purpose: a failing KV write must not flip a decided event
+    /// back to replayable; `outcome_write_attempts` only records the effort.
+    async fn backfill_decided_outcome(&self, key: &str, value: &Value) {
+        let record = serde_json::json!({
+            "op": value.get("op").and_then(Value::as_str).unwrap_or(""),
+            "service_name": value
+                .get("service_name")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+            "outcome": value.get("outcome").and_then(Value::as_str).unwrap_or(""),
+            "error_code": value
+                .get("error_code")
+                .cloned()
+                .unwrap_or(serde_json::json!(FailureCode::Internal)),
+            "error_message": value
+                .get("error_message")
+                .and_then(Value::as_str)
+                .unwrap_or("service event closed without a recorded reason"),
+            "attempts": value.get("attempts").and_then(Value::as_u64).unwrap_or(0),
+            "enqueued_unix_ms": value.get("enqueued_unix_ms").cloned().unwrap_or(Value::Null),
+            "finished_unix_ms": value
+                .get("finished_unix_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+        });
+        match self
+            .kv()
+            .put_entity(SERVICE_EVENT_FAILURES, key, record)
+            .await
+        {
+            Ok(()) => self.cleanup_terminal_event(key).await,
+            Err(error) => {
+                tracing::warn!(
+                    "[STORE] service event {key} decided outcome backfill failed, will retry: {error}"
+                );
+                let mut stamped = value.clone();
+                if let Some(object) = stamped.as_object_mut() {
+                    let writes = object
+                        .get("outcome_write_attempts")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        + 1;
+                    object.insert(
+                        "outcome_write_attempts".to_string(),
+                        serde_json::json!(writes),
+                    );
+                }
+                if let Err(put_error) = self.kv().put_entity(SERVICE_EVENTS, key, stamped).await {
+                    tracing::warn!(
+                        "[STORE] service event {key} backfill bookkeeping also failed: {put_error}"
+                    );
+                }
+            }
         }
     }
 

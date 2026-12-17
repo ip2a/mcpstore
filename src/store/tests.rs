@@ -7601,6 +7601,256 @@ mod scoped_contract {
         std::fs::remove_file(path).ok();
     }
 
+    /// RR-03 · round 3 (dashi 阻断一): a decided rejection whose dead-letter
+    /// write failed is stamped into the queued event. Recovery (later scans)
+    /// may only backfill the dead letter and clean up — never re-execute the
+    /// op, which would turn the original rejection into a legal removal and
+    /// delete the binding the caller re-established meanwhile.
+    #[tokio::test]
+    async fn decided_rejection_survives_rebind_and_is_backfilled_never_replayed() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("feed-backfill-{}", uuid::Uuid::new_v4());
+        let options = |namespace: String| StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        };
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(options(namespace.clone())).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+        let error = store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+
+        // Real rejection with its dead letter; keep the original key, reason
+        // and timestamps.
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        let (event_key, record) = failures.into_iter().next().unwrap();
+        let original_reason = record["error_message"].as_str().unwrap().to_string();
+
+        // Crash site: the dead-letter write failed and the decision was
+        // stamped into the queue value instead. Drop the dead letter and
+        // re-bind the Store scope first, THEN rebuild the stranded queue
+        // state — the dangerous recovery ordering, where a scan arrives
+        // after the caller re-established the binding (planting before the
+        // re-bind would let a pre-fix replay hit the undeclared scope and
+        // re-derive the same rejection, hiding the bug).
+        store
+            .kv()
+            .delete_entity("service_event_failures", &event_key)
+            .await
+            .unwrap();
+        store
+            .declare_service_scope("svc", &store_scope(), ScopeDescriptor::default())
+            .await
+            .unwrap();
+        let stamped = serde_json::json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": serde_json::to_value(store_scope()).unwrap(),
+            "enqueued_unix_ms": record["enqueued_unix_ms"].clone(),
+            "outcome": "rejected",
+            "error_code": record["error_code"].clone(),
+            "error_message": original_reason,
+            "attempts": 1,
+            "finished_unix_ms": record["finished_unix_ms"].clone(),
+        });
+        store
+            .kv()
+            .put_entity("service_events", &event_key, stamped)
+            .await
+            .unwrap();
+        let store_id = instance_id("svc", store_scope());
+        assert!(store.find_instance(store_id).await.is_some());
+
+        // Recovery: the stamped decision is backfilled and cleaned up; the op
+        // never re-executes.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stamped rejection never recovered: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            store.find_instance(store_id).await.is_some(),
+            "the stamped rejection replayed and deleted the re-established binding"
+        );
+        let failures_after = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures_after.len(), 1, "the dead letter was not backfilled");
+        let backfilled = failures_after.values().next().unwrap().clone();
+        assert_eq!(backfilled["outcome"], "rejected");
+        assert_eq!(
+            backfilled["error_message"].as_str().unwrap(),
+            original_reason,
+            "the backfilled dead letter lost the original reason"
+        );
+
+        // Idempotence: further scans leave the settled dead letter untouched.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let failures_settled = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures_settled.len(), 1);
+        assert_eq!(
+            failures_settled.values().next().unwrap(),
+            &backfilled,
+            "the settled dead letter was overwritten"
+        );
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 3: legacy queue values written by an older binary carry
+    /// failure bookkeeping (`last_error_code` + `attempts`) without a decided
+    /// `outcome`. A deterministic rejection code, or a spent retry budget,
+    /// means the event was already decided — promote it to the stamped form
+    /// and recover (backfill + cleanup) without re-executing; anything else
+    /// keeps the transient backoff.
+    #[tokio::test]
+    async fn legacy_queue_value_with_spent_budget_is_decided_not_replayed() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("feed-legacy-{}", uuid::Uuid::new_v4());
+        let options = |namespace: String| StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        };
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(options(namespace.clone())).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let scope_json = serde_json::to_value(store_scope()).unwrap();
+        // Already-decided rejection in the old format: the backoff is long
+        // spent, so an undecided consumer would re-execute the remove here.
+        let legacy_rejected = serde_json::json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": scope_json,
+            "enqueued_unix_ms": now,
+            "attempts": 1,
+            "last_error_code": "config_conflict",
+            "last_error_message": "scope store of svc is not declared",
+            "next_attempt_unix_ms": now - 1000,
+        });
+        store
+            .kv()
+            .put_entity("service_events", "legacy-rejected", legacy_rejected)
+            .await
+            .unwrap();
+        // Same shape, but the decision is budget exhaustion (transient code,
+        // attempts at the cap).
+        let legacy_exhausted = serde_json::json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": scope_json,
+            "enqueued_unix_ms": now,
+            "attempts": 5,
+            "last_error_code": "internal",
+            "last_error_message": "kv write failed",
+            "next_attempt_unix_ms": now - 1000,
+        });
+        store
+            .kv()
+            .put_entity("service_events", "legacy-exhausted", legacy_exhausted)
+            .await
+            .unwrap();
+
+        // Both legacy values are decided (rejection code, spent budget): the
+        // consumer promotes, backfills and cleans up — neither remove_scope
+        // re-executes against the live binding.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "legacy decided events never recovered: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            store
+                .kernel
+                .control
+                .registry
+                .find_definition("svc")
+                .await
+                .unwrap()
+                .scopes
+                .store
+                .is_some(),
+            "a legacy decided event replayed and deleted the declared Store scope"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 2, "both decisions must be backfilled");
+        assert_eq!(failures["legacy-rejected"]["outcome"], "rejected");
+        assert_eq!(
+            failures["legacy-rejected"]["error_message"],
+            "scope store of svc is not declared"
+        );
+        assert_eq!(failures["legacy-rejected"]["attempts"], 1);
+        assert_eq!(failures["legacy-exhausted"]["outcome"], "exhausted");
+        assert_eq!(failures["legacy-exhausted"]["error_code"], "internal");
+        assert_eq!(failures["legacy-exhausted"]["attempts"], 5);
+
+        std::fs::remove_file(path).ok();
+    }
+
     /// RR-03 · T03 (dashi 阻断二): an event already stamped applied answers
     /// the waiting initiator and is cleaned up WITHOUT the op re-executing —
     /// a replay of a remove_scope would tear down the declared binding.
