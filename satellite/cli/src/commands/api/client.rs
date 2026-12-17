@@ -443,7 +443,7 @@ async fn ensure_launch_scopes(
 /// Ensure a gateway serving `scope` is up and ready: start one when none
 /// runs, hot-add the scope's mount when a running gateway lacks it. Shared
 /// by /gateway/ensure and the mcpfs management actions.
-pub(crate) async fn ensure_scope_gateway(
+pub(super) async fn ensure_scope_gateway(
     state: &Arc<ApiState>,
     scope: &ScopeRef,
 ) -> Result<(), ApiError> {
@@ -1776,8 +1776,7 @@ pub(crate) async fn set_activation(
                     // same-surface takeover leaves the ledger, the binding
                     // registry and the mount table exactly as they were.
                     mounts.refuse_same_surface_takeover(&path, &mount)?;
-                    let wired =
-                        bind_client_entry(&bindings, &ledger, id, snapshot_binding_registry(&bindings)?)?;
+                    let wired = bind_client_entry(&bindings, &ledger, id)?;
                     wired_entry = Some(wired);
                     mounts.insert_mount(path, mount);
                     mounts.publish();
@@ -1792,8 +1791,7 @@ pub(crate) async fn set_activation(
         None => {
             // No live backend: the ledger is the whole change, and the next
             // launch builds its mounts from it.
-            let wired =
-                bind_client_entry(&bindings, &ledger, id, snapshot_binding_registry(&bindings)?)?;
+            let wired = bind_client_entry(&bindings, &ledger, id)?;
             return Ok(mount_payload(&wired, url));
         }
     }
@@ -1824,21 +1822,31 @@ fn snapshot_binding_registry(bindings: &std::path::Path) -> mcpstore::Result<Opt
 /// the backup on disk (it holds the only copy of the old registry) and names
 /// its location alongside both errors.
 ///
-/// The plan, the backup and the write all derive from ONE snapshot (`pre`),
-/// and the commit verifies just before writing that the file still holds
-/// exactly it: an independent writer that commits a new version between the
-/// snapshot and the write aborts the commit safely instead of planning over
-/// their version, and the compensation refuses a rollback that would
-/// overwrite whatever is on disk now. Within this process the launch lock
-/// serializes writers; the residual window is a writer that bypasses this
-/// code path entirely and commits between the verification and the atomic
-/// replace — the file layer has no compare-and-swap to close it.
+/// The plan, the backup and the write all derive from ONE snapshot (`pre`,
+/// taken under the writer lock), and the commit verifies just before writing
+/// that the file still holds exactly it: a writer that bypasses the lock and
+/// commits between the snapshot and the write aborts the commit safely
+/// instead of planning over their version. Lock-abiding writers cannot land
+/// here at all — this function, the public SDK helpers and the registry
+/// saves all hold the same registry lock for their whole sequence — so the
+/// verification only ever fires against a raw, out-of-protocol writer, and
+/// the compensation still refuses a rollback that would overwrite whatever
+/// is on disk now.
+///
+/// An already-correct binding writes nothing — but it still commits a ledger
+/// entry against the version it planned from, so the no-write branch runs
+/// the same verification before the ledger op: a mismatch refuses the whole
+/// commit (nothing written, nothing to compensate) and the activation is
+/// retried against the newer version.
 fn bind_client_entry(
     bindings: &std::path::Path,
     ledger: &std::path::Path,
     id: &str,
-    pre: Option<Vec<u8>>,
 ) -> mcpstore::Result<mcpstore::client_wire::WiredEntry> {
+    // One writer at a time, for the whole plan-write-commit-compensate
+    // sequence, including every compensation step below.
+    let _registry_lock = mcpstore::client_agent::lock_client_agent_registry(bindings)?;
+    let pre = snapshot_binding_registry(bindings)?;
     let pre_registry: mcpstore::client_agent::ClientAgentRegistry = match &pre {
         Some(bytes) => serde_json::from_slice(bytes).map_err(|error| {
             mcpstore::Error::new(
@@ -1851,22 +1859,19 @@ fn bind_client_entry(
     // The plan decides from the snapshot, not from a fresh read. An
     // already-correct binding needs no write — so it also needs no backup and
     // cannot fail on obstructed backup preparation: the ledger op runs
-    // directly.
+    // against a freshly verified version.
     let mut backup: Option<std::path::PathBuf> = None;
     let mut written: Option<Vec<u8>> = None;
     let modified =
         match mcpstore::client_agent::plan_client_agent_binding_from(&pre_registry, id) {
-            None => false,
-            Some(agent_id) => {
-                backup = backup_binding_registry(bindings, pre.as_deref())?;
-                // Commit-time verification: the file must still hold the
-                // version this commit planned from. A mismatch means an
-                // independent writer committed meanwhile — nothing has been
-                // written yet, so discarding this commit's backup leaves
-                // their version untouched.
+            None => {
+                // No registry write is planned, but the ledger entry still
+                // records this client against the version it planned from:
+                // verify the file still holds exactly that before wiring.
+                #[cfg(test)]
+                land_raw_writer_version(bindings);
                 let current = snapshot_binding_registry(bindings)?;
                 if current.as_deref() != pre.as_deref() {
-                    drop_backup(backup.as_deref());
                     return Err(mcpstore::Error::new(
                         mcpstore::FailureCode::ConfigConflict,
                         format!(
@@ -1874,12 +1879,42 @@ fn bind_client_entry(
                         ),
                     ));
                 }
-                written = Some(mcpstore::client_agent::write_client_agent_binding_from(
+                false
+            }
+            Some(agent_id) => {
+                backup = backup_binding_registry(bindings, pre.as_deref())?;
+                // Commit-time verification: the file must still hold the
+                // version this commit planned from. A mismatch means a raw
+                // writer landed meanwhile — nothing has been written yet, so
+                // discarding this commit's backup leaves their version
+                // untouched; the disposition of the discarded backup is part
+                // of the error.
+                #[cfg(test)]
+                land_raw_writer_version(bindings);
+                let current = match snapshot_binding_registry(bindings) {
+                    Ok(current) => current,
+                    Err(error) => return Err(discard_backup(backup, error)),
+                };
+                if current.as_deref() != pre.as_deref() {
+                    return Err(discard_backup(
+                        backup,
+                        mcpstore::Error::new(
+                            mcpstore::FailureCode::ConfigConflict,
+                            format!(
+                                "the client binding registry for '{id}' changed on disk while the commit was being prepared; the commit was refused before writing anything — retry the activation"
+                            ),
+                        ),
+                    ));
+                }
+                written = match mcpstore::client_agent::write_client_agent_binding_from(
                     bindings,
                     &pre_registry,
                     id,
                     &agent_id,
-                )?);
+                ) {
+                    Ok(written) => Some(written),
+                    Err(error) => return Err(discard_backup(backup, error)),
+                };
                 true
             }
         };
@@ -1950,13 +1985,37 @@ fn backup_binding_registry(
 /// bytes through the claimed handle. A failure while the claim itself is
 /// open leaves the filesystem untouched; a failure after the claim (the
 /// permission set or the write) removes the file this attempt owns — the
-/// exclusive create proves nobody else's file can be at that path.
+/// exclusive create proves nobody else's file can be at that path AT CLAIM
+/// TIME, and the removal re-proves it still holds THIS attempt's inode (or
+/// handle identity) before unlinking: a path that was reassigned to somebody
+/// else's file after the claim is left untouched and reported. The error
+/// carries the cleanup disposition — removed, or exactly why it was not.
 fn claim_backup_file(
     backup: &std::path::Path,
     bytes: &[u8],
     registry: &std::path::Path,
 ) -> std::io::Result<()> {
-    use std::io::Write;
+    claim_backup_file_with_writer(backup, registry, |file| {
+        use std::io::Write;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(original_mode(registry)))?;
+        }
+        file.write_all(bytes)
+    }, |file| remove_claimed_file(file, backup))
+}
+
+/// The claim machinery with the post-claim work and the cleanup injectable:
+/// production passes the real permission-set + write and the standard
+/// ownership-verified removal; the cleanup-ownership regressions pass a
+/// failing writer to reach the removal path deterministically.
+fn claim_backup_file_with_writer(
+    backup: &std::path::Path,
+    registry: &std::path::Path,
+    post_claim: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    cleanup: impl FnOnce(&std::fs::File) -> String,
+) -> std::io::Result<()> {
     let mut file = {
         #[cfg(unix)]
         {
@@ -1975,33 +2034,78 @@ fn claim_backup_file(
             .create_new(true)
             .open(backup)?
     };
-    let written = (|| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(original_mode(registry)))?;
-        }
-        file.write_all(bytes)
-    })();
-    if written.is_err() {
-        std::fs::remove_file(backup).ok();
+    if let Err(error) = post_claim(&mut file) {
+        let disposition = cleanup(&file);
+        return Err(std::io::Error::other(format!(
+            "{error}; cleanup of this attempt's claim: {disposition} (registry: {})",
+            registry.display()
+        )));
     }
-    written
+    Ok(())
 }
 
-/// A backup path no other preparation can be holding: nanos plus a process
-/// counter. Deterministic-enough uniqueness without a registry of live
-/// backups — and the exclusive create that consumes the name is the final
-/// authority: a collision retries on a fresh candidate instead of replacing.
+/// Remove a file this attempt claimed exclusively — but only if the path
+/// STILL refers to the file this attempt owns. The claim's exclusive create
+/// made the path ours at claim time; by cleanup time an external actor may
+/// have replaced it (their file must never be unlinked by this attempt's
+/// error path). Unix compares inodes through the still-open handle; other
+/// platforms fall back to removing (the exclusive claim is the only writer
+/// of that path in-protocol there). The returned text is the cleanup
+/// disposition for the caller's error: removed, reassigned-and-skipped,
+/// already-gone, or failed with the underlying error.
+fn remove_claimed_file(file: &std::fs::File, backup: &std::path::Path) -> String {
+    #[cfg(not(unix))]
+    let _ = file; // the fallback removes by path; the handle adds nothing there
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let claimed_ino = match file.metadata() {
+            Ok(meta) => meta.ino(),
+            Err(error) => {
+                return format!(
+                    "the claimed file at {} could not be identified through its handle ({error}); it was NOT removed",
+                    backup.display()
+                );
+            }
+        };
+        match std::fs::symlink_metadata(backup) {
+            Ok(meta) if meta.ino() == claimed_ino => match std::fs::remove_file(backup) {
+                Ok(()) => "the claimed backup was removed".to_string(),
+                Err(error) => format!(
+                    "removing the claimed backup at {} failed: {error} — the claim file is still on disk",
+                    backup.display()
+                ),
+            },
+            Ok(_) => format!(
+                "the backup path {} was reassigned to another file after the claim; that file was NOT removed",
+                backup.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                "the claimed backup path is already gone".to_string()
+            }
+            Err(error) => format!(
+                "inspecting the claimed backup at {} failed: {error}; it was NOT removed",
+                backup.display()
+            ),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::remove_file(backup) {
+            Ok(()) => "the claimed backup was removed".to_string(),
+            Err(error) => format!(
+                "removing the claimed backup at {} failed: {error} — the claim file is still on disk",
+                backup.display()
+            ),
+        }
+    }
+}
+
+/// A backup path no other preparation can be holding. The exclusive create
+/// that consumes the name is the final authority: a collision retries on a
+/// fresh candidate instead of replacing.
 fn unique_backup_path(bindings: &std::path::Path) -> std::path::PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    bindings.with_extension(format!("{nanos}-{seq}.mcpstore-backup"))
+    unique_sibling(bindings, "mcpstore-backup")
 }
 
 /// The pre-commit registry's permission bits (unix): the backup is created
@@ -2024,85 +2128,310 @@ fn drop_backup(backup: Option<&std::path::Path>) {
     }
 }
 
-/// Swap the binding registry back to its pre-commit bytes from the backup:
-/// a plain rename is atomic and never an in-place rewrite of the file being
-/// restored. `written` holds the exact bytes this commit persisted — the
-/// rollback only fires when the file still holds exactly them: an
-/// independent writer that committed a different version during the ledger
-/// save must never be rolled over, so the rollback is refused and the backup
-/// (the only copy of the pre-commit registry) is preserved and named. An
-/// unreadable or absent target cannot be overwritten by a rename that only
-/// lands onto absence or a plain file, so there the rename is still
-/// attempted. An absent pre-commit registry (no backup) restores to absence
-/// under the same verification — a failed remove is reported with both
-/// errors. A refused or failed swap-back KEEPS the backup and names its
-/// location alongside the errors; a successful one consumes it.
+/// Discard a commit's backup on a FAILURE return and make its disposition
+/// part of the error: an unused backup is not silently deleted (a failed
+/// removal leaves a file nobody declared) — the error says whether it was
+/// removed or is still on disk at which path and why.
+fn discard_backup(
+    backup: Option<std::path::PathBuf>,
+    mut error: mcpstore::Error,
+) -> mcpstore::Error {
+    if let Some(backup) = backup {
+        let disposition = match std::fs::remove_file(&backup) {
+            Ok(()) => format!(
+                "the commit's unused backup at {} was removed",
+                backup.display()
+            ),
+            Err(remove_error) => format!(
+                "the commit's unused backup at {} could NOT be removed ({remove_error}) and is still on disk",
+                backup.display()
+            ),
+        };
+        error = mcpstore::Error::new(
+            error.code(),
+            format!("{}; {disposition}", error),
+        );
+    }
+    error
+}
+
+/// A unique sibling name for auxiliary files of one registry (backups,
+/// consumed versions): nanos plus a process counter. Deterministic-enough
+/// uniqueness without a registry of live files — and the exclusive create
+/// (for backups) or the atomic move (for consumed versions) is the final
+/// authority on ownership.
+fn unique_sibling(bindings: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    #[cfg(test)]
+    {
+        // Test seam: pin the whole candidate NAME for ONE registry path, so
+        // every attempt lands on the same planted file — the deterministic
+        // way to exhaust the loop. Path-keyed so parallel tests sharing this
+        // process never see each other's pin.
+        let pinned = PINNED_BACKUP_SUFFIX
+            .lock()
+            .expect("pinned backup suffix mutex")
+            .clone();
+        if let Some((path, pinned)) = pinned {
+            if path == bindings {
+                return bindings.with_extension(pinned);
+            }
+        }
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    bindings.with_extension(format!("{nanos}-{seq}.{suffix}"))
+}
+
+#[cfg(test)]
+static PINNED_BACKUP_SUFFIX: std::sync::Mutex<Option<(std::path::PathBuf, String)>> =
+    std::sync::Mutex::new(None);
+
+/// Test seam for the raw-writer adversary: a raw writer bypasses the
+/// registry lock entirely, so its version can land between this commit's
+/// snapshot and its verify read even though the commit holds the lock.
+/// Setting this plants the bytes right before the NEXT verify read of the
+/// named registry — an entry LIST keyed by path, so parallel tests sharing
+/// this process arm and consume independently (one slot would let a second
+/// test's arming overwrite a first test's in-flight drift).
+#[cfg(test)]
+static RAW_WRITER_LANDS: std::sync::Mutex<Vec<(std::path::PathBuf, Vec<u8>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Land a raw writer's version at the registry (test seam), emulating an
+/// independent out-of-protocol writer committing between the snapshot and
+/// the verify read.
+#[cfg(test)]
+fn land_raw_writer_version(bindings: &std::path::Path) {
+    let armed = {
+        // ONE lock scope: a second .lock() inside this statement would
+        // self-deadlock the non-reentrant mutex while the first guard is
+        // still alive — and every commit in the process passes through here.
+        let mut seam = RAW_WRITER_LANDS.lock().expect("raw writer mutex");
+        seam.iter()
+            .position(|(path, _)| path == bindings)
+            .map(|at| seam.swap_remove(at).1)
+    };
+    if let Some(bytes) = armed {
+        std::fs::write(bindings, bytes).expect("land the raw writer's version");
+    }
+}
+
+/// Clear THIS registry's seam entry only — a parallel sibling's armed drift
+/// for its own fixture must survive this test's teardown.
+#[cfg(test)]
+fn disarm_raw_writer_seam(bindings: &std::path::Path) {
+    RAW_WRITER_LANDS
+        .lock()
+        .expect("raw writer mutex")
+        .retain(|(path, _)| path != bindings);
+}
+
+/// Roll the binding registry back to its pre-commit state. The compensation
+/// never decides from a read-then-act pair — a writer moving between the
+/// check and the rename would be rolled over exactly as if no check existed.
+/// Instead it atomically MOVES whatever sits at the registry path to a named
+/// consumed path first, and only then inspects what it holds:
+///
+/// - exactly this commit's bytes: ours — safe to swap the pre-commit backup
+///   back (or remove the file when no backup exists, i.e. the commit created
+///   the registry);
+/// - a different or UNREADABLE version: an independent writer's commit (or
+///   an out-of-protocol edit) — moved back to the registry path untouched,
+///   the rollback refused, and both the consumed path (their version, still
+///   live at the registry) and the backup (the only pre-commit copy) are
+///   named for explicit recovery;
+/// - no file at all: an independent deletion, which is a commit like any
+///   other — the pre-commit backup is NOT resurrected over it, it is
+///   preserved and named; with no backup (registry originally absent),
+///   absent-now is the restore target reached, i.e. idempotent.
+///
+/// Every returned error keeps the original ledger error, names the paths of
+/// anything left on disk, and stays retryable: rerunning the activation
+/// replans from whatever is current. A successful swap-back consumes the
+/// backup and the consumed copy.
 fn restore_binding_registry(
     bindings: &std::path::Path,
     backup: Option<std::path::PathBuf>,
     written: Option<&[u8]>,
     original_error: mcpstore::Error,
 ) -> mcpstore::Error {
-    let Some(backup) = backup else {
-        let removal = match (std::fs::read(bindings), written) {
-            // Still exactly what this commit wrote: swap absence back in.
-            (Ok(current), Some(written)) if current == written => {
-                std::fs::remove_file(bindings)
-            }
-            // An independent writer's version is on disk: removing it would
-            // destroy their commit. Report, touch nothing.
-            (Ok(_), _) => {
-                return mcpstore::Error::new(
+    // Move whatever sits at the registry path out of the way atomically.
+    // NotFound here means an independent writer deleted the registry.
+    let consumed_path = unique_sibling(bindings, "mcpstore-consumed");
+    let consumed = match std::fs::rename(bindings, &consumed_path) {
+        Ok(()) => match std::fs::read(&consumed_path) {
+            Ok(bytes) if Some(&bytes[..]) == written => ConsumedVersion::Ours,
+            Ok(_) => ConsumedVersion::Foreign,
+            Err(_) => ConsumedVersion::Unverifiable,
+        },
+        Err(rename_error) if rename_error.kind() == std::io::ErrorKind::NotFound => {
+            ConsumedVersion::Vanished
+        }
+        Err(rename_error) => {
+            return with_preserved_backup(
+                backup,
+                mcpstore::Error::new(
                     mcpstore::FailureCode::Internal,
                     format!(
-                        "activation failed ({original_error}); the binding registry changed during compensation, so the rollback to absence was refused — the file on disk is not what this commit wrote"
+                        "activation failed ({original_error}); moving the binding registry aside for compensation failed: rename {}: {rename_error}",
+                        bindings.display()
                     ),
-                );
+                ),
+            );
+        }
+    };
+    match (backup, consumed) {
+        // Pre-commit registry existed, and the file still holds exactly what
+        // this commit wrote: swap the old bytes back in and consume both
+        // auxiliary copies. A failed swap-back puts our written version back
+        // so the registry is never left absent by compensation.
+        (Some(backup), ConsumedVersion::Ours) => {
+            match std::fs::rename(&backup, bindings) {
+                Ok(()) => {
+                    std::fs::remove_file(&consumed_path).ok();
+                    original_error
+                }
+                Err(swap_error) => {
+                    let put_back = std::fs::rename(&consumed_path, bindings);
+                    mcpstore::Error::new(
+                        mcpstore::FailureCode::Internal,
+                        format!(
+                            "activation failed ({original_error}); restoring the client binding registry also failed: rename {}: {swap_error} — this commit's written version was {}put back in place{} — and the pre-commit registry is preserved at {}",
+                            bindings.display(),
+                            if put_back.is_ok() { "" } else { "NOT " },
+                            if put_back.is_err() {
+                                format!(" (put-back rename also failed: {})", put_back.unwrap_err())
+                            } else {
+                                String::new()
+                            },
+                            backup.display()
+                        ),
+                    )
+                }
             }
-            // Already absent: the restore target is reached.
-            (Err(error), _) if error.kind() == std::io::ErrorKind::NotFound => {
-                return original_error;
-            }
-            // Unreadable: attempt the remove anyway — it fails harmlessly
-            // against the obstruction and reports both errors.
-            (Err(_), _) => std::fs::remove_file(bindings),
-        };
-        return match removal {
+        }
+        // Pre-commit registry existed, but the file now holds somebody
+        // else's version (or cannot be verified at all): never roll over it.
+        // Their version is moved back to the registry path; this commit's
+        // written version is preserved at the consumed path; the pre-commit
+        // registry stays at the backup.
+        (Some(backup), consumed @ (ConsumedVersion::Foreign | ConsumedVersion::Unverifiable)) => {
+            let put_back = std::fs::rename(&consumed_path, bindings);
+            let their_copy = if put_back.is_ok() {
+                "the registry path".to_string()
+            } else {
+                format!(
+                    "{} (moving it back to the registry path also failed: {})",
+                    consumed_path.display(),
+                    put_back.unwrap_err()
+                )
+            };
+            let verdict = match consumed {
+                ConsumedVersion::Foreign =>
+                    "the binding registry changed during compensation, so the rollback was refused to protect the newer version",
+                ConsumedVersion::Unverifiable =>
+                    "the binding registry could not be read for verification during compensation, so the rollback was refused rather than overwrite an unverifiable version",
+                ConsumedVersion::Ours | ConsumedVersion::Vanished => unreachable!(),
+            };
+            with_preserved_backup(Some(backup), mcpstore::Error::new(
+                mcpstore::FailureCode::Internal,
+                format!(
+                    "activation failed ({original_error}); {verdict} — the newer version is live at {their_copy}, this commit's written version is preserved at {}, and the pre-commit registry is preserved at the backup path named below",
+                    consumed_path.display()
+                ),
+            ))
+        }
+        // Pre-commit registry existed, but the file is GONE: an independent
+        // deletion is a commit like any other, so the pre-commit bytes are
+        // not resurrected over it. The backup stays as the named recovery
+        // path.
+        (Some(backup), ConsumedVersion::Vanished) => with_preserved_backup(Some(backup), mcpstore::Error::new(
+            mcpstore::FailureCode::Internal,
+            format!(
+                "activation failed ({original_error}); the binding registry vanished during compensation — an independent writer deleted it, so the pre-commit registry was NOT restored over that deletion; rerunning the activation replans from the current state, and the pre-commit registry is preserved at the backup path named below"
+            ),
+        )),
+        // Registry originally absent, and it still holds exactly what this
+        // commit wrote: swap absence back in (the file at the consumed path
+        // is this commit's, so removing it finishes the restore).
+        (None, ConsumedVersion::Ours) => match std::fs::remove_file(&consumed_path) {
             Ok(()) => original_error,
             Err(error) => mcpstore::Error::new(
                 mcpstore::FailureCode::Internal,
                 format!(
-                    "activation failed ({original_error}); removing the newly created binding registry also failed: remove {}: {error}",
-                    bindings.display()
+                    "activation failed ({original_error}); removing the newly created binding registry also failed: remove {}: {error} — this commit's written version is preserved at {}",
+                    consumed_path.display(),
+                    consumed_path.display()
                 ),
             ),
-        };
-    };
-    let swappable = match (std::fs::read(bindings), written) {
-        (Ok(current), Some(written)) => current == written,
-        (Err(_), _) => true,
-        (Ok(_), None) => true,
-    };
-    if !swappable {
-        return mcpstore::Error::new(
-            mcpstore::FailureCode::Internal,
+        },
+        // Registry originally absent, but a different or unverifiable
+        // version is there now: never delete it — moved back untouched.
+        (None, consumed @ (ConsumedVersion::Foreign | ConsumedVersion::Unverifiable)) => {
+            let put_back = std::fs::rename(&consumed_path, bindings);
+            let their_copy = if put_back.is_ok() {
+                "the registry path".to_string()
+            } else {
+                format!(
+                    "{} (moving it back to the registry path also failed: {})",
+                    consumed_path.display(),
+                    put_back.unwrap_err()
+                )
+            };
+            let verdict = match consumed {
+                ConsumedVersion::Foreign =>
+                    "the binding registry changed during compensation, so the rollback to absence was refused",
+                ConsumedVersion::Unverifiable =>
+                    "the binding registry could not be read for verification during compensation, so the rollback to absence was refused rather than delete an unverifiable version",
+                ConsumedVersion::Ours | ConsumedVersion::Vanished => unreachable!(),
+            };
+            mcpstore::Error::new(
+                mcpstore::FailureCode::Internal,
+                format!(
+                    "activation failed ({original_error}); {verdict} — the newer version is live at {their_copy}"
+                ),
+            )
+        }
+        // Registry originally absent and it is absent now: the restore
+        // target is reached — idempotent.
+        (None, ConsumedVersion::Vanished) => original_error,
+    }
+}
+
+/// What the compensation found when it moved the registry path aside.
+enum ConsumedVersion {
+    /// Exactly the bytes this commit wrote.
+    Ours,
+    /// A different version: an independent writer's commit.
+    Foreign,
+    /// Present but unreadable — ownership cannot be proven either way.
+    Unverifiable,
+    /// Nothing there: an independent deletion.
+    Vanished,
+}
+
+/// Append the preserved-backup recovery note (with the path pinned to the
+/// END of the message, so regressions can assert the exact recovery path).
+fn with_preserved_backup(
+    backup: Option<std::path::PathBuf>,
+    mut error: mcpstore::Error,
+) -> mcpstore::Error {
+    if let Some(backup) = backup {
+        error = mcpstore::Error::new(
+            error.code(),
             format!(
-                "activation failed ({original_error}); the binding registry changed during compensation, so the rollback was refused to protect the newer version — the pre-commit registry is preserved at {}",
+                "{} — the pre-commit registry is preserved at {}",
+                error,
                 backup.display()
             ),
         );
     }
-    match std::fs::rename(&backup, bindings) {
-        Ok(()) => original_error,
-        Err(error) => mcpstore::Error::new(
-            mcpstore::FailureCode::Internal,
-            format!(
-                "activation failed ({original_error}); restoring the client binding registry also failed: rename {}: {error} — the pre-commit registry is preserved at {}",
-                bindings.display(),
-                backup.display()
-            ),
-        ),
-    }
+    error
 }
 
 pub(crate) async fn disable_client(state: &ApiState, id: &str) -> mcpstore::Result<()> {
@@ -3300,6 +3629,11 @@ mod tests {
         std::fs::set_permissions(&bindings, PermissionsExt::from_mode(0o600))
             .expect("seed permissions");
         let before = std::fs::metadata(&bindings).expect("seed metadata");
+        // The writer lock file pre-exists: OPENING an existing file needs no
+        // directory write, so the frozen dir obstructs the backup claim —
+        // not the lock acquisition.
+        std::fs::write(bindings.with_extension("mcpstore-lock"), b"")
+            .expect("pre-create the registry lock file");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
             .expect("freeze the fixture dir");
 
@@ -3335,13 +3669,17 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// A swap-back that cannot land keeps the backup on disk — it holds the
-    /// only copy of the pre-commit registry — and the error names its
-    /// location beside both failures. Clearing the obstruction makes the
-    /// restore retryable: the retry swaps the old bytes back and consumes
-    /// the backup.
+    /// Compensation never destroys what it cannot verify. Cell 1: the
+    /// registry path holds a directory (an out-of-protocol obstruction) —
+    /// the compensation moves it aside, cannot prove its version, and moves
+    /// it BACK: the obstruction stays at the registry path, the backup stays
+    /// named at the exact end of the error (the recovery path is pinned by
+    /// an ends-with assertion, so a wrong-named backup cannot pass). Cell 2:
+    /// the registry VANISHED — an independent deletion is a commit like any
+    /// other, so the pre-commit bytes are NOT resurrected over it; the
+    /// backup stays preserved and named.
     #[test]
-    fn a_failed_swap_back_keeps_the_backup_and_names_it() {
+    fn compensation_never_overwrites_what_it_cannot_verify() {
         mcpstore::agents::registry::install_for_tests();
         let dir = std::env::temp_dir().join(format!(
             "rr01-swap-back-{}",
@@ -3353,87 +3691,96 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let bindings = dir.join("client-agents.json");
         let seeded = br#"{"bindings":{"detected-only":{"agent_id":"custom-scope","created_at_unix_ms":42},"unrelated":{"agent_id":"unrelated","created_at_unix_ms":7}}}"#;
-        std::fs::write(&bindings, seeded).expect("seed the binding registry");
         let backup = bindings.with_extension("mcpstore-backup");
         std::fs::write(&backup, seeded).expect("prepare the backup");
         let ledger_error = || {
             mcpstore::Error::new(mcpstore::FailureCode::Internal, "ledger save failed")
         };
 
-        // The registry path became a directory: the swap-back rename fails.
-        std::fs::remove_file(&bindings).expect("clear the registry file");
+        // Cell 1: the registry path became a directory — unverifiable.
         std::fs::create_dir_all(&bindings).expect("plant a directory at the registry path");
-        // The platform's REAL error for renaming onto this obstruction,
-        // captured from an independent source file: the assertion below
-        // compares the production error against THIS, so a hardcoded English
-        // phrase or a forged system error number cannot pass on any platform.
-        let probe_source = dir.join("rename-probe-source");
-        std::fs::write(&probe_source, b"probe").expect("probe source file");
-        let probe_error = std::fs::rename(&probe_source, &bindings)
-            .expect_err("renaming a file onto a directory fails");
-        let probe_text = probe_error.to_string();
         let error = super::restore_binding_registry(
             &bindings,
             Some(backup.clone()),
             Some(&seeded[..]),
             ledger_error(),
         );
+        let text = error.to_string();
         assert!(
-            error.to_string().contains("ledger save failed"),
+            text.contains("ledger save failed"),
             "the original error must surface: {error}"
         );
         assert!(
-            error.to_string().contains("restoring the client binding registry also failed"),
-            "the error must name the failed restore action: {error}"
+            text.contains("could not be read for verification"),
+            "the error must say why the rollback was refused: {error}"
         );
         assert!(
-            error.to_string().contains("rename"),
-            "the error must name the rename action, not a silent fallback: {error}"
+            text.contains("refused"),
+            "the rollback must be a refusal, not a silent overwrite: {error}"
         );
         assert!(
-            error
-                .to_string()
-                .contains(bindings.to_string_lossy().as_ref()),
-            "the error must name the registry target path: {error}"
+            bindings.is_dir(),
+            "the unverifiable occupant must stay live at the registry path"
         );
+        let pinned_path = text
+            .rsplit("preserved at ")
+            .next()
+            .expect("the recovery note")
+            .trim()
+            .to_string();
         assert!(
-            error.to_string().contains(&probe_text),
-            "the underlying IO error must be the platform's real one ({probe_text}): {error}"
+            text.ends_with(&pinned_path),
+            "the error must END with the exact recovery path: {text}"
         );
-        assert!(
-            error.to_string().contains("preserved at"),
-            "the failed restore must point at the backup: {error}"
-        );
-        assert!(
-            error.to_string().contains(backup.to_string_lossy().as_ref()),
-            "the error must name the backup location: {error}"
+        assert_eq!(
+            std::path::PathBuf::from(&pinned_path),
+            backup,
+            "the named recovery path must be the actual backup file"
         );
         assert_eq!(
             std::fs::read(&backup).expect("backup kept").as_slice(),
             &seeded[..],
             "the backup must keep the only copy of the old registry"
         );
-
-        // Retryable: with the obstruction gone, the restore lands and the
-        // backup is consumed.
         std::fs::remove_dir_all(&bindings).expect("clear the obstruction");
+
+        // Cell 2: the registry vanished — an independent deletion. The
+        // pre-commit bytes are not resurrected over it.
         let error = super::restore_binding_registry(
             &bindings,
             Some(backup.clone()),
             Some(&seeded[..]),
             ledger_error(),
         );
-        assert_eq!(
-            error.to_string(),
-            "internal: ledger save failed",
-            "a successful restore returns the original error alone"
+        let text = error.to_string();
+        assert!(
+            text.contains("vanished during compensation"),
+            "the error must name the vanish: {error}"
+        );
+        assert!(
+            text.contains("NOT restored over that deletion"),
+            "the error must say the deletion was respected: {error}"
+        );
+        assert!(
+            !bindings.exists(),
+            "an independent deletion must stay a deletion"
+        );
+        let pinned_path = text
+            .rsplit("preserved at ")
+            .next()
+            .expect("the recovery note")
+            .trim()
+            .to_string();
+        assert!(
+            text.ends_with(&pinned_path),
+            "the error must END with the exact recovery path: {text}"
         );
         assert_eq!(
-            std::fs::read(&bindings).expect("registry restored").as_slice(),
+            std::fs::read(std::path::PathBuf::from(&pinned_path))
+                .expect("backup kept"),
             &seeded[..],
-            "the retried restore swaps the old bytes back"
+            "the backup stays preserved as the named recovery path"
         );
-        assert!(!backup.exists(), "a successful restore consumes the backup");
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -3618,6 +3965,564 @@ mod tests {
             "a matching removal returns the original error alone: {error}"
         );
         assert!(!bindings.exists(), "a matching removal restores absence");
+
+        // Unreadable live file, with a backup: ownership cannot be proven —
+        // the compensation must neither rename over nor delete it.
+        std::fs::write(&backup, pre).expect("re-seed the backup");
+        std::fs::write(&bindings, theirs).expect("the writer's version is live");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bindings, PermissionsExt::from_mode(0o000))
+                .expect("make the file unreadable");
+            let error = super::restore_binding_registry(
+                &bindings,
+                Some(backup.clone()),
+                Some(ours),
+                ledger_error(),
+            );
+            assert!(
+                error.to_string().contains("could not be read for verification"),
+                "an unreadable version must be reported as unverifiable: {error}"
+            );
+            assert!(
+                error.to_string().contains("refused"),
+                "the compensation must refuse an unverifiable version: {error}"
+            );
+            assert!(
+                bindings.exists(),
+                "the occupant is still live at the registry path"
+            );
+            std::fs::set_permissions(&bindings, PermissionsExt::from_mode(0o644))
+                .expect("restore permissions to inspect the occupant");
+            assert_eq!(
+                std::fs::read(&bindings).expect("occupant readable").as_slice(),
+                theirs,
+                "the occupant's bytes survive the refused compensation"
+            );
+            assert_eq!(
+                std::fs::read(&backup).expect("backup intact").as_slice(),
+                pre,
+                "the backup survives the refused compensation"
+            );
+
+            // Unreadable live file, no backup: same refusal — never delete
+            // what cannot be proven to be ours.
+            std::fs::set_permissions(&bindings, PermissionsExt::from_mode(0o000))
+                .expect("make the file unreadable again");
+            let error =
+                super::restore_binding_registry(&bindings, None, Some(ours), ledger_error());
+            assert!(
+                error.to_string().contains("refused"),
+                "the removal must refuse an unverifiable version: {error}"
+            );
+            assert!(
+                bindings.exists(),
+                "the occupant is still live at the registry path"
+            );
+            std::fs::set_permissions(&bindings, PermissionsExt::from_mode(0o644))
+                .expect("restore permissions to inspect the occupant");
+            assert_eq!(
+                std::fs::read(&bindings).expect("occupant readable").as_slice(),
+                theirs,
+                "the occupant's bytes survive the refused removal"
+            );
+        }
+
+        // Registry originally absent and absent now: the restore target is
+        // reached — idempotent, the original error alone. (The unreadable
+        // cell above leaves its occupant live; remove it to model the
+        // originally-absent commit.)
+        std::fs::remove_file(&bindings).ok();
+        let error = super::restore_binding_registry(&bindings, None, Some(ours), ledger_error());
+        assert_eq!(
+            error.to_string(),
+            "internal: ledger save failed",
+            "absent and originally absent is idempotent: {error}"
+        );
+        assert!(!bindings.exists(), "idempotent absence stays absent");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The commit's cleanup ownership: a claim whose post-claim work failed
+    /// removes ONLY the file it can prove is its own. The writer hook makes
+    /// the post-claim failure deterministic; the closure reassigns the path
+    /// to a foreign file first, so a cleanup that unlinks by path alone
+    /// destroys the successor instead of reporting it.
+    #[test]
+    fn a_reassigned_claim_path_is_never_unlinked() {
+        let dir = std::env::temp_dir().join(format!(
+            "rr01-claim-reassign-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let registry = dir.join("client-agents.json");
+        std::fs::write(&registry, b"{}").expect("seed the registry");
+        let backup = dir.join("client-agents.claim.mcpstore-backup");
+        const FOREIGN: &[u8] = b"{\"successor\":true}";
+
+        let error = super::claim_backup_file_with_writer(
+            &backup,
+            &registry,
+            |_file| {
+                // The path is reassigned right after the claim, before the
+                // (failing) post-claim work and the cleanup run.
+                let _ = std::fs::remove_file(&backup);
+                std::fs::write(&backup, FOREIGN).expect("plant the successor file");
+                Err(std::io::Error::other("injected post-claim failure"))
+            },
+            |file| super::remove_claimed_file(file, &backup),
+        )
+        .expect_err("the injected failure fails the claim");
+        let text = error.to_string();
+        assert!(
+            text.contains("injected post-claim failure"),
+            "the original failure must surface: {error}"
+        );
+        assert!(
+            text.contains("reassigned to another file"),
+            "the cleanup must report the reassignment: {error}"
+        );
+        assert!(
+            text.contains("NOT removed"),
+            "the cleanup must say it left the successor alone: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&backup).expect("successor intact").as_slice(),
+            FOREIGN,
+            "the successor's bytes survive this attempt's cleanup"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A claimed file whose path still holds THIS attempt's inode is removed
+    /// on post-claim failure, and the removal outcome is part of the error —
+    /// never a silent `.ok()`.
+    #[test]
+    fn a_failed_claim_write_removes_only_its_own_claim_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "rr01-claim-own-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let registry = dir.join("client-agents.json");
+        std::fs::write(&registry, b"{}").expect("seed the registry");
+        let backup = dir.join("client-agents.claim.mcpstore-backup");
+
+        let error = super::claim_backup_file_with_writer(
+            &backup,
+            &registry,
+            |_file| Err(std::io::Error::other("injected post-claim failure")),
+            |file| super::remove_claimed_file(file, &backup),
+        )
+        .expect_err("the injected failure fails the claim");
+        assert!(
+            error.to_string().contains("the claimed backup was removed"),
+            "the cleanup disposition must be part of the error: {error}"
+        );
+        assert!(
+            !backup.exists(),
+            "this attempt's own claim file is removed by its cleanup"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A cleanup that cannot run (frozen parent directory) is REPORTED with
+    /// the underlying error and the file's fate — never swallowed: an
+    /// undeclared empty claim file must not be left behind silently.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_claim_cleanup_is_reported_not_swallowed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "rr01-claim-freeze-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let registry = dir.join("client-agents.json");
+        std::fs::write(&registry, b"{}").expect("seed the registry");
+        let backup = dir.join("client-agents.claim.mcpstore-backup");
+
+        let error = super::claim_backup_file_with_writer(
+            &backup,
+            &registry,
+            |_file| {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+                    .expect("freeze the fixture dir");
+                Err(std::io::Error::other("injected post-claim failure"))
+            },
+            |file| super::remove_claimed_file(file, &backup),
+        )
+        .expect_err("the injected failure fails the claim");
+        let text = error.to_string();
+        assert!(
+            text.contains("removing the claimed backup"),
+            "the failed removal must be reported: {error}"
+        );
+        assert!(
+            text.contains("still on disk"),
+            "the error must say the claim file is still there: {error}"
+        );
+        assert!(backup.exists(), "the claim file survives the failed cleanup");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("unfreeze the fixture dir");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Eight exhausted candidates: the exhaustion error names the reason,
+    /// every planted occupier keeps its exact bytes (their final state is
+    /// the occupier's terminal state), the registry is untouched and no
+    /// ledger entry is written. Clearing any planted name (the retired
+    /// replace-on-collision behavior) makes this red.
+    #[test]
+    fn backup_exhaustion_reports_the_reason_and_spares_the_occupiers() {
+        mcpstore::agents::registry::install_for_tests();
+        let dir = std::env::temp_dir().join(format!(
+            "rr01-exhaust-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = mcpstore::MCPStore::setup_with_options(mcpstore::StoreOptions {
+            config_path: Some(dir.join("mcp.json").display().to_string()),
+            store: Some(mcpstore::JsonStoreConfig::memory()),
+            ..mcpstore::StoreOptions::default()
+        })
+        .expect("memory store");
+        let state = state_for_store(store);
+        let ledger = wired_state_path(&*state);
+        let bindings = ledger.with_file_name("client-agents.json");
+        // The client has NO binding yet, so the commit really needs its
+        // write — and therefore its backup — for the exhaustion to bite.
+        let seeded = br#"{"bindings":{"unrelated":{"agent_id":"unrelated","created_at_unix_ms":7}}}"#;
+        std::fs::write(&bindings, seeded).expect("seed the binding registry");
+        // Pin the candidate name so every attempt lands on ONE planted file:
+        // the loop burns all eight tries against the same occupied name.
+        *super::PINNED_BACKUP_SUFFIX.lock().expect("pin mutex") =
+            Some((bindings.clone(), "pinned-candidate".to_string()));
+        // The pin replaces the extension WHOLE, so the occupier must sit at
+        // exactly the pinned name — that is the collision.
+        let planted = bindings.with_extension("pinned-candidate");
+        const PRIOR: &[u8] = b"{\"pinned\":true}";
+        std::fs::write(&planted, PRIOR).expect("plant the occupant");
+
+        let activation = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async { set_activation(&state, "detected-only", true).await });
+        *super::PINNED_BACKUP_SUFFIX.lock().expect("pin mutex") = None;
+        let error = activation.expect_err("every occupied candidate exhausts the preparation");
+        assert!(
+            error.to_string().contains("every candidate backup name stayed occupied"),
+            "the exhaustion error must name the reason: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&planted).expect("occupier intact").as_slice(),
+            PRIOR,
+            "the occupier's bytes are the terminal state: never cleared"
+        );
+        assert_eq!(
+            std::fs::read(&bindings).expect("registry intact").as_slice(),
+            &seeded[..],
+            "the registry is untouched by the exhausted preparation"
+        );
+        assert!(!ledger.exists(), "no ledger entry is written");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Cross-process serialization, proven against a REAL second process:
+    /// this parent holds the registry writer lock while a child process runs
+    /// a full activation commit. The child's report records how long it
+    /// waited for the lock — a commit that did not serialize would finish in
+    /// milliseconds while the parent still holds the lock for over a second.
+    /// (One process cannot prove contention: a same-process flock
+    /// re-acquires on darwin, so the child must be a separate process.)
+    #[test]
+    fn binding_commits_serialize_across_processes() {
+        let dir = std::env::temp_dir().join(format!(
+            "rr01-lock-xproc-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let ledger = dir.join("gateway-wired.json");
+        let seeded = br#"{"bindings":{"other":{"agent_id":"other","created_at_unix_ms":7}}}"#;
+        std::fs::write(&bindings, seeded).expect("seed a wrong binding so the child really writes");
+        let report = dir.join("lock-probe-report.json");
+
+        let _held =
+            mcpstore::client_agent::lock_client_agent_registry(&bindings).expect("parent holds");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "commands::api::client::tests::runs_the_lock_serialization_probe",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("MCPSTORE_LOCK_PROBE_CHILD", "1")
+            .env("MCPSTORE_LOCK_PROBE_DIR", &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the lock probe child");
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        drop(_held);
+
+        let status = child.wait().expect("reap the lock probe child");
+        assert!(
+            status.success(),
+            "the child must commit cleanly once the lock frees: {status}"
+        );
+        let waited_ms: u64 = serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(&report).expect("the child must leave its wait report"),
+        )
+        .expect("parse the report")["waited_ms"]
+            .as_u64()
+            .expect("waited_ms is a number");
+        assert!(
+            waited_ms >= 800,
+            "the child must have BLOCKED on the parent's hold (waited {waited_ms}ms; a non-serializing commit returns in milliseconds)"
+        );
+        // The child's commit landed, on top of the seed it saw AFTER waiting.
+        let registry: mcpstore::client_agent::ClientAgentRegistry =
+            serde_json::from_slice(&std::fs::read(&bindings).expect("registry present"))
+                .expect("parse the committed registry");
+        assert_eq!(
+            registry.bindings["detected-only"].agent_id,
+            "detected-only",
+            "the child's binding write landed"
+        );
+        assert!(ledger.exists(), "the child wired the ledger");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The child half of `binding_commits_serialize_across_processes`:
+    /// times its own wait for the writer lock, commits, and reports the wait.
+    /// Outside the lock-probe child (the normal suite run) this is a no-op.
+    #[test]
+    fn runs_the_lock_serialization_probe() {
+        if std::env::var("MCPSTORE_LOCK_PROBE_CHILD").is_err() {
+            return; // parent-only spawn target
+        }
+        let dir = std::path::PathBuf::from(
+            std::env::var("MCPSTORE_LOCK_PROBE_DIR").expect("probe dir env"),
+        );
+        let bindings = dir.join("client-agents.json");
+        let ledger = dir.join("gateway-wired.json");
+        let started = std::time::Instant::now();
+        super::bind_client_entry(&bindings, &ledger, "detected-only")
+            .expect("the child commits once the parent's lock frees");
+        let waited_ms = started.elapsed().as_millis() as u64;
+        std::fs::write(
+            dir.join("lock-probe-report.json"),
+            serde_json::json!({ "waited_ms": waited_ms }).to_string(),
+        )
+        .expect("write the wait report");
+    }
+
+    /// The no-write plan still commits a ledger entry against the version it
+    /// planned from: a raw writer (out of protocol, bypassing the registry
+    /// lock) that moves the file between the snapshot and the ledger op
+    /// makes the whole commit refuse with ConfigConflict — the ledger is
+    /// never wired against a stale snapshot, and the writer's version stays
+    /// exactly as committed.
+    #[test]
+    fn a_no_change_commit_refuses_when_the_registry_version_drifted() {
+        let dir = std::env::temp_dir().join(format!(
+            "rr01-nomod-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let ledger = dir.join("gateway-wired.json");
+        let seeded = br#"{
+  "bindings": {
+    "detected-only": {
+      "agent_id": "detected-only",
+      "created_at_unix_ms": 42
+    },
+    "unrelated": {
+      "agent_id": "unrelated",
+      "created_at_unix_ms": 7
+    }
+  }
+}"#;
+        std::fs::write(&bindings, seeded).expect("seed the correct binding");
+        // A raw writer's version lands BETWEEN this commit's snapshot and
+        // its verify read (the seam the protocol exists to close).
+        let drifted = br#"{"bindings":{"unrelated":{"agent_id":"unrelated","created_at_unix_ms":9}}}"#;
+        super::RAW_WRITER_LANDS
+            .lock()
+            .expect("raw writer mutex")
+            .push((bindings.clone(), drifted.to_vec()));
+        let error = super::bind_client_entry(&bindings, &ledger, "detected-only")
+            .expect_err("the drifted registry refuses the no-change commit");
+        super::disarm_raw_writer_seam(&bindings);
+        assert_eq!(
+            error.code(),
+            mcpstore::FailureCode::ConfigConflict,
+            "the drift must refuse as a conflict: {error}"
+        );
+        assert!(
+            error.to_string().contains("changed on disk"),
+            "the error must name the drift: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&bindings).expect("registry intact").as_slice(),
+            &drifted[..],
+            "the raw writer's version is untouched by the refusal"
+        );
+        assert!(!ledger.exists(), "the ledger must not be wired");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Same drift, write-planned commit: a raw writer's version lands
+    /// between the snapshot and the verify read of a commit that WILL write.
+    /// The commit must refuse before writing anything, discard its unused
+    /// backup with the disposition in the error, leave the raw writer's
+    /// bytes live and the ledger unwired.
+    #[test]
+    fn a_write_planned_commit_refuses_when_the_registry_version_drifted() {
+        let dir = std::env::temp_dir().join(format!(
+            "rr01-nomod-write-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let ledger = dir.join("gateway-wired.json");
+        let seeded = br#"{"bindings":{"unrelated":{"agent_id":"unrelated","created_at_unix_ms":7}}}"#;
+        std::fs::write(&bindings, seeded).expect("seed a WRONG binding: the commit plans a write");
+        let drifted = br#"{"bindings":{"intruder":{"agent_id":"intruder","created_at_unix_ms":11}}}"#;
+        super::RAW_WRITER_LANDS
+            .lock()
+            .expect("raw writer mutex")
+            .push((bindings.clone(), drifted.to_vec()));
+        let error = super::bind_client_entry(&bindings, &ledger, "detected-only")
+            .expect_err("the drifted registry refuses the write-planned commit");
+        super::disarm_raw_writer_seam(&bindings);
+        assert_eq!(
+            error.code(),
+            mcpstore::FailureCode::ConfigConflict,
+            "the drift must refuse as a conflict: {error}"
+        );
+        assert!(
+            error.to_string().contains("changed on disk"),
+            "the error must name the drift: {error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("the commit's unused backup at ")
+                && error.to_string().contains("was removed"),
+            "the error must report the discarded backup: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&bindings).expect("registry intact").as_slice(),
+            &drifted[..],
+            "the raw writer's version is untouched by the refusal"
+        );
+        assert!(!ledger.exists(), "the ledger must not be wired");
+        let leftovers: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .expect("list the fixture dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.to_string_lossy().contains("mcpstore-backup"))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the refused commit's backup is discarded: {leftovers:?}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The already-ledgered SAME-client success cell for the zero-backup
+    /// guarantee: a correct binding for a client whose ledger entry already
+    /// exists commits successfully, touches no backup, and leaves the
+    /// registry's bytes and file identity exactly as they were.
+    #[test]
+    fn a_zero_backup_activation_succeeds_for_an_already_ledgered_client() {
+        use std::os::unix::fs::MetadataExt;
+        mcpstore::agents::registry::install_for_tests();
+        let dir = std::env::temp_dir().join(format!(
+            "rr01-zero-backup-hit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = mcpstore::MCPStore::setup_with_options(mcpstore::StoreOptions {
+            config_path: Some(dir.join("mcp.json").display().to_string()),
+            store: Some(mcpstore::JsonStoreConfig::memory()),
+            ..mcpstore::StoreOptions::default()
+        })
+        .expect("memory store");
+        let state = state_for_store(store);
+        let ledger = wired_state_path(&*state);
+        let bindings = ledger.with_file_name("client-agents.json");
+        let seeded = br#"{"bindings":{"detected-only":{"agent_id":"detected-only","created_at_unix_ms":42}}}"#;
+        std::fs::write(&bindings, seeded).expect("seed the correct binding");
+        std::fs::write(
+            &ledger,
+            br#"{"entries":[{"client_id":"detected-only","applied_at_unix_ms":7,"expose":null}]}"#,
+        )
+        .expect("seed the ledger with the same client");
+        let before = std::fs::metadata(&bindings).expect("registry metadata");
+
+        let wired = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async { set_activation(&state, "detected-only", true).await });
+        wired.expect("the already-ledgered client activates cleanly");
+        let after = std::fs::metadata(&bindings).expect("registry metadata after");
+        assert_eq!(
+            after.ino(),
+            before.ino(),
+            "a no-write commit keeps the registry's file identity"
+        );
+        assert_eq!(
+            std::fs::read(&bindings).expect("registry present").as_slice(),
+            &seeded[..],
+            "the registry keeps its exact bytes"
+        );
+        let leftovers: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .expect("list the fixture dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.to_string_lossy().ends_with("mcpstore-backup"))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a zero-backup success must not leave any backup: {leftovers:?}"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -3778,6 +4683,11 @@ mod tests {
         std::fs::write(&bindings, seeded).expect("seed the correct binding");
         std::fs::create_dir_all(ledger.with_extension("mcpstore-tmp"))
             .expect("poison the ledger temp");
+        // The writer lock file pre-exists: the frozen dir must obstruct a
+        // would-be backup claim, not the lock acquisition this no-change
+        // commit legitimately needs.
+        std::fs::write(bindings.with_extension("mcpstore-lock"), b"")
+            .expect("pre-create the registry lock file");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
             .expect("freeze the fixture dir");
 
@@ -3969,6 +4879,7 @@ mod tests {
         // (os error 21) and the swap-back's rename fails (os error 13) — the
         // backup survives with the pre-commit bytes, and the registry keeps
         // the committed version.
+        let after_act1: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(Vec::new());
         let failing_activation = |state: &std::sync::Arc<_>, id: &str| {
             std::fs::remove_file(&ledger).ok();
             let c_path =
@@ -4024,15 +4935,38 @@ mod tests {
                 error.to_string().contains("Failed to save"),
                 "the ledger save fails at its temp path: {error}"
             );
+            // The frozen dir fails the compensation at its FIRST step — the
+            // move-aside — so the backup is preserved untouched and the
+            // error ENDS with its exact path. Parse that path out and prove
+            // the file is there with the pre-commit bytes (readable through
+            // the frozen dir's r-x): the recovery tail is a real file, not
+            // prose.
+            let text = error.to_string();
             assert!(
-                error
-                    .to_string()
-                    .contains("restoring the client binding registry also failed"),
-                "the frozen parent fails the swap-back: {error}"
+                text.contains("moving the binding registry aside for compensation failed"),
+                "the frozen parent fails the move-aside: {error}"
             );
+            let marker = "the pre-commit registry is preserved at ";
+            let at = text
+                .rfind(marker)
+                .expect("the error names the preserved backup");
+            let preserved = std::path::PathBuf::from(text[at + marker.len()..].to_string());
             assert!(
-                error.to_string().contains("preserved at"),
-                "the error names the preserved backup: {error}"
+                text.ends_with(preserved.to_string_lossy().as_ref()),
+                "the preserved path is the error's tail: {error}"
+            );
+            let expected_bytes: &[u8] = if id == "detected-only" {
+                &first[..]
+            } else {
+                &after_act1.borrow()[..]
+            };
+            assert_eq!(
+                std::fs::read(&preserved)
+                    .unwrap_or_else(|error| panic!("the preserved backup is readable: {error}"))
+                    .as_slice(),
+                expected_bytes,
+                "the preserved backup holds this activation's pre-commit bytes: {}",
+                preserved.display()
             );
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
                 .expect("unfreeze the fixture dir");
@@ -4057,6 +4991,7 @@ mod tests {
         // registry keeps the committed version.
         failing_activation(&state, "detected-only");
         let after_first = std::fs::read(&bindings).expect("the committed registry survives");
+        *after_act1.borrow_mut() = after_first.clone();
         assert_ne!(
             after_first.as_slice(),
             &first[..],

@@ -221,11 +221,6 @@ impl GatewayServer {
         Arc::clone(&self.catalog)
     }
 
-    /// Caller identity of this mount (`/mcp/<id>`); None on the generic mount.
-    pub(crate) fn caller_name(&self) -> Option<String> {
-        self.caller.clone()
-    }
-
     fn instructions(&self) -> String {
         let mut instructions = format!(
             "Rust MCPStore server. scope={} tool_count={}",

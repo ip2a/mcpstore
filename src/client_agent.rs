@@ -21,6 +21,55 @@ pub struct ClientAgentRegistry {
     pub bindings: HashMap<String, ClientAgentBinding>,
 }
 
+/// An exclusive advisory lock on one binding registry, held across a whole
+/// read-plan-write-commit-compensate sequence. Every writer that mutates the
+/// registry — the panel activation commit, the public SDK binding helpers,
+/// registry saves (imports, deletes) — takes THIS lock around its full
+/// sequence, so an independent writer can never land between a snapshot, its
+/// verification and the overwrite. The lock lives on a stable sibling path
+/// (`.mcpstore-lock`): the registry file itself is replaced by renames, so
+/// locking it would not serialize anything. Cross-process by `flock`
+/// (released by the OS if a holder dies); within one process there is no
+/// nesting by construction — the lock-free primitives
+/// ([`write_client_agent_binding_from`], [`save_client_agent_registry_bytes`],
+/// [`plan_client_agent_binding_from`]) are only called from code that
+/// already holds the lock.
+pub struct RegistryLockGuard(fs::File);
+
+impl Drop for RegistryLockGuard {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+/// Take the registry's writer lock (blocking: a competing writer finishes
+/// its whole sequence first, then this caller proceeds on fresh state).
+pub fn lock_client_agent_registry(registry_path: &Path) -> Result<RegistryLockGuard> {
+    let lock_path = registry_path.with_extension("mcpstore-lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| {
+            Error::new(
+                FailureCode::Internal,
+                format!("Failed to open {}: {error}", lock_path.display()),
+            )
+        })?;
+    fs2::FileExt::lock_exclusive(&file).map_err(|error| {
+        Error::new(
+            FailureCode::Internal,
+            format!(
+                "another writer is holding the binding registry lock at {}: {error}",
+                lock_path.display()
+            ),
+        )
+    })?;
+    Ok(RegistryLockGuard(file))
+}
+
 pub fn load_client_agent_registry(path: &Path) -> Result<ClientAgentRegistry> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
@@ -40,6 +89,7 @@ pub fn load_client_agent_registry(path: &Path) -> Result<ClientAgentRegistry> {
 }
 
 pub fn save_client_agent_registry(path: &Path, registry: &ClientAgentRegistry) -> Result<()> {
+    let _lock = lock_client_agent_registry(path)?;
     let body = serde_json::to_vec_pretty(registry)
         .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?;
     save_client_agent_registry_bytes(path, &body)
@@ -48,7 +98,9 @@ pub fn save_client_agent_registry(path: &Path, registry: &ClientAgentRegistry) -
 /// Persist exact registry bytes via a tmp+rename atomic replace. The
 /// bytes-level half of [`save_client_agent_registry`]: the snapshot-derived
 /// binding write needs the exact bytes it committed, so its compensation can
-/// verify the file still holds them before rolling back.
+/// verify the file still holds them before rolling back. LOCK-FREE
+/// primitive: the caller holds [`lock_client_agent_registry`] across its
+/// whole sequence.
 fn save_client_agent_registry_bytes(path: &Path, body: &[u8]) -> Result<()> {
     let temp = path.with_extension("mcpstore-tmp");
     fs::write(&temp, body).map_err(|error| {
@@ -102,7 +154,9 @@ pub fn plan_client_agent_binding(registry_path: &Path, client_id: &str) -> Resul
 /// reload: the written bytes derive from the same version the backup holds.
 /// Returns the exact bytes persisted, so the commit can verify during
 /// compensation that the file still holds them before swapping the backup
-/// back (an independent writer must never be rolled over).
+/// back (an independent writer must never be rolled over). LOCK-FREE
+/// primitive: the caller holds [`lock_client_agent_registry`] across its
+/// whole sequence (plan, backup, verify, write, ledger, compensate).
 pub fn write_client_agent_binding_from(
     registry_path: &Path,
     registry: &ClientAgentRegistry,
@@ -132,6 +186,7 @@ pub fn write_client_agent_binding_from(
 /// hold the backup window between the decision and the persistence;
 /// [`ensure_client_agent_binding`] stays the one-call shape.
 pub fn write_client_agent_binding(registry_path: &Path, client_id: &str, agent_id: &str) -> Result<()> {
+    let _lock = lock_client_agent_registry(registry_path)?;
     let registry = load_client_agent_registry(registry_path)?;
     write_client_agent_binding_from(registry_path, &registry, client_id, agent_id).map(|_| ())
 }
@@ -152,6 +207,7 @@ pub fn ensure_client_agent_binding_checked(
     registry_path: &Path,
     client_id: &str,
 ) -> Result<(String, bool)> {
+    let _lock = lock_client_agent_registry(registry_path)?;
     let registry = load_client_agent_registry(registry_path)?;
     match plan_client_agent_binding_from(&registry, client_id) {
         None => Ok((client_id.to_owned(), false)),
@@ -170,6 +226,10 @@ pub(crate) async fn delete_client_scope(store: &crate::MCPStore, id: &str) -> Re
         .config_manager()
         .app_config_path()
         .with_file_name("client-agents.json");
+    // Load, edit and save under the writer lock: a concurrent activation or
+    // import must never have its just-committed version overwritten by this
+    // removal's stale snapshot.
+    let _lock = lock_client_agent_registry(&path)?;
     let mut registry = load_client_agent_registry(&path)?;
     let Some(binding) = registry.bindings.remove(id) else {
         return Ok(());
@@ -181,7 +241,12 @@ pub(crate) async fn delete_client_scope(store: &crate::MCPStore, id: &str) -> Re
         store.reset_scope(&scope).await?;
         store.remove_agent_shell(id).await?;
     }
-    save_client_agent_registry(&path, &registry)
+    // This whole sequence already holds the writer lock — persist through the
+    // lock-free bytes primitive (the public save would flock AGAIN and
+    // self-deadlock on the non-reentrant same-process lock).
+    let body = serde_json::to_vec_pretty(&registry)
+        .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?;
+    save_client_agent_registry_bytes(&path, &body)
 }
 
 #[cfg(test)]
