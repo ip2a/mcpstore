@@ -250,17 +250,14 @@ pub(super) struct GatewayBackendSlot {
 }
 
 impl GatewayBackendSlot {
-    /// The runtime later requests and internal routes serve against.
-    pub(super) fn runtime(&self) -> Option<Arc<crate::commands::gateway_cmd::GatewayRuntime>> {
-        self.runtime.clone()
-    }
-
     /// What one lock acquisition sees. `Unwinding` takes precedence over the
     /// runtime it targets: taking the object is the adjudication point, so a
     /// reader that arrives while a failed launch's unwind is still deleting
     /// from the table receives the signal instead of the half-unwound
     /// runtime — it waits outside the lock and re-enters. Only an
-    /// acquisition that sees no in-flight unwind may take the runtime.
+    /// acquisition that sees no in-flight unwind may take the runtime. This
+    /// is the slot's only read path: no bypass accessor exists for a reader
+    /// to skip the adjudication.
     pub(super) fn observe(&self) -> BackendObservation {
         if let Some(signal) = self.in_flight_unwind() {
             return BackendObservation::Unwinding(signal);

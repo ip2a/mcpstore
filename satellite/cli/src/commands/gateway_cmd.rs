@@ -77,7 +77,7 @@ pub async fn run(args: GatewayArgs) -> Result<(), BoxErr> {
             return Err(error.into());
         }
     };
-    eprintln!("[GATEWAY] proxy listening on http://{addr} (upstream {upstream})");
+    gateway_log(&format!("[GATEWAY] proxy listening on http://{addr} (upstream {upstream})"));
     let state = ProxyState {
         client,
         upstream,
@@ -406,9 +406,11 @@ impl GatewayRuntime {
         };
         let path = agent_mount_path(agent_id);
         {
-            let mounts = self.mounts.mounts.read().map_err(|_| {
-                err("gateway mount registry unavailable; cannot add the scope")
-            })?;
+            let mounts = self
+                .mounts
+                .mounts
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if mounts.contains_key(&path) {
                 return Ok(());
             }
@@ -416,9 +418,11 @@ impl GatewayRuntime {
         let _update = self.mounts.update.lock().await;
         // Re-check under the update lock: another ensure may have won.
         {
-            let mounts = self.mounts.mounts.read().map_err(|_| {
-                err("gateway mount registry unavailable; cannot add the scope")
-            })?;
+            let mounts = self
+                .mounts
+                .mounts
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if mounts.contains_key(&path) {
                 return Ok(());
             }
@@ -432,13 +436,18 @@ impl GatewayRuntime {
         .await?;
         // Drop the write guard before rebuilding projections: the rebuild
         // reads this same registry, and a guard held across it wedges the
-        // whole face (mount dispatch and /health read it per request).
-        let mut map = self.mounts.mounts.write().map_err(|_| {
-            err("gateway mount registry unavailable; cannot add the scope")
-        })?;
+        // whole face (mount dispatch and /health read it per request). The
+        // registry recovers a poisoned lock via `PoisonError::into_inner`:
+        // the map is structurally intact, and every registry user shares
+        // that semantics — no user treats a poison as "no mounts".
+        let mut map = self
+            .mounts
+            .mounts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.insert(path.clone(), mount);
         drop(map);
-        eprintln!("[GATEWAY] mounted {path} (hot)");
+        gateway_log(&format!("[GATEWAY] mounted {path} (hot)"));
         publish_projections(&self.mounts.mounts, &self.mounts.projections);
         // Record the scope as runtime-owned while still holding the update
         // lock, so the next reconciliation tick cannot prune the fresh mount.
@@ -459,36 +468,33 @@ impl GatewayRuntime {
     pub(crate) async fn unwind_scope(self: &Arc<Self>, agent_id: &str) {
         let path = agent_mount_path(agent_id);
         let _update = self.mounts.update.lock().await;
-        {
-            let mut map = match self.mounts.mounts.write() {
-                Ok(map) => map,
-                Err(_) => {
-                    eprintln!("[GATEWAY] mount registry unavailable; {path} keeps serving after the failed launch");
-                    return;
-                }
-            };
-            // Ownership check under the update lock: a concurrent reconcile
-            // may have replaced this launch's caller-less mount with a wired
-            // client's between insertion and unwind — that mount belongs to
-            // the ledger now and must keep serving. Only a still caller-less
-            // mount is this launch's own addition.
-            let owned_by_client = map
-                .get(&path)
-                .is_some_and(|mount| mount.projection.caller.is_some());
-            if owned_by_client {
-                drop(map);
-                eprintln!(
-                    "[GATEWAY] {path} was taken over by a client mount; launch unwind leaves it serving"
-                );
-                return;
-            } else if map.remove(&path).is_none() {
-                // Nothing this launch added survived — nothing to unwind.
-                return;
-            }
+        let mut map = self
+            .mounts
+            .mounts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Ownership check under the update lock: a concurrent reconcile
+        // may have replaced this launch's caller-less mount with a wired
+        // client's between insertion and unwind — that mount belongs to
+        // the ledger now and must keep serving. Only a still caller-less
+        // mount is this launch's own addition.
+        let owned_by_client = map
+            .get(&path)
+            .is_some_and(|mount| mount.projection.caller.is_some());
+        if owned_by_client {
+            drop(map);
+            gateway_log(&format!(
+                "[GATEWAY] {path} was taken over by a client mount; launch unwind leaves it serving"
+            ));
+            return;
+        } else if map.remove(&path).is_none() {
+            // Nothing this launch added survived — nothing to unwind.
+            return;
         }
+        drop(map);
         release_scope_claim(&self.mounts.ensured_scopes, &path);
         publish_projections(&self.mounts.mounts, &self.mounts.projections);
-        eprintln!("[GATEWAY] unmounted {path} (launch unwind)");
+        gateway_log(&format!("[GATEWAY] unmounted {path} (launch unwind)"));
     }
 
     /// Build the mount a lifecycle change will commit, from the ledger entry
@@ -644,7 +650,7 @@ async fn build_mounts(
                 set.routers.insert(path, mount);
             }
             Err(error) => {
-                eprintln!("[GATEWAY] skipping mount for {}: {error}", entry.client_id);
+                gateway_log(&format!("[GATEWAY] skipping mount for {}: {error}", entry.client_id));
             }
         }
     }
@@ -689,16 +695,16 @@ async fn build_mounts(
     for agent_id in &options.agent_scopes {
         let path = agent_mount_path(agent_id);
         if set.routers.contains_key(&path) {
-            eprintln!("[GATEWAY] skipping scope mount {path}: the path is already served");
+            gateway_log(&format!("[GATEWAY] skipping scope mount {path}: the path is already served"));
             continue;
         }
         match build_scope_mount(store, options, &shared_log, agent_id).await {
             Ok(mount) => {
-                eprintln!("[GATEWAY] mounted {path}");
+                gateway_log(&format!("[GATEWAY] mounted {path}"));
                 set.routers.insert(path, mount);
             }
             Err(error) => {
-                eprintln!("[GATEWAY] skipping scope mount for agent {agent_id}: {error}");
+                gateway_log(&format!("[GATEWAY] skipping scope mount for agent {agent_id}: {error}"));
             }
         }
     }
@@ -773,6 +779,17 @@ async fn build_scope_mount(
 /// Callers must not hold a mounts lock guard: the rebuild reads the registry.
 /// A failed read or write is an error, never an empty view — publishing an
 /// empty list would unlist every tool the mounts still serve.
+/// Gateway lifecycle logging. The CLI's stderr can be a closed pipe (a host
+/// detached, a log reader died), and `eprintln!` panics on that write
+/// error — a panic inside a commit or unwind section poisons the mount
+/// table and kills the task that still owes a settlement. Log writes
+/// therefore never panic, and call sites keep them outside the table's
+/// locks so a slow stderr cannot hold the registry.
+pub(crate) fn gateway_log(message: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
 /// Republish the projections from the live mount registry. Both registries
 /// recover from a poisoned lock via `PoisonError::into_inner`: the guarded
 /// data is structurally intact, so the last-known view stays readable and
@@ -877,16 +894,19 @@ fn select_mount<'a>(
 
 /// Dispatch a request onto its mount's router (wired `/mcp/<id>` or generic
 /// `/mcp`). The registry changes under the reconciliation loop, so the map is
-/// read per request.
+/// read per request. A poisoned lock recovers its intact map: the same
+/// semantics every registry user shares — dispatch never serves a phantom
+/// 404 because a log write panicked elsewhere.
 async fn mount_dispatch(
     State(mounts): State<Arc<std::sync::RwLock<std::collections::HashMap<String, LiveMount>>>>,
     request: axum::extract::Request,
 ) -> Response {
     let path = request.uri().path();
-    let router = mounts
-        .read()
-        .ok()
-        .and_then(|map| select_mount(path, &map).map(|mount| mount.router.clone()));
+    let router = select_mount(
+        path,
+        &mounts.read().unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+    .map(|mount| mount.router.clone());
     match router {
         Some(router) => router
             .oneshot(request)
@@ -960,49 +980,37 @@ impl MountReconciler {
         Ok(())
     }
 
-    /// Install a committed mount. A registry failure is loud and returns
-    /// false: the ledger is already committed, so the next reconcile tick
-    /// builds the mount from it (adds = ledger minus live mounts). On success
-    /// the mount's ownership moved to the ledger, so any runtime claim on
-    /// the path is released — the same handover the reconcile rebuild
-    /// performs; keeping the stale claim would exempt the path from pruning
-    /// after the ledger says otherwise. The claim is released only on the
-    /// successful insert; a failed insert keeps it, like a failed rebuild.
-    pub(crate) fn insert_mount(&self, path: String, mount: LiveMount) -> bool {
-        match self.mounts.write() {
-            Ok(mut map) => {
-                map.insert(path.clone(), mount);
-                release_scope_claim(&self.ensured_scopes, &path);
-                eprintln!("[GATEWAY] mounted {path} (lifecycle commit)");
-                true
-            }
-            Err(_) => {
-                eprintln!(
-                    "[GATEWAY] mount registry unavailable; reconcile rebuilds {path} from the ledger"
-                );
-                false
-            }
+    /// Install a committed mount. On success the mount's ownership moved to
+    /// the ledger, so any runtime claim on the path is released — the same
+    /// handover the reconcile rebuild performs; keeping the stale claim
+    /// would exempt the path from pruning after the ledger says otherwise.
+    /// The registry recovers a poisoned lock (its map is structurally
+    /// intact and every user shares the recovery semantics), so this cannot
+    /// fail — a commit that reached here is always visible to dispatch.
+    pub(crate) fn insert_mount(&self, path: String, mount: LiveMount) {
+        {
+            let mut map = self
+                .mounts
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.insert(path.clone(), mount);
         }
+        release_scope_claim(&self.ensured_scopes, &path);
+        gateway_log(&format!("[GATEWAY] mounted {path} (lifecycle commit)"));
     }
 
-    /// Remove a committed mount. A registry failure is loud and returns
-    /// false: the ledger is already committed, so the next reconcile tick
-    /// prunes the ledger-gone mount.
-    pub(crate) fn remove_mount(&self, path: &str) -> bool {
-        match self.mounts.write() {
-            Ok(mut map) => {
-                let removed = map.remove(path).is_some();
-                if removed {
-                    eprintln!("[GATEWAY] unmounted {path} (lifecycle commit)");
-                }
-                removed
-            }
-            Err(_) => {
-                eprintln!(
-                    "[GATEWAY] mount registry unavailable; reconcile prunes {path} from the ledger"
-                );
-                false
-            }
+    /// Remove a committed mount; the reconcile tick prunes whatever the
+    /// ledger no longer lists.
+    pub(crate) fn remove_mount(&self, path: &str) {
+        let removed = {
+            let mut map = self
+                .mounts
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(path).is_some()
+        };
+        if removed {
+            gateway_log(&format!("[GATEWAY] unmounted {path} (lifecycle commit)"));
         }
     }
 
@@ -1020,12 +1028,7 @@ impl MountReconciler {
         let taken = self
             .mounts
             .read()
-            .map_err(|_| {
-                mcpstore::Error::new(
-                    mcpstore::FailureCode::Internal,
-                    "Gateway mounts unavailable",
-                )
-            })?
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(path)
             .is_some_and(|live| {
                 live.projection.caller.is_none() && live.fingerprint == mount.fingerprint
@@ -1045,21 +1048,18 @@ impl MountReconciler {
     /// keeps serving — the ledger removal must not prune a mount it never
     /// owned.
     pub(crate) fn remove_client_mount(&self, path: &str, client_id: &str) {
-        let wired_to_client = match self.mounts.read() {
-            Ok(map) => map
-                .get(path)
-                .is_some_and(|live| live.projection.caller.as_deref() == Some(client_id)),
-            Err(_) => {
-                eprintln!(
-                    "[GATEWAY] mount registry unavailable; reconcile prunes {path} from the ledger"
-                );
-                return;
-            }
-        };
+        let wired_to_client = self
+            .mounts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(path)
+            .is_some_and(|live| live.projection.caller.as_deref() == Some(client_id));
         if wired_to_client {
             self.remove_mount(path);
         } else {
-            eprintln!("[GATEWAY] {path} stays caller-less; the ledger removal leaves it serving");
+            gateway_log(&format!(
+                "[GATEWAY] {path} stays caller-less; the ledger removal leaves it serving"
+            ));
         }
     }
 
@@ -1095,9 +1095,9 @@ fn release_scope_claim(
         Ok(mut claims) => {
             claims.remove(path);
         }
-        Err(_) => eprintln!(
+        Err(_) => gateway_log(&format!(
             "[GATEWAY] scope claim registry unavailable; {path} keeps its runtime claim"
-        ),
+        )),
     }
 }
 
@@ -1116,7 +1116,7 @@ async fn reconcile_loop(mounts: Arc<MountReconciler>) {
                     Ok(()) => quiet = false,
                     Err(error) => {
                         if !quiet {
-                            eprintln!("[GATEWAY] reconciliation skipped: {error}");
+                            gateway_log(&format!("[GATEWAY] reconciliation skipped: {error}"));
                         }
                         quiet = true;
                     }
@@ -1128,7 +1128,7 @@ async fn reconcile_loop(mounts: Arc<MountReconciler>) {
                     _ => "missing while mounts are live".to_string(),
                 };
                 if !quiet {
-                    eprintln!("[GATEWAY] wired ledger {reason}; keeping all mounts unchanged");
+                    gateway_log(&format!("[GATEWAY] wired ledger {reason}; keeping all mounts unchanged"));
                 }
                 quiet = true;
             }
@@ -1146,34 +1146,39 @@ async fn reconcile_once(
     keep: &std::collections::HashSet<String>,
     ensured_scopes: &std::sync::RwLock<std::collections::BTreeSet<String>>,
 ) {
-    let (adds, rebuilds, removes, warnings) = plan_mount_changes(mounts, state, keep);
-    for warning in &warnings {
-        eprintln!("[GATEWAY] {warning}");
-    }
+    let (adds, rebuilds, removes) = plan_mount_changes(mounts, state, keep);
     let mut changed = !removes.is_empty();
-    for path in removes {
-        if let Ok(mut map) = mounts.write() {
+    if !removes.is_empty() {
+        // One write acquisition for the whole prune batch; the log lines run
+        // after the guard drops.
+        {
+            let mut map = mounts.write().unwrap_or_else(std::sync::PoisonError::into_inner);
             // Stateless mounts spawn nothing of their own — the store owns
             // the upstream instances — so dropping the entry leaves no
             // orphan process behind.
-            map.remove(&path);
-            eprintln!("[GATEWAY] unmounted {path}");
+            for path in &removes {
+                map.remove(path);
+            }
+        }
+        for path in &removes {
+            gateway_log(&format!("[GATEWAY] unmounted {path}"));
         }
     }
     for entry in adds {
         match build_mount(store, options, call_log, &entry).await {
             Ok((path, mount)) => {
-                eprintln!("[GATEWAY] mounted {path}");
-                if let Ok(mut map) = mounts.write() {
-                    map.insert(path, mount);
-                }
+                mounts
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(path.clone(), mount);
+                gateway_log(&format!("[GATEWAY] mounted {path}"));
                 changed = true;
             }
             Err(error) => {
-                eprintln!(
+                gateway_log(&format!(
                     "[GATEWAY] skipping new mount for {}: {error}",
                     entry.client_id
-                );
+                ));
             }
         }
     }
@@ -1187,21 +1192,23 @@ async fn reconcile_once(
         // wired replacement never existed.
         match build_mount(store, options, call_log, &entry).await {
             Ok((path, mount)) => {
-                eprintln!("[GATEWAY] rebuilt mount {path}");
-                if let Ok(mut map) = mounts.write() {
+                {
+                    let mut map =
+                        mounts.write().unwrap_or_else(std::sync::PoisonError::into_inner);
                     map.insert(path.clone(), mount);
                     release_scope_claim(ensured_scopes, &path);
                 }
+                gateway_log(&format!("[GATEWAY] rebuilt mount {path}"));
                 changed = true;
             }
             Err(error) => {
                 // fail-safe per mount: a mount that fails to rebuild keeps
                 // serving its previous router — and keeps its runtime claim,
                 // so the failed handover cannot lose the path to a later prune
-                eprintln!(
+                gateway_log(&format!(
                     "[GATEWAY] keeping existing mount for {}: {error}",
                     entry.client_id
-                );
+                ));
             }
         }
     }
@@ -1210,11 +1217,11 @@ async fn reconcile_once(
     }
 }
 
-/// Diff the persisted activation records against the live mounts.
+/// Diff the persisted activation records against the live mounts: what the
+/// ledger adds, what diverged enough to rebuild, and what it no longer lists.
 type MountPlan = (
     Vec<client_wire::WiredEntry>,
     Vec<client_wire::WiredEntry>,
-    Vec<String>,
     Vec<String>,
 );
 
@@ -1226,14 +1233,10 @@ fn plan_mount_changes(
     let mut adds = Vec::new();
     let mut rebuilds = Vec::new();
     let mut removes = Vec::new();
-    let mut warnings = Vec::new();
-    let running = match mounts.read() {
-        Ok(map) => map,
-        Err(_) => {
-            warnings.push("mount registry poisoned; reconciliation skipped".to_string());
-            return (adds, rebuilds, removes, warnings);
-        }
-    };
+    // The registry recovers a poisoned lock (its map is structurally
+    // intact and every user shares the recovery semantics), so the diff
+    // never skips on a poison.
+    let running = mounts.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut ledger_paths = std::collections::HashSet::with_capacity(state.entries.len());
     for entry in &state.entries {
         let path = format!("/mcp/{}", entry.client_id);
@@ -1259,7 +1262,7 @@ fn plan_mount_changes(
             removes.push(path.clone());
         }
     }
-    (adds, rebuilds, removes, warnings)
+    (adds, rebuilds, removes)
 }
 
 async fn build_server(
@@ -1489,15 +1492,15 @@ mod tests {
         }
 
         // Empty ledger must not prune the generic mount.
-        let (adds, rebuilds, removes, warnings) = plan_of(&mounts, vec![]);
-        assert!(adds.is_empty() && rebuilds.is_empty() && warnings.is_empty());
+        let (adds, rebuilds, removes) = plan_of(&mounts, vec![]);
+        assert!(adds.is_empty() && rebuilds.is_empty());
         assert_eq!(removes, ["/mcp/claude"]);
     }
 
     #[test]
     fn plan_adds_new_and_removes_gone() {
         let mounts = running_with(&[entry("agent-a", false)], &[]);
-        let (adds, rebuilds, removes, warnings) = plan_of(
+        let (adds, rebuilds, removes) = plan_of(
             &mounts,
             vec![entry("agent-a", false), entry("agent-b", false)],
         );
@@ -1509,10 +1512,9 @@ mod tests {
         );
         assert!(rebuilds.is_empty());
         assert_eq!(removes, Vec::<String>::new());
-        assert!(warnings.is_empty());
 
-        let (adds, rebuilds, removes, warnings) = plan_of(&mounts, vec![]);
-        assert!(adds.is_empty() && rebuilds.is_empty() && warnings.is_empty());
+        let (adds, rebuilds, removes) = plan_of(&mounts, vec![]);
+        assert!(adds.is_empty() && rebuilds.is_empty());
         assert_eq!(removes, ["/mcp/agent-a"]);
     }
 
@@ -1526,9 +1528,9 @@ mod tests {
             "/mcp".to_string(),
             "/mcp/hot-a".to_string(),
         ]);
-        let (adds, rebuilds, removes, warnings) =
+        let (adds, rebuilds, removes) =
             plan_mount_changes(&mounts, &WiredState::default(), &keep);
-        assert!(adds.is_empty() && rebuilds.is_empty() && warnings.is_empty());
+        assert!(adds.is_empty() && rebuilds.is_empty());
         assert_eq!(removes, ["/mcp/agent-a"]);
     }
 
@@ -1565,8 +1567,8 @@ mod tests {
     fn plan_rebuilds_on_fingerprint_drift() {
         let mounts = running_with(&[entry("agent-a", false)], &[]);
         // same client, exposure flipped → rebuild, not keep
-        let (adds, rebuilds, removes, warnings) = plan_of(&mounts, vec![entry("agent-a", true)]);
-        assert!(adds.is_empty() && removes.is_empty() && warnings.is_empty());
+        let (adds, rebuilds, removes) = plan_of(&mounts, vec![entry("agent-a", true)]);
+        assert!(adds.is_empty() && removes.is_empty());
         assert_eq!(rebuilds.len(), 1);
         assert_eq!(rebuilds[0].client_id, "agent-a");
     }
@@ -1642,7 +1644,7 @@ mod tests {
         let committed = runtime
             .commit_mounts(|reconciler| {
                 let (path, mount) = scope_mount(&store, "poison");
-                assert!(reconciler.insert_mount(path, mount));
+                reconciler.insert_mount(path, mount);
                 reconciler.publish();
                 Ok(())
             })
@@ -1664,6 +1666,92 @@ mod tests {
             view.len(),
             baseline + 1,
             "a poisoned publish recovers and publishes the new mount"
+        );
+    }
+
+    /// P1-3, dispatch through a poisoned mount table: the registry's map is
+    /// structurally intact, so dispatch recovers the guard instead of
+    /// serving phantom 404s, health keeps counting, and a commit through the
+    /// poisoned table still lands and is immediately routable — success
+    /// means readable, everywhere.
+    #[tokio::test]
+    async fn poisoned_mount_table_keeps_serving_and_takes_commits() {
+        let dir = std::env::temp_dir().join(format!(
+            "gateway-table-poison-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let store = Arc::new(
+            mcpstore::MCPStore::setup_with_options(mcpstore::StoreOptions {
+                config_path: Some(dir.join("mcp.json").display().to_string()),
+                store: Some(mcpstore::JsonStoreConfig::memory()),
+                ..mcpstore::StoreOptions::default()
+            })
+            .expect("memory store"),
+        );
+        let runtime = GatewayRuntime::build(
+            Arc::clone(&store),
+            crate::gateway::GatewayOptions::default(),
+            None,
+        )
+        .await
+        .expect("runtime builds");
+        async fn serves(router: &axum::Router, path: &'static str) -> axum::http::StatusCode {
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("router service is infallible");
+            response.status()
+        }
+        // Dispatch resolves the generic mount: GET without an MCP session is
+        // rejected by the protocol layer (400), but the routing miss that a
+        // poisoned table used to produce is 404 — that is the signal here.
+        assert_ne!(
+            serves(&runtime.router, "/mcp").await,
+            axum::http::StatusCode::NOT_FOUND
+        );
+
+        // Poison the mount table the way a mid-commit panic used to.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = runtime.mounts.mounts.write().expect("fresh registry");
+            panic!("poison the mount table");
+        }));
+        assert!(poisoned.is_err());
+
+        // Dispatch recovers: the generic mount keeps serving — the poisoned
+        // lock must not read as "no routes".
+        assert_ne!(
+            serves(&runtime.router, "/mcp").await,
+            axum::http::StatusCode::NOT_FOUND,
+            "a poisoned table must not 404 the mounts it still holds"
+        );
+        // A commit through the poisoned table lands and is routable at once.
+        let committed = runtime
+            .commit_mounts(|reconciler| {
+                let (path, mut mount) = scope_mount(&store, "afterpoison");
+                // Dispatch serves through the mount's own router; give it an
+                // answering fallback so "routable" reads as 200, not the empty
+                // router's own 404.
+                mount.router = mount.router.fallback(|| async { "mounted" });
+                reconciler.insert_mount(path, mount);
+                reconciler.publish();
+                Ok(())
+            })
+            .await;
+        assert!(committed.is_ok(), "a commit survives the poisoned table");
+        assert_eq!(
+            serves(&runtime.router, "/mcp/afterpoison").await,
+            axum::http::StatusCode::OK,
+            "a successful commit return means the new mount is routable"
         );
     }
 }

@@ -383,7 +383,7 @@ async fn gateway_backend_preserves_memory_store_and_is_reused() {
     // backend, so an unregistered build is not reused: the slot is empty
     // here. Registering it (as start_gateway_locked does after the scope
     // verification) makes the next request reuse the same runtime.
-    assert!(state.gateway_backend.lock().unwrap().runtime().is_none());
+    assert!(matches!(state.gateway_backend.lock().unwrap().observe(), BackendObservation::Absent));
     state
         .gateway_backend
         .lock()
@@ -431,13 +431,13 @@ async fn slot_commit_and_restore_are_mutually_exclusive_per_generation() {
         // committed backend must not be cleared out of the slot.
         slot.commit(generation);
         assert!(slot.restore(generation).is_none());
-        assert!(Arc::ptr_eq(&slot.runtime().unwrap(), &runtime));
+        assert!(Arc::ptr_eq(&match slot.observe() { BackendObservation::Ready(runtime) => runtime, _ => panic!("expected the committed runtime") }, &runtime));
         // Restore first: the late same-generation commit must not retire the
         // restored runtime (a no-op restore would leave the slot empty).
         let generation = slot.register(Arc::clone(&runtime), Vec::new());
         assert!(slot.restore(generation).is_some());
         slot.commit(generation);
-        assert!(Arc::ptr_eq(&slot.runtime().unwrap(), &runtime));
+        assert!(Arc::ptr_eq(&match slot.observe() { BackendObservation::Ready(runtime) => runtime, _ => panic!("expected the committed runtime") }, &runtime));
     }
 
     drop(state);
@@ -518,7 +518,7 @@ async fn activation_registers_empty_scope_and_deactivation_revokes_live_url() {
         .0;
     // Activation reconciles against the registered backend; register it the
     // way a verified launch does.
-    assert!(state.gateway_backend.lock().unwrap().runtime().is_none());
+    assert!(matches!(state.gateway_backend.lock().unwrap().observe(), BackendObservation::Absent));
     state
         .gateway_backend
         .lock()

@@ -761,20 +761,31 @@ async fn unwind_launch_added(
 
 /// The failed launch's mount unwind, owned by an independent task. The
 /// caller hands over the restored runtime, the additions and the signal in
-/// one await-free section; the task unwinds, completes the signal and drops
-/// the slot's in-flight record. The signal's producer is the task — never
-/// the request — so a dropped request cannot strand the waiters.
+/// one await-free section; the task unwinds and the settlement drop completes
+/// the signal and clears the slot's record — on the success path, on an early
+/// return, and on a panic's unwind alike, so waiters never wait forever. A
+/// partial unwind (a panic mid-task) leaves at most caller-less residue the
+/// next reconcile tick prunes from the ledger.
 async fn unwind_launch_added_task(
     slot: Arc<std::sync::Mutex<super::GatewayBackendSlot>>,
     runtime: Arc<crate::commands::gateway_cmd::GatewayRuntime>,
     added: Vec<String>,
     signal: Arc<super::UnwindSignal>,
 ) {
-    unwind_launch_added(&runtime, &added).await;
-    signal.complete();
-    if let Ok(mut slot) = slot.lock() {
-        slot.finish_unwind(&signal);
+    struct UnwindSettlement {
+        slot: Arc<std::sync::Mutex<super::GatewayBackendSlot>>,
+        signal: Arc<super::UnwindSignal>,
     }
+    impl Drop for UnwindSettlement {
+        fn drop(&mut self) {
+            self.signal.complete();
+            if let Ok(mut slot) = self.slot.lock() {
+                slot.finish_unwind(&self.signal);
+            }
+        }
+    }
+    let _settlement = UnwindSettlement { slot, signal };
+    unwind_launch_added(&runtime, &added).await;
 }
 
 /// Readers of the restored backend must not trust its mount table while a
@@ -1159,13 +1170,17 @@ fn spawn_gateway_stderr_reader(
                         }
                     }
                     Some(Err(error)) => {
-                        eprintln!("[GATEWAY] invalid boot progress from pid {pid}: {error}")
+                        crate::commands::gateway_cmd::gateway_log(&format!(
+                            "[GATEWAY] invalid boot progress from pid {pid}: {error}"
+                        ))
                     }
-                    None => eprintln!("{line}"),
+                    None => crate::commands::gateway_cmd::gateway_log(&line),
                 },
                 Ok(None) => break,
                 Err(error) => {
-                    eprintln!("[GATEWAY] failed to read child stderr from pid {pid}: {error}");
+                    crate::commands::gateway_cmd::gateway_log(&format!(
+                        "[GATEWAY] failed to read child stderr from pid {pid}: {error}"
+                    ));
                     break;
                 }
             }
@@ -1621,14 +1636,17 @@ async fn settle_gateway_lifecycle(state: &ApiState) -> mcpstore::Result<()> {
 }
 
 /// The live backend whose mounts a lifecycle change commits to, if any.
+/// The read goes through the slot's adjudicated path: an in-flight unwind
+/// yields no runtime, and the ledger-only branch that follows is
+/// self-healing (the reconcile tick mounts ledger entries). The commit
+/// itself serializes against any unwind through the update lock either way.
 fn lifecycle_backend(
     state: &ApiState,
 ) -> Option<Arc<crate::commands::gateway_cmd::GatewayRuntime>> {
-    state
-        .gateway_backend
-        .lock()
-        .ok()
-        .and_then(|slot| slot.runtime())
+    match state.gateway_backend.lock().ok()?.observe() {
+        super::BackendObservation::Ready(runtime) => Some(runtime),
+        super::BackendObservation::Unwinding(_) | super::BackendObservation::Absent => None,
+    }
 }
 
 /// Poll until no launch is pending: a live child whose boot has not reached
@@ -1756,23 +1774,10 @@ pub(crate) async fn set_activation(
                 .commit_mounts(|mounts| {
                     // The gate runs before any persistence: refusing a
                     // same-surface takeover leaves the ledger, the binding
-                    // registry and the mount table exactly as they were —
-                    // no rollback write to get cancelled halfway.
+                    // registry and the mount table exactly as they were.
                     mounts.refuse_same_surface_takeover(&path, &mount)?;
-                    // The binding write precedes the ledger write, so a
-                    // failed ledger write must restore the binding file's
-                    // exact pre-commit state: an absent file stays absent,
-                    // existing bindings (custom targets included) keep
-                    // their bytes.
-                    let original_bindings = std::fs::read(&bindings).ok();
-                    let wired = wire_client_and_bind(&bindings, &ledger, id);
-                    let wired = match wired {
-                        Ok(entry) => entry,
-                        Err(error) => {
-                            restore_binding_registry(&bindings, original_bindings, id);
-                            return Err(error);
-                        }
-                    };
+                    let wired =
+                        bind_client_entry(&bindings, &ledger, id, snapshot_binding_registry(&bindings)?)?;
                     wired_entry = Some(wired);
                     mounts.insert_mount(path, mount);
                     mounts.publish();
@@ -1780,53 +1785,88 @@ pub(crate) async fn set_activation(
                 })
                 .await?;
             return Ok(mount_payload(
-                wired_entry.as_ref().unwrap_or(&entry),
+                wired_entry.as_ref().expect("the commit wrote the wired entry"),
                 url,
             ));
         }
         None => {
             // No live backend: the ledger is the whole change, and the next
             // launch builds its mounts from it.
-            let original_bindings = std::fs::read(&bindings).ok();
-            let wired = match wire_client_and_bind(&bindings, &ledger, id) {
-                Ok(entry) => entry,
-                Err(error) => {
-                    restore_binding_registry(&bindings, original_bindings, id);
-                    return Err(error);
-                }
-            };
+            let wired =
+                bind_client_entry(&bindings, &ledger, id, snapshot_binding_registry(&bindings)?)?;
             return Ok(mount_payload(&wired, url));
         }
     }
 }
 
-/// Persist the client's binding and ledger entry as one step: the binding
-/// write precedes the ledger write, and the caller restores the binding
-/// registry from its snapshot when the ledger write fails.
-fn wire_client_and_bind(
+/// The binding registry's pre-commit state: `None` = absent, `Some` = the
+/// exact bytes to swap back. Only `NotFound` counts as absent — every other
+/// read failure (a permission error above all) returns before a single
+/// write, because misreading an unreadable file as "no registry" would let
+/// the rollback delete a full registry of unrelated clients.
+fn snapshot_binding_registry(bindings: &std::path::Path) -> mcpstore::Result<Option<Vec<u8>>> {
+    match std::fs::read(bindings) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(mcpstore::Error::new(
+            mcpstore::FailureCode::Internal,
+            format!("Failed to read {}: {error}", bindings.display()),
+        )),
+    }
+}
+
+/// Commit the client's binding and ledger entry as one step, shared by both
+/// activation branches. The binding write is atomic on its own (the binding
+/// store persists via temp file + rename), and its failure leaves the
+/// registry untouched — no compensation. Only the LEDGER stage can leave the
+/// registry half-committed, and only that stage compensates: the exact
+/// pre-commit bytes are swapped back atomically (never an in-place rewrite
+/// of the file being restored).
+fn bind_client_entry(
     bindings: &std::path::Path,
     ledger: &std::path::Path,
     id: &str,
+    original_bindings: Option<Vec<u8>>,
 ) -> mcpstore::Result<mcpstore::client_wire::WiredEntry> {
     mcpstore::client_agent::ensure_client_agent_binding(bindings, id)?;
-    mcpstore::client_wire::wire_gateway(id, ledger)
+    match mcpstore::client_wire::wire_gateway(id, ledger) {
+        Ok(entry) => Ok(entry),
+        Err(error) => Err(restore_binding_registry(bindings, original_bindings, error)),
+    }
 }
 
-/// Roll the binding file back to its exact pre-commit bytes: an absent file
-/// stays absent, existing bindings (custom targets included) keep theirs.
-/// Best-effort — a failed restore is logged and reported through the
-/// original activation error.
-fn restore_binding_registry(bindings: &std::path::Path, original: Option<Vec<u8>>, id: &str) {
+/// Swap the binding registry back to its exact pre-commit bytes: an absent
+/// file stays absent, existing bindings (custom targets included) keep
+/// theirs. On a failed restore the caller sees BOTH errors and the
+/// recoverable data stays on disk — the post-binding registry is a parseable
+/// superset of the original (the failed activation added one binding), so
+/// nothing user-visible is lost.
+fn restore_binding_registry(
+    bindings: &std::path::Path,
+    original: Option<Vec<u8>>,
+    original_error: mcpstore::Error,
+) -> mcpstore::Error {
     let outcome = match original {
-        Some(bytes) => std::fs::write(bindings, bytes),
-        None => std::fs::remove_file(bindings),
+        Some(bytes) => write_registry_atomically(bindings, &bytes),
+        None => std::fs::remove_file(bindings)
+            .map_err(|error| format!("remove {}: {error}", bindings.display())),
     };
-    if let Err(error) = outcome {
-        tracing::error!(
-            client = %id,
-            "failed to restore the client binding registry after a failed activation: {error}"
-        );
+    match outcome {
+        Ok(()) => original_error,
+        Err(restore_error) => mcpstore::Error::new(
+            mcpstore::FailureCode::Internal,
+            format!(
+                "activation failed ({original_error}); restoring the client binding registry also failed: {restore_error} — the registry keeps the pre-restore state"
+            ),
+        ),
     }
+}
+
+fn write_registry_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let temp = path.with_extension("mcpstore-tmp");
+    std::fs::write(&temp, bytes)
+        .map_err(|error| format!("write {}: {error}", temp.display()))?;
+    std::fs::rename(&temp, path).map_err(|error| format!("rename {}: {error}", path.display()))
 }
 
 pub(crate) async fn disable_client(state: &ApiState, id: &str) -> mcpstore::Result<()> {
@@ -2318,9 +2358,9 @@ fn public_client_summary(setup: &dyn mcpstore::agents::ClientSetup) -> Value {
 mod tests {
     use super::{
         fail_gateway, gateway_entry_host, gateway_entry_url, gateway_internal_router,
-        gateway_stop, parse_gateway_boot_line, restore_binding_registry, set_activation,
-        uninstall_client, unwind_launch_added_task, update_gateway_boot,
-        wait_backend_unwind_settled, wire_client_and_bind,
+        gateway_stop, parse_gateway_boot_line, set_activation, uninstall_client,
+        unwind_launch_added_task, update_gateway_boot, wait_backend_unwind_settled,
+        wired_state_path,
     };
     use crate::commands::api::{state_for_store, BackendObservation, GatewayProcess};
     use crate::commands::gateway_cmd::GatewayRuntime;
@@ -2409,6 +2449,19 @@ mod tests {
             tokio::spawn(async move { runtime.park_reconcile(release_rx).await })
         };
         (release_tx, barrier)
+    }
+
+    /// The slot's runtime through the adjudicated access path — the same
+    /// path production readers take. An in-flight unwind never hands the
+    /// raw runtime back.
+    fn ready_runtime(slot: &crate::commands::api::GatewayBackendSlot) -> Arc<GatewayRuntime> {
+        match slot.observe() {
+            BackendObservation::Ready(runtime) => runtime,
+            BackendObservation::Unwinding(_) => {
+                panic!("expected a ready backend; an unwind is in flight")
+            }
+            BackendObservation::Absent => panic!("expected a ready backend; the slot is empty"),
+        }
     }
 
     #[test]
@@ -2716,52 +2769,84 @@ mod tests {
         );
     }
 
-    /// P1-B: the binding write precedes the ledger write, so a ledger write
-    /// that fails after the binding landed must restore the binding file's
-    /// exact pre-commit state — a pre-existing custom binding keeps its
-    /// bytes, and an absent file stays absent.
+    /// P1-B: the production activation entry seeds a legal `bindings` map (a
+    /// custom agent binding for the activated client plus an unrelated
+    /// client's binding), and the ledger save is poisoned (its temp path is
+    /// a directory, so the temp write fails after the binding persisted).
+    /// The activation fails, the binding registry comes back byte-for-byte,
+    /// and a cold registry (no file) stays absent — removing the production
+    /// rollback calls turns this red.
     #[test]
-    fn failed_ledger_write_restores_the_binding_registry() {
+    fn failed_ledger_save_restores_seeded_bindings_through_activation() {
+        mcpstore::agents::registry::install_for_tests();
         let dir = std::env::temp_dir().join(format!(
-            "rr01-ledger-{}",
+            "rr01-bind-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock")
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let ledger = dir.join("gateway-wired.json");
-        // Poison the ledger's temp write path: save_wired_state persists via
+        let store = mcpstore::MCPStore::setup_with_options(mcpstore::StoreOptions {
+            config_path: Some(dir.join("mcp.json").display().to_string()),
+            store: Some(mcpstore::JsonStoreConfig::memory()),
+            ..mcpstore::StoreOptions::default()
+        })
+        .expect("memory store");
+        let state = state_for_store(store);
+        let ledger = wired_state_path(&*state);
+        // Poison the ledger's temp write path: save persists via
         // `path.with_extension("mcpstore-tmp")` + rename, so a directory
-        // parked there fails the ledger write after the binding persisted.
+        // parked there fails the ledger write after the binding landed.
         std::fs::create_dir_all(ledger.with_extension("mcpstore-tmp")).expect("poison tmp");
-        let id = "restore-probe";
+        let bindings = ledger.with_file_name("client-agents.json");
+        // A live backend in the slot drives the commit-closure production
+        // path; with none, the ledger-only production path runs. Both must
+        // restore.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                super::ensure_gateway_backend(&state, &GatewayOptions::default())
+                    .await
+                    .expect("backend builds")
+                    .0
+            });
+        state
+            .gateway_backend
+            .lock()
+            .expect("slot lock")
+            .register(runtime, Vec::new());
+        let activate = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async { set_activation(&state, "detected-only", true).await })
+        };
 
-        // Case 1: a pre-existing custom binding keeps its exact bytes.
-        let bindings = dir.join("bindings-custom.json");
-        let custom: &[u8] = br#"{"agent_id":"custom-scope","created_at_unix_ms":42}"#;
-        std::fs::write(&bindings, custom).expect("seed the custom binding");
-        let original = std::fs::read(&bindings).ok();
-        let wired = wire_client_and_bind(&bindings, &ledger, id);
-        if wired.is_err() {
-            restore_binding_registry(&bindings, original, id);
-        }
-        assert!(wired.is_err(), "the poisoned ledger write fails");
+        // Case 1: a seeded registry (custom binding + an unrelated client)
+        // survives a failed warm-path activation byte-for-byte.
+        let seeded = br#"{"bindings":{"detected-only":{"agent_id":"custom-scope","created_at_unix_ms":42},"unrelated":{"agent_id":"unrelated","created_at_unix_ms":7}}}"#;
+        std::fs::write(&bindings, seeded).expect("seed the binding registry");
+        let activation = activate();
+        assert!(
+            activation.is_err(),
+            "the poisoned ledger write fails the activation: {activation:?}"
+        );
         assert_eq!(
-            std::fs::read(&bindings).expect("binding present").as_slice(),
-            custom,
-            "the failed ledger write restores the custom binding's bytes"
+            std::fs::read(&bindings).expect("registry present").as_slice(),
+            &seeded[..],
+            "the failed activation restores the seeded registry's bytes"
         );
 
-        // Case 2: an absent binding file stays absent.
-        let fresh = dir.join("bindings-absent.json");
-        let original = std::fs::read(&fresh).ok();
-        let wired = wire_client_and_bind(&fresh, &ledger, id);
-        if wired.is_err() {
-            restore_binding_registry(&fresh, original, id);
-        }
-        assert!(wired.is_err(), "the poisoned ledger write fails");
-        assert!(!fresh.exists(), "the absent binding stays absent");
+        // Case 2: no registry file — the failed activation leaves it absent.
+        std::fs::remove_file(&bindings).expect("reset to cold");
+        let activation = activate();
+        assert!(activation.is_err(), "the poisoned ledger write fails again");
+        assert!(!bindings.exists(), "the absent registry stays absent");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// P1-C: a delayed observer carrying an older generation of a recycled
@@ -2806,7 +2891,7 @@ mod tests {
         {
             let slot = state.gateway_backend.lock().expect("slot lock");
             assert!(Arc::ptr_eq(
-                slot.runtime().as_ref().expect("candidate"),
+                &ready_runtime(&slot),
                 &runtime
             ));
             assert!(slot.displaced.is_some(), "the restore was not spent");
@@ -2834,7 +2919,7 @@ mod tests {
         {
             let slot = state.gateway_backend.lock().expect("slot lock");
             assert!(Arc::ptr_eq(
-                slot.runtime().as_ref().expect("restored backend"),
+                &ready_runtime(&slot),
                 &runtime
             ));
             assert!(slot.displaced.is_none(), "the displaced runtime was handed back");
@@ -2864,7 +2949,7 @@ mod tests {
         {
             let slot = state.gateway_backend.lock().expect("slot lock");
             assert!(Arc::ptr_eq(
-                slot.runtime().as_ref().expect("committed backend"),
+                &ready_runtime(&slot),
                 &runtime
             ));
             assert!(slot.displaced.is_none(), "the commit had retired the displaced backend");
