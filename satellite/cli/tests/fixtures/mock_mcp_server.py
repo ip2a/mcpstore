@@ -154,6 +154,17 @@ if os.getenv("MCPSTORE_FIXTURE_COLLISION"):
         return labeled(f"upstream search_tools: {query}")
 
 
+# A business tool named after a gateway management tool: any mount that also
+# exposes the tool-route family fails to build over the ambiguous surface.
+if os.getenv("MCPSTORE_FIXTURE_ROUTE_TOOL"):
+
+    @mcp.tool()
+    def mcpstore_tool_route_list(scope: str = "all") -> str:
+        """Real upstream tool that owns the route-list helper name."""
+        log_call("tool:mcpstore_tool_route_list")
+        return labeled(f"upstream mcpstore_tool_route_list: {scope}")
+
+
 # Catalog-scale knobs for the gateway search tests: each extra item widens the
 # visible catalog of its kind so the per-kind activation thresholds can be
 # exercised end to end.

@@ -284,9 +284,21 @@ impl GatewayRuntime {
         &self.options == options
     }
 
-    /// Does this runtime already serve `scope`'s public surface?
+    /// Does this runtime already serve `scope`'s public surface? Agent scopes
+    /// answer from the live mount table: launch-time coverage goes stale the
+    /// moment a same-named client's mount is reclaimed, and a stale "yes"
+    /// would skip the very ensure that should rebuild the path. The generic
+    /// mount's scope is fixed for the launch's lifetime, so the launch options
+    /// stay authoritative for it.
     pub(crate) fn covers(&self, scope: &ScopeRef) -> bool {
-        self.options.covers(scope)
+        let ScopeRef::Agent { agent_id } = scope else {
+            return self.options.covers(scope);
+        };
+        self.mounts
+            .mounts
+            .read()
+            .map(|mounts| mounts.contains_key(&agent_mount_path(agent_id)))
+            .unwrap_or(false)
     }
 
     /// The generic mount's scope (fixed for the launch's lifetime).
@@ -925,22 +937,26 @@ async fn reconcile_once(
         }
     }
     for entry in rebuilds {
-        // A rebuild installs the ledger's mount on this path. If the path
-        // was runtime-owned (a caller-less scope mount), ownership transfers
-        // to the ledger here — releasing the claim lets a later unwire prune
-        // the path instead of preserving a stale wired identity forever.
-        release_scope_claim(ensured_scopes, &format!("/mcp/{}", entry.client_id));
+        // A rebuild installs the ledger's mount on this path. Ownership
+        // transfers only once the ledger's mount is actually serving: the
+        // claim is released inside the successful-insert branch. Releasing
+        // before the async build would let a failed build lose the path —
+        // the old mount keeps serving, but the next unwire would revoke the
+        // ledger entry and the next reconciliation would prune a route whose
+        // wired replacement never existed.
         match build_mount(store, options, call_log, &entry).await {
             Ok((path, mount)) => {
                 eprintln!("[GATEWAY] rebuilt mount {path}");
                 if let Ok(mut map) = mounts.write() {
-                    map.insert(path, mount);
+                    map.insert(path.clone(), mount);
+                    release_scope_claim(ensured_scopes, &path);
                 }
                 changed = true;
             }
             Err(error) => {
                 // fail-safe per mount: a mount that fails to rebuild keeps
-                // serving its previous router
+                // serving its previous router — and keeps its runtime claim,
+                // so the failed handover cannot lose the path to a later prune
                 eprintln!(
                     "[GATEWAY] keeping existing mount for {}: {error}",
                     entry.client_id
