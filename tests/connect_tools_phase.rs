@@ -175,6 +175,50 @@ fn fallback_store(tag: &str, config_path: &Path) -> std::sync::Arc<mcpstore::MCP
     .expect("store setup")
 }
 
+/// A discover reply that is response-shaped but invalid (missing the
+/// REQUIRED resultType) must fail the handshake as a PROTOCOL failure: the
+/// process demonstrably spoke the protocol, so the verdict carries the
+/// protocol message — never the "service process exited during startup"
+/// misclassification (the exit the error path observes is this connect's
+/// own teardown closing the child's stdin, not a startup crash).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_discover_reply_reports_the_protocol_not_a_crash() {
+    let fixture_dir = unique_temp_dir("malformed-discover");
+    let pid_log = fixture_dir.join("pids.log");
+    let store = fallback_store(
+        "test-malformed-discover",
+        &fixture_dir.join("mcp.json"),
+    );
+    let mut config = fallback_fixture_config(&fixture_dir, &pid_log, "ok", "ok");
+    config.env.insert(
+        "MCPSTORE_FIXTURE_DISCOVER_RESULT_TYPE".to_string(),
+        "malformed".to_string(),
+    );
+    store
+        .add_service("malformed", config)
+        .await
+        .expect("add service");
+    let instance_id = ServiceInstanceKey::new("malformed", ScopeRef::Store).instance_id();
+
+    let error = store
+        .connect_service(instance_id)
+        .await
+        .expect_err("the malformed discover reply must fail the connect");
+    let message = error.to_string();
+    assert!(
+        !message.contains("exited during startup"),
+        "a process that answered with a (malformed) reply is not a startup crash: {message}"
+    );
+
+    let pids = logged_pids(&pid_log);
+    assert_eq!(pids.len(), 1, "no fallback for a response-shaped rejection");
+    assert!(
+        wait_pid_gone(pids[0], std::time::Duration::from_secs(3)).await,
+        "the failed connect must not leave its process behind"
+    );
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
 /// The first process of an Auto-mode connect answers the handshake but
 /// rejects `server/discover` with -32601 and exits naturally; the fallback
 /// successor completes the connect and commits as a NEW generation. The old
@@ -349,6 +393,246 @@ fn destroying_the_runtime_mid_handshake_kills_the_whole_tree() {
     assert!(
         !pid_alive(grandchild),
         "the runtime died mid-handshake and the wrapper's grandchild {grandchild} survived as an orphan"
+    );
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// The outer-observer host regression (P1-4.4): a SEPARATE host process runs
+/// a connect that hits the hard budget against a process tree, prints one
+/// marker, and exits immediately — no disconnect, no polling, no runtime
+/// teardown. The outer observer confirms the host returned inside a small
+/// multiple of the budget (an in-host wait-for-disposal design overshoots)
+/// and that the whole tree is dead right after the host is gone: the boundary
+/// must hand the termination to the launch owner and settle its receipt
+/// BEFORE the budget return, because nothing survives the host to finish it.
+#[tokio::test]
+#[cfg(unix)]
+async fn hard_timeout_host_exits_immediately_with_no_orphans() {
+    const HOST_ROLE_ENV: &str = "MCPSTORE_RR_HOST_ROLE";
+    if std::env::var(HOST_ROLE_ENV).as_deref() == Ok("hard-timeout") {
+        // Host role: single-threaded runtime, one hard-timeout connect, one
+        // marker, immediate exit.
+        let fixture_dir = std::path::PathBuf::from(
+            std::env::var("MCPSTORE_RR_HOST_DIR").expect("host fixture dir"),
+        );
+        let store = fallback_store("test-host-hard-timeout", &fixture_dir.join("mcp.json"));
+        let config = ServerConfig {
+            command: Some("sh".to_string()),
+            args: vec!["tree.sh".to_string()],
+            transport: Some("stdio".to_string()),
+            working_dir: Some(fixture_dir.display().to_string()),
+            ..ServerConfig::default()
+        };
+        store.add_service("hosttree", config).await.expect("add service");
+        let instance_id = ServiceInstanceKey::new("hosttree", ScopeRef::Store).instance_id();
+        let error = store
+            .connect_service(instance_id)
+            .await
+            .expect_err("the parked tree must hit the host's hard budget");
+        assert!(
+            matches!(error.code(), FailureCode::ConnectionTimedOut)
+                && error.to_string().contains("hard timeout"),
+            "the host must see the budget timeout: {error}"
+        );
+        println!("HOST-BUDGET-RETURNED");
+        return;
+    }
+
+    // Parent role: stage the fixture tree, then re-exec this test binary as
+    // the host and observe it from outside.
+    let fixture_dir = unique_temp_dir("host-hard-timeout");
+    std::fs::write(
+        fixture_dir.join("config.toml"),
+        "[health_check]\nconnect_hard_timeout = 2\n",
+    )
+    .expect("write app config");
+    std::fs::write(
+        fixture_dir.join("tree.sh"),
+        "#!/bin/sh\necho $$ > child.pid\nsleep 60 &\necho $! > grandchild.pid\nexec sleep 60\n",
+    )
+    .expect("write tree fixture script");
+
+    let exe = std::env::current_exe().expect("test binary path");
+    let host = tokio::process::Command::new(exe)
+        .args([
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+            "hard_timeout_host_exits_immediately_with_no_orphans",
+        ])
+        .env(HOST_ROLE_ENV, "hard-timeout")
+        .env(
+            "MCPSTORE_RR_HOST_DIR",
+            fixture_dir.display().to_string(),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn host process");
+    let started = std::time::Instant::now();
+    let output = host.wait_with_output().await.expect("host run");
+    let elapsed = started.elapsed();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        output.status.success(),
+        "the host failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("HOST-BUDGET-RETURNED"),
+        "the host must print the marker before exiting: {stdout:?}"
+    );
+    // Budget 2s + tree startup + cleanup settle; an in-host design that
+    // waits for disposals beyond the boundary overshoots this by seconds.
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "the host must exit right after the budget return, not after watching the cleanup: {elapsed:?}"
+    );
+
+    let leader: u32 = std::fs::read_to_string(fixture_dir.join("child.pid"))
+        .expect("leader pid file")
+        .trim()
+        .parse()
+        .expect("leader pid");
+    let grandchild: u32 = std::fs::read_to_string(fixture_dir.join("grandchild.pid"))
+        .expect("grandchild pid file")
+        .trim()
+        .parse()
+        .expect("grandchild pid");
+    // The host is gone; whatever it did not kill in the boundary is now an
+    // orphan nobody will ever reap.
+    assert!(
+        wait_pid_gone(leader, std::time::Duration::from_secs(5)).await,
+        "the host exited and its tree outlived it: leader {leader} is an orphan"
+    );
+    assert!(
+        wait_pid_gone(grandchild, std::time::Duration::from_secs(5)).await,
+        "the host exited and its tree outlived it: grandchild {grandchild} is an orphan"
+    );
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// The mixed lifecycle loop (P1-4.5): fallback rejections, hard-timeout
+/// cancels and a clean success/disconnect repeat against one long-lived
+/// store. After EVERY iteration, every process the iteration spawned must be
+/// gone — a stability bar for the launch bookkeeping: each spawn gets exactly
+/// one termination, and nothing lingers into the next round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(unix)]
+async fn mixed_lifecycle_repeats_leave_no_process_behind() {
+    let fixture_dir = unique_temp_dir("mixed-lifecycle");
+    let pid_log = fixture_dir.join("pids.log");
+    std::fs::write(
+        fixture_dir.join("config.toml"),
+        "[health_check]\nconnect_hard_timeout = 3\n",
+    )
+    .expect("write app config");
+    let store = fallback_store("test-mixed-lifecycle", &fixture_dir.join("mcp.json"));
+
+    let mut spawn_offset = 0usize;
+
+    // Two rounds of a fully rejected handshake fallback (two spawns each).
+    for round in 0..2 {
+        let name = format!("mixreject{round}");
+        let config = fallback_fixture_config(&fixture_dir, &pid_log, "error", "error");
+        store.add_service(&name, config).await.expect("add service");
+        let instance_id = ServiceInstanceKey::new(&name, ScopeRef::Store).instance_id();
+        let error = store
+            .connect_service(instance_id)
+            .await
+            .expect_err("the doubly rejected fallback must fail the connect");
+        assert!(
+            matches!(error.code(), FailureCode::HandshakeIncompatible),
+            "round {round}: {error}"
+        );
+        let pids = logged_pids(&pid_log);
+        let fresh = &pids[spawn_offset..];
+        assert_eq!(
+            fresh.len(),
+            2,
+            "round {round}: one rejected process + one fallback successor: {fresh:?}"
+        );
+        spawn_offset = pids.len();
+        for pid in fresh {
+            assert!(
+                wait_pid_gone(*pid, std::time::Duration::from_secs(3)).await,
+                "round {round} left process {pid} behind"
+            );
+        }
+    }
+
+    // Two rounds of a tree launched then cancelled by the hard budget.
+    std::fs::write(
+        fixture_dir.join("tree.sh"),
+        "#!/bin/sh\necho $$ > child.pid\nsleep 60 &\necho $! > grandchild.pid\nexec sleep 60\n",
+    )
+    .expect("write tree fixture script");
+    for round in 0..2 {
+        let name = format!("mixtree{round}");
+        let config = ServerConfig {
+            command: Some("sh".to_string()),
+            args: vec!["tree.sh".to_string()],
+            transport: Some("stdio".to_string()),
+            working_dir: Some(fixture_dir.display().to_string()),
+            ..ServerConfig::default()
+        };
+        store.add_service(&name, config).await.expect("add service");
+        let instance_id = ServiceInstanceKey::new(&name, ScopeRef::Store).instance_id();
+        let error = store
+            .connect_service(instance_id)
+            .await
+            .expect_err("the parked tree must hit the hard budget");
+        assert!(
+            matches!(error.code(), FailureCode::ConnectionTimedOut)
+                && error.to_string().contains("hard timeout"),
+            "tree round {round}: {error}"
+        );
+        let leader: u32 = std::fs::read_to_string(fixture_dir.join("child.pid"))
+            .expect("leader pid file")
+            .trim()
+            .parse()
+            .expect("leader pid");
+        let grandchild: u32 = std::fs::read_to_string(fixture_dir.join("grandchild.pid"))
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+        assert!(
+            wait_pid_gone(leader, std::time::Duration::from_secs(5)).await,
+            "tree round {round} left the leader {leader} behind"
+        );
+        assert!(
+            wait_pid_gone(grandchild, std::time::Duration::from_secs(5)).await,
+            "tree round {round} left the grandchild {grandchild} behind"
+        );
+    }
+
+    // One clean success, then an explicit disconnect retires the process.
+    let config = fallback_fixture_config(&fixture_dir, &pid_log, "ok", "ok");
+    store.add_service("mixok", config).await.expect("add service");
+    let instance_id = ServiceInstanceKey::new("mixok", ScopeRef::Store).instance_id();
+    store
+        .connect_service(instance_id)
+        .await
+        .expect("the clean connect must succeed");
+    let state = store
+        .service_state_entry(instance_id)
+        .await
+        .expect("state readable");
+    assert_eq!(
+        state.phase,
+        mcpstore::state::RuntimePhase::Running,
+        "the clean connect must end Running: {state:?}"
+    );
+    let pids = logged_pids(&pid_log);
+    let successor = pids[spawn_offset..]
+        .last()
+        .copied()
+        .expect("the success spawn logged its pid");
+    store.disconnect_service(instance_id).await.expect("disconnect");
+    assert!(
+        wait_pid_gone(successor, std::time::Duration::from_secs(3)).await,
+        "the disconnect must retire the clean connection's process {successor}"
     );
     std::fs::remove_dir_all(fixture_dir).ok();
 }

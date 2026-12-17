@@ -139,9 +139,10 @@ impl McpConnection {
     pub(crate) async fn connect(
         &mut self,
         supervisor: Option<Arc<InstanceSupervisor>>,
+        launches: &crate::transport::LaunchReceipts,
     ) -> Result<()> {
         let mode = self.config.handshake_mode();
-        let result = self.connect_once(supervisor.clone()).await;
+        let result = self.connect_once(supervisor.clone(), launches).await;
         let error = match result {
             Err(error) if needs_fallback(&error, mode) => error,
             other => return other,
@@ -172,10 +173,14 @@ impl McpConnection {
             .mcpstore
             .get_or_insert_with(Default::default)
             .handshake_mode = Some(crate::config::HandshakeMode::Initialize);
-        self.connect_once(supervisor).await
+        self.connect_once(supervisor, launches).await
     }
 
-    async fn connect_once(&mut self, supervisor: Option<Arc<InstanceSupervisor>>) -> Result<()> {
+    async fn connect_once(
+        &mut self,
+        supervisor: Option<Arc<InstanceSupervisor>>,
+        launches: &crate::transport::LaunchReceipts,
+    ) -> Result<()> {
         let transport_type = self.config.infer_transport().to_owned();
         tracing::info!(
             "Connecting to service {} (transport={})",
@@ -184,7 +189,7 @@ impl McpConnection {
         );
 
         let result = match transport_type.as_str() {
-            "stdio" => self.connect_stdio(supervisor).await,
+            "stdio" => self.connect_stdio(supervisor, launches).await,
             "streamable-http" | "http" => self.connect_http().await,
             other => Err(Error::new(
                 FailureCode::ConnectionUnsupported,
@@ -210,7 +215,11 @@ impl McpConnection {
         result
     }
 
-    async fn connect_stdio(&mut self, supervisor: Option<Arc<InstanceSupervisor>>) -> Result<()> {
+    async fn connect_stdio(
+        &mut self,
+        supervisor: Option<Arc<InstanceSupervisor>>,
+        launches: &crate::transport::LaunchReceipts,
+    ) -> Result<()> {
         // A fresh identity per real process start: the fallback attempt is a
         // different process than the failed one, and only the CURRENT
         // process's exit may ever influence this entry.
@@ -225,6 +234,7 @@ impl McpConnection {
             self.frame_telemetry(),
             self.upstream_frames.capture_payload,
             self.stdio_stderr.clone(),
+            launches,
         )
         .await?;
         tracing::info!("stdio connected: {}", self.name);
@@ -639,7 +649,7 @@ mod tests {
             crate::store::CoreDiagnosticsOptions::default().stdio_stderr,
         );
 
-        let error = connection.connect(None).await.unwrap_err();
+        let error = connection.connect(None, &crate::transport::LaunchReceipts::new()).await.unwrap_err();
 
         assert_eq!(error.code(), FailureCode::ConnectionUnsupported);
         assert_eq!(error.message(), "Unsupported transport type: sse");
@@ -692,7 +702,7 @@ mod tests {
         };
         let url = server.spawn().await;
         let mut connection = fallback_test_connection(url, mode);
-        let result = connection.connect(None).await;
+        let result = connection.connect(None, &crate::transport::LaunchReceipts::new()).await;
         // Give the fixture a beat to finish counting the last request.
         for _ in 0..50 {
             let served =
@@ -757,7 +767,7 @@ mod tests {
         let url = server.spawn().await;
         let mut connection =
             fallback_test_connection(url, crate::config::HandshakeMode::Initialize);
-        let error = connection.connect(None).await.unwrap_err();
+        let error = connection.connect(None, &crate::transport::LaunchReceipts::new()).await.unwrap_err();
         assert_eq!(error.code(), FailureCode::HandshakeIncompatible);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(initialize_count.load(Ordering::SeqCst), 1, "no retry");

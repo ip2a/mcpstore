@@ -263,8 +263,7 @@ def handle(message):
         respond(
             request_id,
             {
-                "tools": [
-                    {
+                "tools": [                    {
                         "name": "progress",
                         "description": "Emit progress and complete",
                         "inputSchema": {"type": "object"},
@@ -317,6 +316,13 @@ def handle(message):
                 ]
             },
         )
+        # Optional natural death shortly after the client reaches ready, so
+        # barrier tests can observe a committed connection whose transport
+        # has exited on its own.
+        exit_after_ready = float(os.getenv("MCPSTORE_FIXTURE_EXIT_AFTER_READY_MS", "0"))
+        if exit_after_ready > 0:
+            time.sleep(exit_after_ready / 1000.0)
+            sys.exit(0)
     elif method == "tools/call":
         threading.Thread(target=run_tool, args=(request_id, params), daemon=True).start()
     elif method == "notifications/cancelled":
@@ -324,6 +330,10 @@ def handle(message):
         mark("cancelled:" + (reason or ""))
         cancelled.set()
 
+
+if pid_file := os.getenv("MCPSTORE_FIXTURE_PID_FILE"):
+    with open(pid_file, "w", encoding="utf-8") as pid_out:
+        pid_out.write(str(os.getpid()))
 
 for line in sys.stdin:
     line = line.strip()

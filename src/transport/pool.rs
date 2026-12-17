@@ -69,7 +69,8 @@ impl ConnectionIdentity {
     }
 
     /// A standalone identity for protocol-level tests that never touch a
-    /// pool; the epoch is fixed and nothing is re-pointed.
+    /// pool. `seq` starts AT `epoch`, so the first `begin_process` on it
+    /// hands out `epoch + 1`; no map entry is re-pointed until then.
     #[cfg(test)]
     pub(crate) fn detached(instance_id: InstanceId, epoch: u64) -> Self {
         Self {
@@ -336,7 +337,11 @@ impl ConnectionPool {
         self.connections.read().await.get(&instance_id).cloned()
     }
 
-    pub async fn connect(&self, instance_id: InstanceId) -> Result<()> {
+    pub(crate) async fn connect(
+        &self,
+        instance_id: InstanceId,
+        launches: &crate::transport::LaunchReceipts,
+    ) -> Result<()> {
         let supervisor = self.supervisor.lock().unwrap().clone();
         let subscriptions = self
             .resource_subscriptions
@@ -351,7 +356,7 @@ impl ConnectionPool {
             if conn.is_connected() {
                 true
             } else {
-                conn.connect(supervisor).await?;
+                conn.connect(supervisor, launches).await?;
                 conn.refresh_subscription(&subscriptions).await?;
                 false
             }

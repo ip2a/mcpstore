@@ -68,18 +68,18 @@ def handle(message):
             error_reply(request_id, -32601, "fixture rejects discovery")
             sys.stdout.flush()
             os._exit(0)
-        send(
-            {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "result": {
-                    "supportedVersions": [PROTOCOL_VERSION],
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "ttlMs": 0,
-                    "cacheScope": "private",
-                },
-            }
-        )
+        result = {
+            "supportedVersions": [PROTOCOL_VERSION],
+            "capabilities": {"tools": {"listChanged": False}},
+            "ttlMs": 0,
+            "cacheScope": "private",
+        }
+        # "malformed": omit the REQUIRED resultType field — rmcp must reject
+        # the reply as response-shaped (the process spoke the protocol), which
+        # the error path must never report as a startup crash.
+        if os.environ.get("MCPSTORE_FIXTURE_DISCOVER_RESULT_TYPE", "ok") != "malformed":
+            result["resultType"] = "complete"
+        send({"jsonrpc": "2.0", "id": request_id, "result": result})
     elif method == "ping":
         send({"jsonrpc": "2.0", "id": request_id, "result": {}})
     elif method == "tools/list":

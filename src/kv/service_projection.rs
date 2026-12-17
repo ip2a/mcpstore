@@ -119,6 +119,57 @@ impl MCPStore {
         instance_id: InstanceId,
         tools: &[ToolInfo],
     ) -> Result<()> {
+        self.write_instance_tool_surface(instance_id, tools, true)
+            .await
+    }
+
+    /// Rewrite the instance's readable tool surface back to `previous` after
+    /// a failed or cancelled connect: drop whatever the failed attempt's
+    /// relation names, then re-assert the previous surface (empty for a
+    /// first connect). Emits no connect event — a restore is not a connect.
+    pub(crate) async fn restore_instance_tools_projection(
+        &self,
+        instance_id: InstanceId,
+        previous: &[ToolInfo],
+    ) -> Result<()> {
+        if let Some(value) = self
+            .kernel
+            .persistence
+            .kv
+            .get_relation("instance_tools", &instance_id.to_string())
+            .await?
+        {
+            let stale: InstanceToolRelation = serde_json::from_value(value).map_err(|error| {
+                Error::new(
+                    FailureCode::Internal,
+                    format!("Instance tool relation deserialization failed: {error}"),
+                )
+            })?;
+            for tool_name in stale.tools {
+                self.kernel
+                    .persistence
+                    .kv
+                    .delete_entity("tools", &Self::instance_tool_key(instance_id, &tool_name))
+                    .await?;
+            }
+            self.kernel
+                .persistence
+                .kv
+                .delete_relation("instance_tools", &instance_id.to_string())
+                .await?;
+        }
+        self.write_instance_tool_surface(instance_id, previous, false)
+            .await
+    }
+
+    /// The one writer of the tools entity + relation surface; `emit_event`
+    /// appends the instance_connected event (restore rewrites must not).
+    async fn write_instance_tool_surface(
+        &self,
+        instance_id: InstanceId,
+        tools: &[ToolInfo],
+        emit_event: bool,
+    ) -> Result<()> {
         let instance = self
             .kernel
             .control
@@ -171,22 +222,24 @@ impl MCPStore {
                 serde_json::to_value(relation).unwrap_or_default(),
             )
             .await?;
-        self.kernel
-            .persistence
-            .kv
-            .put_event(
-                "instance",
-                &format!("{instance_id}:connected:{now}"),
-                serde_json::json!({
-                    "event": "instance_connected",
-                    "instance_id": instance_id,
-                    "service_name": instance.service_name,
-                    "scope": instance.scope,
-                    "timestamp": now,
-                    "tools_count": tools.len()
-                }),
-            )
-            .await?;
+        if emit_event {
+            self.kernel
+                .persistence
+                .kv
+                .put_event(
+                    "instance",
+                    &format!("{instance_id}:connected:{now}"),
+                    serde_json::json!({
+                        "event": "instance_connected",
+                        "instance_id": instance_id,
+                        "service_name": instance.service_name,
+                        "scope": instance.scope,
+                        "timestamp": now,
+                        "tools_count": tools.len()
+                    }),
+                )
+                .await?;
+        }
         Ok(())
     }
 

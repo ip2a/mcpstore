@@ -18,6 +18,8 @@ pub(crate) mod service_projection;
 pub(crate) mod snapshot;
 pub(crate) mod state;
 pub(crate) mod storage;
+#[cfg(test)]
+pub(crate) mod test_hooks;
 pub(crate) mod store;
 pub(crate) mod valkey;
 

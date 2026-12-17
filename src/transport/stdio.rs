@@ -31,6 +31,11 @@ type StdioTransport = AsyncRwTransport<
 
 const MAX_OBSERVED_LINE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Test-only: forces the monitor-thread spawn to fail so the handover-fault
+/// path (guard-run disposal, failed receipt) can be exercised end to end.
+#[cfg(test)]
+pub(crate) static MONITOR_SPAWN_FAULT: AtomicBool = AtomicBool::new(false);
+
 /// Transparent stdout reader that timestamps the first byte of each JSON-RPC line.
 struct ObservedStdout<R> {
     inner: R,
@@ -155,6 +160,76 @@ fn termination_requested(slot: &TerminationSlot) -> bool {
     slot.load(Ordering::Acquire) != 0
 }
 
+/// How one launch's full disposal ended. The lifecycle owner — the monitor
+/// thread, or the detached reaper a dropped guard spawns — completes
+/// exactly one receipt per real spawn; nobody else touches it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LaunchOutcome {
+    /// Tree terminated, reaped, and the child handle released.
+    Settled,
+    /// Disposal hit an error on the way; the detail is best-effort.
+    Failed(String),
+}
+
+type LaunchReceiptSender = tokio::sync::oneshot::Sender<LaunchOutcome>;
+
+/// Per-connect receipts for every real spawn, filled by `stdio::connect`
+/// before its first cancellable handshake wait. A connect span dropped by
+/// a timeout can no longer await anything — but the return boundary still
+/// reaches the receipts from here and waits out the disposal each launch
+/// owes, so a host that returns immediately never orphans a tree.
+#[derive(Debug, Default)]
+pub(crate) struct LaunchReceipts {
+    launches: std::sync::Mutex<Vec<tokio::sync::oneshot::Receiver<LaunchOutcome>>>,
+}
+
+impl LaunchReceipts {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(&self) -> LaunchReceiptSender {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.launches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(receiver);
+        sender
+    }
+
+    /// Await every launch registered so far, all under one absolute
+    /// deadline. Returns the outcomes in spawn order. A sender that was
+    /// dropped without sending (its owner died before settling) and a
+    /// receipt that never arrives both report as `Failed` — a missing
+    /// receipt is a disposal that must not be assumed.
+    pub(crate) async fn settle_all(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Vec<(usize, LaunchOutcome)> {
+        let receivers: Vec<_> = self
+            .launches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain(..)
+            .collect();
+        let mut outcomes = Vec::with_capacity(receivers.len());
+        for (index, receiver) in receivers.into_iter().enumerate() {
+            let launch = index + 1;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let outcome = match tokio::time::timeout(remaining, receiver).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => LaunchOutcome::Failed("launch owner dropped the receipt".into()),
+                Err(_) => {
+                    LaunchOutcome::Failed("disposal did not settle before the deadline".into())
+                }
+            };
+            tracing::debug!(launch, ?outcome, "[STDIO] launch disposal settled");
+            outcomes.push((launch, outcome));
+        }
+        outcomes
+    }
+}
+
 pub(super) struct StdioProcess {
     /// PID captured at spawn. None only if the OS already reaped it before
     /// we read the id.
@@ -227,25 +302,6 @@ fn kill_process_tree(pid: u32) {
     unsafe { libc::kill(pid, libc::SIGKILL) };
 }
 
-/// Reap one of our children by pid, tolerating signals interrupting the
-/// wait. Blocking; only ever called from the monitor thread or a dedicated
-/// reaper thread, never from the executor.
-#[cfg(unix)]
-fn reap_child(pid: u32) {
-    loop {
-        let reaped = unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0) };
-        if reaped == pid as libc::pid_t {
-            return;
-        }
-        let errno = std::io::Error::last_os_error().raw_os_error();
-        if errno == Some(libc::EINTR) {
-            continue;
-        }
-        // ECHILD (already reaped) or worse: nothing left to reap.
-        return;
-    }
-}
-
 /// Exit check that never reaps: `ExitPending` means the child exited but is
 /// deliberately left a zombie so its pid — and with it the process-group id —
 /// stays reserved until the group termination has landed.
@@ -277,6 +333,21 @@ fn exit_pending_without_reaping(pid: u32) -> ExitCheck {
         match std::io::Error::last_os_error().raw_os_error() {
             Some(libc::ECHILD) => ExitCheck::Gone,
             _ => ExitCheck::StillRunning,
+        }
+    }
+}
+
+/// Reap through the child handle until the exit status is out. tokio's
+/// `try_wait` is the authoritative reap AND disarms kill-on-drop, so once it
+/// returns `Some` the handle can simply drop — releasing its allocations and
+/// file handles — without signaling anything. A reap that keeps erroring is
+/// reported as a failed disposal instead of being papered over.
+fn reap_through_handle(child: &mut tokio::process::Child) -> LaunchOutcome {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return LaunchOutcome::Settled,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(error) => return LaunchOutcome::Failed(format!("reap failed: {error}")),
         }
     }
 }
@@ -324,41 +395,33 @@ fn report_natural_exit(
 /// The single owner of one spawned launch, running as a plain OS thread:
 /// waits for a natural exit or a termination request, terminates the process
 /// group while the leader's identity is still held (the leader is left a
-/// zombie — unreaped — until every signal has landed), then reaps, and only
-/// then reports the exit. Everything here survives the runtime being
-/// destroyed mid-handshake: the tree dies and is reaped no matter what.
+/// zombie — unreaped — until every signal has landed), then reaps through
+/// the handle, completes the launch's receipt, and only then reports the
+/// exit. Everything here survives the runtime being destroyed
+/// mid-handshake: the tree dies, is reaped, and its receipt lands no matter
+/// what.
 #[cfg(unix)]
 fn run_stdio_monitor(
     child_pid: Option<u32>,
-    child: tokio::process::Child,
+    mut child: tokio::process::Child,
     terminate: Arc<TerminationSlot>,
     exited: Arc<AtomicBool>,
+    receipt: LaunchReceiptSender,
     instance_id: InstanceId,
     connection_epoch: u64,
     supervisor: Option<Arc<InstanceSupervisor>>,
     runtime: Option<tokio::runtime::Handle>,
 ) {
-    let pid = match child_pid {
-        Some(pid) => pid,
-        None => {
-            // The OS already reaped the launch before its pid could be read —
-            // nothing left to own or signal. Forget the handle so
-            // kill-on-drop cannot act on a recycled id.
-            std::mem::forget(child);
-            exited.store(true, Ordering::Release);
-            return;
-        }
-    };
     let mut requested = termination_requested(&terminate);
-    let mut exit_pending = false;
+    // A missing pid means the OS (or tokio) already reaped the launch
+    // before its pid could be read: nothing left to own or signal, and the
+    // reap below observes the same fact through the handle.
+    let mut exit_pending = child_pid.is_none();
     while !requested && !exit_pending {
+        let pid = child_pid.expect("pid checked by exit_pending above");
         match exit_pending_without_reaping(pid) {
             ExitCheck::ExitPending => exit_pending = true,
-            ExitCheck::Gone => {
-                // Reaped elsewhere — nothing of this launch is left to own.
-                exited.store(true, Ordering::Release);
-                return;
-            }
+            ExitCheck::Gone => break,
             ExitCheck::StillRunning => {
                 if termination_requested(&terminate) {
                     requested = true;
@@ -368,21 +431,25 @@ fn run_stdio_monitor(
             }
         }
     }
-    // Group termination lands BEFORE the reap: the unreaped leader keeps its
-    // pid — and therefore the group id — reserved for this launch, so the
-    // signal cannot reach a group the number was recycled into. The old
-    // reap-then-probe-then-kill order left exactly that window.
-    if requested {
-        kill_process_tree(pid);
-    } else {
-        kill_leftover_process_group(pid);
+    if let Some(pid) = child_pid {
+        // Group termination lands BEFORE the reap: the unreaped leader keeps
+        // its pid — and therefore the group id — reserved for this launch, so
+        // the signal cannot reach a group the number was recycled into. The
+        // old reap-then-probe-then-kill order left exactly that window.
+        if requested {
+            kill_process_tree(pid);
+        } else if exit_pending {
+            kill_leftover_process_group(pid);
+        }
     }
-    reap_child(pid);
-    // The libc reap above is the authoritative one; forget the tokio handle
-    // so its kill_on_drop bookkeeping does not fire against a reaped pid.
-    std::mem::forget(child);
+    let outcome = reap_through_handle(&mut child);
+    // The reap disarmed kill-on-drop: this drop is the handle release, not a
+    // signal. (The old libc reap + mem::forget leak kept the handle's
+    // allocations and file handles alive forever.)
+    drop(child);
+    receipt.send(outcome).ok();
     exited.store(true, Ordering::Release);
-    if !requested {
+    if !requested && exit_pending && child_pid.is_some() {
         report_natural_exit(supervisor, runtime, instance_id, connection_epoch);
     }
 }
@@ -396,43 +463,41 @@ fn run_stdio_monitor(
     mut child: tokio::process::Child,
     terminate: Arc<TerminationSlot>,
     exited: Arc<AtomicBool>,
+    receipt: LaunchReceiptSender,
     instance_id: InstanceId,
     connection_epoch: u64,
     supervisor: Option<Arc<InstanceSupervisor>>,
     runtime: Option<tokio::runtime::Handle>,
 ) {
-    if child_pid.is_none() {
-        // The launch exited (and was reaped) before its pid could be read.
-        exited.store(true, Ordering::Release);
-        return;
-    }
     let mut requested = termination_requested(&terminate);
-    let mut reaped = false;
-    while !requested && !reaped {
-        match child.try_wait() {
-            Ok(Some(_)) => reaped = true,
-            Ok(None) => {
-                if termination_requested(&terminate) {
-                    requested = true;
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    if requested {
-        child.start_kill().ok();
-        loop {
+    let already_gone = child_pid.is_none();
+    if !already_gone && !requested {
+        while !requested {
             match child.try_wait() {
                 Ok(Some(_)) => break,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Ok(None) => {
+                    if termination_requested(&terminate) {
+                        requested = true;
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
                 Err(_) => break,
             }
         }
     }
+    if !already_gone && requested {
+        child.start_kill().ok();
+    }
+    let outcome = if already_gone {
+        LaunchOutcome::Settled
+    } else {
+        reap_through_handle(&mut child)
+    };
+    drop(child);
+    receipt.send(outcome).ok();
     exited.store(true, Ordering::Release);
-    if !requested {
+    if !requested && !already_gone {
         report_natural_exit(supervisor, runtime, instance_id, connection_epoch);
     }
 }
@@ -449,6 +514,10 @@ struct SpawnGuard {
     /// `Some` until the monitor thread takes the child.
     child: Option<tokio::process::Child>,
     armed: bool,
+    /// The launch's receipt, held until the monitor thread takes over as
+    /// the owner — a guard that has to dispose the child itself (pipe-prep
+    /// failure) completes the receipt from its detached reaper instead.
+    receipt: Option<LaunchReceiptSender>,
 }
 
 impl SpawnGuard {
@@ -476,25 +545,28 @@ impl Drop for SpawnGuard {
         if let Some(mut child) = self.child.take() {
             // The monitor thread does not exist yet: the guard still owns the
             // child (a pipe-extraction failure). Kill it here — `start_kill`
-            // works on every platform — and reap it on a detached OS thread
-            // so the reap survives a runtime teardown too.
+            // works on every platform — and reap it through the handle on a
+            // detached OS thread, so the reap disarms kill-on-drop, the
+            // handle's resources go with its drop, and the receipt tells the
+            // boundary the disposal landed. All of it survives a runtime
+            // teardown.
             child.start_kill().ok();
-            let pid = child.id();
-            std::mem::forget(child);
+            let receipt = self.receipt.take();
             let exited = Arc::clone(&self.exited);
             std::thread::spawn(move || {
-                #[cfg(unix)]
-                if let Some(pid) = pid {
-                    reap_child(pid);
+                let outcome = reap_through_handle(&mut child);
+                drop(child);
+                if let Some(receipt) = receipt {
+                    receipt.send(outcome).ok();
                 }
-                let _ = pid;
                 exited.store(true, Ordering::Release);
             });
             return;
         }
         // The monitor thread owns the child: store a cancellation in the
         // slot and return — Drop cannot await, and the monitor (a plain OS
-        // thread) completes the kill and the reap with or without a runtime.
+        // thread) completes the kill, the reap, and the receipt with or
+        // without a runtime.
         request_termination(&self.terminate, Termination::Cancel);
     }
 }
@@ -509,6 +581,7 @@ pub(super) async fn connect(
     frame_telemetry: Option<Arc<dyn FrameTelemetry>>,
     capture_frame_payload: bool,
     stderr_options: CoreStdioStderrOptions,
+    receipts: &LaunchReceipts,
 ) -> crate::error::Result<(McpClient, StdioProcess)> {
     let command = config.command.as_deref().ok_or_else(|| {
         Error::new(
@@ -556,11 +629,16 @@ pub(super) async fn connect(
     let child_pid = child.id();
     let exited = Arc::new(AtomicBool::new(false));
     let terminate = Arc::new(TerminationSlot::new(0));
+    // The receipt is registered before the first cancellable handshake wait:
+    // once this span is dropped by a timeout, the return boundary reaches it
+    // through `receipts` and awaits the disposal this launch still owes.
+    let receipt = receipts.register();
     let mut guard = SpawnGuard {
         exited: Arc::clone(&exited),
         child: Some(child),
         terminate: Arc::clone(&terminate),
         armed: true,
+        receipt: Some(receipt),
     };
     let stdout = guard
         .child
@@ -660,6 +738,20 @@ pub(super) async fn connect(
         .expect("child stays in the guard until the monitor exists");
     let monitor_exited = Arc::clone(&exited);
     let monitor_terminate = Arc::clone(&terminate);
+    let monitor_receipt = guard
+        .receipt
+        .take()
+        .expect("the receipt stays with the launch owner");
+    #[cfg(test)]
+    if MONITOR_SPAWN_FAULT.load(Ordering::Acquire) {
+        // The guard is still armed and owns the child: dropping it here runs
+        // the detached reaper, which settles the receipt — a failed handover
+        // is visible at the boundary, never silently swallowed.
+        return Err(Error::new(
+            FailureCode::ConnectionSpawnFailed,
+            format!("failed to spawn the stdio monitor thread for {name} (test fault)"),
+        ));
+    }
     let monitor = std::thread::Builder::new()
         .name(format!("stdio-monitor-{child_pid:?}"))
         .spawn(move || {
@@ -668,6 +760,7 @@ pub(super) async fn connect(
                 monitor_child,
                 monitor_terminate,
                 monitor_exited,
+                monitor_receipt,
                 instance_id,
                 connection_epoch,
                 supervisor,
@@ -678,8 +771,8 @@ pub(super) async fn connect(
         // No monitor thread can exist, so the launch must not either. The
         // child was moved into the (dropped) closure, whose `Drop` fired
         // `kill_on_drop`; the spawning runtime's driver reaps the orphan on
-        // its next poll. Surface the failure instead of running an
-        // owner-less launch.
+        // its next poll. The receipt sender went with the closure, so the
+        // boundary sees the handover as a failed receipt, never a hang.
         return Err(Error::new(
             FailureCode::ConnectionSpawnFailed,
             format!("failed to spawn the stdio monitor thread: {error}"),
@@ -717,7 +810,12 @@ pub(super) async fn connect(
             .iter()
             .cloned()
             .collect();
-            let child_exited = exited.load(Ordering::Acquire);
+            // A response-shaped handshake failure proves the process spoke
+            // the protocol; the exit observed below is this connect's own
+            // teardown (the transport close ends the child's stdin), not a
+            // startup crash — see `handshake_peer_responded`.
+            let child_exited = exited.load(Ordering::Acquire)
+                && !crate::transport::handshake_peer_responded(&err);
             let error_tail: &[String] = if stderr_options.include_in_error {
                 &tail
             } else {
@@ -862,7 +960,7 @@ fn extract_startup_cause(lines: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_startup_cause, ObservedStdout};
+    use super::{extract_startup_cause, LaunchReceipts, ObservedStdout};
     use crate::identity::InstanceId;
     use crate::store::{CoreDiagnosticsOptions, CoreStdioStderrOptions};
     use crate::telemetry::{bind_jsonrpc_trace, CallTrace};
@@ -899,6 +997,7 @@ mod tests {
                 None,
                 true,
                 stderr_options,
+                &LaunchReceipts::new(),
             ),
         )
         .await
@@ -976,6 +1075,7 @@ mod tests {
                 None,
                 true,
                 CoreDiagnosticsOptions::default().stdio_stderr,
+                &LaunchReceipts::new(),
             ),
         )
         .await
@@ -1045,6 +1145,7 @@ mod tests {
                     None,
                     true,
                     CoreDiagnosticsOptions::default().stdio_stderr,
+                    &LaunchReceipts::new(),
                 ),
             )
             .await
@@ -1079,6 +1180,7 @@ mod tests {
                 None,
                 true,
                 CoreDiagnosticsOptions::default().stdio_stderr,
+                &LaunchReceipts::new(),
             ),
         )
         .await
