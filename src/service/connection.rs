@@ -31,6 +31,12 @@ pub(crate) struct ConnectAttemptSlot {
 struct InstanceRestorePoint {
     instance: crate::registry::ServiceInstance,
     tools: std::sync::Arc<crate::kv::ToolsProjectionUndo>,
+    /// The attempt that captured this undo. The rollback is the owner of
+    /// the instance's surface only while no newer attempt has claimed it;
+    /// every restore write re-checks this, so a successor that claimed
+    /// and committed while the rollback was parked keeps everything it
+    /// wrote.
+    attempt: u64,
 }
 
 impl ConnectAttemptSlot {
@@ -71,12 +77,13 @@ impl ConnectAttemptSlot {
         &self,
         instance: crate::registry::ServiceInstance,
         tools: std::sync::Arc<crate::kv::ToolsProjectionUndo>,
+        attempt: u64,
     ) {
         *self
             .restore
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some(InstanceRestorePoint { instance, tools });
+            Some(InstanceRestorePoint { instance, tools, attempt });
     }
 
     /// The commit landed: nothing left to undo — the boundary must never
@@ -345,7 +352,11 @@ impl MCPStore {
                 tracing::warn!("committing OpenAPI instance {instance_id} failed; rolling back the half-built connection: {error}");
                 self.unwind_openapi_precommit(instance_id, &instance).await;
                 if let Err(restore_error) = self
-                    .restore_instance_tools_projection(instance_id, &undo)
+                    .restore_instance_tools_projection(
+                        instance_id,
+                        &undo,
+                        self.kernel.execution.pool.connect_attempt(instance_id),
+                    )
                     .await
                 {
                     tracing::error!(
@@ -576,56 +587,40 @@ impl MCPStore {
         // A commit block the span never got to unwind (cancel mid-write)
         // never reached its own error branch: restore its registry,
         // ownership and readable projections here, from the snapshot it
-        // stored before touching anything. Bounded inline — a restore the
-        // cap cuts off hands its snapshot to a detached task that keeps
-        // retrying (the restore only undoes writes it can recognize as its
-        // own), so the boundary's return never waits on a slow store and a
-        // dropped boundary never drops the undo.
+        // stored before touching anything. The undo moves to its detached
+        // owner the moment it leaves the slot; this boundary only waits
+        // out the first pass, so a slow store can neither stall the
+        // boundary's return nor drop the undo.
         if let Some(restore) = attempt.take_restore() {
             tracing::warn!(
                 %instance_id,
                 "[CONNECT] restoring registry and projections for a commit cancelled by the hard budget"
             );
-            let restored = tokio::time::timeout(
-                RESTORE_INLINE_WINDOW,
-                self.restore_instance_commit(&instance_id, &restore),
-            )
-            .await;
-            let detail = match &restored {
-                Ok(Ok(())) => None,
-                Ok(Err(error)) => Some(error.to_string()),
-                Err(_) => Some("restore exceeded its inline cap".to_string()),
-            };
-            if let Some(detail) = detail {
-                tracing::error!(
-                    %instance_id,
-                    "[CONNECT] inline projection restore did not complete ({detail}); \
-                     handing the snapshot to a detached retry"
-                );
-                let store = self
-                    .kernel
-                    .runtime
-                    .self_weak
-                    .get()
-                    .and_then(std::sync::Weak::upgrade);
-                if let Some(store) = store {
-                    tokio::spawn(async move {
-                        let deadline =
-                            std::time::Instant::now() + RESTORE_REPLAY_WINDOW;
-                        while let Err(restore_error) = store
-                            .restore_instance_commit(&instance_id, &restore)
-                            .await
-                        {
-                            if std::time::Instant::now() >= deadline {
-                                tracing::error!(
-                                    %instance_id,
-                                    "[CONNECT] detached projection restore never completed within the replay window: {restore_error}"
-                                );
-                                return;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        }
-                    });
+            match self
+                .kernel
+                .runtime
+                .self_weak
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+            {
+                Some(store) => {
+                    let done =
+                        Self::spawn_commit_rollback(store, instance_id, restore);
+                    if tokio::time::timeout(RESTORE_INLINE_WINDOW, done)
+                        .await
+                        .is_err()
+                    {
+                        tracing::error!(
+                            %instance_id,
+                            "[CONNECT] projection restore did not settle within its inline cap; the detached owner keeps retrying"
+                        );
+                    }
+                }
+                None => {
+                    tracing::error!(
+                        %instance_id,
+                        "[CONNECT] projection restore could not start: the runtime handle is gone; the registry may hold half-committed state"
+                    );
                 }
             }
         }
@@ -769,26 +764,130 @@ impl MCPStore {
 
     /// The registry, ownership and projection writes of a cancelled or
     /// failed commit, undone from the snapshot the commit stored before it
-    /// touched anything.
+    /// touched anything. Every write step first re-checks that the
+    /// capturing attempt still owns the instance: a successor that claimed
+    /// the instance (and possibly committed a Ready connection) mid-restore
+    /// keeps everything it wrote, and the rollback abandons instead of
+    /// resurrecting stale state over it.
     async fn restore_instance_commit(
         &self,
         instance_id: &InstanceId,
         restore: &InstanceRestorePoint,
     ) -> Result<()> {
+        let superseded = || {
+            self.kernel.execution.pool.connect_attempt(*instance_id) != restore.attempt
+        };
+        if superseded() {
+            tracing::info!(
+                %instance_id,
+                attempt = restore.attempt,
+                "[CONNECT] commit rollback abandoned before its first write: a newer attempt owns the instance"
+            );
+            return Ok(());
+        }
         self.kernel
             .control
             .registry
             .register_instance(restore.instance.clone())
             .await;
+        if superseded() {
+            tracing::info!(
+                %instance_id,
+                attempt = restore.attempt,
+                "[CONNECT] commit rollback abandoned after the registry restore: a newer attempt owns the instance"
+            );
+            return Ok(());
+        }
         self.kernel
             .runtime
             .local_connections
             .write()
             .await
             .remove(instance_id);
-        self.restore_instance_tools_projection(*instance_id, &restore.tools)
+        self.restore_instance_tools_projection(*instance_id, &restore.tools, restore.attempt)
             .await?;
+        if superseded() {
+            tracing::info!(
+                %instance_id,
+                attempt = restore.attempt,
+                "[CONNECT] commit rollback abandoned before the applied-entity restore: a newer attempt owns the instance"
+            );
+            return Ok(());
+        }
         self.upsert_instance_projection(*instance_id).await
+    }
+
+    /// Hands a failed commit's undo to a detached owner the cancellation
+    /// that killed the commit cannot reach: the restore point moves into
+    /// the task before the caller awaits anything, so dropping the span
+    /// between the error and the rollback can no longer drop the undo.
+    /// Each pass serializes against same-instance commits on the connect
+    /// gate and re-checks ownership inside it; a pass the inline cap cuts
+    /// off (or that failed on a slow store) retries until the replay
+    /// window runs out. The receiver settles once the undo reached a
+    /// terminal state — restored, superseded by a newer attempt, or
+    /// replay exhausted — so the caller can await it briefly and log the
+    /// outcome without ever owning the rollback itself.
+    fn spawn_commit_rollback(
+        store: std::sync::Arc<MCPStore>,
+        instance_id: InstanceId,
+        restore: InstanceRestorePoint,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + RESTORE_REPLAY_WINDOW;
+            let connect_gate = store.kernel.execution.pool.connect_guard(instance_id).await;
+            loop {
+                let gate = connect_gate.lock().await;
+                if store.kernel.execution.pool.connect_attempt(instance_id)
+                    != restore.attempt
+                {
+                    tracing::info!(
+                        %instance_id,
+                        attempt = restore.attempt,
+                        "[CONNECT] commit rollback abandoned at the gate: a newer attempt owns the instance"
+                    );
+                    break;
+                }
+                let restored = tokio::time::timeout(
+                    RESTORE_INLINE_WINDOW,
+                    store.restore_instance_commit(&instance_id, &restore),
+                )
+                .await;
+                let settled = match restored {
+                    Ok(Ok(())) => true,
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            %instance_id,
+                            "[CONNECT] commit rollback pass failed, retrying: {error}"
+                        );
+                        false
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            %instance_id,
+                            "[CONNECT] commit rollback pass exceeded its per-pass cap, retrying"
+                        );
+                        false
+                    }
+                };
+                if settled {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    tracing::error!(
+                        %instance_id,
+                        attempt = restore.attempt,
+                        "[CONNECT] commit rollback never completed within the replay window; the pre-commit snapshot is in the logs and the registry may hold half-committed state"
+                    );
+                    break;
+                }
+                drop(gate);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            let _ = done.send(());
+        });
+        done_rx
     }
 
     /// True when the pool entry is a fully-started connection: the commit
@@ -1297,7 +1396,11 @@ impl MCPStore {
                     .await);
             }
         };
-        attempt.store_restore(instance.clone(), std::sync::Arc::clone(&undo));
+        attempt.store_restore(
+            instance.clone(),
+            std::sync::Arc::clone(&undo),
+            attempt.claimed(),
+        );
         self.kernel
             .control
             .registry
@@ -1326,14 +1429,32 @@ impl MCPStore {
         .await;
         if let Err(error) = committed {
             tracing::warn!("committing {instance_id} failed; rolling back the half-built connection: {error}");
+            // The undo moves to its detached owner the moment it leaves the
+            // slot — before this span awaits anything — so cancelling the
+            // span between here and the rollback can no longer lose it.
+            // This span still holds the connect gate, so the owner's first
+            // pass starts as soon as the span releases it; the owner keeps
+            // retrying until the restore lands or a newer attempt takes
+            // the surface. The original commit error stays the verdict: a
+            // failed rollback is logged by its owner, never allowed to
+            // replace the error.
             if let Some(restore) = attempt.take_restore() {
-                if let Err(restore_error) =
-                    self.restore_instance_commit(&instance_id, &restore).await
+                match self
+                    .kernel
+                    .runtime
+                    .self_weak
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
                 {
-                    tracing::error!(
-                        %instance_id,
-                        "[CONNECT] commit rollback restore failed: {restore_error}"
-                    );
+                    Some(store) => {
+                        Self::spawn_commit_rollback(store, instance_id, restore);
+                    }
+                    None => {
+                        tracing::error!(
+                            %instance_id,
+                            "[CONNECT] commit rollback could not start: the runtime handle is gone; the registry may hold half-committed state"
+                        );
+                    }
                 }
             }
             return Err(self

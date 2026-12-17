@@ -246,9 +246,21 @@ impl MCPStore {
         &self,
         instance_id: InstanceId,
         undo: &ToolsProjectionUndo,
+        attempt: u64,
     ) -> Result<()> {
         let kv = &self.kernel.persistence.kv;
         for (key, new_value) in undo.written.entities() {
+            // Write arbitration: a newer attempt claiming the instance
+            // owns the surface from the instant it claimed — stop undoing
+            // instead of overwriting whatever it already wrote.
+            if self.kernel.execution.pool.connect_attempt(instance_id) != attempt {
+                tracing::info!(
+                    %instance_id,
+                    attempt,
+                    "[CONNECT] tools restore abandoned mid-pass: a newer attempt owns the instance"
+                );
+                return Ok(());
+            }
             let Some((_, old_value)) = undo
                 .snapshot
                 .entities

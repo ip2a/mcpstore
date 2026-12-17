@@ -6505,6 +6505,55 @@ async fn wait_recorded_failure(
     }
 }
 
+/// The commit rollback runs in a detached owner (it may land a beat after
+/// the caller sees the connect error), so a reader asserting the restored
+/// surface must wait for it — a one-shot read races the owner by design.
+/// Settles on the never-connected shape: empty registry surface, no tool
+/// entities readable, no relation at all.
+async fn wait_restored_empty_surface(store: &MCPStore, instance_id: InstanceId) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let kv = &store.kernel.persistence.kv;
+    loop {
+        let registry_empty = store
+            .kernel
+            .control
+            .registry
+            .list_instance_tools(instance_id)
+            .await
+            .is_empty();
+        let mut entities_gone = true;
+        for tool_name in ["progress", "noop", "hang"] {
+            if kv
+                .get_entity("tools", &format!("{instance_id}:{tool_name}"))
+                .await
+                .unwrap()
+                .is_some()
+            {
+                entities_gone = false;
+                break;
+            }
+        }
+        let relation = kv
+            .get_relation("instance_tools", &instance_id.to_string())
+            .await
+            .unwrap();
+        let relation_gone = relation
+            .as_ref()
+            .and_then(|value| value.get("tools"))
+            .and_then(|tools| tools.as_array())
+            .map(|tools| tools.is_empty())
+            .unwrap_or(true);
+        if registry_empty && entities_gone && relation_gone {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the detached commit rollback never restored the surface for {instance_id}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// The execution fixture with its own pid file so lifecycle regressions can
 /// prove process liveness directly, plus arbitrary extra fixture knobs.
 fn execution_stdio_config_with_pid(
@@ -6891,6 +6940,9 @@ async fn assert_commit_fault_rolls_back(
         crate::error::FailureCode::ConnectionTimedOut,
         "a commit write error is not a budget timeout: {err}"
     );
+    // The rollback runs in its detached owner: wait for it to land before
+    // asserting the restored bytes — a one-shot read races the owner.
+    wait_restored_empty_surface(store, instance_id).await;
     // Registry: the instance stays registered, its tool surface is the
     // pre-connect one (empty).
     let tools = store
@@ -7072,6 +7124,9 @@ async fn cancelled_commit_boundary_restores_the_registry() {
         err.to_string().contains("hard timeout"),
         "the caller must see the budget timeout: {err}"
     );
+    // The restore runs in its detached owner, usually inside the boundary's
+    // inline cap: wait for it, then assert the pre-commit surface.
+    wait_restored_empty_surface(&store, instance_id).await;
     let tools = store
         .kernel
         .control
@@ -7379,6 +7434,37 @@ async fn faulted_reconnect_restores_the_previous_tools_bytes_exactly() {
         "a commit write error is not a budget timeout: {err}"
     );
 
+    // The rollback runs in its detached owner: wait until every key holds
+    // its exact pre-attempt bytes before asserting — a one-shot read races
+    // the owner by design.
+    let rollback_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut settled = true;
+        for (name, key) in names.iter().zip(keys.iter()) {
+            if kv.get_entity("tools", key).await.unwrap().as_ref() != baseline.get(name) {
+                settled = false;
+                break;
+            }
+        }
+        if settled
+            && kv
+                .get_relation("instance_tools", &instance_id.to_string())
+                .await
+                .unwrap()
+                .as_ref()
+                != Some(&baseline_relation)
+        {
+            settled = false;
+        }
+        if settled {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < rollback_deadline,
+            "the detached rollback never restored the baseline bytes"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     for (name, key) in names.iter().zip(keys.iter()) {
         assert_eq!(
             kv.get_entity("tools", key).await.unwrap().as_ref(),
@@ -7468,6 +7554,144 @@ async fn first_connect_failure_keeps_the_instance_never_synced_and_the_next_call
     store.disconnect_service(instance_id).await.unwrap();
     let pid = fixture_pid(&pid_path);
     assert!(pid_gone(pid).await, "the reconnected fixture must retire");
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// The rollback owner of a failed first attempt must never touch a
+/// successor: a newer attempt claims the instance and commits Ready, and
+/// the parked rollback abandons instead of restoring stale bytes over the
+/// Ready connection. Same-value rewrites are the sharp edge — the successor
+/// writes byte-identical tool entities (same fixture), so the tools
+/// value-compare alone cannot tell the writers apart; the attempt check at
+/// every restore write must.
+#[tokio::test]
+#[cfg(unix)]
+async fn commit_rollback_abandons_once_a_newer_attempt_owns_the_instance() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-rollback-heir-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let store = budget_cleanup_store("test-rollback-heir");
+    let pid_path = fixture_dir.join("server.pid");
+    let config = execution_stdio_config_with_pid(&pid_path, &[]);
+    store.add_service("rollbackheir", config).await.unwrap();
+    let instance_id = store_instance_id("rollbackheir");
+    let kv = &store.kernel.persistence.kv;
+
+    // Attempt 1: the commit writes every entity and the relation, then its
+    // connected event fails — a full half-commit with real bytes for the
+    // rollback to undo.
+    let commit_fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+        store_namespace: store_namespace(&store),
+        kind: "event",
+        write_type: "instance",
+        key_contains: format!("{instance_id}:connected:"),
+        value_contains: String::new(),
+        action: crate::kv::test_hooks::FaultAction::Error,
+    });
+    // The restore's own projection upsert writes the instance_added event —
+    // the only event shape a restore pass writes — so failing it makes the
+    // first restore pass fail after it already undid the tools surface, and
+    // the owner retries: its next pass is the one that must meet the
+    // successor and abandon.
+    let rollback_fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+        store_namespace: store_namespace(&store),
+        kind: "event",
+        write_type: "instance",
+        key_contains: ":added:".to_string(),
+        value_contains: "instance_added".to_string(),
+        action: crate::kv::test_hooks::FaultAction::Error,
+    });
+    let err = store
+        .connect_service(instance_id)
+        .await
+        .expect_err("the faulted commit must fail the first attempt");
+    drop(commit_fault);
+    assert!(
+        err.to_string().contains("test fault"),
+        "the original error must surface, not a laundered one: {err}"
+    );
+
+    // The successor: a clean reconnect on the same instance claims the next
+    // attempt and commits Ready — the fixture writes byte-identical tools.
+    store
+        .connect_service(instance_id)
+        .await
+        .expect("the successor must connect");
+    let successor_names: Vec<String> = store
+        .kernel
+        .control
+        .registry
+        .list_instance_tools(instance_id)
+        .await
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    assert_eq!(
+        successor_names.len(),
+        10,
+        "the successor must own the full fixture surface: {successor_names:?}"
+    );
+    assert!(
+        store.kernel.execution.pool.is_connected(instance_id).await,
+        "the successor's transport must be live"
+    );
+    assert!(
+        store.kernel.execution.pool.connection_committed(instance_id),
+        "the successor's commit must be stamped"
+    );
+
+    // The rollback owner retries well past this point: poll through its
+    // retry passes — any lost tool entity, relation entry, or registry tool
+    // is the stale rollback winning over the Ready successor.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let tools = store
+            .kernel
+            .control
+            .registry
+            .list_instance_tools(instance_id)
+            .await;
+        assert_eq!(
+            tools.len(),
+            successor_names.len(),
+            "the stale rollback must not strip the successor's registry surface: {tools:?}"
+        );
+        for name in &successor_names {
+            assert!(
+                kv.get_entity("tools", &format!("{instance_id}:{name}"))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "the stale rollback must not delete the successor's {name} entity"
+            );
+        }
+        let relation = kv
+            .get_relation("instance_tools", &instance_id.to_string())
+            .await
+            .unwrap()
+            .expect("the successor's relation must stay readable");
+        let relation_tools = relation
+            .get("tools")
+            .and_then(|tools| tools.as_array())
+            .expect("the relation must carry its tools list");
+        assert_eq!(
+            relation_tools.len(),
+            successor_names.len(),
+            "the stale rollback must not empty the successor's relation: {relation:?}"
+        );
+        assert!(
+            store.kernel.execution.pool.is_connected(instance_id).await,
+            "the stale rollback must not revoke the successor's ownership"
+        );
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    drop(rollback_fault);
+    store.disconnect_service(instance_id).await.unwrap();
+    let pid = fixture_pid(&pid_path);
+    assert!(pid_gone(pid).await, "the successor's fixture must retire");
     std::fs::remove_dir_all(fixture_dir).ok();
 }
 
@@ -7832,7 +8056,11 @@ async fn tools_projection_restore_keeps_a_successors_rewrite() {
     .unwrap();
 
     store
-        .restore_instance_tools_projection(instance_id, &undo)
+        .restore_instance_tools_projection(
+            instance_id,
+            &undo,
+            store.kernel.execution.pool.connect_attempt(instance_id),
+        )
         .await
         .unwrap();
 
@@ -7883,7 +8111,11 @@ async fn tools_projection_restore_keeps_a_successors_rewrite() {
         .await
         .unwrap();
     store
-        .restore_instance_tools_projection(fresh_id, &fresh_undo)
+        .restore_instance_tools_projection(
+            fresh_id,
+            &fresh_undo,
+            store.kernel.execution.pool.connect_attempt(fresh_id),
+        )
         .await
         .unwrap();
     assert!(
