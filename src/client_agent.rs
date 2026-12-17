@@ -42,6 +42,14 @@ pub fn load_client_agent_registry(path: &Path) -> Result<ClientAgentRegistry> {
 pub fn save_client_agent_registry(path: &Path, registry: &ClientAgentRegistry) -> Result<()> {
     let body = serde_json::to_vec_pretty(registry)
         .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?;
+    save_client_agent_registry_bytes(path, &body)
+}
+
+/// Persist exact registry bytes via a tmp+rename atomic replace. The
+/// bytes-level half of [`save_client_agent_registry`]: the snapshot-derived
+/// binding write needs the exact bytes it committed, so its compensation can
+/// verify the file still holds them before rolling back.
+fn save_client_agent_registry_bytes(path: &Path, body: &[u8]) -> Result<()> {
     let temp = path.with_extension("mcpstore-tmp");
     fs::write(&temp, body).map_err(|error| {
         Error::new(
@@ -57,31 +65,52 @@ pub fn save_client_agent_registry(path: &Path, registry: &ClientAgentRegistry) -
     })
 }
 
+/// The binding decision for an already-loaded registry: `Some` hands back the
+/// agent_id to write, `None` means an already-correct binding. The path-based
+/// [`plan_client_agent_binding`] re-loads the file; this core lets a
+/// multi-file commit plan, back up and write from ONE snapshot, so an
+/// independent writer committing between those steps is never planned over
+/// and never rolled back to a stale version.
+pub fn plan_client_agent_binding_from(
+    registry: &ClientAgentRegistry,
+    client_id: &str,
+) -> Option<String> {
+    if registry
+        .bindings
+        .get(client_id)
+        .is_some_and(|binding| binding.agent_id == client_id)
+    {
+        None
+    } else {
+        Some(client_id.to_string())
+    }
+}
+
 /// Decide whether `client_id` still needs its binding written: `Some` hands
 /// back the binding to write, `None` means an already-correct binding. A
 /// caller about to run a multi-file commit uses this BEFORE preparing any
 /// backup — a no-change client must not fail because backup preparation is
 /// obstructed, and must not leave a backup behind at all.
 pub fn plan_client_agent_binding(registry_path: &Path, client_id: &str) -> Result<Option<String>> {
-    let registry = load_client_agent_registry(registry_path)?;
-    if registry
-        .bindings
-        .get(client_id)
-        .is_some_and(|binding| binding.agent_id == client_id)
-    {
-        return Ok(None);
-    }
-    Ok(Some(client_id.to_string()))
+    Ok(plan_client_agent_binding_from(
+        &load_client_agent_registry(registry_path)?,
+        client_id,
+    ))
 }
 
-/// Persist the binding [`plan_client_agent_binding`] decided on. The save is
-/// tmp+rename atomic; a failure leaves the registry untouched. Public so a
-/// caller driving the two-phase commit — plan, back up, then write — can
-/// hold the backup window between the decision and the persistence;
-/// [`ensure_client_agent_binding`] stays the one-call shape.
-pub fn write_client_agent_binding(registry_path: &Path, client_id: &str, agent_id: &str) -> Result<()> {
-    let mut registry = load_client_agent_registry(registry_path)?;
-    registry.bindings.insert(
+/// Persist the binding on top of the snapshot the caller planned from — no
+/// reload: the written bytes derive from the same version the backup holds.
+/// Returns the exact bytes persisted, so the commit can verify during
+/// compensation that the file still holds them before swapping the backup
+/// back (an independent writer must never be rolled over).
+pub fn write_client_agent_binding_from(
+    registry_path: &Path,
+    registry: &ClientAgentRegistry,
+    client_id: &str,
+    agent_id: &str,
+) -> Result<Vec<u8>> {
+    let mut updated = registry.clone();
+    updated.bindings.insert(
         client_id.to_string(),
         ClientAgentBinding {
             agent_id: agent_id.to_string(),
@@ -91,7 +120,20 @@ pub fn write_client_agent_binding(registry_path: &Path, client_id: &str, agent_i
                 .as_millis() as u64,
         },
     );
-    save_client_agent_registry(registry_path, &registry)
+    let body = serde_json::to_vec_pretty(&updated)
+        .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?;
+    save_client_agent_registry_bytes(registry_path, &body)?;
+    Ok(body)
+}
+
+/// Persist the binding [`plan_client_agent_binding`] decided on. The save is
+/// tmp+rename atomic; a failure leaves the registry untouched. Public so a
+/// caller driving the two-phase commit — plan, back up, then write — can
+/// hold the backup window between the decision and the persistence;
+/// [`ensure_client_agent_binding`] stays the one-call shape.
+pub fn write_client_agent_binding(registry_path: &Path, client_id: &str, agent_id: &str) -> Result<()> {
+    let registry = load_client_agent_registry(registry_path)?;
+    write_client_agent_binding_from(registry_path, &registry, client_id, agent_id).map(|_| ())
 }
 
 /// Get or assign an agent_id for a client. If the client has no binding yet,
@@ -110,10 +152,11 @@ pub fn ensure_client_agent_binding_checked(
     registry_path: &Path,
     client_id: &str,
 ) -> Result<(String, bool)> {
-    match plan_client_agent_binding(registry_path, client_id)? {
+    let registry = load_client_agent_registry(registry_path)?;
+    match plan_client_agent_binding_from(&registry, client_id) {
         None => Ok((client_id.to_owned(), false)),
         Some(agent_id) => {
-            write_client_agent_binding(registry_path, client_id, &agent_id)?;
+            write_client_agent_binding_from(registry_path, &registry, client_id, &agent_id)?;
             Ok((agent_id, true))
         }
     }
