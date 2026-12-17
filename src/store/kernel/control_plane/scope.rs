@@ -1,6 +1,10 @@
 use serde_json::Value;
 
 use crate::config::ScopeDescriptor;
+use crate::kv::collections::BINDING_GENERATIONS;
+use crate::kv::models::ServiceDefinitionEntity;
+use crate::kv::KvError;
+use crate::service::panel_feed::premise_generation;
 use crate::store::prelude::*;
 use crate::store::{ControlPlane, MCPStore};
 
@@ -64,6 +68,12 @@ impl ControlPlane {
             Some(existing) => existing.revision.max(1).saturating_add(1),
             None => 1,
         };
+        // Every declare — including an identical-content re-declare — takes a
+        // fresh generation: it is the write epoch queued unbinds fence on, so
+        // it must change whenever the binding's owner rewrites the descriptor,
+        // and it is never reused (see next_binding_generation).
+        descriptor.generation =
+            self.next_binding_generation(store, service_name, scope).await?;
         let policy_only = extension.scopes.descriptor(scope).is_some_and(|existing| {
             existing.config == descriptor.config && existing.lifecycle != descriptor.lifecycle
         }) && handshake_override.is_none_or(|mode| Some(mode) == extension.handshake_mode);
@@ -156,6 +166,79 @@ impl ControlPlane {
             .await?;
         store.upsert_instance_projection(instance_id).await?;
         Ok(instance_id)
+    }
+
+    /// Next never-before-used generation for one binding, from its
+    /// `binding_generations` counter entity. First write is create-if-absent
+    /// (generation 1); later increments go through a revision CAS so two
+    /// concurrent declares serialize (the loser re-reads and retries). The
+    /// counter survives reset — it is execution metadata, not user state —
+    /// so a generation value is never reused across delete, rebuild or
+    /// restart, which is the property a queued unbind's fence relies on.
+    async fn next_binding_generation(
+        &self,
+        store: &MCPStore,
+        service_name: &str,
+        scope: &ScopeRef,
+    ) -> Result<u64> {
+        let scope_tag = match scope {
+            ScopeRef::Store => "store".to_string(),
+            ScopeRef::Agent { agent_id } => format!("agent:{agent_id}"),
+        };
+        let key = format!("{service_name}:{scope_tag}");
+        let fresh = serde_json::json!({ "generation": 1 });
+        for _ in 0..5 {
+            match store
+                .kv()
+                .compare_and_put_entity(
+                    BINDING_GENERATIONS,
+                    &key,
+                    None,
+                    fresh.clone(),
+                )
+                .await
+            {
+                Ok(()) => return Ok(1),
+                Err(KvError::Conflict(_)) => {}
+                Err(error) => return Err(Error::from(error)),
+            }
+            let (value, revision) = store
+                .kv()
+                .get_entity_with_revision(BINDING_GENERATIONS, &key)
+                .await?
+                .ok_or_else(|| {
+                    Error::new(
+                        FailureCode::Internal,
+                        format!(
+                            "binding generation counter '{key}' vanished between a conflicting create and its read"
+                        ),
+                    )
+                })?;
+            let current = value
+                .get("generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let next = current.saturating_add(1);
+            match store
+                .kv()
+                .compare_and_put_entity_revision(
+                    BINDING_GENERATIONS,
+                    &key,
+                    &revision,
+                    serde_json::json!({ "generation": next }),
+                )
+                .await
+            {
+                Ok(Some(_)) => return Ok(next),
+                Ok(None) => {} // raced another declare; re-read and retry
+                Err(KvError::Conflict(_)) => {}
+                Err(error) => return Err(Error::from(error)),
+            }
+        }
+        Err(Error::new(
+            FailureCode::Internal,
+            format!("binding generation counter '{key}' stayed contended"),
+        ))
     }
 
     /// Read-only view of one scope descriptor (`None` when the scope is not
@@ -254,6 +337,7 @@ impl ControlPlane {
         store: &MCPStore,
         service_name: &str,
         scope: &ScopeRef,
+        premise: Option<&Value>,
     ) -> Result<()> {
         #[cfg(test)]
         if store.namespace().starts_with("rr4-") {
@@ -291,6 +375,95 @@ impl ControlPlane {
             return Err(Error::new(
                 FailureCode::ConfigConflict,
                 format!("Scope {scope:?} is not declared for service '{service_name}'"),
+            ));
+        }
+
+        // The KV definition entity is the authoritative write: verify the
+        // request still owns the binding it locked (same generation) and
+        // commit the removal through a revision CAS, so a stale event that
+        // raced a delete/rebuild — where revisions restart — cannot tear
+        // down the newer binding it was written to refuse.
+        let expected_generation = premise
+            .map(|premise| {
+                premise_generation(premise, service_name, scope).ok_or_else(|| {
+                    Error::new(
+                        FailureCode::ConfigConflict,
+                        format!(
+                            "the unbind premise does not cover the {scope:?} binding of service '{service_name}'"
+                        ),
+                    )
+                })
+            })
+            .transpose()?;
+        let mut committed = false;
+        for _ in 0..3 {
+            let Some((entity, revision)) = store
+                .kv()
+                .get_entity_with_revision("service_definitions", service_name)
+                .await?
+            else {
+                return Err(Error::new(
+                    FailureCode::ServiceNotFound,
+                    format!("Service '{service_name}' is not registered"),
+                ));
+            };
+            let mut definition: ServiceDefinitionEntity =
+                serde_json::from_value(entity).map_err(|error| {
+                    Error::new(
+                        FailureCode::ConfigInvalid,
+                        format!("definition entity for '{service_name}' is invalid: {error}"),
+                    )
+                })?;
+            let Some(current) = definition.scopes.descriptor(scope) else {
+                return Err(Error::new(
+                    FailureCode::ConfigConflict,
+                    format!("Scope {scope:?} is not declared for service '{service_name}'"),
+                ));
+            };
+            if let Some(expected) = expected_generation {
+                if current.generation != expected {
+                    return Err(Error::new(
+                        FailureCode::ConfigConflict,
+                        format!(
+                            "the {scope:?} binding of service '{service_name}' changed since the unbind was queued (generation {expected} -> {}); the stale request was refused",
+                            current.generation
+                        ),
+                    ));
+                }
+            }
+            match scope {
+                ScopeRef::Store => definition.scopes.store = None,
+                ScopeRef::Agent { agent_id } => {
+                    definition.scopes.agents.remove(agent_id);
+                }
+            }
+            match store
+                .kv()
+                .compare_and_put_entity_revision(
+                    "service_definitions",
+                    service_name,
+                    &revision,
+                    serde_json::to_value(&definition).unwrap_or_default(),
+                )
+                .await
+            {
+                Ok(Some(_)) => {
+                    committed = true;
+                    break;
+                }
+                // Another definition write landed between our read and our
+                // CAS: re-read, re-verify the generation, retry.
+                Ok(None) => {}
+                Err(KvError::Conflict(_)) => {}
+                Err(error) => return Err(Error::from(error)),
+            }
+        }
+        if !committed {
+            return Err(Error::new(
+                FailureCode::Internal,
+                format!(
+                    "definition for '{service_name}' stayed contended; the unbind retries with backoff"
+                ),
             ));
         }
 

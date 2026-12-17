@@ -28,6 +28,18 @@ impl ControlPlane {
         store.kernel.control.auth.clear_statuses().await;
         let snapshot = store.kernel.persistence.kv.snapshot().await?;
         for (entity_type, entries) in snapshot.entities {
+            // Execution metadata is owned by the consumer loop, not user
+            // state: reset must not delete queued events mid-flight (a
+            // deleted claim turns any later failure into a lost retry — the
+            // consumer decides their outcome through its own recovery), and
+            // binding generations must never restart (a reused generation
+            // would let a stale unbind match the rebuilt binding it was
+            // written to refuse).
+            if entity_type == crate::service::panel_feed::SERVICE_EVENTS
+                || entity_type == crate::kv::collections::BINDING_GENERATIONS
+            {
+                continue;
+            }
             for key in entries.keys() {
                 store
                     .kernel

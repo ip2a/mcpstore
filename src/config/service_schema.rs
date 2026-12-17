@@ -382,6 +382,13 @@ pub struct ScopeDescriptor {
     pub handshake_mode: Option<HandshakeMode>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub revision: u64,
+    /// Monotone write generation for this binding, taken from the shared
+    /// `binding_generations` counter at declare time. Unlike `revision`
+    /// (which restarts at 1 when the descriptor is deleted), a generation is
+    /// never reused across delete, rebuild or restart — a queued unbind
+    /// fences on it, so a stale request cannot act on a rebuilt binding.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

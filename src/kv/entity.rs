@@ -41,10 +41,6 @@ pub(crate) mod event_faults {
         }
     }
 
-    fn enabled(entity_type: &str) -> bool {
-        entity_type.starts_with("service_event")
-    }
-
     /// Intercept plain puts: dead-letter writes (with the B barrier) and
     /// backfill bookkeeping writes.
     pub(crate) async fn intercept_put(entity_type: &str, key: &str, value: &Value) -> Result<()> {

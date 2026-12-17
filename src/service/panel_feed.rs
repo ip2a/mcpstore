@@ -6,11 +6,12 @@ use openkeyv::{AsyncChangeFeed, ChangeFeedRequest, ChangeFilter, ChangeOperation
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::config::ScopeDescriptor;
 use crate::kv::KvLayerManager;
 use crate::store::prelude::*;
 use crate::store::PanelRole;
 
-const SERVICE_EVENTS: &str = "service_events";
+pub(crate) const SERVICE_EVENTS: &str = "service_events";
 const SERVICE_EVENT_FAILURES: &str = "service_event_failures";
 /// Transient apply failures retry at most this many times (backoff
 /// 1/2/4/8s); then the event moves to `service_event_failures` carrying its
@@ -288,6 +289,20 @@ impl MCPStore {
                 .await
                 .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?;
             self.drain_service_events().await;
+            // An independent 1s rescan: a per-iteration sleep would restart
+            // its full second on every notification, so a steady legal
+            // notification stream (config churn) starves the backoff/expiry
+            // scans indefinitely.
+            let mut rescan = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                Duration::from_secs(1),
+            );
+            // Delay, not Skip: a tick whose deadline passed while the loop
+            // was busy applying a notification must still fire (once) at the
+            // next poll — Skip drops it outright whenever the poll lands
+            // even slightly late, which under a steady notification stream
+            // means never.
+            rescan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     change = subscription.recv() => match change {
@@ -309,7 +324,7 @@ impl MCPStore {
                         );
                         break;
                     }
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    _ = rescan.tick() => {
                         self.drain_service_events().await;
                     }
                 }
@@ -455,25 +470,44 @@ impl MCPStore {
             }
         }
         // A claim past its lease is either a live slow execution or an
-        // abandoned one. Only the premise decides which: if the bindings are
-        // untouched since the claim, the op never completed and taking the
-        // execution right over is safe; if they changed, the undecided
-        // request is stale and must not act on the newer bindings.
+        // abandoned one. Only the premise decides which: if the bindings this
+        // op touches are untouched since the claim, the op never completed
+        // and taking the execution right over is safe; if they changed, the
+        // undecided request is stale and must not act on the newer bindings.
+        let op = value.get("op").and_then(Value::as_str).unwrap_or("");
         if let Some(claimed_at) = value.get("claim_unix_ms").and_then(Value::as_i64) {
             if chrono::Utc::now().timestamp_millis() < claimed_at + CLAIM_LEASE_MS {
                 // Inside the lease the holder is presumed live and exclusive.
                 return;
             }
-            let premise = match self.binding_premise().await {
-                Ok(premise) => premise,
-                Err(error) => {
-                    tracing::warn!(
-                        "[STORE] service event {key} claim premise unreadable, skipped: {error}"
-                    );
-                    return;
-                }
-            };
-            if value.get("claim_premise") != Some(&premise) {
+        }
+        // The premise covers only what this op actually reads and writes
+        // (see PremiseScope). Read it once, before claiming, and book an
+        // unreadable one against the event's retry budget like any other
+        // transient failure — an unbounded skip here let a broken premise
+        // read starve an event forever without ever consuming its budget.
+        let filter = match premise_filter(op, &value) {
+            Ok(filter) => filter,
+            Err(error) => {
+                // Unknown op: the same deterministic rejection the executor
+                // would produce, closed here so it never occupies a claim.
+                self.record_event_outcome(key, &value, &revision, &error)
+                    .await;
+                return;
+            }
+        };
+        let premise = match self.binding_premise(filter).await {
+            Ok(premise) => premise,
+            Err(error) => {
+                self.record_event_outcome(key, &value, &revision, &error)
+                    .await;
+                return;
+            }
+        };
+        if let Some(claimed_at) = value.get("claim_unix_ms").and_then(Value::as_i64) {
+            if chrono::Utc::now().timestamp_millis() >= claimed_at + CLAIM_LEASE_MS
+                && value.get("claim_premise") != Some(&premise)
+            {
                 self.close_stale_event(key, &value, &revision).await;
                 return;
             }
@@ -483,7 +517,8 @@ impl MCPStore {
         // snapshot — read before another consumer's claim or decision —
         // loses here, is discarded, and the next scan re-reads the newer
         // value (which carries the winner's decision).
-        let Some((claimed, revision)) = self.claim_service_event(key, &value, &revision).await
+        let Some((claimed, revision)) =
+            self.claim_service_event(key, &value, &revision, premise).await
         else {
             return;
         };
@@ -491,17 +526,17 @@ impl MCPStore {
     }
 
     /// Stamp an undecided, lease-expired claim as `stale` when the bindings
-    /// changed since it was taken: the holder's outcome is unknown (it may
-    /// have executed, rejected, or died), so the only safe close is "did not
-    /// act". This is what protects a caller's re-established binding when a
-    /// rejection could not be persisted before an interruption.
+    /// it locked changed since it was taken: the holder's outcome is unknown
+    /// (it may have executed, rejected, or died), so there is no evidence to
+    /// claim either way. The close says exactly that — it never infers
+    /// "not applied" — and refuses to act on the newer bindings.
     async fn close_stale_event(&self, key: &str, value: &Value, revision: &Revision) {
         let mut closed = value.clone();
         stamp_decided_outcome(
             &mut closed,
             "stale",
             FailureCode::ConfigConflict,
-            "service state changed while the event was undecided; the request was not applied",
+            "service state changed while the event was undecided; its outcome could not be confirmed",
             value.get("attempts").and_then(Value::as_u64).unwrap_or(0),
             chrono::Utc::now().timestamp_millis(),
         );
@@ -526,26 +561,29 @@ impl MCPStore {
     /// lands only if nothing wrote the key since it was read. The claim is
     /// persisted processing state — a crash after it leaves a recoverable
     /// marker whose premise tells recovery whether the op can act.
+    /// `premise` was already read (and budgeted) by the caller: a claim never
+    /// re-reads it.
     async fn claim_service_event(
         &self,
         key: &str,
         value: &Value,
         revision: &Revision,
+        premise: Value,
     ) -> Option<(Value, Revision)> {
-        let premise = match self.binding_premise().await {
-            Ok(premise) => premise,
-            Err(error) => {
-                tracing::warn!("[STORE] service event {key} premise unreadable, skipped: {error}");
-                return None;
-            }
-        };
         let mut claimed = value.clone();
         if let Some(object) = claimed.as_object_mut() {
             object.insert(
                 "claim_unix_ms".to_string(),
                 serde_json::json!(chrono::Utc::now().timestamp_millis()),
             );
-            object.insert("claim_premise".to_string(), premise);
+            // Recovery keeps the ORIGINAL request's premise: an interrupted
+            // claim re-claims against the bindings its request first locked.
+            // Re-reading here would silently adopt whatever a rebind put in
+            // place during the interruption — exactly the newer state the
+            // stale check exists to refuse.
+            object
+                .entry("claim_premise".to_string())
+                .or_insert(premise);
         }
         match self
             .kv()
@@ -563,36 +601,54 @@ impl MCPStore {
         }
     }
 
-    /// Fingerprint of every service's binding state: definition revision plus
-    /// the revision of each declared scope. A claim stores it; recovery
-    /// compares it against the current state to tell "the op never completed"
-    /// (unchanged — safe to re-execute) from "the world moved on" (changed —
-    /// the undecided request must not act on the newer bindings).
-    /// ponytail: an identical re-declaration keeps the descriptor revision,
-    /// so it is indistinguishable from "never re-declared"; closing that
-    /// corner needs a per-binding write generation.
-    async fn binding_premise(&self) -> Result<Value> {
+    /// Fingerprint of the bindings an op actually reads and writes: the
+    /// definition revision plus, per declared scope, its descriptor revision
+    /// and write generation. A claim stores it; recovery compares it against
+    /// the current state to tell "the op never completed" (unchanged — safe
+    /// to re-execute) from "the world moved on" (changed — the undecided
+    /// request must not act on the newer bindings). Generation, not
+    /// revision, is the load-bearing field: a revision restarts at 1 when a
+    /// binding is deleted and re-declared, a generation never does.
+    pub(crate) async fn binding_premise(&self, filter: PremiseScope) -> Result<Value> {
         let config = self.show_config_entry().await?;
         let mut entries: Vec<Value> = config
             .mcp_servers
             .iter()
+            .filter(|(name, _)| match &filter {
+                PremiseScope::Config | PremiseScope::ConfigScope(_) => true,
+                PremiseScope::Service(wanted) => *name == wanted,
+                PremiseScope::Binding { service, .. } => *name == service,
+            })
             .map(|(name, server)| {
                 let scopes = server.scopes();
-                let mut declared: Vec<(String, u64)> = scopes
+                let mut declared: Vec<(String, Value)> = scopes
                     .agents
                     .iter()
                     .map(|(agent_id, descriptor)| {
-                        (format!("agent:{agent_id}"), descriptor.revision.max(1))
+                        let scope = ScopeRef::Agent {
+                            agent_id: agent_id.clone(),
+                        };
+                        (scope_tag(&scope), scope_entry(&scope, descriptor))
                     })
                     .collect();
                 if let Some(store) = scopes.store.as_ref() {
-                    declared.push(("store".to_string(), store.revision.max(1)));
+                    declared.push(("store".to_string(), scope_entry(&ScopeRef::Store, store)));
                 }
-                declared.sort();
+                declared.sort_by(|a, b| a.0.cmp(&b.0));
+                // Scope ops lock just the binding they target; a descriptor
+                // bump on a sibling scope must not invalidate their claim.
+                if let PremiseScope::Binding { scope, .. } = &filter {
+                    let tag = scope_tag(scope);
+                    declared.retain(|(tag_entry, _)| tag_entry == &tag);
+                }
+                if let PremiseScope::ConfigScope(scope) = &filter {
+                    let tag = scope_tag(scope);
+                    declared.retain(|(tag_entry, _)| tag_entry == &tag);
+                }
                 serde_json::json!({
                     "service": name,
                     "definition": server.definition_revision(),
-                    "scopes": declared,
+                    "scopes": declared.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>(),
                 })
             })
             .collect();
@@ -614,21 +670,69 @@ impl MCPStore {
                 if let Some(object) = tombstone.as_object_mut() {
                     object.insert("outcome".to_string(), serde_json::json!("applied"));
                 }
+                let mut tombstone_error = None;
+                for _ in 0..2 {
+                    match self
+                        .kv()
+                        .compare_and_put_entity_revision(
+                            SERVICE_EVENTS,
+                            key,
+                            &revision,
+                            tombstone.clone(),
+                        )
+                        .await
+                    {
+                        Ok(Some(_)) => {
+                            self.cleanup_terminal_event(key).await;
+                            return;
+                        }
+                        // The claim was taken over while we executed. Our op
+                        // ran, but the takeover's premise now sees changed
+                        // state and closes the event stale — conservative, and
+                        // it never replays our op against the newer bindings.
+                        Ok(None) => {
+                            tracing::warn!(
+                                "[STORE] service event {key} executed but its claim was taken over; the new holder owns the outcome"
+                            );
+                            return;
+                        }
+                        Err(error) => tombstone_error = Some(error),
+                    }
+                }
+                let error = tombstone_error.expect("the loop runs at least once");
+                // The op already EXECUTED; a persistently failing tombstone
+                // must not leave the claim in a state recovery would read as
+                // "never ran" (the premise still matches only if the op had no
+                // effect — for a completed unbind it cannot). Stamp the
+                // executed decision into the queue, claim-fenced: scans then
+                // only backfill and clean up, they never re-execute.
+                let mut stamped = tombstone.clone();
+                stamp_decided_outcome(
+                    &mut stamped,
+                    "applied",
+                    FailureCode::Internal,
+                    "the op completed; its confirmation was not writable at first and is retried by recovery",
+                    value
+                        .get("attempts")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    chrono::Utc::now().timestamp_millis(),
+                );
                 match self
                     .kv()
-                    .compare_and_put_entity_revision(SERVICE_EVENTS, key, &revision, tombstone)
+                    .compare_and_put_entity_revision(SERVICE_EVENTS, key, &revision, stamped)
                     .await
                 {
                     Ok(Some(_)) => self.cleanup_terminal_event(key).await,
-                    // The claim was taken over while we executed. Our op ran,
-                    // but the takeover's premise now sees changed state and
-                    // closes the event stale — conservative, and it never
-                    // replays our op against the newer bindings.
                     Ok(None) => tracing::warn!(
                         "[STORE] service event {key} executed but its claim was taken over; the new holder owns the outcome"
                     ),
-                    Err(error) => tracing::warn!(
-                        "[STORE] service event {key} applied but the tombstone failed: {error}"
+                    // Even the stamp failed: the claim stays durable. If the
+                    // op changed any binding it locked, the expired lease hits
+                    // the premise mismatch and closes the event stale — an
+                    // executed op is never re-run.
+                    Err(stamp_error) => tracing::warn!(
+                        "[STORE] service event {key} applied but its outcome stayed unwritable (tombstone: {error}; stamp: {stamp_error}); the claim premise drives recovery"
                     ),
                 }
             }
@@ -747,12 +851,15 @@ impl MCPStore {
         }
         // Transient within budget: keep the event queued; the pending value
         // itself carries the failure so waiters and inspectors see progress.
-        // The claim is dropped — the retry re-claims with a fresh premise
-        // against whatever state is current then.
+        // The ORIGINAL claim premise stays: the retry must act on the
+        // bindings the request first locked, not on whatever a backoff-window
+        // rebind put in place (dropping the premise here silently adopted the
+        // rebound binding as the request's target). Only the lease stamp is
+        // dropped — the retry re-claims right away instead of waiting out a
+        // dead holder's lease.
         let mut retried = value.clone();
         if let Some(object) = retried.as_object_mut() {
             object.remove("claim_unix_ms");
-            object.remove("claim_premise");
             object.insert("attempts".to_string(), serde_json::json!(attempts));
             object.insert("last_error_code".to_string(), serde_json::json!(error.code()));
             object.insert(
@@ -898,6 +1005,7 @@ impl MCPStore {
                         self,
                         event_name(value)?,
                         &event_field(value, "scope")?,
+                        value.get("claim_premise"),
                     )
                     .await?;
             }
@@ -961,6 +1069,80 @@ fn event_field<T: DeserializeOwned>(value: &Value, field: &str) -> Result<T> {
     })?;
     serde_json::from_value(raw)
         .map_err(|error| Error::new(FailureCode::InvalidInput, error.to_string()))
+}
+
+/// Which bindings an op actually reads and writes — the premise records
+/// only those, so an unrelated service added meanwhile does not
+/// invalidate a pending unbind it never touches.
+pub(crate) enum PremiseScope {
+    /// add/update/remove: the target service's whole descriptor set.
+    Service(String),
+    /// declare_scope/remove_scope: just the target binding.
+    Binding { service: String, scope: ScopeRef },
+    /// reset_scope: every service's binding for this scope.
+    ConfigScope(ScopeRef),
+    /// reset_config: everything.
+    Config,
+}
+
+pub(crate) fn premise_filter(op: &str, value: &Value) -> Result<PremiseScope> {
+    match op {
+        "add" | "update" | "remove" => Ok(PremiseScope::Service(event_name(value)?.to_string())),
+        "declare_scope" | "remove_scope" => Ok(PremiseScope::Binding {
+            service: event_name(value)?.to_string(),
+            scope: event_field(value, "scope")?,
+        }),
+        "reset_scope" => Ok(PremiseScope::ConfigScope(event_field(value, "scope")?)),
+        "reset_config" => Ok(PremiseScope::Config),
+        other => Err(Error::new(
+            FailureCode::InvalidInput,
+            format!("unknown service event op: {other}"),
+        )),
+    }
+}
+
+/// Stable string form of a scope: the premise entry tag and the
+/// generation-counter key suffix.
+pub(crate) fn scope_tag(scope: &ScopeRef) -> String {
+    match scope {
+        ScopeRef::Store => "store".to_string(),
+        ScopeRef::Agent { agent_id } => format!("agent:{agent_id}"),
+    }
+}
+
+fn scope_entry(scope: &ScopeRef, descriptor: &ScopeDescriptor) -> Value {
+    serde_json::json!({
+        "scope": scope_tag(scope),
+        "generation": descriptor.generation,
+        "revision": descriptor.revision.max(1),
+    })
+}
+
+/// The generation the request locked for one binding, from its claim
+/// premise. `None` when the premise does not cover the binding (an event
+/// claimed before this premise format existed) — the remove then proceeds
+/// without the generation fence, still CAS-committed.
+pub(crate) fn premise_generation(
+    premise: &Value,
+    service_name: &str,
+    scope: &ScopeRef,
+) -> Option<u64> {
+    let tag = scope_tag(scope);
+    premise.as_array()?.iter().find_map(|entry| {
+        if entry.get("service").and_then(Value::as_str) != Some(service_name) {
+            return None;
+        }
+        entry
+            .get("scopes")?
+            .as_array()?
+            .iter()
+            .find_map(|declared| {
+                if declared.get("scope").and_then(Value::as_str) != Some(tag.as_str()) {
+                    return None;
+                }
+                declared.get("generation").and_then(Value::as_u64)
+            })
+    })
 }
 
 /// Rebuild the initiator-facing error from a dead-letter record: the original
