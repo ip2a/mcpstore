@@ -117,9 +117,6 @@ pub(super) async fn gateway_start(
     let _launch = state.gateway_launch.lock().await;
     let options = gateway_options(&state, &query)?;
     let descriptor = options.launch_descriptor();
-    let exe = std::env::current_exe().map_err(|error| {
-        ApiError::internal(format!("Failed to locate the mcpstore executable: {error}"))
-    })?;
 
     // A live child is never replaced: the start resolves against its
     // daemon-owned backend, hot-adding any requested scope the launch does
@@ -193,70 +190,16 @@ pub(super) async fn gateway_start(
         ));
     }
 
-    let upstream_url = match gateway_upstream_url(&state) {
-        Ok(url) => url,
-        Err(error) => {
-            set_gateway_boot(&state, GatewayBoot::failed(error.message().to_string()))?;
-            return Err(error);
-        }
-    };
-    if let Err(error) = ensure_gateway_backend(&state, &options).await {
-        set_gateway_boot(&state, GatewayBoot::failed(error.message().to_string()))?;
-        return Err(error);
-    }
-
-    set_gateway_boot(&state, GatewayBoot::new(GatewayBootPhase::Spawning))?;
-    let mut command = tokio::process::Command::new(exe);
-    command
-        .arg("gateway")
-        .args(["--host", &options.host])
-        .args(["--port", &options.port.to_string()])
-        .args(["--path", &options.path])
-        .args(["--upstream-url", &upstream_url])
-        .env("MCPSTORE_GATEWAY_TOKEN", state.gateway_token.as_str());
-
-    let mut child = match command.stderr(Stdio::piped()).kill_on_drop(true).spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            let api_error = ApiError::invalid_request(format!(
-                "Failed to start gateway child process: {error}"
-            ));
-            set_gateway_boot(&state, GatewayBoot::failed(api_error.message().to_string()))?;
-            return Err(api_error);
-        }
-    };
-    let pid = child.id().unwrap_or_default();
-    let stderr = child.stderr.take();
-    let probe_host = match options.host.as_str() {
-        "0.0.0.0" => "127.0.0.1",
-        "::" => "::1",
-        value => value,
-    };
-    let calls_url = format!("http://{probe_host}:{}/calls", options.port);
-    let projection_url = format!("http://{probe_host}:{}/projection", options.port);
-    state
+    // Cold start shares the ensure path's spawn (backend selection plus the
+    // per-scope mount verification), then reports acceptance; readiness is
+    // supervised in the background either way.
+    start_gateway_locked(&state, &options).await?;
+    let pid = state
         .gateway
         .lock()
         .map_err(|_| ApiError::invalid_request("Gateway status unavailable"))?
-        .replace(GatewayProcess {
-            pid,
-            calls_url,
-            projection_url,
-            descriptor: descriptor.clone(),
-            summary: gateway_summary(&options),
-            child,
-        });
-
-    if let Some(stderr) = stderr {
-        spawn_gateway_stderr_reader(Arc::clone(&state), pid, stderr);
-    }
-    tokio::spawn(wait_for_gateway_ready(
-        Arc::clone(&state),
-        pid,
-        options.host.clone(),
-        options.port,
-    ));
-
+        .as_ref()
+        .map(|process| process.pid);
     let boot = current_gateway_boot(&state)?;
     let running = boot
         .as_ref()
@@ -361,12 +304,27 @@ async fn hot_ensure_scopes(state: &ApiState, options: &GatewayOptions) -> Result
         .ok_or_else(|| {
             ApiError::invalid_request("Gateway backend is not running; start the gateway first")
         })?;
+    ensure_launch_scopes(&runtime, options).await
+}
+
+/// Serve the launch's explicitly requested agent scopes on the selected
+/// runtime: every scope without a live mount is hot-added, and a mount that
+/// fails to build fails the request. A ready answer must mean the requested
+/// paths serve — a reused backend can be missing a scope whose mount was
+/// reclaimed (same-named client deactivated), and a fresh backend build
+/// skips scope mounts that fail; both would otherwise answer ready over a
+/// 404 path. Ledger-driven rebuilds of wired clients stay reconcile's
+/// business, not a launch failure.
+async fn ensure_launch_scopes(
+    runtime: &Arc<crate::commands::gateway_cmd::GatewayRuntime>,
+    options: &GatewayOptions,
+) -> Result<bool, ApiError> {
     // The generic mount's scope is fixed for the launch: a running proxy
     // cannot swap it. Dedicated agent mounts below are hot-addable.
     if runtime.generic_scope() != &options.scope {
-        return Err(ApiError::invalid_request(format!(
-            "Gateway is running with a different generic scope; stop it and start again"
-        )));
+        return Err(ApiError::invalid_request(
+            "Gateway is running with a different generic scope; stop it and start again",
+        ));
     }
     let mut changed = false;
     for agent_id in &options.agent_scopes {
@@ -565,8 +523,29 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
     let exe = std::env::current_exe().map_err(|error| {
         ApiError::internal(format!("Failed to locate the mcpstore executable: {error}"))
     })?;
-    let upstream_url = gateway_upstream_url(state)?;
-    ensure_gateway_backend(state, options).await?;
+    let upstream_url = match gateway_upstream_url(state) {
+        Ok(url) => url,
+        Err(error) => {
+            let _ = set_gateway_boot(state, GatewayBoot::failed(error.message().to_string()));
+            return Err(error);
+        }
+    };
+    let runtime = match ensure_gateway_backend(state, options).await {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let _ = set_gateway_boot(state, GatewayBoot::failed(error.message().to_string()));
+            return Err(error);
+        }
+    };
+    // The launch promised its agent scopes: verify each on the selected
+    // runtime before the proxy serves. A reused backend can be missing a
+    // scope whose mount was reclaimed, and a fresh backend build skips scope
+    // mounts that fail — both must surface as a real error, not a ready
+    // answer over a 404 path.
+    ensure_launch_scopes(&runtime, options).await.map_err(|error| {
+        let _ = set_gateway_boot(state, GatewayBoot::failed(error.message().to_string()));
+        error
+    })?;
     set_gateway_boot(state, GatewayBoot::new(GatewayBootPhase::Spawning))?;
     let mut command = tokio::process::Command::new(exe);
     command

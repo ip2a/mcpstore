@@ -946,6 +946,238 @@ async fn gateway_deactivation_reclaims_same_name_scope_paths_inner() -> TestResu
 
 #[cfg(unix)]
 #[tokio::test]
+async fn gateway_restart_boundary_first_request_serves_the_requested_scope() -> TestResult {
+    run_test_with_timeout(
+        "gateway_restart_boundary_first_request_serves_the_requested_scope",
+        gateway_restart_boundary_first_request_serves_the_requested_scope_inner(),
+    )
+    .await
+}
+
+/// The stop/ensure boundary: stopping the proxy deliberately keeps the
+/// daemon-owned backend, and the backend reuse must not answer the first
+/// ensure for a reclaimed scope with a ready over its 404 path. From the
+/// deactivated fork, an identical re-launch must spawn a NEW proxy whose
+/// first catalog already serves the scope.
+#[cfg(unix)]
+async fn gateway_restart_boundary_first_request_serves_the_requested_scope_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    for (name, agent, label) in [
+        ("claude-svc", "claude", "CLAUDE"),
+        ("control-svc", "control", "CONTROL"),
+    ] {
+        assert_success(
+            &run_cli(&fixture_add_agent_args(
+                &config_path,
+                name,
+                agent,
+                &[("MCPSTORE_FIXTURE_LABEL", label.to_string())],
+            )),
+            &format!("add {name}"),
+        );
+    }
+    let daemon =
+        TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
+            .await?;
+    daemon.seed_wired_ledger(&["claude", "control"])?;
+    daemon
+        .connect_service("claude-svc", "scope=agent&agent_id=claude")
+        .await?;
+    daemon
+        .connect_service("control-svc", "scope=agent&agent_id=control")
+        .await?;
+    let gateway_child = spawn_gateway(
+        &daemon,
+        &["--agent-scopes".to_string(), "claude".to_string()],
+    )
+    .await?;
+    let mount_url = |path: &str| format!("http://127.0.0.1:{}/mcp{path}", gateway_child.port);
+    let claude_client = connect_http_client(&mount_url("/claude")).await?;
+    let control_client = connect_http_client(&mount_url("/control")).await?;
+    assert_eq!(call_greet(&claude_client, "A").await?, "CLAUDE: Hello, A!");
+
+    // Reach the deactivated fork: both wired clients go away and stay away.
+    for agent in ["control", "claude"] {
+        let response = daemon.set_client_activation(agent, false).await?;
+        assert!(
+            response["error"].is_null(),
+            "deactivate {agent} failed: {response}"
+        );
+        wait_for_catalog_status(&mount_url(&format!("/{agent}")), StatusCode::NOT_FOUND).await?;
+    }
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let status = catalog_status(&mount_url("/claude")).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "fork must be a 404");
+
+    // Stop the proxy before any hot-add, then re-launch with identical
+    // parameters. The retained backend answers the ensure; the requested
+    // scope must be rebuilt onto it before the NEW proxy serves.
+    let old_pid: u64 = reqwest::Client::new()
+        .get(format!(
+            "{}/gateway/status?port={}",
+            daemon.core_url(),
+            gateway_child.port
+        ))
+        .send()
+        .await?
+        .json::<serde_json::Value>()
+        .await?["data"]["pid"]
+        .as_u64()
+        .expect("status reports a pid");
+    reqwest::Client::new()
+        .post(format!("{}/gateway/stop", daemon.core_url()))
+        .send()
+        .await?
+        .error_for_status()?;
+    let status: serde_json::Value = reqwest::Client::new()
+        .get(format!(
+            "{}/gateway/status?port={}",
+            daemon.core_url(),
+            gateway_child.port
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(status["data"]["running"], false, "the proxy must be stopped");
+    let ensure = reqwest::Client::new()
+        .post(format!(
+            "{}/gateway/ensure?scope=agent&agent_id=claude&port={}",
+            daemon.core_url(),
+            gateway_child.port
+        ))
+        .send()
+        .await?;
+    let status = ensure.status();
+    let body = ensure.text().await.unwrap_or_default();
+    assert!(
+        status.is_success(),
+        "identical re-launch failed: {status} {body}"
+    );
+    let ensure: serde_json::Value = serde_json::from_str(&body)?;
+    let new_pid = ensure["data"]["pid"].as_u64().expect("ensure reports a pid");
+    assert_ne!(
+        new_pid, old_pid,
+        "a stopped proxy must be replaced, not resumed"
+    );
+    let (status, catalog) = fs_catalog(&mount_url("/claude"), None).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the new proxy's first request must already serve the scope"
+    );
+    assert!(
+        catalog["binding"]["client_id"].is_null(),
+        "the rebuilt mount must be caller-less: {catalog}"
+    );
+    let client = connect_http_client(&mount_url("/claude")).await?;
+    assert_eq!(call_greet(&client, "R").await?, "CLAUDE: Hello, R!");
+    client.cancel().await?;
+    let ledger: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(temp_dir.join("gateway-wired.json"))?)?;
+    assert!(
+        ledger["entries"]
+            .as_array()
+            .is_some_and(|entries| entries.is_empty()),
+        "the re-launch must not touch the ledger: {ledger}"
+    );
+
+    claude_client.cancel().await?;
+    control_client.cancel().await?;
+    let _ = gateway_child.shutdown().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_colliding_scope_fails_the_first_fresh_launch() -> TestResult {
+    run_test_with_timeout(
+        "gateway_colliding_scope_fails_the_first_fresh_launch",
+        gateway_colliding_scope_fails_the_first_fresh_launch_inner(),
+    )
+    .await
+}
+
+/// A fresh backend build skips scope mounts it cannot build (a downstream
+/// tool colliding with a management tool). The first explicit launch for
+/// that scope must report the collision instead of answering ready over the
+/// missing path; without the collided surface the same scope builds and
+/// serves.
+#[cfg(unix)]
+async fn gateway_colliding_scope_fails_the_first_fresh_launch_inner() -> TestResult {
+    use reqwest::StatusCode;
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_agent_args(
+            &config_path,
+            "hotfail-svc",
+            "hotfail",
+            &[
+                ("MCPSTORE_FIXTURE_LABEL", "HOTFAIL".to_string()),
+                ("MCPSTORE_FIXTURE_ROUTE_TOOL", "1".to_string()),
+            ],
+        )),
+        "add hotfail-svc",
+    );
+    let daemon =
+        TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
+            .await?;
+    daemon
+        .connect_service("hotfail-svc", "scope=agent&agent_id=hotfail")
+        .await?;
+    let port = reserve_local_port();
+    // No proxy is up: this ensure builds a fresh backend, whose build skips
+    // the colliding mount. The launch must fail on the very first request.
+    let ensure = reqwest::Client::new()
+        .post(format!(
+            "{}/gateway/ensure?scope=agent&agent_id=hotfail&expose_tool=true&port={port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    let status = ensure.status();
+    let body = ensure.text().await.unwrap_or_default();
+    assert!(
+        !status.is_success(),
+        "a colliding scope must fail the launch, not answer ready: {body}"
+    );
+    assert!(
+        body.contains("collides"),
+        "the failure must name the collision: {body}"
+    );
+
+    // Control: without the collided surface the scope builds and serves.
+    let ensure = reqwest::Client::new()
+        .post(format!(
+            "{}/gateway/ensure?scope=agent&agent_id=hotfail&port={port}",
+            daemon.core_url()
+        ))
+        .send()
+        .await?;
+    assert!(
+        ensure.status().is_success(),
+        "plain ensure failed: {} {}",
+        ensure.status(),
+        ensure.text().await.unwrap_or_default()
+    );
+    let mount_url = format!("http://127.0.0.1:{port}/mcp/hotfail");
+    let (status, catalog) = fs_catalog(&mount_url, None).await?;
+    assert_eq!(status, StatusCode::OK, "hotfail catalog must serve");
+    assert!(
+        catalog["binding"]["client_id"].is_null(),
+        "the mount must be caller-less: {catalog}"
+    );
+    let client = connect_http_client(&mount_url).await?;
+    assert_eq!(call_greet(&client, "R").await?, "HOTFAIL: Hello, R!");
+    client.cancel().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn gateway_ledger_rebuild_takes_over_a_hot_added_scope_path() -> TestResult {
     run_test_with_timeout(
         "gateway_ledger_rebuild_takes_over_a_hot_added_scope_path",
