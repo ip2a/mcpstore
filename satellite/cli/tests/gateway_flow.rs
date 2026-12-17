@@ -666,6 +666,9 @@ async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inne
 
     let daemon = TestDaemon::start(&["--config-path".to_string(), config_path.display().to_string()])
         .await?;
+    // A non-empty ledger is the production state that arms reconcile pruning:
+    // any deployment that ever wired a client has one.
+    daemon.seed_wired_ledger("seed-client")?;
     daemon.connect_service("store-svc", "scope=store").await?;
     daemon.connect_service("agent-a", "scope=agent&agent_id=hot-a").await?;
     daemon.connect_service("agent-b", "scope=agent&agent_id=hot-b").await?;
@@ -675,7 +678,12 @@ async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inne
     assert_eq!(call_greet(&store_client, "Before").await?, "STORE: Hello, Before!");
 
     let core_url = daemon.core_url();
-    let probe_url = format!("{core_url}/health");
+    // Probe the proxy's /health: it forwards to the runtime's mount-reading
+    // health route, so a wedged hot-add freezes the probe too. The daemon's
+    // own liveness route does not touch the mount registry and would keep
+    // answering through the deadlock.
+    let probe_url = format!("http://127.0.0.1:{}/health", gateway_child.port);
+    let watchdog_url = probe_url.clone();
     let health_failures: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let probes = Arc::new(AtomicU64::new(0));
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
@@ -692,7 +700,7 @@ async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inne
                 _ = stop_rx.changed() => break,
             }
             watchdog_probes.fetch_add(1, Ordering::SeqCst);
-            match client.get(&probe_url).send().await {
+            match client.get(&watchdog_url).send().await {
                 Ok(response) if response.status().is_success() => {}
                 Ok(response) => watchdog_failures
                     .lock()
@@ -752,28 +760,57 @@ async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inne
     );
     assert_eq!(call_greet(&store_client, "Final").await?, "STORE: Hello, Final!");
 
-    // Sustained live traffic while the watchdog watches: the face must keep
-    // serving well past the hot-add storm, not just answer one last call.
-    for beat in 0..6 {
+    // The projection list counts every served mount: generic + both hot scopes.
+    let served = reqwest::Client::new()
+        .get(&probe_url)
+        .send()
+        .await?
+        .json::<serde_json::Value>()
+        .await?;
+    assert_eq!(
+        served["data"]["mounts"].as_u64(),
+        Some(4),
+        "projection must cover generic + wired seed + both hot scopes: {served}"
+    );
+
+    // Sustained live traffic spanning more than one reconciliation interval:
+    // the ledger diff must not prune runtime-owned hot scopes.
+    for beat in 0..7 {
         assert_eq!(
             call_greet(&store_client, &format!("Beat{beat}")).await?,
             format!("STORE: Hello, Beat{beat}!")
         );
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    assert_eq!(call_greet(&agent_a_client, "PostTick").await?, "AGENTA: Hello, PostTick!");
+    assert_eq!(call_greet(&agent_b_client, "PostTick").await?, "AGENTB: Hello, PostTick!");
 
     stop_tx.send(true).ok();
     watchdog.await.ok();
     let failures = health_failures.lock().expect("watchdog lock").clone();
     let probe_count = probes.load(Ordering::SeqCst);
     assert!(
-        probe_count >= 3,
+        probe_count >= 6,
         "watchdog barely ran ({probe_count} probes); scenario not exercised"
     );
     assert!(
         failures.is_empty(),
         "daemon face stalled during hot-add ({probe_count} probes): {failures:?}"
     );
+
+    // Proxy cold start on the same port (production restarts keep the
+    // configured port): the backend runtime's launch contract still matches,
+    // so the fresh proxy serves the ensured scopes without another ensure.
+    let proxy_port = gateway_child.port;
+    let _ = gateway_child.shutdown().await;
+    let gateway_child = spawn_gateway_on(&daemon, proxy_port, &[]).await?;
+    let mount_url = |path: &str| format!("http://127.0.0.1:{}/mcp{path}", gateway_child.port);
+    let store_client = connect_http_client(&mount_url("")).await?;
+    let agent_a_client = connect_http_client(&mount_url("/hot-a")).await?;
+    let agent_b_client = connect_http_client(&mount_url("/hot-b")).await?;
+    assert_eq!(call_greet(&store_client, "Reborn").await?, "STORE: Hello, Reborn!");
+    assert_eq!(call_greet(&agent_a_client, "Reborn").await?, "AGENTA: Hello, Reborn!");
+    assert_eq!(call_greet(&agent_b_client, "Reborn").await?, "AGENTB: Hello, Reborn!");
 
     agent_a_client.cancel().await?;
     agent_b_client.cancel().await?;
@@ -1896,12 +1933,31 @@ struct TestDaemon {
     child: tokio::process::Child,
     /// Where the daemon's HTTP API listens.
     core: std::net::SocketAddr,
+    /// Directory holding the daemon's mcp.json / config.toml / gateway ledger.
+    data_dir: PathBuf,
 }
 
 impl TestDaemon {
     /// The base URL of the daemon's HTTP API.
     fn core_url(&self) -> String {
         format!("http://{}", self.core)
+    }
+
+    /// Seed the gateway wired ledger with one activated client. Production
+    /// runs reconcile actively once the ledger exists; a missing ledger file
+    /// keeps every mount unchanged and would hide prune regressions.
+    fn seed_wired_ledger(&self, client_id: &str) -> std::io::Result<()> {
+        let ledger = self.data_dir.join("gateway-wired.json");
+        std::fs::write(
+            &ledger,
+            serde_json::json!({
+                "entries": [{
+                    "client_id": client_id,
+                    "applied_at_unix_ms": 0,
+                }]
+            })
+            .to_string(),
+        )
     }
 
     async fn start(
@@ -1957,7 +2013,11 @@ impl TestDaemon {
                 .await
                 .is_ok_and(|response| response.status().is_success())
             {
-                return Ok(std::sync::Arc::new(Self { child, core }));
+                return Ok(std::sync::Arc::new(Self {
+                    child,
+                    core,
+                    data_dir: dir.to_path_buf(),
+                }));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

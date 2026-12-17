@@ -256,6 +256,13 @@ impl GatewayRuntime {
             mounts,
             projections,
             generic_path,
+            ensured_scopes: std::sync::RwLock::new(
+                options
+                    .agent_scopes
+                    .iter()
+                    .map(|agent_id| agent_mount_path(agent_id))
+                    .collect(),
+            ),
             update: tokio::sync::Mutex::new(()),
         });
         let projection_watch = tokio::spawn(projection_watch::run(Arc::clone(&mounts), feed, membership));
@@ -331,6 +338,13 @@ impl GatewayRuntime {
         drop(map);
         eprintln!("[GATEWAY] mounted {path} (hot)");
         publish_projections(&self.mounts.mounts, &self.mounts.projections)?;
+        // Record the scope as runtime-owned while still holding the update
+        // lock, so the next reconciliation tick cannot prune the fresh mount.
+        self.mounts
+            .ensured_scopes
+            .write()
+            .map_err(|_| err("gateway scope registry unavailable; cannot keep the mount"))?
+            .insert(path.clone());
         Ok(())
     }
 
@@ -736,11 +750,18 @@ struct MountReconciler {
     mounts: Arc<std::sync::RwLock<std::collections::HashMap<String, LiveMount>>>,
     projections: Arc<std::sync::RwLock<ProjectionMounts>>,
     generic_path: String,
+    /// Agent-scope mounts this runtime owns by contract (launch scopes plus
+    /// hot-added ones). Not ledger-backed, so the ledger diff must never
+    /// prune them.
+    ensured_scopes: std::sync::RwLock<std::collections::BTreeSet<String>>,
     update: tokio::sync::Mutex<()>,
 }
 
 impl MountReconciler {
     async fn apply(&self, state: &client_wire::WiredState) {
+        // Snapshot the runtime-owned paths before awaiting: the guard never
+        // spans the reconciliation work.
+        let keep = self.retain_paths();
         reconcile_once(
             &self.store,
             &self.options,
@@ -748,9 +769,19 @@ impl MountReconciler {
             state,
             &self.mounts,
             &self.projections,
-            &self.generic_path,
+            &keep,
         )
         .await;
+    }
+
+    /// Paths reconciliation must never prune: the generic mount plus every
+    /// ensured agent scope.
+    fn retain_paths(&self) -> std::collections::HashSet<String> {
+        let mut keep = std::collections::HashSet::from([self.generic_path.clone()]);
+        if let Ok(scopes) = self.ensured_scopes.read() {
+            keep.extend(scopes.iter().cloned());
+        }
+        keep
     }
 }
 
@@ -789,9 +820,9 @@ async fn reconcile_once(
     state: &client_wire::WiredState,
     mounts: &Arc<std::sync::RwLock<std::collections::HashMap<String, LiveMount>>>,
     projections: &Arc<std::sync::RwLock<ProjectionMounts>>,
-    generic_path: &str,
+    keep: &std::collections::HashSet<String>,
 ) {
-    let (adds, rebuilds, removes, warnings) = plan_mount_changes(mounts, state, generic_path);
+    let (adds, rebuilds, removes, warnings) = plan_mount_changes(mounts, state, keep);
     for warning in &warnings {
         eprintln!("[GATEWAY] {warning}");
     }
@@ -859,7 +890,7 @@ type MountPlan = (
 fn plan_mount_changes(
     mounts: &Arc<std::sync::RwLock<std::collections::HashMap<String, LiveMount>>>,
     state: &client_wire::WiredState,
-    generic_path: &str,
+    keep: &std::collections::HashSet<String>,
 ) -> MountPlan {
     let mut adds = Vec::new();
     let mut rebuilds = Vec::new();
@@ -888,8 +919,9 @@ fn plan_mount_changes(
         ledger_paths.insert(path);
     }
     for path in running.keys() {
-        // The generic `/mcp` mount is not ledger-backed; never prune it.
-        if path == generic_path {
+        // Runtime-owned mounts (the generic mount and ensured agent scopes)
+        // are not ledger-backed; never prune them.
+        if keep.contains(path) {
             continue;
         }
         if !ledger_paths.contains(path) {
@@ -1027,7 +1059,11 @@ mod tests {
         mounts: &std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, LiveMount>>>,
         entries: Vec<client_wire::WiredEntry>,
     ) -> MountPlan {
-        plan_mount_changes(mounts, &WiredState { entries }, "/mcp")
+        plan_mount_changes(
+            mounts,
+            &WiredState { entries },
+            &std::collections::HashSet::from(["/mcp".to_string()]),
+        )
     }
 
     #[test]
@@ -1103,6 +1139,22 @@ mod tests {
         assert!(warnings.is_empty());
 
         let (adds, rebuilds, removes, warnings) = plan_of(&mounts, vec![]);
+        assert!(adds.is_empty() && rebuilds.is_empty() && warnings.is_empty());
+        assert_eq!(removes, ["/mcp/agent-a"]);
+    }
+
+    #[test]
+    fn plan_spares_runtime_owned_scopes_absent_from_the_ledger() {
+        // A hot-added scope mount (/mcp/hot-a) with no ledger record lives
+        // alongside a wired client mount: runtime-owned paths survive the
+        // ledger diff, unknown client mounts still prune.
+        let mounts = running_with(&[entry("agent-a", false), entry("hot-a", true)]);
+        let keep = std::collections::HashSet::from([
+            "/mcp".to_string(),
+            "/mcp/hot-a".to_string(),
+        ]);
+        let (adds, rebuilds, removes, warnings) =
+            plan_mount_changes(&mounts, &WiredState::default(), &keep);
         assert!(adds.is_empty() && rebuilds.is_empty() && warnings.is_empty());
         assert_eq!(removes, ["/mcp/agent-a"]);
     }
