@@ -144,6 +144,66 @@ impl StdioProcess {
         if let Some(sender) = self.shutdown.take() {
             let _ = sender.send(());
         }
+        // A disconnect must answer only after the process is really gone:
+        // the watcher reaps after the kill, wait for it (bounded — a wedged
+        // child cannot hang the caller).
+        await_exit(&self.exited, std::time::Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(unix)]
+fn kill_stdio_child(pid: u32) {
+    // SIGKILL cannot be caught or deferred, so a cancelled or failed connect
+    // leaves no half-started service behind. The watcher task reaps the exit.
+    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+}
+
+/// Bounded wait for the watcher task to confirm the child exited.
+async fn await_exit(exited: &AtomicBool, cap: std::time::Duration) {
+    let deadline = std::time::Instant::now() + cap;
+    while !exited.load(Ordering::Acquire) {
+        if std::time::Instant::now() >= deadline {
+            tracing::debug!("stdio child did not exit within {cap:?}; giving up the reap wait");
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Kill (best-effort, by the pid captured at spawn) and bounded-await the
+/// watcher's exit confirmation. Failure paths only: after this returns, no
+/// child of the failed connect is still running.
+async fn reap_stdio_child(pid: Option<u32>, exited: &AtomicBool) {
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        kill_stdio_child(pid);
+    }
+    let _ = pid;
+    await_exit(exited, std::time::Duration::from_secs(2)).await;
+}
+
+/// Armed across the handshake await. The child is owned by the watcher task
+/// by then, so a connect that is cancelled mid-handshake — the caller's
+/// future dropped on timeout — would otherwise leave the process running:
+/// the guard kills it synchronously on drop, and the watcher's `wait()` then
+/// reaps the exit. Disarmed once the handshake succeeds and the process
+/// belongs to a live client.
+struct HandshakeGuard(Option<u32>);
+
+impl HandshakeGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for HandshakeGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            #[cfg(unix)]
+            kill_stdio_child(pid);
+            #[cfg(not(unix))]
+            tracing::debug!("stdio child {pid} left to the watcher (no direct kill on this platform)");
+        }
     }
 }
 
@@ -303,6 +363,7 @@ pub(super) async fn connect(
             .map_err(|message| {
                 crate::error::Error::new(crate::error::FailureCode::ConfigInvalid, message)
             })?;
+    let mut guard = HandshakeGuard(child_pid);
     let client = match rmcp::service::serve_client_with_lifecycle(
         handler,
         transport,
@@ -310,7 +371,10 @@ pub(super) async fn connect(
     )
     .await
     {
-        Ok(client) => client,
+        Ok(client) => {
+            guard.disarm();
+            client
+        }
         Err(err) => {
             // Give the child a moment to flush stderr before we snapshot it.
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -342,6 +406,10 @@ pub(super) async fn connect(
             // handshake codes survive); swap only the message for the
             // user-facing detail with the child's stderr tail.
             let classified = crate::transport::handshake_error(config.handshake_mode(), err);
+            // A failed connect must not leave the service process behind:
+            // kill and reap before the error surfaces, whether the handshake
+            // failed on a live process or the child crashed on its own.
+            reap_stdio_child(child_pid, &exited).await;
             return Err(
                 Error::new(classified.code(), detail).with_context(classified.context().clone())
             );

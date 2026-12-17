@@ -140,21 +140,61 @@ fn setup_scopes_redis_config_to_store_namespace() {
     assert_eq!(config.config["keyspace"], "tenant-a");
 }
 
-fn hanging_stdio_config() -> ServerConfig {
+/// A stdio config whose child hangs forever — but writes its own pid to
+/// `<fixture_dir>/child.pid` first, so a test can prove the process is
+/// really gone after a failed or cancelled connect.
+fn hanging_stdio_config(fixture_dir: &std::path::Path) -> ServerConfig {
+    std::fs::create_dir_all(fixture_dir).expect("create stdio hang fixture dir");
+    std::fs::write(
+        fixture_dir.join("hang.sh"),
+        "#!/bin/sh\necho $$ > child.pid\nexec sleep 60\n",
+    )
+    .expect("write hang fixture script");
     ServerConfig {
         url: None,
         command: Some("sh".to_string()),
-        args: vec!["-c".to_string(), "sleep 60".to_string()],
+        args: vec!["hang.sh".to_string()],
         env: HashMap::new(),
         headers: HashMap::new(),
         auth: Default::default(),
         auth_method: Default::default(),
         transport: Some("stdio".to_string()),
-        working_dir: None,
+        working_dir: Some(fixture_dir.display().to_string()),
         description: Some("hanging".to_string()),
         mcpstore: None,
         extra: Map::new(),
     }
+}
+
+/// Watchdog: poll until the process with this pid is gone or a zombie (the
+/// kill landed; only the watcher's reap is pending). Async on purpose — a
+/// blocking poll would starve the current-thread runtime and freeze the
+/// watcher that reaps the killed child. False = still alive after the
+/// window: the leak regression this guards against.
+#[cfg(unix)]
+async fn wait_for_child_exit(pid: u32) -> bool {
+    for _ in 0..100 {
+        let stat = tokio::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .await
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .unwrap_or_default();
+        if stat.is_empty() || stat.starts_with('Z') {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// Read the tracked child pid the hang fixture wrote.
+#[cfg(unix)]
+fn hanging_child_pid(fixture_dir: &std::path::Path) -> u32 {
+    let raw = std::fs::read_to_string(fixture_dir.join("child.pid"))
+        .expect("hang fixture wrote child.pid");
+    raw.trim().parse().expect("child.pid holds a pid")
 }
 
 fn stdio_config_with_lifecycle(
@@ -5159,7 +5199,7 @@ async fn connect_service_times_out_hanging_stdio_startup() {
         .add_service(
             "hanging",
             config_with_lifecycle(
-                hanging_stdio_config(),
+                hanging_stdio_config(&fixture_dir),
                 None,
                 Some(crate::config::RestartPolicy {
                     kind: crate::config::RestartPolicyKind::OnFailure,
@@ -5212,6 +5252,17 @@ async fn connect_service_times_out_hanging_stdio_startup() {
         state.recovery,
         crate::state::RecoveryState::Waiting { attempt: 1, .. }
     ));
+
+    // The timed-out connect cancelled the handshake; the spawned child must
+    // be gone, not left running behind the test.
+    #[cfg(unix)]
+    {
+        let child_pid = hanging_child_pid(&fixture_dir);
+        assert!(
+            wait_for_child_exit(child_pid).await,
+            "timed-out connect left the hang child {child_pid} running"
+        );
+    }
 
     std::fs::remove_dir_all(fixture_dir).ok();
 }
@@ -5292,6 +5343,10 @@ async fn connect_budget_cleanup_spares_a_completed_same_instance_attempt() {
         store.kernel.execution.pool.is_connected(instance_id).await,
         "a timed-out waiter must not disconnect the winner's connection"
     );
+    // Close the winner's connection before the test ends: the suite must not
+    // inherit a still-running service child from it.
+    store.disconnect_service(instance_id).await.unwrap();
+    assert!(!store.kernel.execution.pool.is_connected(instance_id).await);
     std::fs::remove_file(path).ok();
 }
 
@@ -5371,8 +5426,10 @@ async fn connect_budget_cleanup_waits_for_the_same_instance_gate() {
 async fn connect_budget_cleanup_gives_up_within_its_budget() {
     let store = budget_cleanup_store("test-budget-cleanup-bound");
     let path = store.config_manager().path().to_path_buf();
+    let hang_dir =
+        std::env::temp_dir().join(format!("mcpstore-hang-gate-{}", uuid::Uuid::new_v4()));
     store
-        .add_service("stuck", hanging_stdio_config())
+        .add_service("stuck", hanging_stdio_config(&hang_dir))
         .await
         .unwrap();
     let instance_id = store_instance_id("stuck");
@@ -5414,6 +5471,7 @@ async fn connect_budget_cleanup_gives_up_within_its_budget() {
     );
     drop(held);
     std::fs::remove_file(path).ok();
+    std::fs::remove_dir_all(hang_dir).ok();
 }
 
 /// The hard connect budget fires ahead of the inner handshake timeout and
@@ -5440,7 +5498,7 @@ async fn connect_hard_timeout_records_terminal_failure_within_budget() {
     })
     .unwrap();
     store
-        .add_service("hanging", hanging_stdio_config())
+        .add_service("hanging", hanging_stdio_config(&fixture_dir))
         .await
         .unwrap();
     let instance_id = store_instance_id("hanging");
@@ -5473,6 +5531,17 @@ async fn connect_hard_timeout_records_terminal_failure_within_budget() {
         !store.kernel.execution.pool.contains(instance_id).await,
         "the timed-out attempt must leave no pool entry behind"
     );
+
+    // The hard budget cancelled the handshake mid-flight; the spawned child
+    // must be dead, not orphaned past the test.
+    #[cfg(unix)]
+    {
+        let child_pid = hanging_child_pid(&fixture_dir);
+        assert!(
+            wait_for_child_exit(child_pid).await,
+            "hard-timeout connect left the hang child {child_pid} running"
+        );
+    }
 
     std::fs::remove_dir_all(fixture_dir).ok();
 }
