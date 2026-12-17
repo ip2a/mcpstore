@@ -11,6 +11,29 @@ use crate::store::prelude::*;
 use crate::store::PanelRole;
 
 const SERVICE_EVENTS: &str = "service_events";
+const SERVICE_EVENT_FAILURES: &str = "service_event_failures";
+/// Transient apply failures retry at most this many times (backoff
+/// 1/2/4/8s); then the event moves to `service_event_failures` carrying its
+/// last error. Deterministic rejections never retry at all.
+const EVENT_MAX_ATTEMPTS: u64 = 5;
+
+/// Transient-failure backoff for the nth failed attempt.
+fn retry_delay(attempts: u64) -> Duration {
+    Duration::from_secs(1u64 << attempts.saturating_sub(1).min(5)).min(Duration::from_secs(30))
+}
+
+/// Errors that can never succeed on retry: the request itself is invalid
+/// against current state (unknown service, undeclared scope, malformed config
+/// or event). Everything else — I/O, KV, internal — is transient.
+fn is_deterministic_rejection(error: &Error) -> bool {
+    matches!(
+        error.code(),
+        FailureCode::InvalidInput
+            | FailureCode::ServiceNotFound
+            | FailureCode::ConfigInvalid
+            | FailureCode::ConfigConflict
+    )
+}
 
 impl MCPStore {
     pub(crate) async fn enqueue_service_event(
@@ -60,22 +83,51 @@ impl MCPStore {
         if matches!(self.kernel.runtime.panel_role, PanelRole::ControlPanel) {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             loop {
-                let pending = self
-                    .kv()
-                    .get_entity(SERVICE_EVENTS, &key)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some();
-                if !pending {
-                    break;
+                match self.kv().get_entity(SERVICE_EVENTS, &key).await {
+                    // The event left the queue: applied, or closed with a
+                    // terminal outcome. The record disambiguates — a rejection
+                    // must reach the caller as the original business reason,
+                    // never as a wait timeout.
+                    Ok(None) => {
+                        return match self
+                            .kv()
+                            .get_entity(SERVICE_EVENT_FAILURES, &key)
+                            .await
+                            .ok()
+                            .flatten()
+                        {
+                            Some(record) => Err(event_outcome_error(&record)),
+                            None => Ok(()),
+                        };
+                    }
+                    Ok(Some(_)) | Err(_) => {}
                 }
                 if std::time::Instant::now() > deadline {
+                    // Still queued: honest timeout with the current progress,
+                    // so a caller can tell "slow" from "failing".
+                    let progress = self
+                        .kv()
+                        .get_entity(SERVICE_EVENTS, &key)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|value| {
+                            let attempts = value.get("attempts").and_then(Value::as_u64)?;
+                            let last = value.get("last_error_message").and_then(Value::as_str)?;
+                            Some(format!(
+                                "attempt {attempts}/{EVENT_MAX_ATTEMPTS}, last error: {last}"
+                            ))
+                        });
                     return Err(Error::new(
                         FailureCode::Internal,
-                        format!(
-                            "service event {key} not consumed within 2s: apply failed or consumer is not running"
-                        ),
+                        match progress {
+                            Some(progress) => {
+                                format!("service event {key} not consumed within 2s; {progress}")
+                            }
+                            None => format!(
+                                "service event {key} not consumed within 2s: apply failed or consumer is not running"
+                            ),
+                        },
                     ));
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -127,7 +179,10 @@ impl MCPStore {
     }
 
     async fn run_service_event_feed(&self) -> Result<()> {
-        // ponytail: failed keys are rescanned every second, no extra poller. Permanently failing events retry forever; add a dead-letter queue if that bites.
+        // ponytail: failed keys are rescanned every second, no extra poller.
+        // Deterministic rejections and budget-exhausted events move to
+        // service_event_failures (see record_event_outcome); only genuinely
+        // transient failures keep retrying.
         loop {
             match self.consume_service_events().await {
                 Ok(()) => {}
@@ -236,12 +291,92 @@ impl MCPStore {
                 return;
             }
         };
+        // Backoff not due yet: leave the event for a later drain tick.
+        if let Some(next_attempt) = value.get("next_attempt_unix_ms").and_then(Value::as_i64) {
+            if chrono::Utc::now().timestamp_millis() < next_attempt {
+                return;
+            }
+        }
         if let Err(error) = self.apply_service_event_value(&value).await {
-            tracing::warn!("[STORE] service event {key} left in place: {error}");
+            self.record_event_outcome(key, &value, &error).await;
             return;
         }
         if let Err(error) = self.kv().delete_entity(SERVICE_EVENTS, key).await {
             tracing::warn!("[STORE] service event {key} applied but not deleted: {error}");
+        }
+    }
+
+    /// Close out a failed apply. Deterministic rejections end the event
+    /// immediately with the original business reason (dead-letter record
+    /// first, then queue removal, so a waiter that sees the event gone can
+    /// always read why). Transient failures rewrite the queued event with
+    /// bounded-backoff bookkeeping until the budget runs out.
+    async fn record_event_outcome(&self, key: &str, value: &Value, error: &Error) {
+        let op = value.get("op").and_then(Value::as_str).unwrap_or("");
+        let service_name = value
+            .get("service_name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let attempts = value.get("attempts").and_then(Value::as_u64).unwrap_or(0) + 1;
+        let enqueued = value.get("enqueued_unix_ms").cloned().unwrap_or(Value::Null);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let rejection = is_deterministic_rejection(error);
+        if rejection || attempts >= EVENT_MAX_ATTEMPTS {
+            let record = serde_json::json!({
+                "op": op,
+                "service_name": service_name,
+                "outcome": if rejection { "rejected" } else { "exhausted" },
+                "error_code": error.code(),
+                "error_message": error.message(),
+                "attempts": attempts,
+                "enqueued_unix_ms": enqueued,
+                "finished_unix_ms": now_ms,
+            });
+            if let Err(record_error) =
+                self.kv()
+                    .put_entity(SERVICE_EVENT_FAILURES, key, record)
+                    .await
+            {
+                tracing::warn!(
+                    "[STORE] service event {key} closed but the record failed: {record_error}"
+                );
+            }
+            match self.kv().delete_entity(SERVICE_EVENTS, key).await {
+                Ok(_) => tracing::warn!(
+                    "[STORE] service event {key} closed as {} after {attempts} attempt(s): {}",
+                    if rejection { "rejected" } else { "exhausted" },
+                    error.message()
+                ),
+                Err(delete_error) => tracing::warn!(
+                    "[STORE] service event {key} closed but still queued: {delete_error}"
+                ),
+            }
+            return;
+        }
+        // Transient within budget: keep the event queued; the pending value
+        // itself carries the failure so waiters and inspectors see progress.
+        let mut retried = value.clone();
+        if let Some(object) = retried.as_object_mut() {
+            object.insert("attempts".to_string(), serde_json::json!(attempts));
+            object.insert("last_error_code".to_string(), serde_json::json!(error.code()));
+            object.insert(
+                "last_error_message".to_string(),
+                serde_json::json!(error.message()),
+            );
+            object.insert(
+                "next_attempt_unix_ms".to_string(),
+                serde_json::json!(now_ms + retry_delay(attempts).as_millis() as i64),
+            );
+        }
+        match self.kv().put_entity(SERVICE_EVENTS, key, retried).await {
+            Ok(()) => tracing::warn!(
+                "[STORE] service event {key} attempt {attempts}/{EVENT_MAX_ATTEMPTS} failed, retrying: {}",
+                error.message()
+            ),
+            Err(put_error) => tracing::warn!(
+                "[STORE] service event {key} attempt {attempts} failed: {}; bookkeeping also failed: {put_error}",
+                error.message()
+            ),
         }
     }
 
@@ -297,7 +432,7 @@ impl MCPStore {
             }
             other => {
                 return Err(Error::new(
-                    FailureCode::Internal,
+                    FailureCode::InvalidInput,
                     format!("unknown service event op: {other}"),
                 ));
             }
@@ -331,7 +466,7 @@ fn event_name(value: &Value) -> Result<&str> {
         .and_then(Value::as_str)
         .ok_or_else(|| {
             Error::new(
-                FailureCode::Internal,
+                FailureCode::InvalidInput,
                 "service event missing service_name".to_string(),
             )
         })
@@ -340,10 +475,32 @@ fn event_name(value: &Value) -> Result<&str> {
 fn event_field<T: DeserializeOwned>(value: &Value, field: &str) -> Result<T> {
     let raw = value.get(field).cloned().ok_or_else(|| {
         Error::new(
-            FailureCode::Internal,
+            FailureCode::InvalidInput,
             format!("service event missing {field}"),
         )
     })?;
     serde_json::from_value(raw)
-        .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))
+        .map_err(|error| Error::new(FailureCode::InvalidInput, error.to_string()))
+}
+
+/// Rebuild the initiator-facing error from a dead-letter record: the original
+/// business code and message for rejections, the budget story for exhaustion.
+fn event_outcome_error(record: &Value) -> Error {
+    let code = record
+        .get("error_code")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<FailureCode>(value).ok())
+        .unwrap_or(FailureCode::Internal);
+    let message = record
+        .get("error_message")
+        .and_then(Value::as_str)
+        .unwrap_or("service event closed without a recorded reason");
+    if record.get("outcome").and_then(Value::as_str) == Some("exhausted") {
+        Error::new(
+            code,
+            format!("service event apply exhausted its retry budget: {message}"),
+        )
+    } else {
+        Error::new(code, message.to_string())
+    }
 }

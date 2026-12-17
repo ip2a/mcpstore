@@ -7335,6 +7335,352 @@ mod scoped_contract {
         std::fs::remove_file(path).ok();
     }
 
+    /// RR-03 · T03: unbinding an already-unbound scope must return the original
+    /// business reason promptly, never the consumer's wait timeout.
+    #[tokio::test]
+    async fn repeat_unbind_returns_the_original_business_reason_without_a_consume_timeout() {
+        let path = temp_config_path();
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::from([("agent-1".to_string(), ScopeDescriptor::default())]),
+        };
+        let store = MCPStore::setup_with_options(store_options(Some(path.clone()))).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        let error = store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "repeat unbind stalled {:?}; the consume timeout masqueraded as the result",
+            started.elapsed()
+        );
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+        assert!(
+            error.message().contains("not declared"),
+            "unexpected rejection: {error}"
+        );
+        // First unbind preserved the definition.
+        assert!(store
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .is_some());
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · T03: a deterministically rejected event ends immediately —
+    /// nothing is left to replay, the outcome is queryable with the original
+    /// reason, later valid operations still apply, and a restart does not
+    /// revive the rejection.
+    #[tokio::test]
+    async fn rejected_unbind_event_terminates_replay_and_is_not_revived_on_restart() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("feed-reject-{}", uuid::Uuid::new_v4());
+        let options = |namespace: String| StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        };
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::from([("agent-1".to_string(), ScopeDescriptor::default())]),
+        };
+        let store = MCPStore::setup_with_options(options(namespace.clone())).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+        let error = store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+
+        // Terminal rejection: nothing pending, outcome queryable with the
+        // original business reason.
+        let pending = store
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        assert!(
+            pending.is_empty(),
+            "rejected event left in the replay queue: {pending:?}"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1, "rejection outcome not queryable");
+        let record = failures.values().next().unwrap();
+        assert_eq!(record["outcome"], "rejected");
+        assert_eq!(record["service_name"], "svc");
+        assert!(
+            record["error_message"]
+                .as_str()
+                .unwrap()
+                .contains("not declared"),
+            "dead-letter lost the original reason: {record}"
+        );
+
+        // A later valid operation still applies.
+        store
+            .declare_service_scope(
+                "svc",
+                &agent_scope("agent-2"),
+                ScopeDescriptor::default(),
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .unwrap()
+            .scopes
+            .agents
+            .contains_key("agent-2"));
+
+        // Restart: a fresh panel over the same store re-seeds from the flushed
+        // file and finds nothing to replay — the rejection stays dead.
+        drop(store);
+        let restarted = MCPStore::setup_with_options(options(namespace)).unwrap();
+        // The daemon's boot path: seed the registry from the flushed file.
+        restarted.load_from_config().await.unwrap();
+        let pending_after = restarted
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        assert!(
+            pending_after.is_empty(),
+            "restart revived pending events: {pending_after:?}"
+        );
+        let definition = restarted
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .unwrap();
+        assert!(definition.scopes.store.is_none());
+        assert!(definition.scopes.agents.contains_key("agent-1"));
+        assert!(definition.scopes.agents.contains_key("agent-2"));
+        let failures_after = restarted
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures_after.len(), 1);
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · T03: a transient apply failure backs off with bounded retries
+    /// and recovers once the environment heals — the event is not abandoned
+    /// and not rejected.
+    #[tokio::test]
+    async fn transient_apply_failure_backs_off_then_recovers_within_budget() {
+        let path = temp_config_path();
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(store_options(Some(path.clone()))).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+
+        // Freeze the flush target: the KV truth updates but the file flush
+        // fails, so the event stays pending with retry bookkeeping.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let mut patched = native_config(ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        });
+        patched.command = Some("fixture-command-patched".to_string());
+        // Scope edits go through scope APIs; update_service only takes the base config.
+        patched.mcpstore = None;
+        let producer_error = store.update_service("svc", patched).await.unwrap_err();
+        assert!(
+            producer_error.message().contains("not consumed"),
+            "expected an honest wait timeout, got: {producer_error}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen_attempts = 0u64;
+        while Instant::now() < deadline {
+            let events = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if let Some((_, value)) = events.iter().next() {
+                seen_attempts = seen_attempts.max(value["attempts"].as_u64().unwrap_or(0));
+                if seen_attempts >= 1 {
+                    assert!(value["next_attempt_unix_ms"].is_u64());
+                }
+            }
+            if seen_attempts >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            seen_attempts >= 1,
+            "no retry bookkeeping on the pending event within 5s"
+        );
+
+        // Heal the environment: a later retry applies and the event clears.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "event never recovered after the environment healed; last: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(store
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .unwrap()
+            .base_config["command"]
+            == "fixture-command-patched");
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert!(failures.is_empty(), "recovery must not dead-letter: {failures:?}");
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · T03: when the transient failure persists, retries stop at the
+    /// budget and leave a queryable exhausted record — never a silent drop and
+    /// never an infinite replay.
+    #[tokio::test]
+    async fn transient_apply_failure_exhausts_its_budget_into_a_queryable_record() {
+        let path = temp_config_path();
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(store_options(Some(path.clone()))).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let mut patched = native_config(ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        });
+        patched.command = Some("fixture-command-patched".to_string());
+        // Scope edits go through scope APIs; update_service only takes the base config.
+        patched.mcpstore = None;
+        let producer_error = store.update_service("svc", patched.clone()).await.unwrap_err();
+        assert!(
+            producer_error.message().contains("not consumed"),
+            "expected an honest wait timeout, got: {producer_error}"
+        );
+
+        // Five attempts at 1/2/4/8s backoff, then a queryable exhausted record.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let record = loop {
+            let failures = store
+                .kv()
+                .get_all_entities_async("service_event_failures")
+                .await
+                .unwrap();
+            if let Some(record) = failures.values().next().cloned() {
+                break record;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no exhausted record within 30s — retries are unbounded or silently dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        assert_eq!(record["outcome"], "exhausted");
+        assert_eq!(record["attempts"], 5);
+        assert!(
+            record["error_message"].as_str().unwrap().contains("IO error"),
+            "exhausted record lost the last failure: {record}"
+        );
+        let pending = store
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        assert!(
+            pending.is_empty(),
+            "exhausted event left in the replay queue: {pending:?}"
+        );
+        // KV truth carried the update; only the file flush failed.
+        assert!(store
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .unwrap()
+            .base_config["command"]
+            == "fixture-command-patched");
+
+        std::fs::set_permissions(&path, {
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(false);
+            permissions
+        })
+        .unwrap();
+        std::fs::remove_file(path).ok();
+    }
+
     #[tokio::test]
     async fn removing_scope_only_removes_its_exact_instance() {
         let _shared_store = super::shared_store_test_guard().lock().await;

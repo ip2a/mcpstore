@@ -6,6 +6,7 @@ const ENTITY_TYPES: &[&str] = &[
     "service_definitions",
     "service_instances",
     "service_events",
+    "service_event_failures",
     "sessions",
     "store",
     "tool_call_requests",

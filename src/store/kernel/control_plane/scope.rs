@@ -270,8 +270,11 @@ impl ControlPlane {
             ScopeRef::Agent { agent_id } => extension.scopes.agents.remove(agent_id),
         };
         if removed.is_none() {
+            // Deterministic rejection: the binding is already gone. A business
+            // code (not Internal) lets the event consumer close the event with
+            // this exact reason instead of retrying it forever.
             return Err(Error::new(
-                FailureCode::Internal,
+                FailureCode::ConfigConflict,
                 format!("Scope {scope:?} is not declared for service '{service_name}'"),
             ));
         }
