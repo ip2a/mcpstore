@@ -6068,6 +6068,192 @@ async fn timed_out_teardown_without_an_entry_removes_nothing() {
     std::fs::remove_file(path).ok();
 }
 
+/// An externally abandoned connect (the caller drops the future — no hard
+/// timeout fired, no boundary ran) must still settle its attempt: the
+/// detached finalizer tears the half-built connection down, retires the
+/// process, and records the cancellation verdict. Without the guard the
+/// process outlives the attempt with nobody to terminate it.
+#[tokio::test]
+#[cfg(unix)]
+async fn externally_abandoned_connect_settles_its_attempt() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-abandon-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let path = fixture_dir.join("mcp.json").to_string_lossy().to_string();
+    let app_path = fixture_dir.join("config.toml");
+    // A budget far longer than the test: only the abandonment ends this
+    // connect — never the hard timeout.
+    std::fs::write(&app_path, "[health_check]\nconnect_hard_timeout = 60\n").unwrap();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-abandon".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let pid_path = fixture_dir.join("server.pid");
+    let config = execution_stdio_config_with_pid(&pid_path, &[]);
+    store.add_service("abandoned", config).await.unwrap();
+    let instance_id = store_instance_id("abandoned");
+
+    // Park the span inside the tools phase, past the handshake and the
+    // launch claim — the exact window the old leak lived in.
+    let tools_hold = crate::service::connection::budget_holds::hold(
+        crate::service::connection::budget_holds::Lane::Tools,
+        &store_namespace(&store),
+        instance_id,
+        60_000,
+    );
+    let connect_task = {
+        let store = std::sync::Arc::clone(&store);
+        tokio::spawn(async move { store.connect_service(instance_id).await })
+    };
+    // The span is parked once the sync announcement landed.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let parked = store
+            .kernel
+            .control
+            .state
+            .get(instance_id)
+            .await
+            .unwrap()
+            .map(|state| state.tools.status == crate::state::ToolsStatus::Syncing)
+            .unwrap_or(false);
+        if parked {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the span never reached the tools hold: {state:?}",
+            state = store
+                .kernel
+                .control
+                .state
+                .get(instance_id)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    connect_task.abort();
+    assert!(
+        connect_task.await.is_err(),
+        "the connect task must have been cancelled"
+    );
+
+    // The detached finalizer settles the attempt: entry removed, process
+    // retired, cancellation verdict queryable.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let settled = !store.kernel.execution.pool.contains(instance_id).await
+            && store
+                .kernel
+                .control
+                .state
+                .get(instance_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .failure
+                .as_ref()
+                .map(|failure| failure.code == crate::error::FailureCode::CallCancelled)
+                .unwrap_or(false);
+        if settled {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the abandoned attempt never settled: pool={}",
+            store.kernel.execution.pool.contains(instance_id).await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let pid = fixture_pid(&pid_path);
+    assert!(
+        pid_gone(pid).await,
+        "the abandoned connect must not leave the fixture running"
+    );
+    drop(tools_hold);
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// A connection mutex held past the probe window (an in-flight handshake,
+/// a long tool call) must not stall the boundary's adjudication: the
+/// commit stamp alone spares a committed entry, and the boundary returns
+/// while the lock is still busy. Unbounded, the boundary waits the whole
+/// hold out before deciding.
+#[tokio::test]
+#[cfg(unix)]
+async fn busy_connection_mutex_cannot_stall_the_boundary() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-busylock-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let store = budget_cleanup_store("test-boundary-busy-lock");
+    let path = store.config_manager().path().to_path_buf();
+    let pool = &store.kernel.execution.pool;
+    let instance_id = store_instance_id("busylock");
+    let hanging = hanging_stdio_config(&fixture_dir);
+    pool.add(instance_id, "busylock", hanging).await;
+    // The in-flight handshake holds the connection mutex for the whole
+    // protocol timeout (well past the test probe window).
+    let handshake = {
+        let pool = pool.clone();
+        let receipts = crate::transport::LaunchReceipts::new();
+        tokio::spawn(async move { pool.connect(instance_id, &receipts).await })
+    };
+    // Wait until the mutex is actually held by the handshake. A plain
+    // poll loop here must yield on every pass, or the spawned task is
+    // never scheduled onto the current-thread runtime at all.
+    let conn = pool
+        .connection_mutex_for_test(instance_id)
+        .await
+        .expect("the pool entry exists");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.try_lock() {
+            Err(_) => break,
+            Ok(guard) => {
+                drop(guard);
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the handshake never took the connection mutex"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+    // A committed stamp on the busy entry: the boundary must spare it on
+    // the stamp alone, without waiting for the mutex.
+    pool.claim_connect_attempt(instance_id, 0);
+    pool.mark_connection_committed(instance_id);
+    let started = std::time::Instant::now();
+    store
+        .record_connect_budget_failure(
+            instance_id,
+            &budget_timeout_error(),
+            Duration::from_secs(5),
+            attempt_slot(1),
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(80),
+        "the boundary must not wait the busy mutex out: {elapsed:?}"
+    );
+    assert!(
+        pool.connection_committed(instance_id),
+        "a spared entry keeps its commit stamp"
+    );
+    handshake.abort();
+    let _ = handshake.await;
+    pool.remove(instance_id).await.ok();
+    std::fs::remove_dir_all(fixture_dir).ok();
+    std::fs::remove_file(path).ok();
+}
+
 /// The phase a hard timeout reports is the one the span was parked in —
 /// stamped on the attempt slot right before each long await — never a guess
 /// derived from the caller's flags. A span cancelled inside tool sync must

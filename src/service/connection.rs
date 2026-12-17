@@ -112,6 +112,64 @@ impl ConnectAttemptSlot {
     }
 }
 
+/// Finalizes a connect attempt whose caller abandoned the whole connect
+/// future (external cancel). The hard timeout has its own in-place
+/// boundary; an abort has none — without this guard the span's half-built
+/// launches and pool entry would outlive the attempt with nobody to
+/// terminate them. Held OUTSIDE the budgeted span so the timeout's drop of
+/// the span does not fire it; disarmed once the in-place bookkeeping has
+/// completed. The spawned finalizer runs the same attempt adjudication as
+/// the boundary — every step is idempotent, so an abort during the
+/// boundary's own bookkeeping double-adjudicates safely.
+struct SpanCancelGuard {
+    store: std::sync::Weak<MCPStore>,
+    instance_id: InstanceId,
+    attempt: Arc<ConnectAttemptSlot>,
+    budget: std::time::Duration,
+    /// Captured at construction (async context): a Drop during task
+    /// cancellation must not reach for a runtime handle.
+    runtime: tokio::runtime::Handle,
+    completed: std::sync::atomic::AtomicBool,
+}
+
+impl SpanCancelGuard {
+    fn disarm(&mut self) {
+        self.completed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for SpanCancelGuard {
+    fn drop(&mut self) {
+        if self.completed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let Some(store) = self.store.upgrade() else {
+            tracing::error!(
+                instance_id = %self.instance_id,
+                "[CONNECT] caller abandoned the connect after the runtime handle was dropped; the attempt cannot be finalized"
+            );
+            return;
+        };
+        let instance_id = self.instance_id;
+        let attempt = Arc::clone(&self.attempt);
+        let budget = self.budget;
+        let error = Error::new(
+            FailureCode::CallCancelled,
+            format!("service instance connect cancelled before completion: {instance_id}"),
+        );
+        self.runtime.spawn(async move {
+            tracing::warn!(
+                %instance_id,
+                "[CONNECT] caller abandoned the connect; the detached finalizer settles the attempt"
+            );
+            store
+                .record_connect_budget_failure(instance_id, &error, budget, attempt)
+                .await;
+        });
+    }
+}
+
 /// Test-only holds that park a connect span at a chosen lane (between the
 /// restart announcement and the pool entry rebuild; inside the tools span
 /// after the sync announcement) so the hard-budget and natural-exit
@@ -194,6 +252,17 @@ const LAUNCH_DISPOSE_SETTLE_CAP: std::time::Duration = std::time::Duration::from
 /// terminal verdict is queryable at the instant the timeout error surfaces,
 /// and only a genuinely slow store hands the record to the replay task.
 const RECORD_INLINE_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// How long the hard-timeout boundary waits on the connection mutex for a
+/// liveness answer. A mutex held by an in-flight handshake or a long tool
+/// call must not stall the adjudication past the cleanup budget: on expiry
+/// the boundary falls back to the commit stamp (a committed entry is spared
+/// rather than killed on a busy lock; an uncommitted one tears down either
+/// way).
+#[cfg(not(test))]
+const LIVE_PROBE_WINDOW: std::time::Duration = std::time::Duration::from_millis(200);
+#[cfg(test)]
+const LIVE_PROBE_WINDOW: std::time::Duration = std::time::Duration::from_millis(40);
 
 /// The first projection-restore of a hard-timeout boundary runs INLINE
 /// under this short cap before the boundary returns; a restore the cap
@@ -424,6 +493,23 @@ impl MCPStore {
         // cleanup which attempt number it may still act for, and the phase
         // field tells it where that attempt was cancelled.
         let attempt = Arc::new(ConnectAttemptSlot::default());
+        // Held OUTSIDE the budgeted future: the hard timeout drops the span
+        // but not this guard, so only a caller abandoning the whole connect
+        // (external cancel — no boundary runs for it) fires the finalizer.
+        // Disarmed once the in-place bookkeeping below has completed; an
+        // abort during that bookkeeping double-adjudicates, which is safe —
+        // every step (cancel requests, epoch-atomic removal, receipt
+        // settlement, verdict recording) is idempotent.
+        let mut cancel_guard = self.kernel.runtime.self_weak.get().cloned().map(|store| {
+            SpanCancelGuard {
+                store,
+                instance_id,
+                attempt: Arc::clone(&attempt),
+                budget: hard_budget,
+                runtime: tokio::runtime::Handle::current(),
+                completed: std::sync::atomic::AtomicBool::new(false),
+            }
+        });
         let result = tokio::time::timeout(
             hard_budget,
             async {
@@ -446,7 +532,7 @@ impl MCPStore {
             },
         )
         .await;
-        match result {
+        let outcome = match result {
             Ok(inner) => inner,
             Err(_) => {
                 tracing::error!(
@@ -470,11 +556,17 @@ impl MCPStore {
                 .await;
                 Err(error)
             }
+        };
+        if let Some(guard) = cancel_guard.as_mut() {
+            guard.disarm();
         }
+        outcome
     }
 
-    /// Terminal bookkeeping for a connect attempt whose hard budget elapsed,
-    /// bounded by `budget` end to end. The caller still returns the timeout
+    /// Terminal bookkeeping for a connect attempt that ended without its
+    /// span completing — the hard budget elapsed (in-place boundary) or the
+    /// caller abandoned the connect (detached finalizer) — bounded by
+    /// `budget` end to end. The budget caller still returns the timeout
     /// error regardless of what this achieves.
     ///
     /// The failure record travels with its own windows, independent of the
@@ -533,8 +625,26 @@ impl MCPStore {
         // settles this attempt's UNCLAIMED launches — a fallback or
         // displaced launch nobody took over must not outlive the attempt;
         // only the claimed live connection is spared.
+        // Cancel this attempt's UNCLAIMED launches before any adjudication
+        // await: a busy connection mutex must not delay the termination
+        // requests (claimed launches — delivered winners — are untouched by
+        // definition). The paths below re-request the same cancellation
+        // idempotently.
+        attempt.launch_receipts().request_cancel_all();
         let committed = self.connect_instance_committed(instance_id).await;
-        let live = self.kernel.execution.pool.is_connected(instance_id).await;
+        // A committed entry is spared on a busy lock rather than killed:
+        // the probe expiry means liveness is UNKNOWN, and the commit stamp
+        // is the fact that protects the delivered winner. An uncommitted
+        // entry tears down either way.
+        let live = match tokio::time::timeout(
+            LIVE_PROBE_WINDOW,
+            self.kernel.execution.pool.is_connected(instance_id),
+        )
+        .await
+        {
+            Ok(live) => live,
+            Err(_) => committed,
+        };
         if committed && live {
             tracing::info!(
                 %instance_id,
@@ -552,13 +662,13 @@ impl MCPStore {
         // entry now belongs to a newer connection.
         let entry_epoch = self.kernel.execution.pool.current_connection_epoch(instance_id);
         // Terminal failure. Teardown FIRST: every launch this attempt still
-        // owns is cancelled and its receipt awaited under one absolute
+        // owns is cancelled (requested above, before the adjudication
+        // awaits) and its receipt awaited under one absolute
         // deadline, together with the pool removal (bounded on its own so a
         // wedged removal cannot eat the settlement — the receipts still
         // finish). Per-launch outcomes are kept even when the deadline
         // expires: a missing receipt is logged, never assumed, and never
         // discarded wholesale with an outer timeout.
-        attempt.launch_receipts().request_cancel_all();
         let removal = tokio::time::timeout(
             budget,
             async {

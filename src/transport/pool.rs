@@ -453,8 +453,11 @@ impl ConnectionPool {
             conn.lock().await.disconnect().await.ok();
         }
         if removed {
+            // The entry is already gone; task-map marks are advisory at
+            // this point and cannot fail the removal itself.
             self.mark_tasks_disconnected(instance_id, "connection removed")
-                .await;
+                .await
+                .ok();
         }
         removed
     }
@@ -789,6 +792,16 @@ impl ConnectionPool {
         let started = std::time::Instant::now();
         conn.ping(timeout).await?;
         Ok(started.elapsed())
+    }
+
+    /// The raw connection handle for tests that need to observe the mutex
+    /// itself (e.g. asserting a handshake currently holds it).
+    #[cfg(test)]
+    pub(crate) async fn connection_mutex_for_test(
+        &self,
+        instance_id: InstanceId,
+    ) -> Option<Arc<tokio::sync::Mutex<McpConnection>>> {
+        self.connection_opt(instance_id).await
     }
 
     pub async fn is_connected(&self, instance_id: InstanceId) -> bool {
