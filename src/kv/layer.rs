@@ -56,6 +56,11 @@ pub struct KvLayerManager {
     pub(crate) route: AsyncRwLock<()>,
     pub(crate) store: ArcSwapAny<StdArc<KvStore>>,
     pub(crate) namespace: SyncRwLock<String>,
+    /// Stable per-manager identity for the test-only fault hooks. The
+    /// namespace is NOT one: two independent stores can share a namespace,
+    /// and a namespace can even be renamed at runtime — the injection
+    /// scope must be the store itself, not a name it carries.
+    pub(crate) injection_scope: u64,
     pub(crate) last_empty_log: AsyncRwLock<HashMap<String, Instant>>,
     pub(crate) last_state_snapshot: AsyncRwLock<HashMap<String, serde_json::Value>>,
     pub(crate) metrics: KvRequestMetrics,
@@ -65,10 +70,15 @@ pub struct KvLayerManager {
 
 impl KvLayerManager {
     pub(crate) fn new(store: Arc<KvStore>, namespace: impl Into<String>) -> Self {
+        static NEXT_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             route: AsyncRwLock::new(()),
             store: ArcSwapAny::from(store),
             namespace: SyncRwLock::new(namespace.into()),
+            injection_scope: NEXT_SCOPE.fetch_add(
+                1,
+                std::sync::atomic::Ordering::Relaxed,
+            ),
             last_empty_log: AsyncRwLock::new(HashMap::new()),
             last_state_snapshot: AsyncRwLock::new(HashMap::new()),
             metrics: KvRequestMetrics::default(),
@@ -82,6 +92,13 @@ impl KvLayerManager {
             .read()
             .expect("kv namespace lock poisoned")
             .clone()
+    }
+
+    /// Stable per-manager identity for the test-only fault hooks (see the
+    /// field docs): two independent stores never share it, however their
+    /// namespaces compare.
+    pub fn injection_scope(&self) -> u64 {
+        self.injection_scope
     }
 
     pub(crate) fn active_store(&self) -> Arc<KvStore> {

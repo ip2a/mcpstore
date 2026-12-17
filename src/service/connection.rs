@@ -174,8 +174,9 @@ impl Drop for SpanCancelGuard {
 /// restart announcement and the pool entry rebuild; inside the tools span
 /// after the sync announcement) so the hard-budget and natural-exit
 /// regressions can fire the clock at that exact window. Scoped to one
-/// store namespace + instance: a concurrent test's connect is never
-/// parked, and dropping the guard revokes the hold.
+/// store (its injection scope id) + instance: a concurrent test's connect
+/// is never parked, and dropping a guard revokes ITS OWN registration —
+/// two identical holds on one target outlive the first guard's release.
 #[cfg(test)]
 pub(crate) mod budget_holds {
     use std::sync::Mutex;
@@ -186,50 +187,50 @@ pub(crate) mod budget_holds {
         Tools,
     }
 
-    type Hold = (Lane, String, crate::identity::InstanceId, u64);
+    type Hold = (u64, Lane, u64, crate::identity::InstanceId, u64);
 
+    static NEXT_REGISTRATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
     static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 
-    pub(crate) struct HoldGuard((Lane, String, crate::identity::InstanceId));
+    pub(crate) struct HoldGuard(u64);
 
     impl Drop for HoldGuard {
         fn drop(&mut self) {
-            let (lane, namespace, instance_id) = &self.0;
             HOLDS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .retain(|(held_lane, held_ns, held_id, _)| {
-                    held_lane != lane || held_ns != namespace || held_id != instance_id
-                });
+                .retain(|(registration, ..)| registration != &self.0);
         }
     }
 
     pub(crate) fn hold(
         lane: Lane,
-        namespace: &str,
+        scope: u64,
         instance_id: crate::identity::InstanceId,
         ms: u64,
     ) -> HoldGuard {
+        let registration = NEXT_REGISTRATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         HOLDS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push((lane, namespace.to_string(), instance_id, ms));
-        HoldGuard((lane, namespace.to_string(), instance_id))
+            .push((registration, lane, scope, instance_id, ms));
+        HoldGuard(registration)
     }
 
     pub(crate) fn hold_ms(
         lane: Lane,
-        namespace: &str,
+        scope: u64,
         instance_id: crate::identity::InstanceId,
     ) -> u64 {
         HOLDS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
-            .find(|(held_lane, held_ns, held_id, _)| {
-                *held_lane == lane && held_ns == namespace && *held_id == instance_id
+            .find(|(_, held_lane, held_scope, held_id, _)| {
+                *held_lane == lane && *held_scope == scope && *held_id == instance_id
             })
-            .map(|(_, _, _, ms)| *ms)
+            .map(|(_, _, _, _, ms)| *ms)
             .unwrap_or(0)
     }
 }
@@ -1416,7 +1417,7 @@ impl MCPStore {
         {
             let hold_ms = budget_holds::hold_ms(
                 budget_holds::Lane::Rebuild,
-                &self.kernel.persistence.kv.namespace(),
+                self.kernel.persistence.kv.injection_scope(),
                 instance_id,
             );
             if hold_ms > 0 {
@@ -1542,7 +1543,7 @@ impl MCPStore {
                 {
                     let hold_ms = budget_holds::hold_ms(
                         budget_holds::Lane::Tools,
-                        &self.kernel.persistence.kv.namespace(),
+                        self.kernel.persistence.kv.injection_scope(),
                         instance_id,
                     );
                     if hold_ms > 0 {

@@ -117,7 +117,7 @@ pub struct ConnectionPool {
     connect_window: Arc<tokio::sync::Semaphore>,
     /// This store's KV namespace: the discriminator test-only transport
     /// faults are scoped by (two stores can host colliding instance ids).
-    store_namespace: String,
+    injection_scope: u64,
     resource_subscriptions: Arc<RwLock<HashMap<InstanceId, HashSet<String>>>>,
     auth_coordinator: AuthCoordinator,
     registry: ServiceRegistry,
@@ -144,7 +144,7 @@ impl Clone for ConnectionPool {
             connection_seq: Arc::clone(&self.connection_seq),
             committed_epochs: Arc::clone(&self.committed_epochs),
             connect_window: Arc::clone(&self.connect_window),
-            store_namespace: self.store_namespace.clone(),
+            injection_scope: self.injection_scope,
             resource_subscriptions: Arc::clone(&self.resource_subscriptions),
             auth_coordinator: self.auth_coordinator.clone(),
             registry: self.registry.clone(),
@@ -177,7 +177,7 @@ impl ConnectionPool {
             committed_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connect_window: Arc::new(tokio::sync::Semaphore::const_new(CONNECT_MAX_PARALLEL)),
             resource_subscriptions: Arc::new(RwLock::new(HashMap::new())),
-            store_namespace: kv.namespace(),
+            injection_scope: kv.injection_scope(),
             auth_coordinator,
             registry,
             event_bus,
@@ -415,7 +415,7 @@ impl ConnectionPool {
             if conn.is_connected() {
                 true
             } else {
-                conn.connect(supervisor, launches, &self.store_namespace).await?;
+                conn.connect(supervisor, launches, self.injection_scope).await?;
                 conn.refresh_subscription(&subscriptions).await?;
                 false
             }

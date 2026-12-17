@@ -43,6 +43,13 @@ pub struct ServiceStateManager {
 }
 
 impl ServiceStateManager {
+    /// The store discriminator the test-only fault hooks key on; see
+    /// [`crate::kv::test_hooks`].
+    #[cfg(test)]
+    pub(crate) fn injection_scope(&self) -> u64 {
+        self.kv.injection_scope()
+    }
+
     pub fn new(kv: Arc<KvLayerManager>, event_bus: EventBus, panel_id: String) -> Self {
         Self {
             kv,
@@ -427,7 +434,7 @@ mod tests {
         let (manager, _) = manager();
         let state = manager.create(initial()).await.unwrap();
         let _fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-            store_namespace: "state-test".to_string(),
+            store_scope: manager.injection_scope(),
             kind: "state",
             write_type: "service_state",
             key_contains: String::new(),

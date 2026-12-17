@@ -32,21 +32,24 @@ const MAX_OBSERVED_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Test-only: forces the monitor-thread spawn to fail so the handover-fault
 /// path (guard-run disposal, failed receipt) can be exercised end to end.
-/// Scoped to one store namespace + instance: a concurrent test's connect is
-/// never hit, and dropping the guard revokes the fault.
+/// Scoped to one store (its injection scope id) + instance: a concurrent
+/// test's connect is never hit, and dropping a guard revokes ITS OWN
+/// registration — two identical faults on one target outlive the first
+/// guard's release.
 #[cfg(test)]
 static MONITOR_FAULTS: std::sync::Mutex<Vec<(
-    String,
+    u64,
+    u64,
     crate::identity::InstanceId,
     Option<std::path::PathBuf>,
 )>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-pub(crate) struct MonitorFaultGuard(
-    String,
-    crate::identity::InstanceId,
-    Option<std::path::PathBuf>,
-);
+static NEXT_FAULT_REGISTRATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(test)]
+pub(crate) struct MonitorFaultGuard(u64);
 
 #[cfg(test)]
 impl Drop for MonitorFaultGuard {
@@ -54,38 +57,39 @@ impl Drop for MonitorFaultGuard {
         MONITOR_FAULTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(namespace, instance_id, _)| {
-                namespace != &self.0 || instance_id != &self.1
-            });
+            .retain(|(registration, ..)| registration != &self.0);
     }
 }
 
-/// Arm the monitor-handover fault for one (namespace, instance); hold the
-/// guard for as long as the fault should stay armed. `wait_file` makes the
-/// trigger block until that fixture file exists (bounded): a group-disposal
-/// fault that fires before the background group is forked proves nothing —
-/// the identity file is the fixture's signal that the tree is complete.
+/// Arm the monitor-handover fault for one (store scope, instance); hold
+/// the guard for as long as the fault should stay armed. `wait_file` makes
+/// the trigger block until that fixture file exists (bounded): a
+/// group-disposal fault that fires before the background group is forked
+/// proves nothing — the identity file is the fixture's signal that the
+/// tree is complete.
 #[cfg(test)]
 pub(crate) fn arm_monitor_fault(
-    namespace: &str,
+    scope: u64,
     instance_id: crate::identity::InstanceId,
     wait_file: Option<std::path::PathBuf>,
 ) -> MonitorFaultGuard {
+    let registration =
+        NEXT_FAULT_REGISTRATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     MONITOR_FAULTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push((namespace.to_string(), instance_id, wait_file.clone()));
-    MonitorFaultGuard(namespace.to_string(), instance_id, wait_file)
+        .push((registration, scope, instance_id, wait_file.clone()));
+    MonitorFaultGuard(registration)
 }
 
 #[cfg(test)]
-fn monitor_fault_armed(namespace: &str, instance_id: &crate::identity::InstanceId) -> bool {
+fn monitor_fault_armed(scope: u64, instance_id: &crate::identity::InstanceId) -> bool {
     let wait_file = MONITOR_FAULTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
-        .find(|(armed_ns, armed_id, _)| armed_ns == namespace && armed_id == instance_id)
-        .and_then(|(_, _, file)| file.clone());
+        .find(|(_, armed_scope, armed_id, _)| *armed_scope == scope && armed_id == instance_id)
+        .and_then(|(_, _, _, file)| file.clone());
     if let Some(file) = wait_file {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !file.exists() && std::time::Instant::now() < deadline {
@@ -96,7 +100,7 @@ fn monitor_fault_armed(namespace: &str, instance_id: &crate::identity::InstanceI
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
-        .any(|(armed_ns, armed_id, _)| armed_ns == namespace && armed_id == instance_id)
+        .any(|(_, armed_scope, armed_id, _)| *armed_scope == scope && armed_id == instance_id)
 }
 
 /// Transparent stdout reader that timestamps the first byte of each JSON-RPC line.
@@ -922,7 +926,7 @@ impl Drop for SpawnGuard {
 pub(super) async fn connect(
     // Only the test-only monitor fault reads this; production connects
     // never consult it.
-    #[cfg_attr(not(test), allow(unused_variables))] store_namespace: &str,
+    #[cfg_attr(not(test), allow(unused_variables))] injection_scope: u64,
     name: &str,
     config: &ServerConfig,
     handler: McpStoreClientHandler,
@@ -1089,7 +1093,7 @@ pub(super) async fn connect(
     // observation: the monitor thread itself has no runtime context.
     let connect_runtime = tokio::runtime::Handle::try_current().ok();
     #[cfg(test)]
-    if monitor_fault_armed(store_namespace, &instance_id) {
+    if monitor_fault_armed(injection_scope, &instance_id) {
         // The guard is still armed and owns BOTH the child and the receipt:
         // dropping it here runs the detached reaper, which kills the whole
         // group, reaps the leader, and settles the receipt — a failed
@@ -1586,8 +1590,8 @@ mod tests {
         tokio::time::timeout(
             std::time::Duration::from_secs(15),
             super::connect(
+                7,
                 "stdio-auto-fallback-test",
-                "transport-tests",
                 config,
                 handler,
                 instance_id,
@@ -1601,6 +1605,28 @@ mod tests {
         )
         .await
         .expect("the auto fallback must settle promptly")
+    }
+
+    /// A monitor handover fault armed twice keeps firing after the first
+    /// guard releases; the second guard's release clears it. Release must
+    /// revoke its own registration, not the whole key.
+    #[test]
+    fn monitor_fault_double_guard_release_keeps_the_second_armed() {
+        let instance = crate::identity::InstanceId::from_key(
+            &crate::identity::ServiceInstanceKey::new("double-guard-mon", ScopeRef::Store),
+        );
+        let first = super::arm_monitor_fault(321, instance.clone(), None);
+        let second = super::arm_monitor_fault(321, instance.clone(), None);
+        drop(first);
+        assert!(
+            super::monitor_fault_armed(321, &instance),
+            "the second registration must keep the fault armed"
+        );
+        drop(second);
+        assert!(
+            !super::monitor_fault_armed(321, &instance),
+            "the second guard's release must clear the fault"
+        );
     }
 
     /// Same-PID double reject (Auto mode): the peer answers `server/discover`
@@ -1726,8 +1752,8 @@ mod tests {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             super::connect(
+                7,
                 "stdio-reject-test",
-                "transport-tests",
                 &config,
                 handler,
                 instance_id,
@@ -1788,8 +1814,8 @@ mod tests {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             super::connect(
+                7,
                 "stdio-stderr-test",
-                "transport-tests",
                 &config,
                 handler,
                 instance_id,
@@ -1867,7 +1893,7 @@ mod tests {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             super::connect(
-                "stdio-group-test",
+                7,
                 "transport-tests",
                 &config,
                 handler,
@@ -1938,7 +1964,7 @@ mod tests {
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 super::connect(
-                    "stdio-validation-test",
+                    7,
                     "transport-tests",
                     &lifecycle_invalid,
                     handler,
@@ -1974,7 +2000,7 @@ mod tests {
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             super::connect(
-                "stdio-validation-test",
+                7,
                 "transport-tests",
                 &spawn_only,
                 handler,

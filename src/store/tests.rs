@@ -6101,7 +6101,7 @@ async fn externally_abandoned_connect_settles_its_attempt() {
     // launch claim — the exact window the old leak lived in.
     let tools_hold = crate::service::connection::budget_holds::hold(
         crate::service::connection::budget_holds::Lane::Tools,
-        &store_namespace(&store),
+        injection_scope(&store),
         instance_id,
         60_000,
     );
@@ -6770,11 +6770,12 @@ async fn budget_timeout_during_tool_sync_records_the_tools_phase_despite_stalls(
     std::fs::remove_dir_all(fixture_dir).ok();
 }
 
-/// The store discriminator the scoped fault hooks key on — the same
-/// service name in two stores collides into one instance id, so the KV
-/// namespace is what keeps one test's fault out of another's writes.
-fn store_namespace(store: &MCPStore) -> String {
-    store.kernel.persistence.kv.namespace()
+/// The store discriminator the scoped fault hooks key on — the per-manager
+/// injection scope, NOT the KV namespace: two independent stores can share
+/// a namespace, and only the manager identity keeps one test's fault out
+/// of another's writes.
+fn injection_scope(store: &MCPStore) -> u64 {
+    store.kernel.persistence.kv.injection_scope()
 }
 
 /// The budget boundary returns before its detached accounting task lands
@@ -7027,7 +7028,7 @@ async fn stale_exited_entry_reconnect_cleans_up_within_budget() {
     // entry's removal — the exact window the r5 probe instrumented.
     let rebuild_hold = crate::service::connection::budget_holds::hold(
         crate::service::connection::budget_holds::Lane::Rebuild,
-        &store_namespace(&store),
+        injection_scope(&store),
         instance_id,
         5000,
     );
@@ -7079,7 +7080,7 @@ async fn stalled_failure_record_does_not_hold_the_budget_return() {
     let instance_id = store_instance_id("slowrecord");
 
     let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "state",
         write_type: "service_state",
         key_contains: instance_id.to_string(),
@@ -7091,7 +7092,7 @@ async fn stalled_failure_record_does_not_hold_the_budget_return() {
     // timeout) so the hard budget — not a request timeout — ends it.
     let tools_hold = crate::service::connection::budget_holds::hold(
         crate::service::connection::budget_holds::Lane::Tools,
-        &store_namespace(&store),
+        injection_scope(&store),
         instance_id,
         5000,
     );
@@ -7184,7 +7185,7 @@ async fn reload_fresh_pool_claims_above_the_persisted_attempt() {
     // on top of the persisted attempt 5, not be refused as stale.
     let tools_hold = crate::service::connection::budget_holds::hold(
         crate::service::connection::budget_holds::Lane::Tools,
-        &store_namespace(&store),
+        injection_scope(&store),
         instance_id,
         5000,
     );
@@ -7252,7 +7253,7 @@ async fn late_failure_record_skips_a_newer_attempt() {
     let instance_id = store_instance_id("heir");
 
     let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "state",
         write_type: "service_state",
         key_contains: instance_id.to_string(),
@@ -7261,7 +7262,7 @@ async fn late_failure_record_skips_a_newer_attempt() {
     });
     let tools_hold = crate::service::connection::budget_holds::hold(
         crate::service::connection::budget_holds::Lane::Tools,
-        &store_namespace(&store),
+        injection_scope(&store),
         instance_id,
         8000,
     );
@@ -7356,14 +7357,6 @@ async fn hard_timeout_parks_a_verdict_that_survives_the_runtime() {
     let namespace_for_r1 = namespace.clone();
     let path_for_r1 = path.clone();
     let instance_id = store_instance_id("heir");
-    let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: namespace.clone(),
-        kind: "state",
-        write_type: "service_state",
-        key_contains: instance_id.to_string(),
-        value_contains: "connect hard timeout".to_string(),
-        action: crate::kv::test_hooks::FaultAction::Delay(60_000),
-    });
     std::thread::spawn(move || {
         let rt1 = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -7382,9 +7375,23 @@ async fn hard_timeout_parks_a_verdict_that_survives_the_runtime() {
             store.add_service("heir", stalled).await.unwrap();
             let instance_id = store_instance_id("heir");
 
+            // Armed INSIDE this runtime and held to its end: the wedged
+            // failure write (and the replay's) can never pass the gate
+            // while this store lives. Faults key on the store's injection
+            // scope, so the guard must arm after the store exists; tasks
+            // are dropped, never polled, at runtime shutdown, so nothing
+            // can consult the gate after this block returns.
+            let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+                store_scope: store.kernel.persistence.kv.injection_scope(),
+                kind: "state",
+                write_type: "service_state",
+                key_contains: instance_id.to_string(),
+                value_contains: "connect hard timeout".to_string(),
+                action: crate::kv::test_hooks::FaultAction::Delay(60_000),
+            });
             let tools_hold = crate::service::connection::budget_holds::hold(
                 crate::service::connection::budget_holds::Lane::Tools,
-                &namespace_for_r1,
+                store.kernel.persistence.kv.injection_scope(),
                 instance_id,
                 8_000,
             );
@@ -7419,7 +7426,6 @@ async fn hard_timeout_parks_a_verdict_that_survives_the_runtime() {
     })
     .join()
     .unwrap();
-    drop(fault);
 
     // The restart: a fresh control panel over the same shared KV. Its own
     // column IS the authoritative control column, so the backfill lands the
@@ -7690,7 +7696,7 @@ async fn commit_relation_fault_rolls_back_the_half_commit() {
     store.add_service("commitrel", config).await.unwrap();
     let instance_id = store_instance_id("commitrel");
     let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "relation",
         write_type: "instance_tools",
         // The relation key is the instance id: the fault is consumed by
@@ -7718,7 +7724,7 @@ async fn commit_connected_event_fault_rolls_back_the_half_commit() {
     store.add_service("commitevt", config).await.unwrap();
     let instance_id = store_instance_id("commitevt");
     let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "event",
         write_type: "instance",
         // Scoped to this instance's connected event: the fault is consumed
@@ -7758,7 +7764,7 @@ async fn cancelled_commit_boundary_restores_the_registry() {
     store.add_service("commitcancel", config).await.unwrap();
     let instance_id = store_instance_id("commitcancel");
     let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "relation",
         write_type: "instance_tools",
         // The relation key is the instance id: the fault is consumed by
@@ -7829,7 +7835,7 @@ async fn stalled_ready_write_spares_a_committed_live_connection() {
     store.add_service("keepalive", config).await.unwrap();
     let instance_id = store_instance_id("keepalive");
     let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "state",
         write_type: "service_state",
         key_contains: instance_id.to_string(),
@@ -7937,7 +7943,7 @@ async fn monitor_spawn_fault_settles_the_launch_and_kills_the_child() {
     let instance_id = store_instance_id("monfault");
 
     let monitor_fault =
-        crate::transport::arm_monitor_fault(&store_namespace(&store), instance_id, None);
+        crate::transport::arm_monitor_fault(injection_scope(&store), instance_id, None);
     let err = store
         .connect_service(instance_id)
         .await
@@ -8001,7 +8007,7 @@ async fn commit_entity_fault_rolls_back_the_half_commit() {
     store.add_service("commitent", config).await.unwrap();
     let instance_id = store_instance_id("commitent");
     let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "entity",
         write_type: "tools",
         // Scoped past the first put: `tool_error` sits mid-surface in the
@@ -8072,7 +8078,7 @@ async fn faulted_reconnect_restores_the_previous_tools_bytes_exactly() {
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let last_tool = names.last().expect("the fixture serves tools").clone();
     let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "entity",
         write_type: "tools",
         key_contains: format!("{instance_id}:{last_tool}"),
@@ -8169,7 +8175,7 @@ async fn first_connect_failure_keeps_the_instance_never_synced_and_the_next_call
     store.add_service("neversynced", config).await.unwrap();
     let instance_id = store_instance_id("neversynced");
     let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "relation",
         write_type: "instance_tools",
         key_contains: instance_id.to_string(),
@@ -8241,7 +8247,7 @@ async fn commit_rollback_abandons_once_a_newer_attempt_owns_the_instance() {
     // connected event fails — a full half-commit with real bytes for the
     // rollback to undo.
     let commit_fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "event",
         write_type: "instance",
         key_contains: format!("{instance_id}:connected:"),
@@ -8254,7 +8260,7 @@ async fn commit_rollback_abandons_once_a_newer_attempt_owns_the_instance() {
     // the owner retries: its next pass is the one that must meet the
     // successor and abandon.
     let rollback_fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "event",
         write_type: "instance",
         key_contains: ":added:".to_string(),
@@ -8384,7 +8390,7 @@ async fn failure_record_replay_survives_a_persistent_write_outage_beyond_the_old
     let instance_id = store_instance_id("storm");
 
     let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store),
+        store_scope: injection_scope(&store),
         kind: "state",
         write_type: "service_state",
         key_contains: instance_id.to_string(),
@@ -8536,7 +8542,7 @@ async fn connect_fault_isolation_is_scoped_to_one_store_and_instance() {
     let bystander_id = store_instance_id("bystander");
 
     let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
-        store_namespace: store_namespace(&store_one),
+        store_scope: injection_scope(&store_one),
         kind: "entity",
         write_type: "tools",
         // The bystander's entity keys carry a different instance prefix, so
@@ -8587,6 +8593,167 @@ async fn connect_fault_isolation_is_scoped_to_one_store_and_instance() {
     std::fs::remove_dir_all(fixture_dir).ok();
 }
 
+/// The reviewer's cross-store case: two INDEPENDENT stores sharing ONE
+/// namespace. A fault armed on store one must not reach store two's
+/// same-named instance — the injection scope is the manager identity, not
+/// the namespace string both stores carry.
+#[tokio::test]
+#[cfg(unix)]
+async fn same_namespace_independent_stores_do_not_share_faults() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-fault-same-ns-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let shared_namespace = "test-fault-same-ns";
+    let scoped_store = |name: &str| {
+        let dir = fixture_dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "[health_check]\nconnect_hard_timeout = 2\n")
+            .unwrap();
+        std::sync::Arc::new(
+            MCPStore::setup_with_options(StoreOptions {
+                config_path: Some(dir.join("mcp.json").display().to_string()),
+                store: Some(JsonStoreConfig::memory()),
+                namespace: Some(shared_namespace.to_string()),
+                diagnostics: None,
+                panel: PanelRole::ControlPanel,
+            })
+            .unwrap(),
+        )
+    };
+    let store_one = scoped_store("one");
+    let store_two = scoped_store("two");
+    // Distinct managers: if the scope collided, this would fail before any
+    // connect runs.
+    assert_ne!(
+        injection_scope(&store_one),
+        injection_scope(&store_two),
+        "two stores sharing a namespace still own distinct injection scopes"
+    );
+    store_one
+        .add_service("twins", execution_stdio_config_with_pid(&fixture_dir.join("one.pid"), &[]))
+        .await
+        .unwrap();
+    store_two
+        .add_service("twins", execution_stdio_config_with_pid(&fixture_dir.join("two.pid"), &[]))
+        .await
+        .unwrap();
+    let twins_id = store_instance_id("twins");
+
+    let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+        store_scope: injection_scope(&store_one),
+        kind: "entity",
+        write_type: "tools",
+        key_contains: twins_id.to_string(),
+        value_contains: String::new(),
+        action: crate::kv::test_hooks::FaultAction::Delay(5000),
+    });
+
+    let (target, remote) = tokio::join!(
+        store_one.connect_service(twins_id),
+        store_two.connect_service(twins_id),
+    );
+    drop(fault);
+
+    let err = target.expect_err("the fault must stall only store one's twin");
+    assert_eq!(
+        err.code(),
+        crate::error::FailureCode::ConnectionTimedOut,
+        "the held write stalls the faulted store's twin into its budget: {err}"
+    );
+    remote.expect("the same-namespace sibling store must connect untouched");
+
+    assert!(!store_one.kernel.execution.pool.contains(twins_id).await);
+    assert!(store_two.kernel.execution.pool.is_connected(twins_id).await);
+
+    store_one.disconnect_service(twins_id).await.ok();
+    store_two.disconnect_service(twins_id).await.unwrap();
+    let pid = fixture_pid(&fixture_dir.join("two.pid"));
+    assert!(pid_gone(pid).await, "the sibling twin must retire on disconnect");
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// Dropping one of two identical armed faults must leave the second armed:
+/// release revokes its own registration, not the whole key. Covers all
+/// three injection tables at the table level — the KV write fault, the
+/// connect-span hold, and the monitor handover fault.
+#[test]
+fn double_guard_release_revokes_only_its_own_registration() {
+    // KV write fault: the first guard's drop must not consume the second.
+    let manager = crate::kv::KvLayerManager::new(
+        crate::kv::memory_kv_store(),
+        "double-guard-kv",
+    );
+    let fault_shape = crate::kv::test_hooks::WriteFault {
+        store_scope: manager.injection_scope(),
+        kind: "entity",
+        write_type: "tools",
+        key_contains: "double-guard".to_string(),
+        value_contains: String::new(),
+        action: crate::kv::test_hooks::FaultAction::Error,
+    };
+    let first = crate::kv::test_hooks::arm(fault_shape.clone());
+    let second = crate::kv::test_hooks::arm(fault_shape.clone());
+    drop(first);
+    let error = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(async {
+            crate::kv::test_hooks::fault_gate(
+                &manager,
+                "entity",
+                "tools",
+                "double-guard-key",
+                &serde_json::json!({}),
+            )
+            .await
+        });
+    assert!(
+        error.is_err(),
+        "the second registration must still fire after the first guard's release"
+    );
+    drop(second);
+    let quiet = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(async {
+            crate::kv::test_hooks::fault_gate(
+                &manager,
+                "entity",
+                "tools",
+                "double-guard-key",
+                &serde_json::json!({}),
+            )
+            .await
+        });
+    assert!(
+        quiet.is_ok(),
+        "the second guard's release must retire the fault entirely"
+    );
+
+    // Connect-span hold: hold_ms must keep seeing the second registration.
+    let lane = crate::service::connection::budget_holds::Lane::Rebuild;
+    let hold_first = crate::service::connection::budget_holds::hold(lane, 555, instance_id_fixture(), 1000);
+    let hold_second =
+        crate::service::connection::budget_holds::hold(lane, 555, instance_id_fixture(), 2000);
+    drop(hold_first);
+    assert_eq!(
+        crate::service::connection::budget_holds::hold_ms(lane, 555, instance_id_fixture()),
+        2000,
+        "the second hold must survive the first guard's release"
+    );
+    drop(hold_second);
+    assert_eq!(
+        crate::service::connection::budget_holds::hold_ms(lane, 555, instance_id_fixture()),
+        0,
+        "the second guard's release must clear the lane"
+    );
+}
+
+fn instance_id_fixture() -> crate::identity::InstanceId {
+    crate::identity::InstanceId::from_key(&crate::identity::ServiceInstanceKey::new(
+        "double-guard-hold",
+        crate::identity::ScopeRef::Store,
+    ))
+}
+
 /// A monitor handover that fails with a live process GROUP (a background
 /// descendant beside the leader) must dispose the whole tree: the group
 /// kill reaches the descendant a direct-child kill would strand, and the
@@ -8631,7 +8798,7 @@ async fn monitor_handover_failure_disposes_the_whole_process_group() {
     // The trigger waits for descendant.pid: firing before the background
     // sleeper is forked would strand nothing and prove nothing.
     let monitor_fault = crate::transport::arm_monitor_fault(
-        &store_namespace(&store),
+        injection_scope(&store),
         instance_id,
         Some(fixture_dir.join("descendant.pid")),
     );

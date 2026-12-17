@@ -11,17 +11,26 @@ use std::time::Duration;
 use super::layer::KvLayerManager;
 use super::{KvError, Result};
 
-/// Where a fault lands: `store_namespace` pins it to one store (two stores
-/// can host the same service name + scope — those collide into one
-/// instance id, so the namespace is the only reliable discriminator),
-/// kind is the facade ("entity" / "relation" / "event" / "state"),
+/// Per-registration identity: every `arm` call gets a fresh id, and a
+/// guard's drop revokes ONLY its own id. Two identical faults armed on the
+/// same target therefore outlive the first guard's release.
+static NEXT_REGISTRATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_registration() -> u64 {
+    NEXT_REGISTRATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where a fault lands: `store_scope` pins it to one store — the actual
+/// manager instance (two independent stores can share a namespace, so the
+/// namespace is NOT a store identity), kind is the facade ("entity" /
+/// "relation" / "event" / "state"),
 /// write_type the collection's source type, and the two `contains` fields
 /// match key and serialized value (empty = any). State writes are told
 /// apart by value so a fault can target one event (e.g. the failure write)
 /// without stalling unrelated state traffic.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WriteFault {
-    pub store_namespace: String,
+    pub store_scope: u64,
     pub kind: &'static str,
     pub write_type: &'static str,
     pub key_contains: String,
@@ -39,30 +48,32 @@ pub(crate) enum FaultAction {
     Delay(u64),
 }
 
-static FAULTS: Mutex<Vec<WriteFault>> = Mutex::new(Vec::new());
+static FAULTS: Mutex<Vec<(u64, WriteFault)>> = Mutex::new(Vec::new());
 
-/// An armed fault; dropping the guard revokes it, so a test's fault
-/// outlives neither the test nor its happy path.
+/// An armed fault; dropping the guard revokes ITS OWN registration only,
+/// so a test's fault outlives neither the test nor its happy path — while
+/// a second guard on an identical fault stays armed.
 #[derive(Debug)]
-pub(crate) struct ArmedWriteFault(WriteFault);
+pub(crate) struct ArmedWriteFault(u64);
 
 impl Drop for ArmedWriteFault {
     fn drop(&mut self) {
         FAULTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|fault| fault != &self.0);
+            .retain(|(registration, _)| registration != &self.0);
     }
 }
 
 /// Arm one scoped fault; hold the returned guard for as long as the fault
-/// should stay armed (`drop(_fault)` revokes early).
+/// should stay armed (`drop(_fault)` revokes this registration early).
 pub(crate) fn arm(fault: WriteFault) -> ArmedWriteFault {
+    let registration = next_registration();
     FAULTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(fault.clone());
-    ArmedWriteFault(fault)
+        .push((registration, fault));
+    ArmedWriteFault(registration)
 }
 
 /// Applied first thing by every write facade: runs the first fault matching
@@ -84,9 +95,9 @@ pub(crate) async fn fault_gate(
         if guard.is_empty() {
             return Ok(());
         }
-        let namespace = layer.namespace();
-        let Some(index) = guard.iter().position(|fault| {
-            fault.store_namespace == namespace
+        let scope = layer.injection_scope();
+        let Some(index) = guard.iter().position(|(_, fault)| {
+            fault.store_scope == scope
                 && fault.kind == kind
                 && fault.write_type == write_type
                 && key.contains(&fault.key_contains)
@@ -97,10 +108,10 @@ pub(crate) async fn fault_gate(
         }) else {
             return Ok(());
         };
-        if matches!(guard[index].action, FaultAction::Delay(_)) {
-            guard[index].action.clone()
+        if matches!(guard[index].1.action, FaultAction::Delay(_)) {
+            guard[index].1.action.clone()
         } else {
-            guard.remove(index).action
+            guard.remove(index).1.action
         }
     };
     match action {
