@@ -133,7 +133,12 @@ impl ServiceStateManager {
             },
         };
         let mut current = previous.clone();
-        current.apply(event.clone(), now)?;
+        // A duplicate verdict (settled attempt re-delivered) moves nothing:
+        // skip the CAS write and the fan-out entirely, the stored state is
+        // already the verdict's landing.
+        if !current.apply(event.clone(), now)? {
+            return Ok(current);
+        }
         // Column creation uses create-if-absent; updates keep CAS.
         let expected = (!seeded_from_control).then_some(previous.version);
         self.kv
@@ -285,6 +290,51 @@ mod tests {
             EventKind::ServiceStateChanged.as_str()
         );
         assert_eq!(history[0].payload["current"]["version"], 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_attempt_verdict_skips_the_write_and_the_publish() {
+        let (manager, event_bus) = manager();
+        let state = manager.create(initial()).await.unwrap();
+        let id = state.instance_id;
+        manager
+            .dispatch(id, ServiceStateEvent::StartRequested { attempt: 4 }, 2)
+            .await
+            .unwrap();
+        let verdict = || {
+            ServiceStateEvent::AttemptFailed {
+                failure: crate::state::FailureInfo::from_error(
+                    crate::state::FailurePhase::Transport,
+                    &crate::error::Error::new(
+                        crate::error::FailureCode::ConnectionTimedOut,
+                        "budget timeout".to_string(),
+                    ),
+                ),
+                recovery: crate::state::RecoveryDecision::Scheduled {
+                    attempt: 1,
+                    retry_at: 9.0,
+                    hard_deadline: 90.0,
+                },
+                connect_attempt: 4,
+            }
+        };
+        manager.dispatch(id, verdict(), 3).await.unwrap();
+        let settled = manager.get(id).await.unwrap().unwrap();
+        assert_eq!(settled.version, 2);
+        let published = event_bus.get_history(10).await.len();
+
+        // The racing second recorder: same attempt, different verdict shape.
+        // The state commit itself must refuse to re-apply it — no CAS write,
+        // no version bump, no second publish.
+        let again = manager.dispatch(id, verdict(), 4).await.unwrap();
+        assert_eq!(again.version, settled.version);
+        assert_eq!(again.recovery, settled.recovery);
+        assert_eq!(manager.get(id).await.unwrap(), Some(settled));
+        assert_eq!(
+            event_bus.get_history(10).await.len(),
+            published,
+            "a duplicate verdict must not publish a second state event"
+        );
     }
 
     #[tokio::test]

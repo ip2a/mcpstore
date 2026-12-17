@@ -319,7 +319,15 @@ impl ServiceState {
         }
     }
 
-    pub fn apply(&mut self, event: ServiceStateEvent, now: i64) -> Result<(), ServiceStateError> {
+    /// Apply one event. `Ok(true)` = the state moved (the caller must
+    /// persist the new version and publish); `Ok(false)` = a duplicate
+    /// verdict for an already-settled attempt — nothing changed, so the
+    /// caller must neither bump the version nor emit an event.
+    pub fn apply(
+        &mut self,
+        event: ServiceStateEvent,
+        now: i64,
+    ) -> Result<bool, ServiceStateError> {
         match event {
             ServiceStateEvent::StartRequested { attempt } => {
                 self.connect_attempt = self.connect_attempt.max(attempt);
@@ -384,6 +392,24 @@ impl ServiceState {
                 recovery,
                 connect_attempt,
             } => {
+                // One terminal verdict per connect attempt, decided AT the
+                // state commit: a replay (or the abandon/boundary overlap of
+                // one cancelled span) re-delivers a verdict this state
+                // already settled — re-applying would double-count the
+                // retry ladder, bump the version, and emit a second event
+                // for the same verdict. The check lives here, inside the
+                // dispatch lock, so two racing recorders for one attempt
+                // cannot both pass a read-snapshot gate. Unattributed
+                // verdicts (0) keep the legacy always-apply behavior.
+                if connect_attempt != 0
+                    && connect_attempt == self.connect_attempt
+                    && matches!(
+                        self.recovery,
+                        RecoveryState::Waiting { .. } | RecoveryState::Exhausted { .. }
+                    )
+                {
+                    return Ok(false);
+                }
                 self.require_running("attempt_failed")?;
                 // Ownership at the state commit: an attributed verdict older
                 // than the attempt this state already follows must not
@@ -499,7 +525,7 @@ impl ServiceState {
         self.version = self.version.saturating_add(1);
         self.updated_at = now;
         self.refresh_readiness(now);
-        Ok(())
+        Ok(true)
     }
 
     fn require_running(&self, event: &'static str) -> Result<(), ServiceStateError> {
@@ -656,6 +682,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state.phase, RuntimePhase::Stopped);
+    }
+
+    /// A settled attempt's verdict re-delivered is a no-op, not a
+    /// re-application: the state machine reports "nothing moved" so the
+    /// manager neither bumps the version nor publishes a second event —
+    /// two racing recorders for one attempt land exactly one verdict.
+    #[test]
+    fn duplicate_attempt_verdict_is_a_no_op() {
+        let mut state = state(DesiredState::Running);
+        state
+            .apply(ServiceStateEvent::StartRequested { attempt: 3 }, 2)
+            .unwrap();
+        state
+            .apply(
+                ServiceStateEvent::AttemptFailed {
+                    failure: failure(FailurePhase::Tools, true),
+                    recovery: RecoveryDecision::Scheduled {
+                        attempt: 2,
+                        retry_at: 10.0,
+                        hard_deadline: 100.0,
+                    },
+                    connect_attempt: 3,
+                },
+                3,
+            )
+            .unwrap();
+        let settled_version = state.version;
+        let settled_recovery = state.recovery.clone();
+
+        let reapplied = state
+            .apply(
+                ServiceStateEvent::AttemptFailed {
+                    failure: failure(FailurePhase::Start, false),
+                    recovery: RecoveryDecision::Exhausted { attempts: 9 },
+                    connect_attempt: 3,
+                },
+                4,
+            )
+            .unwrap();
+        assert!(
+            !reapplied,
+            "the duplicate verdict must report no movement, not a re-application"
+        );
+        assert_eq!(
+            state.version, settled_version,
+            "a duplicate verdict must not bump the state version"
+        );
+        assert_eq!(
+            state.recovery, settled_recovery,
+            "a duplicate verdict must not touch the settled recovery ladder"
+        );
     }
 
     #[test]
