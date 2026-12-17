@@ -247,6 +247,14 @@ impl LaunchReceiptSender {
     fn send(self, outcome: LaunchOutcome) {
         let _ = self.sender.send(outcome);
     }
+
+    /// Test twin of `send` that reports whether the receiver was still
+    /// listening — the assertion behind "settlement spared the claimed
+    /// winner's receiver".
+    #[cfg(test)]
+    fn send_reporting_delivery(self, outcome: LaunchOutcome) -> bool {
+        self.sender.send(outcome).is_ok()
+    }
 }
 
 /// One registered launch: its termination slot (so a boundary cancellation
@@ -351,6 +359,47 @@ impl LaunchReceipts {
             .enumerate()
             .map(|(index, receipt)| (index, receipt.receiver))
             .collect();
+        self.await_receipts(receivers, deadline).await
+    }
+
+    /// The success-path twin of `settle_all`: consume what the attempt
+    /// still owns — a handshake fallback's failed predecessors chief among
+    /// them — while leaving claimed launches to their long-term owner (the
+    /// live connection), whose disposal receipt belongs to the connection's
+    /// own lifecycle, not to the connect that built it. Returned outcomes
+    /// carry the spawn index so a caller can name the anomaly.
+    pub(crate) async fn settle_unclaimed(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Vec<(usize, LaunchOutcome)> {
+        // The guard lives only inside this block: an async fn generator
+        // captures a drop type through an explicit `drop()` call, and a
+        // guard held across the await below would make this future !Send.
+        let receivers = {
+            let mut launches = self
+                .launches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut receivers = Vec::new();
+            let mut survivors = Vec::new();
+            for (index, receipt) in launches.drain(..).enumerate() {
+                if receipt.claimed.load(Ordering::Acquire) {
+                    survivors.push(receipt);
+                } else {
+                    receivers.push((index, receipt.receiver));
+                }
+            }
+            *launches = survivors;
+            receivers
+        };
+        self.await_receipts(receivers, deadline).await
+    }
+
+    async fn await_receipts(
+        &self,
+        receivers: Vec<(usize, tokio::sync::oneshot::Receiver<LaunchOutcome>)>,
+        deadline: std::time::Instant,
+    ) -> Vec<(usize, LaunchOutcome)> {
         let mut outcomes = Vec::with_capacity(receivers.len());
         for (index, receiver) in receivers {
             let launch = index + 1;
@@ -420,14 +469,26 @@ impl Drop for StdioProcess {
 /// leader's pid. Called while the leader is still unreaped — its zombie
 /// keeps the pid, and therefore the group id, reserved for this launch — so
 /// the signal cannot land in a group the number was recycled into. The probe
-/// additionally spares an already-empty group the kill.
+/// additionally spares an already-empty group the kill. A signal that
+/// actually failed is an error, not a success: descendants may survive and
+/// the caller must not report the disposal as settled.
 #[cfg(unix)]
-fn kill_leftover_process_group(pid: u32) {
+fn kill_leftover_process_group(pid: u32) -> Result<(), String> {
     let pgid = pid as libc::pid_t;
     let probe = unsafe { libc::kill(-pgid, 0) };
     if probe == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let killed = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        if killed != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                // The group emptied between the probe and the kill: nothing
+                // left to terminate.
+                return Ok(());
+            }
+            return Err(format!("process group -{pgid} survived SIGKILL: {error}"));
+        }
     }
+    Ok(())
 }
 
 /// Terminate the whole process tree of a child whose leader is still
@@ -435,12 +496,22 @@ fn kill_leftover_process_group(pid: u32) {
 /// descendant the launch created; the direct pid is signaled too in case the
 /// group kill failed or the child already left its group. Only the monitor
 /// thread — which holds the unreaped child and is therefore the pid's
-/// authoritative owner — calls this.
+/// authoritative owner — calls this. A `Group gone` answer means both
+/// signals found nothing (the tree already exited); any other double
+/// failure means something of the tree may survive and is an error.
 #[cfg(unix)]
-fn kill_process_tree(pid: u32) {
+fn kill_process_tree(pid: u32) -> Result<(), String> {
     let pid = pid as libc::pid_t;
-    unsafe { libc::kill(-pid, libc::SIGKILL) };
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let group = unsafe { libc::kill(-pid, libc::SIGKILL) };
+    let direct = unsafe { libc::kill(pid, libc::SIGKILL) };
+    if group != 0 && direct != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(());
+        }
+        return Err(format!("process tree -{pid} survived SIGKILL: {error}"));
+    }
+    Ok(())
 }
 
 /// Exit check that never reaps: `ExitPending` means the child exited but is
@@ -504,35 +575,61 @@ const ORPHAN_REAP_CAP: std::time::Duration = std::time::Duration::from_secs(2);
 /// called from the detached reaper thread or a failure path just before the
 /// error surfaces. Every real spawn without a monitor ends exactly here, so
 /// a handover failure cannot leave descendants behind on direct-kill-only
-/// semantics.
+/// semantics. A disposal only reads `Settled` when every termination
+/// landed: a failed group signal or a failed start_kill keeps descendants
+/// alive past the direct child's reap, so the receipt reports the failure
+/// even when the leader itself reaped fine.
 fn dispose_launch_without_monitor(
     pid: Option<u32>,
     mut child: tokio::process::Child,
     receipt: LaunchReceiptSender,
     exited: &AtomicBool,
 ) -> LaunchOutcome {
-    child.start_kill().ok();
+    let mut failures: Vec<String> = Vec::new();
+    if let Err(error) = child.start_kill() {
+        failures.push(format!("start_kill failed: {error}"));
+    }
     #[cfg(unix)]
     if let Some(pid) = pid {
-        kill_leftover_process_group(pid);
+        if let Err(detail) = kill_leftover_process_group(pid) {
+            failures.push(detail);
+        }
     }
     let deadline = std::time::Instant::now() + ORPHAN_REAP_CAP;
-    let outcome = loop {
+    let reaped = loop {
         match child.try_wait() {
             Ok(Some(_)) => break LaunchOutcome::Settled,
             Ok(None) if std::time::Instant::now() >= deadline => {
                 break LaunchOutcome::Failed(
-                    "monitor handover failed and the orphaned child did not reap in time".into(),
+                    "monitor handover failed and the orphaned child did not reap in time"
+                        .into(),
                 );
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-            Err(error) => break LaunchOutcome::Failed(format!("reap failed: {error}")),
+            Err(error) => {
+                break LaunchOutcome::Failed(format!("reap failed: {error}"))
+            }
         }
     };
     drop(child);
+    let outcome = compose_dispose_outcome(failures, reaped);
     receipt.send(outcome.clone());
     exited.store(true, Ordering::Release);
     outcome
+}
+
+/// The receipt tells the truth about the whole tree, not just the leader:
+/// termination failures stack with the reap outcome, and any failure turns
+/// the disposal `Failed` — a `Settled` receipt must mean "nothing of this
+/// launch survived", which a reaped leader alone does not prove.
+fn compose_dispose_outcome(failures: Vec<String>, reap: LaunchOutcome) -> LaunchOutcome {
+    match (failures.is_empty(), reap) {
+        (true, settled) => settled,
+        (false, reap) => LaunchOutcome::Failed(format!(
+            "{}; leader-reap outcome {reap:?}",
+            failures.join("; ")
+        )),
+    }
 }
 
 /// Bounded wait for the monitor thread to confirm the child exited.
@@ -614,22 +711,30 @@ fn run_stdio_monitor(
             }
         }
     }
+    let mut failures: Vec<String> = Vec::new();
     if let Some(pid) = child_pid {
         // Group termination lands BEFORE the reap: the unreaped leader keeps
         // its pid — and therefore the group id — reserved for this launch, so
         // the signal cannot reach a group the number was recycled into. The
-        // old reap-then-probe-then-kill order left exactly that window.
+        // old reap-then-probe-then-kill order left exactly that window. A
+        // signal that failed is recorded: the receipt must not read `Settled`
+        // while a descendant may have survived it.
         if requested {
-            kill_process_tree(pid);
+            if let Err(detail) = kill_process_tree(pid) {
+                failures.push(detail);
+            }
         } else if exit_pending {
-            kill_leftover_process_group(pid);
+            if let Err(detail) = kill_leftover_process_group(pid) {
+                failures.push(detail);
+            }
         }
     }
-    let outcome = reap_through_handle(&mut child);
+    let reaped = reap_through_handle(&mut child);
     // The reap disarmed kill-on-drop: this drop is the handle release, not a
     // signal. (The old libc reap + mem::forget leak kept the handle's
     // allocations and file handles alive forever.)
     drop(child);
+    let outcome = compose_dispose_outcome(failures, reaped);
     receipt.send(outcome);
     exited.store(true, Ordering::Release);
     if !requested && exit_pending && child_pid.is_some() {
@@ -735,16 +840,39 @@ impl Drop for SpawnGuard {
             // on a detached OS thread — the reap disarms kill-on-drop, the
             // handle's resources go with its drop, and the receipt tells
             // the boundary the disposal landed. All of it survives a
-            // runtime teardown.
+            // runtime teardown. The child and the receipt are handed over
+            // through a channel so a thread the OS refused to create
+            // cannot swallow them inside the dropped closure: this side
+            // stays the owner and runs the bounded disposal inline.
             let receipt = self
                 .receipt
                 .take()
                 .expect("a launch still owning its child keeps its receipt");
             let pid = self.pid;
             let exited = Arc::clone(&self.exited);
-            std::thread::spawn(move || {
-                dispose_launch_without_monitor(pid, child, receipt, &exited);
-            });
+            type Disposal = (tokio::process::Child, LaunchReceiptSender);
+            let (disposal_tx, disposal_rx) = std::sync::mpsc::sync_channel::<Disposal>(1);
+            let reaper_pid = pid;
+            let reaper_exited = Arc::clone(&exited);
+            let reaper = std::thread::Builder::new()
+                .name(format!("stdio-dispose-{pid:?}"))
+                .spawn(move || {
+                    if let Ok((child, receipt)) = disposal_rx.recv() {
+                        dispose_launch_without_monitor(reaper_pid, child, receipt, &reaper_exited);
+                    }
+                });
+            match reaper {
+                Ok(_) => {
+                    let _ = disposal_tx.send((child, receipt));
+                }
+                Err(spawn_error) => {
+                    tracing::error!(
+                        "stdio disposal thread could not be created: {spawn_error}; \
+                         running the bounded disposal inline"
+                    );
+                    dispose_launch_without_monitor(pid, child, receipt, &exited);
+                }
+            }
             return;
         }
         // The monitor thread owns the child: store a cancellation in the
@@ -1790,5 +1918,106 @@ Node.js v24.13.0
     at someFrame (file:1:1)
 ";
         assert!(extract_startup_cause(&lines(raw)).is_none());
+    }
+
+    /// The receipt tells the truth about the whole tree: a clean kill and
+    /// reap reads Settled; any termination failure turns it Failed even
+    /// when the leader itself reaped fine.
+    #[test]
+    fn disposal_outcome_composition_refuses_to_settle_broken_terminations() {
+        use super::compose_dispose_outcome;
+        assert_eq!(
+            compose_dispose_outcome(Vec::new(), LaunchOutcome::Settled),
+            LaunchOutcome::Settled
+        );
+        let reap_failed = LaunchOutcome::Failed("reap failed: boom".into());
+        assert_eq!(
+            compose_dispose_outcome(Vec::new(), reap_failed.clone()),
+            reap_failed
+        );
+        let composed = compose_dispose_outcome(
+            vec!["process group -42 survived SIGKILL: EPERM".into()],
+            LaunchOutcome::Settled,
+        );
+        let LaunchOutcome::Failed(detail) = composed else {
+            panic!("a failed group signal must not settle: {composed:?}");
+        };
+        assert!(detail.contains("survived SIGKILL"), "{detail}");
+        let composed = compose_dispose_outcome(
+            vec!["group kill failed".into()],
+            reap_failed,
+        );
+        let LaunchOutcome::Failed(detail) = composed else {
+            panic!("both failures must compose: {composed:?}");
+        };
+        assert!(detail.contains("group kill failed") && detail.contains("reap failed"), "{detail}");
+    }
+
+    /// The leftover-group kill succeeds against a live group leader it
+    /// owns and against an already-empty group.
+    #[cfg(unix)]
+    #[test]
+    fn leftover_group_kill_reports_success_on_live_and_empty_groups() {
+        use super::kill_leftover_process_group;
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let mut child = cmd.spawn().expect("sleep spawns");
+        let pid = child.id();
+        kill_leftover_process_group(pid)
+            .unwrap_or_else(|e| panic!("a live owned group must kill cleanly: {e}"));
+        child.wait().expect("signaled child reaps");
+        // The leader is reaped: the group is empty now, and the kill must
+        // still read as success rather than a failure.
+        kill_leftover_process_group(pid)
+            .unwrap_or_else(|e| panic!("an empty group must read as success: {e}"));
+    }
+
+    /// The success path consumes what the attempt owns — unclaimed
+    /// predecessors settle with their real outcomes — and leaves claimed
+    /// launches with their long-term owner: the claimed receiver stays
+    /// alive and readable, and a second pass finds nothing unclaimed.
+    #[tokio::test]
+    async fn success_settlement_reads_predecessors_and_spares_the_claimed_winner() {
+        let receipts = LaunchReceipts::new();
+        // Launch 2 is the delivered winner; launches 1 and 3 are fallback
+        // predecessors. Owner 1 settled cleanly, owner 3 died before
+        // sending.
+        let claimed = receipts.register(Arc::new(AtomicU8::new(0)));
+        let settled_predecessor = receipts.register(Arc::new(AtomicU8::new(0)));
+        let dead_owner = receipts.register(Arc::new(AtomicU8::new(0)));
+        receipts.claim(claimed.index);
+        settled_predecessor.send(LaunchOutcome::Settled);
+        drop(dead_owner);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let outcomes = receipts.settle_unclaimed(deadline).await;
+        assert_eq!(
+            outcomes,
+            vec![
+                (2, LaunchOutcome::Settled),
+                (3, LaunchOutcome::Failed("launch owner dropped the receipt".into())),
+            ]
+        );
+        // The claimed winner's receiver survived the pass: its owner can
+        // still complete the receipt when the connection itself dies.
+        assert!(
+            claimed.send_reporting_delivery(LaunchOutcome::Settled),
+            "the claimed receiver must stay alive after settlement"
+        );
+        // And the vec holds only the survivor: a second pass is empty.
+        let again = receipts.settle_unclaimed(Instant::now() + Duration::from_secs(1)).await;
+        assert!(again.is_empty(), "the claimed winner must not be drained: {again:?}");
     }
 }

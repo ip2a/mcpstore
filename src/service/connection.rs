@@ -1669,6 +1669,31 @@ impl MCPStore {
         // the pool stamp must not roll back a committed connection.
         attempt.clear_restore();
 
+        // A handshake fallback's failed predecessor owes its receipt the
+        // same read a teardown gives one: consume what this attempt still
+        // owns before the success returns, so a disposal anomaly is logged
+        // next to the success instead of vanishing with the attempt slot.
+        // Claimed launches — the live connection itself — stay with their
+        // long-term owner. The predecessors were already cancelled by the
+        // fallback's failed attempt, so this usually just reads the
+        // monitor's freshly completed disposal.
+        attempt.launch_receipts().request_cancel_all();
+        let outcomes = attempt
+            .launch_receipts()
+            .settle_unclaimed(std::time::Instant::now() + LAUNCH_DISPOSE_SETTLE_CAP)
+            .await;
+        for (launch, outcome) in outcomes {
+            if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
+                tracing::error!(
+                    %instance_id,
+                    attempt = attempt.claimed(),
+                    launch,
+                    %detail,
+                    "[CONNECT] a failed handshake predecessor's disposal did not settle cleanly"
+                );
+            }
+        }
+
         // route.toml tool/policy entries skip never-connected instances at
         // boot ("no synced tools yet"), which made override persistence
         // require a manual /config/reload after every restart. Tools are
