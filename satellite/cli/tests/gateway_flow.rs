@@ -1709,10 +1709,10 @@ async fn gateway_ledger_rebuild_takes_over_a_hot_added_scope_path() -> TestResul
 
 /// Ownership transfer between the runtime and the ledger on one path, hot-add
 /// first: a same-exposure ledger record leaves the caller-less mount in place
-/// and the wire attempt fails loud without touching the mount; a different
-/// exposure rebuilds the path as a wired mount and takes the runtime claim
-/// with it — a later unwire must then prune the path instead of preserving
-/// a stale wired identity forever.
+/// and the wire attempt fails loud without touching the mount or the
+/// pre-existing record; a different exposure rebuilds the path as a wired
+/// mount and takes the runtime claim with it — a later unwire must then prune
+/// the path instead of preserving a stale wired identity forever.
 #[cfg(unix)]
 async fn gateway_ledger_rebuild_takes_over_a_hot_added_scope_path_inner() -> TestResult {
     use reqwest::StatusCode;
@@ -1801,8 +1801,10 @@ async fn gateway_ledger_rebuild_takes_over_a_hot_added_scope_path_inner() -> Tes
         "a same-exposure ledger record must not rebuild the caller-less mount"
     );
     // Wiring that client fails loud (the caller-less mount cannot answer the
-    // activation check), rolls its ledger record back, and leaves the mount
-    // serving the agent.
+    // activation check) without persisting anything: the pre-existing record
+    // stays exactly as seeded — never unconditionally unwired, never
+    // rewritten with a fresh applied_at — and the mount keeps serving the
+    // agent.
     let wire = daemon.set_client_activation("claude", true).await?;
     assert!(
         wire["error"]["code"] == "internal"
@@ -1813,15 +1815,15 @@ async fn gateway_ledger_rebuild_takes_over_a_hot_added_scope_path_inner() -> Tes
     );
     let ledger: serde_json::Value =
         serde_json::from_slice(&std::fs::read(temp_dir.join("gateway-wired.json"))?)?;
-    let ids: Vec<&str> = ledger["entries"]
+    let claude = ledger["entries"]
         .as_array()
         .expect("entries")
         .iter()
-        .map(|entry| entry["client_id"].as_str().expect("client_id"))
-        .collect();
-    assert!(
-        !ids.contains(&"claude"),
-        "the failed wire must roll back its ledger record: {ids:?}"
+        .find(|entry| entry["client_id"] == "claude")
+        .expect("the failed wire must persist nothing over the pre-existing record");
+    assert_eq!(
+        claude["applied_at_unix_ms"], 0,
+        "the failed wire must not rewrite the pre-existing record: {claude}"
     );
     assert_eq!(
         call_greet(&hot_client, "PostWire").await?,

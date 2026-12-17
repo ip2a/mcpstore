@@ -1011,6 +1011,63 @@ impl MountReconciler {
         }
     }
 
+    /// An activation may take a path over only through a real rebuild: a
+    /// caller-less mount already serving the identical surface stays
+    /// runtime-owned — the ledger record would add nothing it doesn't
+    /// already serve, and silently transferring ownership would let a
+    /// later unwire prune a mount the runtime itself added. Refusing here
+    /// persists nothing: the caller hasn't written the ledger yet.
+    pub(crate) fn refuse_same_surface_takeover(
+        &self,
+        path: &str,
+        mount: &LiveMount,
+    ) -> mcpstore::Result<()> {
+        let taken = self
+            .mounts
+            .read()
+            .map_err(|_| {
+                mcpstore::Error::new(
+                    mcpstore::FailureCode::Internal,
+                    "Gateway mounts unavailable",
+                )
+            })?
+            .get(path)
+            .is_some_and(|live| {
+                live.projection.caller.is_none() && live.fingerprint == mount.fingerprint
+            });
+        if taken {
+            return Err(mcpstore::Error::new(
+                mcpstore::FailureCode::Internal,
+                format!("Failed to reconcile gateway mount {path}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Remove a lifecycle change's mount only when it is this client's
+    /// wired mount: a caller-less mount on the path is runtime-owned (a
+    /// hot-added scope an identical or failed rebuild never replaced) and
+    /// keeps serving — the ledger removal must not prune a mount it never
+    /// owned.
+    pub(crate) fn remove_client_mount(&self, path: &str, client_id: &str) {
+        let wired_to_client = match self.mounts.read() {
+            Ok(map) => map
+                .get(path)
+                .is_some_and(|live| live.projection.caller.as_deref() == Some(client_id)),
+            Err(_) => {
+                eprintln!(
+                    "[GATEWAY] mount registry unavailable; reconcile prunes {path} from the ledger"
+                );
+                return;
+            }
+        };
+        if wired_to_client {
+            self.remove_mount(path);
+        } else {
+            eprintln!("[GATEWAY] {path} stays caller-less; the ledger removal leaves it serving");
+        }
+    }
+
     /// Republish the projections. A failure here is loud, never fatal: the
     /// ledger and mount table are already consistent, and the periodic
     /// reconcile republishes within one tick.

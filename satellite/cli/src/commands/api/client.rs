@@ -1651,7 +1651,7 @@ pub(crate) async fn set_activation(
                 backend
                     .commit_mounts(|mounts| {
                         mcpstore::client_wire::unwire_gateway(id, &ledger)?;
-                        mounts.remove_mount(&format!("/mcp/{id}"));
+                        mounts.remove_client_mount(&format!("/mcp/{id}"), id);
                         mounts.publish();
                         Ok(())
                     })
@@ -1701,6 +1701,11 @@ pub(crate) async fn set_activation(
             let (path, mount) = backend.build_client_mount(&entry).await?;
             backend
                 .commit_mounts(|mounts| {
+                    // The gate runs before any persistence: refusing a
+                    // same-surface takeover leaves the ledger, the binding
+                    // registry and the mount table exactly as they were —
+                    // no rollback write to get cancelled halfway.
+                    mounts.refuse_same_surface_takeover(&path, &mount)?;
                     mcpstore::client_agent::ensure_client_agent_binding(&bindings, id)?;
                     mcpstore::client_wire::wire_gateway(id, &ledger)?;
                     mounts.insert_mount(path, mount);
@@ -1736,7 +1741,7 @@ pub(crate) async fn uninstall_client(state: &ApiState, id: &str) -> mcpstore::Re
             backend
                 .commit_mounts(|mounts| {
                     mcpstore::client_wire::unwire_gateway(id, &ledger)?;
-                    mounts.remove_mount(&format!("/mcp/{id}"));
+                    mounts.remove_client_mount(&format!("/mcp/{id}"), id);
                     mounts.publish();
                     Ok(())
                 })
