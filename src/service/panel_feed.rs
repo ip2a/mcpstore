@@ -87,20 +87,35 @@ impl MCPStore {
                     // The event left the queue: applied, or closed with a
                     // terminal outcome. The record disambiguates — a rejection
                     // must reach the caller as the original business reason,
-                    // never as a wait timeout.
-                    Ok(None) => {
-                        return match self
-                            .kv()
-                            .get_entity(SERVICE_EVENT_FAILURES, &key)
-                            .await
-                            .ok()
-                            .flatten()
-                        {
-                            Some(record) => Err(event_outcome_error(&record)),
-                            None => Ok(()),
-                        };
+                    // never as a wait timeout. A failed outcome read is not
+                    // "no record": re-read within the deadline, then surface
+                    // the confirmation failure — never answer Ok on an
+                    // unverified outcome.
+                    Ok(None) => loop {
+                        match self.kv().get_entity(SERVICE_EVENT_FAILURES, &key).await {
+                            Ok(Some(record)) => return Err(event_outcome_error(&record)),
+                            Ok(None) => return Ok(()),
+                            Err(read_error) => {
+                                if std::time::Instant::now() > deadline {
+                                    return Err(Error::new(
+                                        FailureCode::Internal,
+                                        format!(
+                                            "service event {key} left the queue but its outcome could not be confirmed: {read_error}"
+                                        ),
+                                    ));
+                                }
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        }
+                    },
+                    Ok(Some(value)) => {
+                        // Applied tombstone: the op already executed, only
+                        // the queue cleanup is pending — honest success.
+                        if value.get("outcome").and_then(Value::as_str) == Some("applied") {
+                            return Ok(());
+                        }
                     }
-                    Ok(Some(_)) | Err(_) => {}
+                    Err(_) => {}
                 }
                 if std::time::Instant::now() > deadline {
                     // Still queued: honest timeout with the current progress,
@@ -291,6 +306,29 @@ impl MCPStore {
                 return;
             }
         };
+        // Terminal before work: an event whose outcome is already decided —
+        // success tombstone or dead-letter record — must never execute again.
+        // A crash between the outcome write and the queue delete, or a
+        // duplicate enqueue of the same key, lands here; replaying the op
+        // could undo a newer operation (a replayed remove_scope deleting a
+        // re-established binding). Cleanup is idempotent.
+        if value.get("outcome").and_then(Value::as_str) == Some("applied") {
+            self.cleanup_terminal_event(key).await;
+            return;
+        }
+        match self.kv().get_entity(SERVICE_EVENT_FAILURES, key).await {
+            Ok(Some(_)) => {
+                self.cleanup_terminal_event(key).await;
+                return;
+            }
+            // The outcome state cannot be confirmed: fail closed. Applying on
+            // an unconfirmed duplicate could execute an already-decided op.
+            Err(error) => {
+                tracing::warn!("[STORE] service event {key} outcome unreadable, skipped: {error}");
+                return;
+            }
+            Ok(None) => {}
+        }
         // Backoff not due yet: leave the event for a later drain tick.
         if let Some(next_attempt) = value.get("next_attempt_unix_ms").and_then(Value::as_i64) {
             if chrono::Utc::now().timestamp_millis() < next_attempt {
@@ -301,8 +339,29 @@ impl MCPStore {
             self.record_event_outcome(key, &value, &error).await;
             return;
         }
+        // Stamp the success before removing the queue entry: a crash here
+        // leaves a tombstone that the entry check above turns into an
+        // idempotent cleanup, never a replay. (The window between the outcome
+        // checks and this write is shared by any concurrent consumer; applies
+        // are idempotent, so concurrent consumers converge on the same state.)
+        let mut tombstone = value.clone();
+        if let Some(object) = tombstone.as_object_mut() {
+            object.insert("outcome".to_string(), serde_json::json!("applied"));
+        }
+        if let Err(error) = self.kv().put_entity(SERVICE_EVENTS, key, tombstone).await {
+            tracing::warn!(
+                "[STORE] service event {key} applied but the tombstone failed: {error}"
+            );
+            return;
+        }
+        self.cleanup_terminal_event(key).await;
+    }
+
+    /// Remove a decided event from the queue. Failure is harmless: the entry
+    /// checks above re-run on later scans and clean up again.
+    async fn cleanup_terminal_event(&self, key: &str) {
         if let Err(error) = self.kv().delete_entity(SERVICE_EVENTS, key).await {
-            tracing::warn!("[STORE] service event {key} applied but not deleted: {error}");
+            tracing::warn!("[STORE] service event {key} terminal but still queued: {error}");
         }
     }
 
@@ -332,26 +391,38 @@ impl MCPStore {
                 "enqueued_unix_ms": enqueued,
                 "finished_unix_ms": now_ms,
             });
-            if let Err(record_error) =
-                self.kv()
-                    .put_entity(SERVICE_EVENT_FAILURES, key, record)
-                    .await
+            match self.kv()
+                .put_entity(SERVICE_EVENT_FAILURES, key, record)
+                .await
             {
-                tracing::warn!(
-                    "[STORE] service event {key} closed but the record failed: {record_error}"
-                );
+                Ok(()) => {
+                    // The record is readable; only now may the event leave
+                    // the queue — a waiter that sees the key gone must be
+                    // able to read why.
+                    match self.kv().delete_entity(SERVICE_EVENTS, key).await {
+                        Ok(_) => tracing::warn!(
+                            "[STORE] service event {key} closed as {} after {attempts} attempt(s): {}",
+                            if rejection { "rejected" } else { "exhausted" },
+                            error.message()
+                        ),
+                        Err(delete_error) => tracing::warn!(
+                            "[STORE] service event {key} closed but still queued: {delete_error}"
+                        ),
+                    }
+                    return;
+                }
+                Err(record_error) => {
+                    // The reason must be readable before the event leaves the
+                    // queue; without the record a delete would strand the
+                    // waiter on an unconfirmable outcome. Keep the event
+                    // queued and fall through to the backoff bookkeeping —
+                    // the next scan retries the record while the (idempotent)
+                    // apply re-derives the same outcome.
+                    tracing::warn!(
+                        "[STORE] service event {key} outcome unrecorded, retrying: {record_error}"
+                    );
+                }
             }
-            match self.kv().delete_entity(SERVICE_EVENTS, key).await {
-                Ok(_) => tracing::warn!(
-                    "[STORE] service event {key} closed as {} after {attempts} attempt(s): {}",
-                    if rejection { "rejected" } else { "exhausted" },
-                    error.message()
-                ),
-                Err(delete_error) => tracing::warn!(
-                    "[STORE] service event {key} closed but still queued: {delete_error}"
-                ),
-            }
-            return;
         }
         // Transient within budget: keep the event queued; the pending value
         // itself carries the failure so waiters and inspectors see progress.

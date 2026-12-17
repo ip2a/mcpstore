@@ -7500,6 +7500,176 @@ mod scoped_contract {
         std::fs::remove_file(path).ok();
     }
 
+    /// RR-03 · T03 (dashi 阻断二): a decided event must never execute again.
+    /// Re-delivering the same key after the rejection — the crash window
+    /// between the dead-letter write and the queue delete — is an idempotent
+    /// cleanup, not a replay: the re-established binding survives.
+    #[tokio::test]
+    async fn redelivered_same_key_event_is_cleaned_up_never_replayed() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("feed-redeliver-{}", uuid::Uuid::new_v4());
+        let options = |namespace: String| StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        };
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(options(namespace.clone())).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+        let error = store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+
+        // The dead letter carries the event key.
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        let (event_key, record) = failures.into_iter().next().unwrap();
+
+        // Re-bind Store, then re-deliver the exact same event key and payload
+        // — the recovery state a crash between record-write and queue-delete
+        // leaves behind.
+        store
+            .declare_service_scope("svc", &store_scope(), ScopeDescriptor::default())
+            .await
+            .unwrap();
+        let store_id = instance_id("svc", store_scope());
+        assert!(store.find_instance(store_id).await.is_some());
+        let redelivered = serde_json::json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": serde_json::to_value(store_scope()).unwrap(),
+            "enqueued_unix_ms": chrono::Utc::now().timestamp_millis(),
+        });
+        store
+            .kv()
+            .put_entity("service_events", &event_key, redelivered)
+            .await
+            .unwrap();
+
+        // The consumer sees the decided outcome and only cleans up.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "re-delivered event never cleaned up: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            store.find_instance(store_id).await.is_some(),
+            "the re-delivered remove_scope replayed and deleted the re-established binding"
+        );
+        let failures_after = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures_after.len(), 1, "the dead letter must survive");
+        assert_eq!(
+            failures_after.values().next().unwrap()["outcome"],
+            record["outcome"],
+            "the dead letter must not be overwritten by the re-delivery"
+        );
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · T03 (dashi 阻断二): an event already stamped applied answers
+    /// the waiting initiator and is cleaned up WITHOUT the op re-executing —
+    /// a replay of a remove_scope would tear down the declared binding.
+    #[tokio::test]
+    async fn applied_tombstone_is_cleaned_up_and_never_replayed() {
+        let path = temp_config_path();
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(store_options(Some(path.clone()))).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+
+        // An event whose outcome is already decided (success tombstone) for
+        // an operation that would succeed if replayed — removing the declared
+        // Store scope. The consumer must skip the apply and clean it up.
+        store
+            .put_service_event(serde_json::json!({
+                "op": "remove_scope",
+                "service_name": "svc",
+                "scope": serde_json::to_value(store_scope()).unwrap(),
+                "outcome": "applied",
+            }))
+            .await
+            .unwrap();
+
+        // The event left the queue and the binding survives the replay.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tombstoned event never cleaned up: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            store
+                .kernel
+                .control
+                .registry
+                .find_definition("svc")
+                .await
+                .unwrap()
+                .scopes
+                .store
+                .is_some(),
+            "the tombstoned remove_scope replayed and deleted the declared Store scope"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert!(failures.is_empty(), "no rejection was recorded: {failures:?}");
+
+        std::fs::remove_file(path).ok();
+    }
+
     /// RR-03 · T03: a transient apply failure backs off with bounded retries
     /// and recovers once the environment heals — the event is not abandoned
     /// and not rejected.
