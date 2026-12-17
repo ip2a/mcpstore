@@ -176,13 +176,20 @@ struct GatewayProcess {
 #[derive(Default)]
 pub(super) struct GatewayBackendSlot {
     runtime: Option<Arc<crate::commands::gateway_cmd::GatewayRuntime>>,
-    /// Bumped on every launch registration. A watcher retires or restores
-    /// only against the generation it launched, so a stale watcher cannot
-    /// undo a newer launch's registration.
+    /// Bumped on every launch registration *and* on every terminal verdict
+    /// (commit or restore). A watcher retires or restores only against the
+    /// generation it launched, so a stale observer can neither undo a newer
+    /// launch's registration nor double-consume a resolved generation.
     generation: u64,
     /// The runtime the pending launch displaced: retired when the launch
     /// becomes ready, restored when it fails or is stopped before that.
     displaced: Option<Arc<crate::commands::gateway_cmd::GatewayRuntime>>,
+    /// Agent scopes a launch hot-added to a *reused* runtime — the same Arc
+    /// the slot already held. Commit keeps them; a non-ready terminal must
+    /// unwind them, because "restoring" that runtime is a pointer no-op and
+    /// the launch's additions would otherwise keep serving (shadowing the
+    /// clients' own mounts behind launch-owned paths).
+    pending_added: Option<(u64, Vec<String>)>,
 }
 
 impl GatewayBackendSlot {
@@ -191,38 +198,56 @@ impl GatewayBackendSlot {
         self.runtime.clone()
     }
 
-    /// Publish the verified candidate, keeping what it displaced. Returns
-    /// the launch's generation for the ready/failure bookkeeping.
+    /// Publish the verified candidate, keeping what it displaced. `added`
+    /// lists the agent scopes this launch mounted on a runtime the slot
+    /// already held (empty for a fresh build, whose mounts die with it).
+    /// Returns the launch's generation for the ready/failure bookkeeping.
     pub(super) fn register(
         &mut self,
         candidate: Arc<crate::commands::gateway_cmd::GatewayRuntime>,
+        added: Vec<String>,
     ) -> u64 {
         self.generation += 1;
         self.displaced = self.runtime.take();
         self.runtime = Some(candidate);
+        self.pending_added = (!added.is_empty()).then(|| (self.generation, added));
         self.generation
     }
 
     /// The launch became ready: its state is the committed one and whatever
-    /// it displaced is retired. A stale generation is ignored.
+    /// it displaced is retired. Bumping the generation makes the commit
+    /// consume it: a late same-generation restore (or commit) is a no-op, so
+    /// commit and restore are mutually exclusive per launch. A stale
+    /// generation is ignored.
     pub(super) fn commit(&mut self, generation: u64) {
         if self.generation == generation {
             self.displaced = None;
+            self.pending_added = None;
+            self.generation += 1;
         }
     }
 
     /// The launch failed before readiness: hand the displaced runtime back.
-    /// The candidate dies here — its child is gone, and mounts a start-up
-    /// window activation added to it are discarded with it (the ledger
-    /// stays authoritative and reconcile rebuilds what still applies).
-    /// Retiring the generation makes the restore consume-once: a second
-    /// caller observing the same failed launch (the watcher and an explicit
-    /// stop) cannot restore twice and clear the restored runtime.
-    pub(super) fn restore(&mut self, generation: u64) {
-        if self.generation == generation {
-            self.runtime = self.displaced.take();
-            self.generation += 1;
+    /// The candidate dies here — its child is gone. The returned mounts are
+    /// the ones this launch hot-added to a reused runtime; the caller must
+    /// unwind them from the returned runtime (it *is* the restored one), or
+    /// the launch's additions would keep serving after the failure. A stale
+    /// generation or an already-consumed verdict returns `None`.
+    pub(super) fn restore(
+        &mut self,
+        generation: u64,
+    ) -> Option<(Arc<crate::commands::gateway_cmd::GatewayRuntime>, Vec<String>)> {
+        if self.generation != generation {
+            return None;
         }
+        self.runtime = self.displaced.take();
+        self.generation += 1;
+        let runtime = self.runtime.clone()?;
+        let added = match self.pending_added.take() {
+            Some((added_generation, added)) if added_generation == generation => added,
+            _ => Vec::new(),
+        };
+        Some((runtime, added))
     }
 }
 

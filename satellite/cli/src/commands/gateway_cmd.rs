@@ -47,6 +47,11 @@ struct ProxyState {
 pub async fn run(args: GatewayArgs) -> Result<(), BoxErr> {
     let token = std::env::var("MCPSTORE_GATEWAY_TOKEN")
         .map_err(|_| err("MCPSTORE_GATEWAY_TOKEN is required"))?;
+    // Per-launch secret shared with the spawner: the readiness probe must
+    // attribute the answer to THIS child — a port squatter answering 200 on
+    // the same port must never commit a launch.
+    let launch_token = std::env::var("MCPSTORE_GATEWAY_LAUNCH_TOKEN")
+        .map_err(|_| err("MCPSTORE_GATEWAY_LAUNCH_TOKEN is required"))?;
     let upstream = reqwest::Url::parse(&args.upstream_url)?;
     if upstream.scheme() != "http"
         || !upstream.username().is_empty()
@@ -80,7 +85,17 @@ pub async fn run(args: GatewayArgs) -> Result<(), BoxErr> {
     };
     let limiter = Arc::new(crate::gateway::guards::RateLimiter::new());
     let generic_path = args.path.clone();
+    // Child-local launch attribution: answered by this process only, with a
+    // secret only the spawner knows. Never proxied — the fallback below
+    // handles everything else.
     let app = axum::Router::new()
+        .route(
+            "/gateway/launch",
+            axum::routing::get(move || {
+                let launch_token = launch_token.clone();
+                async move { axum::Json(serde_json::json!({ "launch": launch_token })) }
+            }),
+        )
         .fallback(axum::routing::any(proxy_request))
         .with_state(state)
         .layer(axum::middleware::from_fn(move |request, next| {
@@ -392,7 +407,20 @@ impl GatewayRuntime {
                     return;
                 }
             };
-            if map.remove(&path).is_none() {
+            // Ownership check under the update lock: a concurrent reconcile
+            // may have replaced this launch's caller-less mount with a wired
+            // client's between insertion and unwind — that mount belongs to
+            // the ledger now and must keep serving. Only a still caller-less
+            // mount is this launch's own addition.
+            let owned_by_client = map
+                .get(&path)
+                .is_some_and(|mount| mount.projection.caller.is_some());
+            if owned_by_client {
+                drop(map);
+                eprintln!(
+                    "[GATEWAY] {path} was taken over by a client mount; launch unwind leaves it serving"
+                );
+            } else if map.remove(&path).is_none() {
                 // Nothing this launch added survived — nothing to unwind.
                 return;
             }

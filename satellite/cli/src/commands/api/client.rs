@@ -230,8 +230,9 @@ pub(super) async fn gateway_stop(State(state): State<Arc<ApiState>>) -> ApiResul
         gateway.take()
     };
     // An explicit stop of a launch that never became ready is a launch
-    // failure: give the slot its displaced runtime back. Stopping a ready
-    // gateway deliberately keeps the backend for the next launch.
+    // failure: give the slot its displaced runtime back and unwind the
+    // mounts the launch added to a reused runtime. Stopping a ready gateway
+    // deliberately keeps the backend for the next launch.
     if let Some(process) = process.as_ref() {
         let ready = state
             .gateway_boot
@@ -240,8 +241,13 @@ pub(super) async fn gateway_stop(State(state): State<Arc<ApiState>>) -> ApiResul
             .and_then(|boot| boot.as_ref().map(|boot| boot.phase))
             .is_some_and(|phase| phase == GatewayBootPhase::Ready);
         if !ready {
-            if let Ok(mut slot) = state.gateway_backend.lock() {
-                slot.restore(process.generation);
+            let restored = state
+                .gateway_backend
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.restore(process.generation));
+            if let Some((restored, added)) = restored {
+                unwind_launch_added(&restored, &added).await;
             }
         }
     }
@@ -270,13 +276,15 @@ pub(super) async fn gateway_stop(State(state): State<Arc<ApiState>>) -> ApiResul
 /// Build the backend once per daemon configuration. Proxy restarts reuse the
 /// same runtime, including its mounts and call log; a changed projection
 /// rebuilds only routers against the daemon's existing connection pool. The
-/// returned runtime is not registered here: a launch must only share a
-/// backend that already serves its scopes, so registration belongs to the
-/// caller after verification.
+/// returned flag says the runtime came from the slot: a launch that mounts
+/// scopes on a reused runtime must report those additions to the slot, since
+/// a failed launch must unwind exactly them. The runtime is not registered
+/// here: a launch must only share a backend that already serves its scopes,
+/// so registration belongs to the caller after verification.
 pub(super) async fn ensure_gateway_backend(
     state: &ApiState,
     options: &GatewayOptions,
-) -> Result<Arc<crate::commands::gateway_cmd::GatewayRuntime>, ApiError> {
+) -> Result<(Arc<crate::commands::gateway_cmd::GatewayRuntime>, bool), ApiError> {
     if let Some(runtime) = state
         .gateway_backend
         .lock()
@@ -284,7 +292,7 @@ pub(super) async fn ensure_gateway_backend(
         .runtime()
         .filter(|runtime| runtime.matches(options))
     {
-        return Ok(runtime);
+        return Ok((runtime, true));
     }
     let reporter: crate::gateway::GatewayBootReporter = {
         let state = Arc::new(state.clone());
@@ -300,6 +308,7 @@ pub(super) async fn ensure_gateway_backend(
         Some(reporter),
     )
     .await
+    .map(|runtime| (runtime, false))
     .map_err(|error| ApiError::internal(format!("Failed to build gateway backend: {error}")))
 }
 
@@ -316,7 +325,8 @@ async fn hot_ensure_scopes(state: &ApiState, options: &GatewayOptions) -> Result
         .ok_or_else(|| {
             ApiError::invalid_request("Gateway backend is not running; start the gateway first")
         })?;
-    ensure_launch_scopes(&runtime, options).await
+    let added = ensure_launch_scopes(&runtime, options).await?;
+    Ok(!added.is_empty())
 }
 
 /// Serve the launch's explicitly requested agent scopes on the selected
@@ -329,11 +339,12 @@ async fn hot_ensure_scopes(state: &ApiState, options: &GatewayOptions) -> Result
 /// reclaimed (same-named client deactivated), and a fresh backend build
 /// skips scope mounts that fail; both would otherwise answer ready over a
 /// 404 path. Ledger-driven rebuilds of wired clients stay reconcile's
-/// business, not a launch failure.
+/// business, not a launch failure. Returns the agent ids this call mounted
+/// (empty when everything was already covered).
 async fn ensure_launch_scopes(
     runtime: &Arc<crate::commands::gateway_cmd::GatewayRuntime>,
     options: &GatewayOptions,
-) -> Result<bool, ApiError> {
+) -> Result<Vec<String>, ApiError> {
     // The generic mount's scope is fixed for the launch: a running proxy
     // cannot swap it. Dedicated agent mounts below are hot-addable.
     if runtime.generic_scope() != &options.scope {
@@ -341,8 +352,7 @@ async fn ensure_launch_scopes(
             "Gateway is running with a different generic scope; stop it and start again",
         ));
     }
-    let mut changed = false;
-    let mut added: Vec<&str> = Vec::new();
+    let mut added: Vec<String> = Vec::new();
     for agent_id in &options.agent_scopes {
         let scope = ScopeRef::Agent {
             agent_id: agent_id.clone(),
@@ -366,10 +376,9 @@ async fn ensure_launch_scopes(
             }
             return Err(ApiError::internal(message));
         }
-        added.push(agent_id.as_str());
-        changed = true;
+        added.push(agent_id.clone());
     }
-    Ok(changed)
+    Ok(added)
 }
 
 /// Ensure a gateway serving `scope` is up and ready: start one when none
@@ -406,10 +415,15 @@ async fn ensure_scope_gateway_locked(
             .is_some_and(|existing| existing.child.try_wait().is_ok_and(|s| s.is_none()))
     };
     if already {
-        let (running, _, _summary, _boot) = gateway_status_inner(state)?;
+        let (mut running, _, _summary, _boot) = gateway_status_inner(state)?;
         if !running {
             // Starting right now: wait for readiness, then hot-add.
             wait_for_ready_gateway(state).await?;
+            // Re-read after the wait: the pre-wait snapshot said starting,
+            // and deciding from the stale value would skip the hot-add and
+            // fall into a second start that replaces the child that just
+            // became ready.
+            running = gateway_status_inner(state)?.0;
         }
         // The generic mount must be store: mcpfs surfaces always read through
         // it or through dedicated agent mounts added by the ensure below.
@@ -549,6 +563,14 @@ pub(super) async fn gateway_ensure(
 
 /// The spawn half of /gateway/start, callable while the launch lock is held.
 async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Result<(), ApiError> {
+    // Resolve a previous launch's terminal child BEFORE selecting this
+    // launch's backend. Every cold start funnels through here; without this
+    // reap a retry that races the old watcher (child already exited, not yet
+    // reaped) would register its candidate on top of the dead launch's
+    // pending state and overwrite the displaced backend — the last ready
+    // backend would be lost for good. The reap restores the displaced
+    // runtime, so this launch's register displaces the real previous backend.
+    let _ = gateway_status_inner(state)?;
     let exe = std::env::current_exe().map_err(|error| {
         ApiError::internal(format!("Failed to locate the mcpstore executable: {error}"))
     })?;
@@ -559,8 +581,8 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
             return Err(error);
         }
     };
-    let runtime = match ensure_gateway_backend(state, options).await {
-        Ok(runtime) => runtime,
+    let (runtime, reused) = match ensure_gateway_backend(state, options).await {
+        Ok(pair) => pair,
         Err(error) => {
             let _ = set_gateway_boot(state, GatewayBoot::failed(error.message().to_string()));
             return Err(error);
@@ -571,7 +593,7 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
     // scope whose mount was reclaimed, and a fresh backend build skips scope
     // mounts that fail — both must surface as a real error, not a ready
     // answer over a 404 path.
-    ensure_launch_scopes(&runtime, options).await.map_err(|error| {
+    let added = ensure_launch_scopes(&runtime, options).await.map_err(|error| {
         let _ = set_gateway_boot(state, GatewayBoot::failed(error.message().to_string()));
         error
     })?;
@@ -579,12 +601,18 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
     // reaches the runtime only through the slot, so the candidate must be
     // published before the proxy binds — and whatever it displaced is kept
     // in the slot until the launch proves itself, so a never-ready launch
-    // can hand the previous backend back.
+    // can hand the previous backend back. Mounts added to a reused runtime
+    // ride the slot too: a non-ready terminal unwinds exactly them, and a
+    // ready commit keeps them.
     let generation = state
         .gateway_backend
         .lock()
         .map_err(|_| ApiError::internal("Gateway backend unavailable"))?
-        .register(Arc::clone(&runtime));
+        .register(Arc::clone(&runtime), if reused { added } else { Vec::new() });
+    // The readiness probe must attribute a 2xx to THIS child: the launch
+    // token rides the environment into the proxy, whose /gateway/launch
+    // route echoes it. A port squatter answering 200 must never commit.
+    let launch_token = super::random_gateway_token();
     set_gateway_boot(state, GatewayBoot::new(GatewayBootPhase::Spawning))?;
     let mut command = tokio::process::Command::new(exe);
     command
@@ -593,14 +621,22 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
         .args(["--port", &options.port.to_string()])
         .args(["--path", &options.path])
         .args(["--upstream-url", &upstream_url])
-        .env("MCPSTORE_GATEWAY_TOKEN", state.gateway_token.as_str());
+        .env("MCPSTORE_GATEWAY_TOKEN", state.gateway_token.as_str())
+        .env("MCPSTORE_GATEWAY_LAUNCH_TOKEN", &launch_token);
     let mut child = match command.stderr(Stdio::piped()).kill_on_drop(true).spawn() {
         Ok(child) => child,
         Err(error) => {
             // No child exists: the candidate can never become ready, so the
-            // slot goes back to what this launch displaced.
-            if let Ok(mut slot) = state.gateway_backend.lock() {
-                slot.restore(generation);
+            // slot goes back to what this launch displaced — and mounts the
+            // launch added to a reused runtime are unwound from it. The
+            // guard must drop before the await (it is not Send).
+            let restored = state
+                .gateway_backend
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.restore(generation));
+            if let Some((restored, added)) = restored {
+                unwind_launch_added(&restored, &added).await;
             }
             let api_error = ApiError::invalid_request(format!(
                 "Failed to start gateway child process: {error}"
@@ -632,16 +668,29 @@ async fn start_gateway_locked(state: &ApiState, options: &GatewayOptions) -> Res
             child,
         });
     if let Some(stderr) = stderr {
-        spawn_gateway_stderr_reader(Arc::new(state.clone()), pid, stderr);
+        spawn_gateway_stderr_reader(Arc::new(state.clone()), pid, generation, stderr);
     }
     tokio::spawn(wait_for_gateway_ready(
         Arc::new(state.clone()),
         pid,
         generation,
+        launch_token,
         options.host.clone(),
         options.port,
     ));
     Ok(())
+}
+
+/// Unwind the mounts a failed launch hot-added to a reused runtime, newest
+/// first. Best-effort: the launch has already failed, and each unwind step
+/// logs its own failures loudly.
+async fn unwind_launch_added(
+    runtime: &Arc<crate::commands::gateway_cmd::GatewayRuntime>,
+    added: &[String],
+) {
+    for agent_id in added.iter().rev() {
+        runtime.unwind_scope(agent_id).await;
+    }
 }
 
 /// Poll the boot state until the current gateway is ready, failed, or gone.
@@ -654,6 +703,12 @@ async fn wait_for_ready_gateway(state: &ApiState) -> Result<(), ApiError> {
         }
         let starting = boot.as_ref().is_some_and(|boot| boot.phase.is_starting());
         if !starting {
+            // The boot turned terminal (the child's own stderr can report a
+            // bind failure while the process is still dying): reap once on
+            // the way out, so this ensure's failure leaves the slot resolved
+            // instead of holding the dead launch's candidate for the next
+            // caller to trip over.
+            let _ = gateway_status_inner(state);
             let reason = boot
                 .and_then(|boot| boot.error)
                 .unwrap_or_else(|| "gateway exited during startup".to_string());
@@ -866,23 +921,27 @@ fn current_gateway_boot(state: &ApiState) -> Result<Option<GatewayBoot>, ApiErro
 }
 
 /// Apply a child update only to the launch that produced it. A stopped or
-/// replaced child must never overwrite the next launch's progress.
-fn update_gateway_boot(state: &ApiState, pid: u32, boot: GatewayBoot) {
+/// replaced child must never overwrite the next launch's progress. Returns
+/// whether the update was applied — a commit may only ride an accepted
+/// update, never a rejected one.
+fn update_gateway_boot(state: &ApiState, pid: u32, boot: GatewayBoot) -> bool {
     let Ok(gateway) = state.gateway.lock() else {
-        return;
+        return false;
     };
     if !gateway.as_ref().is_some_and(|process| process.pid == pid) {
-        return;
+        return false;
     }
     if let Ok(mut current) = state.gateway_boot.lock() {
         let terminal = current.as_ref().map(|current| current.phase);
         if (terminal == Some(GatewayBootPhase::Failed) && boot.phase != GatewayBootPhase::Failed)
             || (terminal == Some(GatewayBootPhase::Ready) && boot.phase.is_starting())
         {
-            return;
+            return false;
         }
         *current = Some(boot);
+        return true;
     }
+    false
 }
 
 /// Mark a launch failed and take its child for an async kill outside the locks.
@@ -897,10 +956,13 @@ fn fail_gateway(
         return None;
     }
     // A launch that never became ready must not keep the slot: its candidate
-    // goes back to whatever the launch displaced. A terminal observed after
-    // readiness (the child died once ready) belongs to a committed launch —
-    // its backend stays. The generation guard keeps a stale watcher from
-    // restoring over a newer launch's registration.
+    // goes back to whatever the launch displaced, and mounts it added to a
+    // reused runtime are unwound (off-lock, the launch has already failed).
+    // A terminal observed after readiness (the child died once ready) belongs
+    // to a committed launch — its backend stays. The generation guard keeps
+    // a stale watcher from restoring over a newer launch's registration, and
+    // consume-once keeps a second observer of the same failed launch from
+    // clearing the restored runtime.
     let committed = state
         .gateway_boot
         .lock()
@@ -909,7 +971,10 @@ fn fail_gateway(
         .is_some_and(|phase| phase == GatewayBootPhase::Ready);
     if !committed {
         if let Ok(mut slot) = state.gateway_backend.lock() {
-            slot.restore(generation);
+            if let Some((restored, added)) = slot.restore(generation) {
+                let restored = Arc::clone(&restored);
+                tokio::spawn(unwind_launch_added_owned(restored, added));
+            }
         }
     }
     if let Ok(mut current) = state.gateway_boot.lock() {
@@ -923,6 +988,14 @@ fn fail_gateway(
     gateway.take()
 }
 
+/// Owned-argument variant for spawned unwind tasks.
+async fn unwind_launch_added_owned(
+    runtime: Arc<crate::commands::gateway_cmd::GatewayRuntime>,
+    added: Vec<String>,
+) {
+    unwind_launch_added(&runtime, &added).await;
+}
+
 fn parse_gateway_boot_line(line: &str) -> Option<Result<GatewayBoot, serde_json::Error>> {
     let payload = line.strip_prefix(GATEWAY_BOOT_PREFIX)?.trim_start();
     Some(serde_json::from_str(payload))
@@ -931,6 +1004,7 @@ fn parse_gateway_boot_line(line: &str) -> Option<Result<GatewayBoot, serde_json:
 fn spawn_gateway_stderr_reader(
     state: Arc<ApiState>,
     pid: u32,
+    generation: u64,
     stderr: tokio::process::ChildStderr,
 ) {
     tokio::spawn(async move {
@@ -938,7 +1012,20 @@ fn spawn_gateway_stderr_reader(
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => match parse_gateway_boot_line(&line) {
-                    Some(Ok(boot)) => update_gateway_boot(&state, pid, boot),
+                    Some(Ok(boot)) => {
+                        // The child's own Ready report proves it bound its
+                        // listener (it comes over our stderr pipe, not the
+                        // probed port): commit the launch on it too, so the
+                        // displaced backend retires even when the watcher's
+                        // next probe has not fired yet.
+                        let ready = boot.phase == GatewayBootPhase::Ready;
+                        let applied = update_gateway_boot(&state, pid, boot);
+                        if ready && applied {
+                            if let Ok(mut slot) = state.gateway_backend.lock() {
+                                slot.commit(generation);
+                            }
+                        }
+                    }
                     Some(Err(error)) => {
                         eprintln!("[GATEWAY] invalid boot progress from pid {pid}: {error}")
                     }
@@ -958,6 +1045,7 @@ async fn wait_for_gateway_ready(
     state: Arc<ApiState>,
     pid: u32,
     generation: u64,
+    launch_token: String,
     host: String,
     port: u16,
 ) {
@@ -966,9 +1054,13 @@ async fn wait_for_gateway_ready(
         "::" => "::1",
         value => value,
     };
+    let launch_url = format!("http://{probe_host}:{port}/gateway/launch");
     let health_url = format!("http://{probe_host}:{port}/health");
-    // The proxy binds before this check. Only its daemon-backed /health route
-    // proves that the authenticated internal backend is reachable.
+    // The proxy binds before this check. The launch route is answered by THIS
+    // child with the per-launch secret — a port squatter replying 2xx on the
+    // probed port cannot satisfy it — and only then does the daemon-backed
+    // /health route prove that the authenticated internal backend is
+    // reachable.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 
     loop {
@@ -976,7 +1068,10 @@ async fn wait_for_gateway_ready(
             let Ok(mut gateway) = state.gateway.lock() else {
                 return;
             };
-            let Some(process) = gateway.as_mut().filter(|process| process.pid == pid) else {
+            let Some(process) = gateway
+                .as_mut()
+                .filter(|process| process.pid == pid && process.generation == generation)
+            else {
                 return;
             };
             match process.child.try_wait() {
@@ -991,6 +1086,11 @@ async fn wait_for_gateway_ready(
                         })
                         .unwrap_or(false)
                     {
+                        // Ready was reported over the child's stderr (its
+                        // bind proof): retire whatever this launch displaced.
+                        if let Ok(mut slot) = state.gateway_backend.lock() {
+                            slot.commit(generation);
+                        }
                         return;
                     }
                     None
@@ -1004,17 +1104,35 @@ async fn wait_for_gateway_ready(
             return;
         }
 
-        let ready = tokio::time::timeout(
+        let attributed = tokio::time::timeout(
             Duration::from_millis(500),
-            state.http_client.get(&health_url).send(),
+            async {
+                let response = state.http_client.get(&launch_url).send().await.ok()?;
+                if !response.status().is_success() {
+                    return None;
+                }
+                let body: serde_json::Value = response.json().await.ok()?;
+                (body["launch"].as_str() == Some(launch_token.as_str())).then_some(())
+            },
         )
         .await
-        .is_ok_and(|result| result.is_ok_and(|response| response.status().is_success()));
+        .ok()
+        .flatten()
+        .is_some();
+        let ready = attributed
+            && tokio::time::timeout(
+                Duration::from_millis(500),
+                state.http_client.get(&health_url).send(),
+            )
+            .await
+            .is_ok_and(|result| result.is_ok_and(|response| response.status().is_success()));
         if ready {
-            update_gateway_boot(&state, pid, GatewayBoot::new(GatewayBootPhase::Ready));
-            // The launch is the committed one: retire whatever it displaced.
-            if let Ok(mut slot) = state.gateway_backend.lock() {
-                slot.commit(generation);
+            // Commit only rides an accepted boot update: a stale or replaced
+            // process must not retire the displaced backend.
+            if update_gateway_boot(&state, pid, GatewayBoot::new(GatewayBootPhase::Ready)) {
+                if let Ok(mut slot) = state.gateway_backend.lock() {
+                    slot.commit(generation);
+                }
             }
             return;
         }
@@ -1062,14 +1180,19 @@ fn gateway_status_inner(
     };
     if let Some((generation, error)) = terminal {
         // A launch that never became ready must not keep the slot: its
-        // candidate goes back to whatever it displaced. A child that died
-        // after readiness belongs to a committed launch — its backend stays.
+        // candidate goes back to whatever it displaced, and mounts it added
+        // to a reused runtime are unwound off-lock (the launch is already
+        // dead). A child that died after readiness belongs to a committed
+        // launch — its backend stays.
         let committed = boot
             .as_ref()
             .is_some_and(|boot| boot.phase == GatewayBootPhase::Ready);
         if !committed {
             if let Ok(mut slot) = state.gateway_backend.lock() {
-                slot.restore(generation);
+                if let Some((restored, added)) = slot.restore(generation) {
+                    let restored = Arc::clone(&restored);
+                    tokio::spawn(unwind_launch_added_owned(restored, added));
+                }
             }
         }
         if boot
@@ -1342,6 +1465,16 @@ pub(super) async fn gateway_wired<T: PanelCtx>(State(state): State<Arc<T>>) -> A
 }
 
 async fn sync_client_mount(state: &ApiState, id: &str, active: bool) -> mcpstore::Result<()> {
+    // A start accepted but not yet ready keeps its candidate in the slot:
+    // /gateway/start answers before the child binds and releases the launch
+    // lock, so lifecycle changes can arrive inside that window. Applying one
+    // to the candidate would let a failed launch discard a change the caller
+    // already saw confirmed (deactivated path answering 200 again after the
+    // restart, activated path 404). Wait for the generation's verdict —
+    // commit or restore — then reconcile against the backend that will
+    // actually serve. Reads stay lock-free; only this mutation waits, and
+    // the wait itself reaps a dead child so a failed launch settles here.
+    wait_for_launch_verdict(state).await?;
     let backend = state
         .gateway_backend
         .lock()
@@ -1356,6 +1489,41 @@ async fn sync_client_mount(state: &ApiState, id: &str, active: bool) -> mcpstore
         backend.sync_client(id, active).await?;
     }
     Ok(())
+}
+
+/// Poll until no launch is pending: a live child whose boot has not reached
+/// Ready. A boot record without a live child is stale bookkeeping (a backend
+/// built directly, or a launch whose process was already taken) — it settles
+/// the wait. A Failed boot with the child still dying also waits: the child
+/// has not been reaped yet, so the slot still holds the failed launch's
+/// candidate, and applying a lifecycle change to it would lose the change
+/// when the next launch's reap restores the displaced backend.
+async fn wait_for_launch_verdict(state: &ApiState) -> mcpstore::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(200);
+    loop {
+        let (_, _, _, boot) = gateway_status_inner(state).map_err(|error| {
+            mcpstore::Error::new(mcpstore::FailureCode::Internal, error.message())
+        })?;
+        let live_child = state
+            .gateway
+            .lock()
+            .ok()
+            .is_some_and(|gateway| gateway.is_some());
+        let pending = live_child
+            && boot
+                .as_ref()
+                .is_some_and(|boot| boot.phase != GatewayBootPhase::Ready);
+        if !pending {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(mcpstore::Error::new(
+                mcpstore::FailureCode::Internal,
+                "gateway launch did not settle; lifecycle change cannot be confirmed",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 pub(crate) async fn set_activation(
