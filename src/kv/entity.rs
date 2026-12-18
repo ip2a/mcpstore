@@ -34,6 +34,8 @@ impl KvLayerManager {
         expected_version: Option<u64>,
         value: serde_json::Value,
     ) -> Result<()> {
+        #[cfg(test)]
+        super::test_hooks::fault_gate(self, "entity", entity_type, key, &value).await?;
         self.ensure_current_schema().await?;
         if !value.is_object() {
             return Err(KvError::NotAnObject(format!(
@@ -56,6 +58,8 @@ impl KvLayerManager {
         entity_type: &str,
         key: &str,
     ) -> Result<Option<serde_json::Value>> {
+        #[cfg(test)]
+        super::test_hooks::read_fault_gate(self, entity_type, key).await?;
         self.ensure_current_schema().await?;
         Self::validate_entity_type(entity_type)?;
         let collection = self.entity_collection(entity_type);
@@ -75,6 +79,8 @@ impl KvLayerManager {
         entity_type: &str,
         key: &str,
     ) -> Result<Option<(serde_json::Value, openkeyv::Revision)>> {
+        #[cfg(test)]
+        super::test_hooks::read_fault_gate(self, entity_type, key).await?;
         self.ensure_current_schema().await?;
         Self::validate_entity_type(entity_type)?;
         let collection = self.entity_collection(entity_type);
@@ -140,6 +146,8 @@ impl KvLayerManager {
         &self,
         entity_type: &str,
     ) -> Result<HashMap<String, serde_json::Value>> {
+        #[cfg(test)]
+        super::test_hooks::read_fault_gate(self, entity_type, "").await?;
         Self::validate_entity_type(entity_type)?;
         let collection = self.entity_collection(entity_type);
         self.get_all_from_collection(&collection).await

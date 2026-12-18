@@ -14143,6 +14143,211 @@ mod connect_boundary_adoptions {
         assert_eq!((new.version, after), (old.version + 1, before + 1));
     }
 
+    /// The backfill's queue read is inside the pass's own budget: a store
+    /// wedged at the read must skip the pass (verdicts stay parked,
+    /// harmless) instead of holding every boot and connect that triggers
+    /// the backfill.
+    #[tokio::test]
+    async fn a_backfill_queue_read_is_bounded() {
+        let (store, dir) = store_with_hard_budget("verdict-queue-read", 10);
+        let id = store_instance_id("queueread");
+        store
+            .add_service(
+                "queueread",
+                execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+            )
+            .await
+            .unwrap();
+        store
+            .park_pending_connect_verdict(
+                id,
+                &crate::error::Error::new(
+                    crate::error::FailureCode::ConnectionTimedOut,
+                    "parked before the wedged read",
+                ),
+                crate::state::FailurePhase::Start,
+                1,
+            )
+            .await
+            .unwrap();
+        let _slow = crate::kv::test_hooks::arm_read(crate::kv::test_hooks::ReadFault {
+            store_scope: injection_scope(&store),
+            read_type: "connect_verdicts",
+            key_contains: String::new(),
+            action: crate::kv::test_hooks::FaultAction::Delay(4_000),
+        });
+        let started = std::time::Instant::now();
+        store.backfill_pending_connect_verdicts().await.unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("[dashi] backfill queue-read bound elapsed={elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "the backfill must not hang on its queue read: {elapsed:?}"
+        );
+        let berth = store
+            .kv()
+            .get_entity("connect_verdicts", &format!("{id}:1@control"))
+            .await
+            .unwrap();
+        assert!(
+            berth.is_some(),
+            "the skipped pass must leave the verdict parked for the next backfill"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// An unreadable parked verdict is actually deleted by the backfill —
+    /// a dropped delete future would leave the garbage berth in place
+    /// forever, re-read and re-failed on every backfill pass.
+    #[tokio::test]
+    async fn a_unreadable_berth_is_actually_deleted() {
+        let (store, dir) = store_with_hard_budget("verdict-unreadable", 10);
+        let id = store_instance_id("unreadable");
+        store
+            .add_service(
+                "unreadable",
+                execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+            )
+            .await
+            .unwrap();
+        let key = format!("{id}:1@control");
+        store
+            .kv()
+            .put_entity("connect_verdicts", &key, serde_json::json!({"not": "a verdict"}))
+            .await
+            .unwrap();
+        store.backfill_pending_connect_verdicts().await.unwrap();
+        let berths = store
+            .kv()
+            .get_all_entities_async("connect_verdicts")
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(dir).ok();
+        assert!(
+            berths.is_empty(),
+            "the unreadable berth must actually be deleted, still present: {berths:?}"
+        );
+    }
+
+    /// Two adjudicators racing to park the SAME attempt: the park is an
+    /// insert-if-absent CAS, so the first DURABLE cause stands — a park
+    /// that started earlier but lands later must not overwrite it. A
+    /// read-then-put here lets the later write clobber the parked cause,
+    /// and the recording path then adopts the wrong first decision.
+    #[tokio::test]
+    async fn a_concurrent_parks_keep_the_first_durable_cause() {
+        let (store, dir) = store_with_hard_budget("verdict-park-race", 10);
+        let id = store_instance_id("parkrace");
+        store
+            .add_service(
+                "parkrace",
+                execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+            )
+            .await
+            .unwrap();
+        // A observes the empty berth, then its own write is held 2s.
+        let _slow = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+            store_scope: injection_scope(&store),
+            kind: "entity",
+            write_type: "connect_verdicts",
+            key_contains: id.to_string(),
+            value_contains: "cause-a".to_string(),
+            action: crate::kv::test_hooks::FaultAction::Delay(2_000),
+        });
+        let a = {
+            let store = store.clone();
+            tokio::spawn(async move {
+                store
+                    .park_pending_connect_verdict(
+                        id,
+                        &crate::error::Error::new(
+                            crate::error::FailureCode::ConnectionTimedOut,
+                            "cause-a",
+                        ),
+                        crate::state::FailurePhase::Start,
+                        1,
+                    )
+                    .await
+            })
+        };
+        // A has decided but not yet landed; B's park commits first.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        store
+            .park_pending_connect_verdict(
+                id,
+                &crate::error::Error::new(
+                    crate::error::FailureCode::ConnectionTimedOut,
+                    "cause-b",
+                ),
+                crate::state::FailurePhase::Start,
+                1,
+            )
+            .await
+            .unwrap();
+        a.await.unwrap().unwrap();
+        let berth = store
+            .kv()
+            .get_entity("connect_verdicts", &format!("{id}:1@control"))
+            .await
+            .unwrap()
+            .expect("the berth must exist");
+        std::fs::remove_dir_all(dir).ok();
+        assert_eq!(
+            berth["failure"]["message"], "cause-b",
+            "the first durable park stands; the later-landing writer must not overwrite it"
+        );
+    }
+
+    /// A store wedged at the berth read cannot wedge the owned record:
+    /// the read is adjudication input, and the record answers Retry
+    /// within its window so the caller may replay.
+    #[tokio::test]
+    async fn a_slow_berth_read_cannot_wedge_the_record() {
+        let (store, dir) = store_with_hard_budget("verdict-berth-read", 10);
+        let id = store_instance_id("berthread");
+        store
+            .add_service(
+                "berthread",
+                execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+            )
+            .await
+            .unwrap();
+        // Claim attempt 1 in the pool so the ownership check passes and
+        // the record actually reaches the berth read.
+        let claimed = store.kernel.execution.pool.claim_connect_attempt(id, 0);
+        assert_eq!(claimed, 1);
+        let _slow = crate::kv::test_hooks::arm_read(crate::kv::test_hooks::ReadFault {
+            store_scope: injection_scope(&store),
+            read_type: "connect_verdicts",
+            key_contains: String::new(),
+            action: crate::kv::test_hooks::FaultAction::Delay(4_000),
+        });
+        let started = std::time::Instant::now();
+        let outcome = store
+            .record_failure_owned(
+                id,
+                crate::error::Error::new(
+                    crate::error::FailureCode::ConnectionTimedOut,
+                    "recorded during a wedged berth read",
+                ),
+                crate::state::FailurePhase::Start,
+                claimed,
+            )
+            .await;
+        let elapsed = started.elapsed();
+        eprintln!("[dashi] berth-read bound elapsed={elapsed:?}");
+        std::fs::remove_dir_all(dir).ok();
+        assert_eq!(
+            outcome,
+            crate::store::control_facade::RecordOutcome::Retry,
+            "a wedged berth read must leave the record retryable, got {outcome:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "the record must not hang on the berth read: {elapsed:?}"
+        );
+    }
+
     /// The slow undo must outlive the returning runtime: the commit
     /// rollback owner is an OS thread with its own runtime, so a caller
     /// that receives the error and drops its runtime cannot drop the

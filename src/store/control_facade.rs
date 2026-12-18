@@ -210,27 +210,22 @@ impl MCPStore {
     ) -> Result<()> {
         let node = self.kernel.control.state.panel_id().to_string();
         let key = connect_verdict_key(instance_id, connect_attempt, &node);
-        // First writer wins: a verdict already parked for this attempt is the
-        // first-decided cause — this park must not overwrite it, and the
-        // recording path below adopts whatever is parked anyway.
-        if self
+        let failure = crate::state::FailureInfo::from_error(phase, error);
+        // First writer wins ATOMICALLY: the absent-expected CAS makes the
+        // park insert-only — two concurrent adjudicators race at the store
+        // and the first-decided cause stands; the loser's later-observed
+        // cause is dropped, and the recording path adopts whatever is
+        // parked anyway. A read-then-put here could let two parkers both
+        // observe an empty berth and the later one overwrite the first
+        // cause.
+        match self
             .kernel
             .persistence
             .kv
-            .get_entity(CONNECT_VERDICT_ENTITY, &key)
-            .await
-            .map_err(crate::error::Error::from)?
-            .is_some()
-        {
-            return Ok(());
-        }
-        let failure = crate::state::FailureInfo::from_error(phase, error);
-        self.kernel
-            .persistence
-            .kv
-            .put_entity(
+            .compare_and_put_entity(
                 CONNECT_VERDICT_ENTITY,
                 &key,
+                None,
                 serde_json::json!({
                     "instance_id": instance_id,
                     "connect_attempt": connect_attempt,
@@ -239,7 +234,17 @@ impl MCPStore {
                 }),
             )
             .await
-            .map_err(crate::error::Error::from)
+        {
+            Ok(()) => {}
+            Err(crate::kv::KvError::Conflict(_)) => {
+                tracing::debug!(
+                    %key,
+                    "verdict already parked for this attempt; the first-decided cause stands"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 
     pub(crate) async fn clear_pending_connect_verdict(
@@ -278,12 +283,27 @@ impl MCPStore {
     /// backfills are safe: the machine's duplicate ruling makes the second
     /// application a no-op, and the clear is idempotent.
     pub(crate) async fn backfill_pending_connect_verdicts(&self) -> Result<()> {
-        let pending = self
-            .kernel
-            .persistence
-            .kv
-            .get_all_entities(CONNECT_VERDICT_ENTITY)
-            .await?;
+        // The queue read is part of the backfill's own budget: a store
+        // wedged at this read would hold every boot and connect that
+        // triggers the backfill. Skipping the pass leaves every verdict
+        // parked — harmless — and the next backfill retries.
+        let pending = match tokio::time::timeout(
+            VERDICT_OP_WINDOW,
+            self.kernel
+                .persistence
+                .kv
+                .get_all_entities(CONNECT_VERDICT_ENTITY),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_elapsed) => {
+                tracing::warn!(
+                    "pending connect verdict queue read exceeded its window; skipping this backfill pass"
+                );
+                return Ok(());
+            }
+        };
         let node = self.kernel.control.state.panel_id().to_string();
         let own_suffix = format!("@{node}");
         for (key, value) in pending {
@@ -297,10 +317,30 @@ impl MCPStore {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     tracing::warn!(key, "dropping an unreadable pending connect verdict: {error}");
-                    let _ = self.kernel.persistence.kv.delete_entity(
-                        CONNECT_VERDICT_ENTITY,
-                        &key,
-                    );
+                    match tokio::time::timeout(
+                        VERDICT_OP_WINDOW,
+                        self.kernel
+                            .persistence
+                            .kv
+                            .delete_entity(CONNECT_VERDICT_ENTITY, &key),
+                    )
+                    .await
+                    {
+                        Ok(result) => {
+                            if let Err(delete_error) = result {
+                                tracing::warn!(
+                                    key,
+                                    "unreadable pending connect verdict delete failed: {delete_error}"
+                                );
+                            }
+                        }
+                        Err(_elapsed) => {
+                            tracing::warn!(
+                                key,
+                                "unreadable pending connect verdict delete timed out; the next backfill retries"
+                            );
+                        }
+                    }
                     continue;
                 }
             };
@@ -415,27 +455,55 @@ impl MCPStore {
         if connect_attempt != 0 {
             let node = self.kernel.control.state.panel_id().to_string();
             let key = connect_verdict_key(instance_id, connect_attempt, &node);
-            if let Ok(Some(value)) = self
-                .kernel
-                .persistence
-                .kv
-                .get_entity(CONNECT_VERDICT_ENTITY, &key)
-                .await
+            // The berth read is adjudication input, not a place to wedge:
+            // a store stuck here means the record cannot be decided now —
+            // the caller replays.
+            let parked = match tokio::time::timeout(
+                VERDICT_OP_WINDOW,
+                self.kernel
+                    .persistence
+                    .kv
+                    .get_entity(CONNECT_VERDICT_ENTITY, &key),
+            )
+            .await
             {
+                Ok(Ok(value)) => value,
+                Ok(Err(_read_error)) => None,
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        %instance_id,
+                        "parked verdict read exceeded its window; the record stays retryable"
+                    );
+                    return RecordOutcome::Retry;
+                }
+            };
+            if let Some(value) = parked {
                 if let Ok(parked) = serde_json::from_value::<PendingConnectVerdict>(value) {
                     error = Error::new(parked.failure.code, parked.failure.message);
                     phase = parked.failure.phase;
                 }
             }
         }
-        if let Ok(Some(state)) = self.kernel.control.state.get(instance_id).await {
+        // Same for the explicit-stop check: a wedged state read must not
+        // hang the record — treat "unknown" as no explicit stop and let
+        // the state machine's own ownership rules decide.
+        let explicit_stop = match tokio::time::timeout(
+            VERDICT_OP_WINDOW,
+            self.kernel.control.state.get(instance_id),
+        )
+        .await
+        {
+            Ok(Ok(Some(state))) => {
+                state.version > 1 && state.desired == crate::state::DesiredState::Stopped
+            }
+            _ => false,
+        };
+        if explicit_stop {
             // A pristine state (nothing written since creation) whose
             // desired says Stopped is just the initial state, not an
             // explicit stop — it must not supersede the attempt's FIRST
             // verdict. Only a state somebody actually wrote may.
-            if state.version > 1 && state.desired == crate::state::DesiredState::Stopped {
-                return RecordOutcome::Superseded;
-            }
+            return RecordOutcome::Superseded;
         }
         match self
             .record_failure_in_phase(instance_id, &error, phase, connect_attempt)

@@ -1000,26 +1000,44 @@ impl MCPStore {
                     .await
                     .is_ok_and(|result| result.is_ok());
                 }
-                match store
-                    .record_failure_owned(
+                // The window must hold even while a single record call
+                // hangs: each attempt gets the remaining budget, so a
+                // wedged record cannot push the replay past its deadline.
+                let now = std::time::Instant::now();
+                let budget = if replay_deadline > now {
+                    replay_deadline - now
+                } else {
+                    std::time::Duration::from_millis(1)
+                };
+                match tokio::time::timeout(
+                    budget,
+                    store.record_failure_owned(
                         instance_id,
                         Error::new(error_code, error_message.clone()),
                         phase,
                         claimed,
-                    )
-                    .await
+                    ),
+                )
+                .await
                 {
-                    RecordOutcome::Landed | RecordOutcome::Superseded => {
+                    Ok(RecordOutcome::Landed | RecordOutcome::Superseded) => {
                         let _ = store
                             .clear_pending_connect_verdict(instance_id, claimed)
                             .await;
                         return;
                     }
-                    RecordOutcome::Retry => {
+                    Ok(RecordOutcome::Retry) => {
                         tracing::warn!(
                             %instance_id,
                             "[CONNECT] failure record rejected, replaying once state writes recover"
                         );
+                    }
+                    Err(_elapsed) => {
+                        tracing::error!(
+                            %instance_id,
+                            "[CONNECT] failure record outlasted the replay window mid-call; the parked verdict stays queryable for the next backfill"
+                        );
+                        return;
                     }
                 }
                 if std::time::Instant::now() >= replay_deadline {

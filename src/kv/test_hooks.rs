@@ -49,6 +49,19 @@ pub(crate) enum FaultAction {
 }
 
 static FAULTS: Mutex<Vec<(u64, WriteFault)>> = Mutex::new(Vec::new());
+/// Read faults: same shapes as write faults, held against the entity
+/// read paths — a probe simulating a store wedged at a read arms one of
+/// these. Keyed like [`WriteFault`] minus the value match (reads have no
+/// outgoing payload to match on).
+pub(crate) struct ReadFault {
+    pub store_scope: u64,
+    pub read_type: &'static str,
+    /// `""` matches every key of the read type — a queue read has no
+    /// single key.
+    pub key_contains: String,
+    pub action: FaultAction,
+}
+static READ_FAULTS: Mutex<Vec<(u64, ReadFault)>> = Mutex::new(Vec::new());
 /// Delete faults: separate registry, same shape minus the value match (a
 /// delete carries no value). Lets a regression park a verdict's own clear
 /// to prove the return path does not wait on it.
@@ -82,6 +95,15 @@ pub(crate) fn arm(fault: WriteFault) -> ArmedWriteFault {
 
 /// Arm one scoped DELETE fault (value_contains ignored). Same guard
 /// semantics as [`arm`].
+pub(crate) fn arm_read(fault: ReadFault) -> ArmedWriteFault {
+    let id = NEXT_REGISTRATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    READ_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((id, fault));
+    ArmedWriteFault(id)
+}
+
 pub(crate) fn arm_delete(fault: WriteFault) -> ArmedWriteFault {
     let registration = next_registration();
     DELETE_FAULTS
@@ -137,6 +159,46 @@ pub(crate) async fn delete_fault_gate(
 /// (exactly one write fails), a Delay stays armed and holds every matching
 /// write for its duration. The emptiness short-circuit keeps the un-faulted
 /// path to one lock read.
+/// Held at the entity read entry points: [`ReadFault`] matches by scope,
+/// entity type and key substring, and applies its action like a write
+/// fault (delays are persistent while armed, errors are consume-once).
+pub(crate) async fn read_fault_gate(
+    layer: &KvLayerManager,
+    read_type: &str,
+    key: &str,
+) -> Result<()> {
+    let action = {
+        let mut guard = READ_FAULTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            return Ok(());
+        }
+        let scope = layer.injection_scope();
+        let Some(index) = guard.iter().position(|(_, fault)| {
+            fault.store_scope == scope
+                && fault.read_type == read_type
+                && (fault.key_contains.is_empty() || key.contains(&fault.key_contains))
+        }) else {
+            return Ok(());
+        };
+        if matches!(guard[index].1.action, FaultAction::Delay(_)) {
+            guard[index].1.action.clone()
+        } else {
+            guard.remove(index).1.action
+        }
+    };
+    match action {
+        FaultAction::Delay(ms) => {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok(())
+        }
+        FaultAction::Error => Err(KvError::Store(format!(
+            "rr4 injected {read_type} read fault"
+        ))),
+    }
+}
+
 pub(crate) async fn fault_gate(
     layer: &KvLayerManager,
     kind: &str,

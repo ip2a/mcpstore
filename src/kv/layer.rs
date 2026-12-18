@@ -174,6 +174,8 @@ impl KvLayerManager {
         &self,
         entity_type: &str,
     ) -> Result<HashMap<String, serde_json::Value>> {
+        #[cfg(test)]
+        super::test_hooks::read_fault_gate(self, entity_type, "").await?;
         self.get_all_from_collection(&self.entity_collection(entity_type))
             .await
     }
