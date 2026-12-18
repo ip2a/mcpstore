@@ -170,6 +170,7 @@ impl Commands {
                 ) => path.as_deref(),
                 Some(ConfigAction::Init { path, .. }) => path.as_deref(),
                 Some(ConfigAction::ImportClient { store, .. }) => store.config_path.as_deref(),
+                Some(ConfigAction::RestoreClientRegistry { path, .. }) => path.as_deref(),
                 None => None,
             },
             Self::Add(args) => args.store.config_path.as_deref(),

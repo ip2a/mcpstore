@@ -43,6 +43,14 @@ pub enum ConfigAction {
         #[command(flatten)]
         store: StoreSourceArgs,
     },
+    /// Install a preserved pre-commit binding-registry copy — the path a
+    /// failed commit's error reported — back onto the registry path.
+    RestoreClientRegistry {
+        /// The preserved copy the error message reported
+        preserved: String,
+        #[arg(long)]
+        path: Option<String>,
+    },
 }
 
 /// Daemon runtime face edit flags (design §7 key table). All edits go through daemon hot-apply and are written back to config.toml.
@@ -121,7 +129,36 @@ async fn run_action(action: ConfigAction) -> std::result::Result<(), Box<dyn std
             names_file,
             store,
         } => import_client(client, path, names_file, store).await,
+        ConfigAction::RestoreClientRegistry { preserved, path } => {
+            restore_client_registry(preserved, path)
+        }
     }
+}
+
+/// Operator rescue for a failed commit whose error preserved the pre-commit
+/// binding registry: validate the copy, then install it onto the registry
+/// path under the registry lock (an in-flight commit elsewhere must never
+/// see its target appear mid-compensation). The registry path derives from
+/// the same config the commits derive it from, so the verb lands the copy
+/// exactly where the failure happened.
+fn restore_client_registry(
+    preserved: String,
+    path: Option<String>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let bindings = mgr(path)
+        .app_config_path()
+        .with_file_name("client-agents.json");
+    let _lock = mcpstore::client_agent::lock_client_agent_registry(&bindings)?;
+    crate::commands::api::client::restore_preserved_client_registry(
+        &bindings,
+        std::path::Path::new(&preserved),
+    )?;
+    println!(
+        "[Success] The preserved registry copy {} is installed as the binding registry at {}.",
+        preserved,
+        bindings.display()
+    );
+    Ok(())
 }
 
 /// Sole entry point for edits: refuse when the daemon is not running (never silently edit files).

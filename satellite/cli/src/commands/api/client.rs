@@ -2077,11 +2077,18 @@ impl ClaimedBackup {
     /// pinned — the note only ever names a path that really holds the
     /// pre-commit bytes right now.
     fn recovery_note(&self, bindings: &std::path::Path) -> String {
+        let restore_hint = |path: &std::path::Path| {
+            format!(
+                "run `mcpstore config restore-client-registry {}` to install it as the binding registry",
+                path.display()
+            )
+        };
         let why = match self.claim_identity() {
             ClaimIdentity::Ours => {
                 return format!(
-                    "the pre-commit registry is preserved at {}",
-                    self.path.display()
+                    "the pre-commit registry is preserved at {} ({})",
+                    self.path.display(),
+                    restore_hint(&self.path)
                 )
             }
             ClaimIdentity::Reassigned => "was reassigned to another file".to_string(),
@@ -2091,9 +2098,10 @@ impl ClaimedBackup {
         };
         match re_materialize_backup(bindings, self) {
             Ok(fresh) => format!(
-                "the pre-commit registry copy at {} {why}; the pre-commit bytes are preserved at {}",
+                "the pre-commit registry copy at {} {why}; the pre-commit bytes are preserved at {} ({})",
                 self.path.display(),
-                fresh.path.display()
+                fresh.path.display(),
+                restore_hint(&fresh.path)
             ),
             Err(error) => format!(
                 "the pre-commit registry copy at {} {why} and re-materializing the bytes failed: {error}",
@@ -2335,7 +2343,10 @@ fn discard_backup(
         let disposition = backup.remove();
         error = mcpstore::Error::new(
             error.code(),
-            format!("{}; the commit's unused backup: {disposition}", error),
+            format!(
+                "{}; the commit's unused backup: {disposition}",
+                error.message()
+            ),
         );
     }
     error
@@ -2499,7 +2510,8 @@ fn restore_binding_registry(
                 ),
             );
             if let Some(disposition) = consume_claim_file(claim_handle, &consumed_path) {
-                error = mcpstore::Error::new(error.code(), format!("{error}; {disposition}"));
+                error =
+                    mcpstore::Error::new(error.code(), format!("{}; {disposition}", error.message()));
             }
             return with_recovery_note(backup.as_ref(), bindings, error);
         }
@@ -2530,7 +2542,8 @@ fn restore_binding_registry(
                     mcpstore::Error::new(
                         original_error.code(),
                         format!(
-                            "{original_error}; the registry was restored to its pre-commit bytes, but a stray copy remains at {} (consuming it failed: {stray})",
+                            "{}; the registry was restored to its pre-commit bytes, but a stray copy remains at {} (consuming it failed: {stray})",
+                            original_error.message(),
                             copy.display()
                         ),
                     ),
@@ -2604,7 +2617,8 @@ fn restore_binding_registry(
                 ),
             );
             if let Some(disposition) = leftover {
-                error = mcpstore::Error::new(error.code(), format!("{error}; {disposition}"));
+                error =
+                    mcpstore::Error::new(error.code(), format!("{}; {disposition}", error.message()));
             }
             with_recovery_note(Some(&backup), bindings, error)
         }
@@ -2617,7 +2631,8 @@ fn restore_binding_registry(
             ref disposition => mcpstore::Error::new(
                 original_error.code(),
                 format!(
-                    "{original_error}; removing the newly created binding registry also failed: {disposition}"
+                    "{}; removing the newly created binding registry also failed: {disposition}",
+                    original_error.message()
                 ),
             ),
         },
@@ -2633,7 +2648,7 @@ fn restore_binding_registry(
         (None, ConsumedVersion::Vanished(None)) => original_error,
         (None, ConsumedVersion::Vanished(Some(disposition))) => mcpstore::Error::new(
             original_error.code(),
-            format!("{original_error}; {disposition}"),
+            format!("{}; {disposition}", original_error.message()),
         ),
     }
 }
@@ -2657,10 +2672,10 @@ fn foreign_verdict(
     let read_note = read_error
         .map(|error| format!(" (reading it failed: {error})"))
         .unwrap_or_default();
-    let verdict = if backup.is_none() {
-        "the binding registry changed during compensation, so the rollback to absence was refused"
-    } else if read_error_occurred {
+    let verdict = if read_error_occurred {
         "the binding registry could not be read for verification during compensation, so the rollback was refused rather than overwrite an unverifiable version"
+    } else if backup.is_none() {
+        "the binding registry changed during compensation, so the rollback to absence was refused"
     } else {
         "the binding registry changed during compensation, so the rollback was refused to protect the newer version"
     };
@@ -2669,7 +2684,7 @@ fn foreign_verdict(
         .map(|claim| claim.recovery_note(bindings))
         .unwrap_or_else(|| "no pre-commit copy existed for this commit".to_string());
     match install_no_replace(&snapshot.path, bindings, snapshot.bytes.as_deref()) {
-        PutBack::Returned | PutBack::ReturnedWithStray(..) => {
+        PutBack::Returned => {
             // The put-back landed: their version is live at the registry
             // path again and the consumed path no longer exists — the
             // message must not claim this commit's written version is
@@ -2681,6 +2696,13 @@ fn foreign_verdict(
                 ),
             )
         }
+        PutBack::ReturnedWithStray(copy, stray) => mcpstore::Error::new(
+            mcpstore::FailureCode::Internal,
+            format!(
+                "activation failed ({original_error}); {verdict} — the newer version is live at the registry path{read_note}, the written version this commit put there was already replaced by that newer version and is gone, consuming the moved-aside copy at {} failed ({stray}) and it is still on disk, and {backup_note}",
+                copy.display()
+            ),
+        ),
         PutBack::Occupied => mcpstore::Error::new(
             mcpstore::FailureCode::Internal,
             format!(
@@ -2699,6 +2721,7 @@ fn foreign_verdict(
 }
 
 /// What the compensation found when it moved the registry path aside.
+#[derive(Debug)]
 enum ConsumedVersion {
     /// Exactly the bytes this commit wrote.
     Ours(ConsumedSnapshot),
@@ -2716,6 +2739,7 @@ enum ConsumedVersion {
 /// The version the compensation moved aside, with the open handle that
 /// proves which file the consumed path still holds, and the bytes that were
 /// read from it during classification (when they could be read).
+#[derive(Debug)]
 struct ConsumedSnapshot {
     path: std::path::PathBuf,
     file: Option<std::fs::File>,
@@ -2724,23 +2748,30 @@ struct ConsumedSnapshot {
 
 /// Read the moved-aside registry through an open handle — the same handle
 /// stays in the snapshot as the identity proof for its later consumption —
-/// and classify it against the bytes this commit wrote.
+/// and classify it against the bytes this commit wrote. An open failure is
+/// NOT collapsed into a generic "could not be opened": the real error rides
+/// into the Unverifiable verdict, so the operator sees the actual cause.
 fn classify_consumed(consumed_path: std::path::PathBuf, written: Option<&[u8]>) -> ConsumedVersion {
-    let mut handle = std::fs::File::open(&consumed_path).ok();
-    let read = match handle.as_mut() {
-        Some(handle) => {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            handle.read_to_end(&mut bytes).map(|_| bytes)
+    let mut handle = match std::fs::File::open(&consumed_path) {
+        Ok(handle) => handle,
+        Err(open_error) => {
+            return ConsumedVersion::Unverifiable(
+                ConsumedSnapshot {
+                    path: consumed_path,
+                    bytes: None,
+                    file: None,
+                },
+                open_error,
+            );
         }
-        None => Err(std::io::Error::other(
-            "the moved-aside registry could not be opened",
-        )),
     };
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let read = handle.read_to_end(&mut bytes).map(|_| bytes);
     let snapshot = ConsumedSnapshot {
         path: consumed_path,
         bytes: read.as_ref().ok().cloned(),
-        file: handle,
+        file: Some(handle),
     };
     match read {
         Ok(bytes) if Some(bytes.as_slice()) == written => ConsumedVersion::Ours(snapshot),
@@ -3062,13 +3093,17 @@ fn consume_installed_source(
     source: &std::path::Path,
 ) -> PutBack {
     match source_handle {
-        Some(handle) => match remove_claimed_file(handle, source, "installed source", None) {
-            disposition if removed_cleanly(&disposition) => PutBack::Returned,
-            disposition => PutBack::ReturnedWithStray(
-                source.to_path_buf(),
-                std::io::Error::other(disposition),
-            ),
-        },
+        Some(handle) => {
+            #[cfg(test)]
+            park_before_source_removal(source);
+            match remove_claimed_file(handle, source, "installed source", None) {
+                disposition if removed_cleanly(&disposition) => PutBack::Returned,
+                disposition => PutBack::ReturnedWithStray(
+                    source.to_path_buf(),
+                    std::io::Error::other(disposition),
+                ),
+            }
+        }
         None => match std::fs::remove_file(source) {
             Ok(()) => PutBack::Returned,
             Err(error) => PutBack::ReturnedWithStray(source.to_path_buf(), error),
@@ -3124,7 +3159,7 @@ fn with_recovery_note(
     if let Some(backup) = backup {
         error = mcpstore::Error::new(
             error.code(),
-            format!("{} — {}", error, backup.recovery_note(bindings)),
+            format!("{} — {}", error.message(), backup.recovery_note(bindings)),
         );
     }
     error
@@ -3284,6 +3319,43 @@ fn park_degraded_rename(target: &std::path::Path) {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     DEGRADED_RENAME_PARKED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+static HOLD_SOURCE_REMOVAL: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static SOURCE_REMOVAL_PARKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test seam: park an install right before it consumes (unlinks) the source
+/// name, keyed to ONE fixture path — the deterministic place to make the
+/// unlink fail (freeze the fixture directory mid-window) so a put-back that
+/// landed but could not consume its source surfaces as
+/// [`PutBack::ReturnedWithStray`].
+#[cfg(test)]
+fn park_before_source_removal(source: &std::path::Path) {
+    use std::sync::atomic::Ordering;
+    let held_for_us = |source: &std::path::Path| {
+        HOLD_SOURCE_REMOVAL
+            .lock()
+            .expect("hold mutex")
+            .as_deref()
+            == Some(source)
+    };
+    if !held_for_us(source) {
+        return;
+    }
+    SOURCE_REMOVAL_PARKED.store(true, Ordering::SeqCst);
+    if !held_for_us(source) {
+        SOURCE_REMOVAL_PARKED.store(false, Ordering::SeqCst);
+        return;
+    }
+    while held_for_us(source) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    SOURCE_REMOVAL_PARKED.store(false, Ordering::SeqCst);
 }
 
 pub(crate) async fn disable_client(state: &ApiState, id: &str) -> mcpstore::Result<()> {
@@ -3798,6 +3870,19 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tower::ServiceExt as _;
+
+    /// The recovery note's tail contract: the note ENDS with the restore
+    /// hint `... restore-client-registry {path}` — the pinned path stays
+    /// machine-findable at the very end, now inside a runnable command.
+    fn pinned_recovery_path(text: &str) -> String {
+        text.rsplit("mcpstore config restore-client-registry ")
+            .next()
+            .expect("the restore hint")
+            .split('`')
+            .next()
+            .expect("the pinned path inside the hint")
+            .to_string()
+    }
 
     /// An isolated store whose config, ledger, wired state and telemetry db
     /// all colocate under one temp directory (same pattern as gateway/tests.rs).
@@ -4588,15 +4673,12 @@ mod tests {
             bindings.is_dir(),
             "the unverifiable occupant must stay live at the registry path"
         );
-        let pinned_path = text
-            .rsplit("preserved at ")
-            .next()
-            .expect("the recovery note")
-            .trim()
-            .to_string();
+        let pinned_path = pinned_recovery_path(&text);
         assert!(
-            text.ends_with(&pinned_path),
-            "the error must END with the exact recovery path: {text}"
+            text.ends_with(&format!(
+                "{pinned_path}` to install it as the binding registry)"
+            )),
+            "the error's tail hint names the recovery path: {text}"
         );
         assert_eq!(
             std::path::PathBuf::from(&pinned_path),
@@ -4633,15 +4715,12 @@ mod tests {
             !bindings.exists(),
             "an independent deletion must stay a deletion"
         );
-        let pinned_path = text
-            .rsplit("preserved at ")
-            .next()
-            .expect("the recovery note")
-            .trim()
-            .to_string();
+        let pinned_path = pinned_recovery_path(&text);
         assert!(
-            text.ends_with(&pinned_path),
-            "the error must END with the exact recovery path: {text}"
+            text.ends_with(&format!(
+                "{pinned_path}` to install it as the binding registry)"
+            )),
+            "the error's tail hint names the recovery path: {text}"
         );
         assert_eq!(
             std::fs::read(std::path::PathBuf::from(&pinned_path))
@@ -5538,6 +5617,209 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Round-17, R17-7: an unreadable moved-aside registry reports the REAL
+    /// open error in its verdict — the retired `.ok()` collapsed every open
+    /// failure into a generic "could not be opened" string.
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_moved_aside_registry_reports_the_real_open_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-unreadable-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let consumed = dir.join("client-agents.moved");
+        std::fs::write(&consumed, b"{\"sealed\":1}").expect("the moved-aside copy");
+        std::fs::set_permissions(&consumed, std::fs::Permissions::from_mode(0o000))
+            .expect("seal the copy against reads");
+        match super::classify_consumed(consumed.clone(), Some(b"{}".as_slice())) {
+            super::ConsumedVersion::Unverifiable(_, error) => {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "the real open error rides into the verdict: {error}"
+                );
+            }
+            other => panic!("an unreadable copy is unverifiable: {other:?}"),
+        }
+        std::fs::set_permissions(&consumed, std::fs::Permissions::from_mode(0o600)).ok();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, R17-7: an unverifiable moved-aside version is named AS
+    /// UNVERIFIABLE even when no pre-commit backup existed — the retired
+    /// verdict order let the generic "changed during compensation" text win
+    /// and buried the real read failure.
+    #[test]
+    fn an_unverifiable_verdict_is_named_as_such_even_without_a_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-unverifiable-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let moved = dir.join("client-agents.moved");
+        std::fs::write(&moved, b"{\"newer\":5}").expect("the moved-aside copy");
+        let snapshot = super::ConsumedSnapshot {
+            path: moved.clone(),
+            file: None,
+            bytes: None,
+        };
+        let error = super::foreign_verdict(
+            &bindings,
+            None,
+            snapshot,
+            Some(std::io::Error::other("disk trouble")),
+            mcpstore::Error::new(mcpstore::FailureCode::Internal, "ledger save failed"),
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("could not be read for verification"),
+            "the unverifiable cause is named: {error}"
+        );
+        assert!(
+            text.contains("disk trouble"),
+            "the underlying read error surfaces: {error}"
+        );
+        assert!(
+            !text.contains("changed during compensation"),
+            "the unverifiable verdict is distinct from the foreign one: {error}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, R17-7: a moved-aside copy that cannot be CONSUMED after a
+    /// successful put-back gets its own verdict arm — the retired shape
+    /// merged ReturnedWithStray into Returned and the leftover file went
+    /// unreported. The consumption is made to fail deterministically: the
+    /// park seam freezes the fixture directory right before the unlink, so
+    /// the put-back lands but the source name survives.
+    #[test]
+    #[cfg(unix)]
+    fn a_stray_moved_aside_copy_is_named_in_the_verdict() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+        let _seam = super::SEAM_WINDOW.lock().expect("seam lock");
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-stray-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let moved = dir.join("client-agents.moved");
+        std::fs::write(&moved, b"{\"classified\":4}").expect("the moved-aside copy");
+        *super::HOLD_SOURCE_REMOVAL.lock().expect("hold mutex") = Some(moved.clone());
+        let worker = std::thread::spawn({
+            let bindings = bindings.clone();
+            let moved = moved.clone();
+            move || {
+                super::foreign_verdict(
+                    &bindings,
+                    None,
+                    super::ConsumedSnapshot {
+                        path: moved,
+                        file: None,
+                        bytes: None,
+                    },
+                    None,
+                    mcpstore::Error::new(mcpstore::FailureCode::Internal, "ledger save failed"),
+                )
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !super::SOURCE_REMOVAL_PARKED.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the put-back never reached its source removal"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("freeze the fixture dir mid-window");
+        *super::HOLD_SOURCE_REMOVAL.lock().expect("hold mutex") = None;
+        let error = worker.join().expect("the verdict joins");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
+            .expect("unfreeze the fixture dir");
+        let text = error.to_string();
+        assert!(
+            text.contains("still on disk"),
+            "the stray copy is named with its path: {error}"
+        );
+        assert!(
+            moved.exists(),
+            "the frozen unlink leaves the moved-aside copy in place"
+        );
+        assert!(
+            bindings.exists(),
+            "the put-back itself landed despite the stray source"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, R17-7: recovery surfaces carry ONE code prefix (the retired
+    /// wrap-Display shape doubled it: "internal: internal: ...") and the
+    /// note ends with a RUNNABLE restore command, not just a bare path.
+    #[test]
+    fn recovery_notes_carry_a_single_code_prefix_and_a_runnable_hint() {
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-note-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let backup = dir.join("client-agents.note.mcpstore-backup");
+        let claim =
+            super::claim_backup_file(&backup, b"{\"pre\":1}", 0o600).expect("claim the backup");
+        let error = super::with_recovery_note(
+            Some(&claim),
+            &bindings,
+            mcpstore::Error::new(mcpstore::FailureCode::Internal, "ledger save failed"),
+        );
+        let text = error.to_string();
+        assert!(
+            !text.contains("internal: internal:"),
+            "a single code prefix: {error}"
+        );
+        assert!(
+            text.contains("run `mcpstore config restore-client-registry "),
+            "the note ends with a runnable restore command: {error}"
+        );
+        assert!(
+            text.ends_with("to install it as the binding registry)"),
+            "the runnable hint closes the note: {error}"
+        );
+        let error = super::discard_backup(
+            Some(
+                super::claim_backup_file(
+                    &dir.join("client-agents.discard.mcpstore-backup"),
+                    b"{\"pre\":1}",
+                    0o600,
+                )
+                .expect("claim a second backup"),
+            ),
+            mcpstore::Error::new(mcpstore::FailureCode::Internal, "seed failure"),
+        );
+        let text = error.to_string();
+        assert!(
+            !text.contains("internal: internal:"),
+            "the unused-backup disposition keeps a single prefix: {error}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Dashi round-15, P1-4: the put-back never replaces an occupant. While
     /// the compensation holds the moved-aside version (the seam), a raw
     /// writer lands a newer file at the registry path — the no-replace
@@ -5656,7 +5938,7 @@ mod tests {
         );
         let marker = "preserved at ";
         let tail = text.rsplit(marker).next().expect("the recovery note").trim();
-        let preserved = std::path::PathBuf::from(tail);
+        let preserved = std::path::PathBuf::from(pinned_recovery_path(tail));
         assert!(
             preserved.exists(),
             "the recovery note names a path that EXISTS: {text}"
@@ -6706,10 +6988,15 @@ mod tests {
             let at = text
                 .rfind(marker)
                 .expect("the error names the preserved backup");
-            let preserved = std::path::PathBuf::from(text[at + marker.len()..].to_string());
+            let preserved = std::path::PathBuf::from(pinned_recovery_path(
+                &text[at + marker.len()..],
+            ));
             assert!(
-                text.ends_with(preserved.to_string_lossy().as_ref()),
-                "the preserved path is the error's tail: {error}"
+                text.ends_with(&format!(
+                    "{}` to install it as the binding registry)",
+                    preserved.display()
+                )),
+                "the preserved path rides the error's tail hint: {error}"
             );
             let expected_bytes: &[u8] = if id == "detected-only" {
                 &first[..]
