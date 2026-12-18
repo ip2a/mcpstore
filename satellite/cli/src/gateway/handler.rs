@@ -928,7 +928,7 @@ impl ServerHandler for GatewayServer {
                             ),
                         ))),
                     },
-                    cancelled = async {
+                    _cancelled = async {
                         if *client_cancelled_rx.borrow_and_update() {
                             return;
                         }
