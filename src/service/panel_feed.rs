@@ -591,33 +591,7 @@ impl MCPStore {
         {
             // The close is fenced by the claim's revision: a holder that lost
             // its claim cannot overwrite this decision with a tombstone.
-            Ok(Some(_)) => {
-                // An unstamped remove_scope closed on a changed premise may be
-                // closing a COMMITTED removal: the definition commit landed
-                // under the parked or dead holder, its committed-sync stamp
-                // never did. Derive the debt from the durable world now — the
-                // very next reseed must see it, not whenever (or whether) the
-                // original holder regains scheduling.
-                if value.get("op").and_then(Value::as_str) == Some("remove_scope")
-                    && value.get("committed_sync").is_none()
-                {
-                    if let (Ok(service_name), Ok(scope)) = (
-                        event_name(value),
-                        serde_json::from_value::<crate::identity::ScopeRef>(
-                            value.get("scope").cloned().unwrap_or(Value::Null),
-                        ),
-                    ) {
-                        self.record_committed_removal_debt(
-                            &service_name,
-                            &scope,
-                            value.get("scope").cloned().unwrap_or(Value::Null),
-                            value.get("claim_premise"),
-                        )
-                        .await;
-                    }
-                }
-                self.backfill_decided_outcome(key, &closed).await
-            }
+            Ok(Some(_)) => self.backfill_decided_outcome(key, &closed).await,
             Ok(None) => {} // taken over meanwhile; the new holder decides
             Err(error) => {
                 tracing::warn!(
@@ -625,132 +599,6 @@ impl MCPStore {
                 );
             }
         }
-    }
-
-    /// Durable witness for a committed-but-unsynced scope removal, derived by
-    /// a closer that cannot know the original holder's in-memory stamp. The
-    /// deleted generation comes from the closed claim's own premise — the
-    /// generation the claim locked and the commit (when it landed) verified
-    /// and deleted — so it cannot drift with a successor that re-declares in
-    /// any process while the derivation is in flight. Over-debt is harmless:
-    /// the seed strips only generations at or below the debt and consumes
-    /// debts it cannot act on. Insert-only CAS: an existing record for the
-    /// same debt stands.
-    pub(crate) async fn record_committed_removal_debt(
-        &self,
-        service_name: &str,
-        scope: &crate::identity::ScopeRef,
-        scope_json: Value,
-        claim_premise: Option<&Value>,
-    ) {
-        // Modern claims freeze their binding generation in the premise, so
-        // the debt names exactly what the commit deleted and is immune to
-        // any successor timing. Legacy-format claims carry no premise (and a
-        // premise that names no generation witnesses nothing either), so the
-        // generation is derived under the successor guard below.
-        let deleted_generation = match claim_premise
-            .and_then(|premise| premise_generation(premise, service_name, scope))
-        {
-            Some(generation) => generation,
-            None => {
-                let Some(generation) = self
-                    .legacy_removal_debt_generation(service_name, scope)
-                    .await
-                else {
-                    tracing::warn!(
-                        "[STORE] sync debt for {service_name} {scope:?} skipped, no witness names the deleted generation"
-                    );
-                    return;
-                };
-                generation
-            }
-        };
-        // No liveness skip on the premise path: a premise change implies the
-        // binding's scope entry moved (base changes bump every generation),
-        // so a descriptor still at the claimed generation can only be a
-        // transient cross-process view lag — and skipping the debt there
-        // could miss a real one. Over-debt is harmless: the seed strips only
-        // generations <= the debt and consumes debts it cannot act on.
-        #[cfg(test)]
-        if self.namespace().starts_with("rr4-r6-casloss-trace-") {
-            use std::sync::atomic::Ordering::SeqCst;
-            crate::kv::entity::event_faults::DERIVATION_PARKED.store(1, SeqCst);
-            crate::kv::entity::event_faults::park_after_definition_commit().await;
-            crate::kv::entity::event_faults::DERIVATION_PARKED.store(0, SeqCst);
-        }
-        let scope_tag = match scope {
-            crate::identity::ScopeRef::Store => "store".to_string(),
-            crate::identity::ScopeRef::Agent { agent_id } => format!("agent:{agent_id}"),
-        };
-        let debt_key = format!("{service_name}:{scope_tag}:{deleted_generation}:sync-debt");
-        let debt = serde_json::json!({
-            "committed_sync": {
-                "service_name": service_name,
-                "scope": scope_json,
-                "deleted_generation": deleted_generation,
-                "at_unix_ms": chrono::Utc::now().timestamp_millis(),
-            },
-        });
-        if let Err(error) = self
-            .kv()
-            .compare_and_put_entity(SERVICE_SYNC_DEBTS, &debt_key, None, debt)
-            .await
-        {
-            tracing::warn!(
-                "[STORE] service sync debt {debt_key} could not be recorded: {error}"
-            );
-        }
-    }
-
-    /// Legacy-format claims predate the premise fingerprint, so the deleted
-    /// generation is derived here under a successor guard: the counter read
-    /// is only trusted while the definition shows no descriptor both before
-    /// and after it. No descriptor means no successor has re-declared, so
-    /// the counter's last allocation is exactly the generation the commit
-    /// deleted, and a successor standing up later takes a fresh generation
-    /// above it and survives the seed. If a successor DOES appear, its
-    /// declare overwrote the removed binding's file echo — or the seed heals
-    /// the file from the KV identity — so nothing is owed and skipping is
-    /// safe. This guard is what keeps a cross-process successor from being
-    /// stripped by a debt that names its generation.
-    async fn legacy_removal_debt_generation(
-        &self,
-        service_name: &str,
-        scope: &crate::identity::ScopeRef,
-    ) -> Option<u64> {
-        let descriptor_present = |definition: &Option<crate::registry::ServiceDefinition>| {
-            definition
-                .as_ref()
-                .and_then(|definition| definition.scopes.descriptor(scope))
-                .is_some()
-        };
-        let before = self.definition_from_kv(service_name).await.ok()?;
-        if descriptor_present(&before) {
-            return None;
-        }
-        #[cfg(test)]
-        if self.namespace().starts_with("rr4-r6-legacy-") {
-            use std::sync::atomic::Ordering::SeqCst;
-            crate::kv::entity::event_faults::LEGACY_DERIVATION_PARKED.store(1, SeqCst);
-            crate::kv::entity::event_faults::park_legacy_derivation().await;
-            crate::kv::entity::event_faults::LEGACY_DERIVATION_PARKED.store(0, SeqCst);
-        }
-        let scope_tag = match scope {
-            crate::identity::ScopeRef::Store => "store".to_string(),
-            crate::identity::ScopeRef::Agent { agent_id } => format!("agent:{agent_id}"),
-        };
-        let counter_key = format!("{service_name}:{scope_tag}");
-        let generation = self
-            .kv()
-            .get_entity(crate::kv::collections::BINDING_GENERATIONS, &counter_key)
-            .await
-            .ok()?
-            .and_then(|value| value.get("generation").and_then(Value::as_u64))?;
-        let after = self.definition_from_kv(service_name).await.ok()?;
-        if descriptor_present(&after) {
-            return None;
-        }
-        Some(generation)
     }
 
     /// Win the exclusive execution right for one scan of `key`: a CAS that
@@ -843,31 +691,9 @@ impl MCPStore {
                 // claim would re-run the business half, deterministically
                 // reject "not declared", and dead-letter with the file sync
                 // still owed. Keep the stamp (revision untouched — the write
-                // did not land) so the debt travels with the event.
-                let debt_stamp = stamped.get("committed_sync").cloned();
+                // did not land) so the debt travels with the event. The
+                // durable debt itself was already written by the commit.
                 *value = stamped;
-                // The in-memory stamp dies with this holder: record the debt
-                // durably so a restart still strips the file echo after the
-                // queue entity was rewritten or closed by another holder.
-                // Insert-only: an existing record for the same debt is
-                // already enough.
-                let debt_key = format!("{key}:sync-debt");
-                if let Err(error) = self
-                    .kv()
-                    .compare_and_put_entity(
-                        SERVICE_SYNC_DEBTS,
-                        &debt_key,
-                        None,
-                        serde_json::json!({
-                            "committed_sync": debt_stamp.unwrap_or(Value::Null),
-                        }),
-                    )
-                    .await
-                {
-                    tracing::warn!(
-                        "[STORE] service event {key} could not record its committed-sync debt durably: {error}"
-                    );
-                }
             }
             Err(error) => {
                 tracing::warn!(

@@ -32,14 +32,12 @@ pub(crate) mod event_faults {
     pub static CALLS: AtomicUsize = AtomicUsize::new(0);
     /// KvLayerManager pointer identifying the consumer instance probed as B.
     pub static B: AtomicUsize = AtomicUsize::new(0);
-    /// The closer-side debt derivation is parked between its descriptor proof
-    /// and its counter read (rr4-r6-casloss-trace- namespaces only).
-    pub static DERIVATION_PARKED: AtomicUsize = AtomicUsize::new(0);
-    /// The legacy (premise-less) debt derivation is parked between its first
-    /// descriptor read and its counter read (rr4-r6-legacy- namespaces only).
-    pub static LEGACY_DERIVATION_PARKED: AtomicUsize = AtomicUsize::new(0);
-    /// 1 = park the legacy derivation in that window; 0 releases it.
-    pub static HOLD_LEGACY: AtomicUsize = AtomicUsize::new(0);
+    /// The successor's generation allocation is parked after the counter
+    /// moved but before the declare publishes anything (rr4-r6-gap-
+    /// namespaces only).
+    pub static GAP_ALLOC_PARKED: AtomicUsize = AtomicUsize::new(0);
+    /// 1 = park the allocation in that window; 0 releases it.
+    pub static HOLD_GAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
     /// 1 once B is holding its stale read (the two-consumer barrier).
     pub static HELD: AtomicUsize = AtomicUsize::new(0);
     /// 1 = park an unbind holder between its definition CAS commit and its
@@ -74,9 +72,8 @@ pub(crate) mod event_faults {
             &UNBIND_PARKED,
             &BOOK_GATE,
             &OLD_WRITES,
-            &DERIVATION_PARKED,
-            &LEGACY_DERIVATION_PARKED,
-            &HOLD_LEGACY,
+            &GAP_ALLOC_PARKED,
+            &HOLD_GAP_ALLOC,
         ] {
             counter.store(0, SeqCst);
         }
@@ -130,15 +127,17 @@ pub(crate) mod event_faults {
         }
     }
 
-    /// Legacy-derivation barrier: the closer parks after its first
-    /// descriptor read and before its counter read, so the regression can
-    /// stand a successor up inside the window and prove the guard spares it.
-    pub(crate) async fn park_legacy_derivation() {
-        if HOLD_LEGACY.load(SeqCst) == 0 {
+    /// Allocation-gap barrier: the declare parks right after the counter
+    /// moved to its next value, before it publishes descriptor, file or
+    /// instance anywhere, so the regression can commit a removal inside
+    /// the gap and prove the debt names the generation the commit
+    /// actually deleted.
+    pub(crate) async fn park_gap_alloc() {
+        if HOLD_GAP_ALLOC.load(SeqCst) == 0 {
             return;
         }
-        LEGACY_DERIVATION_PARKED.store(1, SeqCst);
-        while HOLD_LEGACY.load(SeqCst) != 0 {
+        GAP_ALLOC_PARKED.store(1, SeqCst);
+        while HOLD_GAP_ALLOC.load(SeqCst) != 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }

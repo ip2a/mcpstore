@@ -170,9 +170,9 @@ impl MCPStore {
         {
             Self::collect_owed_stamp(&event, &mut owed);
         }
-        // The committed-sync debt also lives in its own durable record: a
-        // stamp whose queue CAS lost (the event was rewritten or closed by
-        // another holder) keeps its takeover record here. Both surfaces
+        // The committed-sync debt also lives in its own durable record,
+        // written by the removal's definition commit itself — the only
+        // moment the deleted generation is known exactly. Both surfaces
         // feed the same owed map; the records are consumed below, after
         // the flush succeeded.
         let mut debt_keys: Vec<String> = Vec::new();

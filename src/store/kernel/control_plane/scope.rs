@@ -4,7 +4,7 @@ use crate::config::ScopeDescriptor;
 use crate::kv::collections::BINDING_GENERATIONS;
 use crate::kv::models::ServiceDefinitionEntity;
 use crate::kv::KvError;
-use crate::service::panel_feed::premise_generation;
+use crate::service::panel_feed::{premise_generation, SERVICE_SYNC_DEBTS};
 use crate::store::prelude::*;
 use crate::store::{ControlPlane, MCPStore};
 
@@ -258,7 +258,17 @@ impl ControlPlane {
                 )
                 .await
             {
-                Ok(Some(_)) => return Ok(next),
+                Ok(Some(_)) => {
+                    // Test seam: park after the counter moved but before the
+                    // new generation is published anywhere, so regressions
+                    // can commit a removal inside the allocation gap
+                    // (rr4-r6-gap- namespaces only).
+                    #[cfg(test)]
+                    if store.namespace().starts_with("rr4-r6-gap-") {
+                        crate::kv::entity::event_faults::park_gap_alloc().await;
+                    }
+                    return Ok(next);
+                }
                 Ok(None) => {} // raced another declare; re-read and retry
                 Err(KvError::Conflict(_)) => {}
                 Err(error) => return Err(Error::from(error)),
@@ -363,13 +373,13 @@ impl ControlPlane {
 
     /// Business half of an unbind: verify the request still owns the binding
     /// it locked (generation premise) and commit the removal through a
-    /// revision CAS. Returns the generation this commit deleted — the caller
-    /// owes the file/instance sync for exactly that generation and must
-    /// persist that debt BEFORE running
-    /// [`Self::sync_removed_service_scope`], so a crash or a failing sync
-    /// resumes the owed work instead of re-running this half (whose re-read
-    /// would deterministically reject "not declared" with the sync still
-    /// owed — the stale file binding would resurrect on the next seed).
+    /// revision CAS. The commit writes its own durable sync-debt record
+    /// naming exactly the generation it deleted — the only moment that
+    /// generation is known for certain — so the owed file/instance sync
+    /// survives any crash, takeover or scheduling delay. Returns the
+    /// generation this commit deleted; the caller still stamps the event
+    /// queue's `committed_sync` (the resume pointer) and runs
+    /// [`Self::sync_removed_service_scope`].
     pub(crate) async fn commit_remove_service_scope(
         &self,
         store: &MCPStore,
@@ -507,6 +517,34 @@ impl ControlPlane {
                     "definition for '{service_name}' stayed contended; the unbind retries with backoff"
                 ),
             ));
+        }
+        // Durable witness, written at the only moment the deleted generation
+        // is known exactly: this commit verified the descriptor inside the
+        // CAS above, so the debt names what was ACTUALLY deleted — never a
+        // counter value a concurrent declare has already advanced past it.
+        // The seed strips generations at or below the debt and consumes
+        // records it cannot act on, so a successor that re-declares above it
+        // is untouched and a fully-synced removal is consumed on the next
+        // seed. Insert-only: the record for one committed removal stands.
+        let scope_tag = match scope {
+            ScopeRef::Store => "store".to_string(),
+            ScopeRef::Agent { agent_id } => format!("agent:{agent_id}"),
+        };
+        let debt_key = format!("{service_name}:{scope_tag}:{deleted_generation}:sync-debt");
+        let debt = serde_json::json!({
+            "committed_sync": {
+                "service_name": service_name,
+                "scope": serde_json::to_value(scope).unwrap_or_default(),
+                "deleted_generation": deleted_generation,
+                "at_unix_ms": chrono::Utc::now().timestamp_millis(),
+            },
+        });
+        if let Err(error) = store
+            .kv()
+            .compare_and_put_entity(SERVICE_SYNC_DEBTS, &debt_key, None, debt)
+            .await
+        {
+            tracing::warn!("[STORE] service sync debt {debt_key} could not be recorded: {error}");
         }
         Ok(deleted_generation)
     }
