@@ -12207,9 +12207,13 @@ mod scoped_contract {
             .expect("the queued event must still exist");
         let mut claimed = value.clone();
         if let Some(object) = claimed.as_object_mut() {
+            // The taker's lease outlives its death: the scan must keep
+            // presuming a live holder (no stale close, no closer-side debt
+            // derivation) for the whole probe window, so the dispossessed
+            // holder's own record is the only witness.
             object.insert(
                 "claim_unix_ms".to_string(),
-                serde_json::json!(chrono::Utc::now().timestamp_millis()),
+                serde_json::json!(chrono::Utc::now().timestamp_millis() + 3_600_000),
             );
         }
         assert!(
