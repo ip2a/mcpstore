@@ -250,14 +250,19 @@ impl MCPStore {
     ) -> Result<()> {
         let kv = &self.kernel.persistence.kv;
         for (key, new_value) in undo.written.entities() {
-            // Write arbitration: a newer attempt claiming the instance
-            // owns the surface from the instant it claimed — stop undoing
-            // instead of overwriting whatever it already wrote.
-            if self.kernel.execution.pool.connect_attempt(instance_id) != attempt {
+            // Ownership arbitration at the commit stamp: a successor that
+            // actually COMMITTED owns the surface — stop undoing instead of
+            // overwriting what it wrote. A successor that merely claimed
+            // does not orphan the undo: if it fails, the surface must
+            // return to the last real commit. A successor's intermediate
+            // (uncommitted) rewrites need no guard here — the byte
+            // equality below only undoes keys still holding this write's
+            // own bytes.
+            if self.kernel.execution.pool.connection_committed(instance_id) {
                 tracing::info!(
                     %instance_id,
                     attempt,
-                    "[CONNECT] tools restore abandoned mid-pass: a newer attempt owns the instance"
+                    "[CONNECT] tools restore abandoned mid-pass: a newer attempt committed the instance"
                 );
                 return Ok(());
             }

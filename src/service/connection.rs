@@ -22,6 +22,11 @@ pub(crate) struct ConnectAttemptSlot {
     phase: std::sync::atomic::AtomicU8,
     launches: crate::transport::LaunchReceipts,
     restore: std::sync::Mutex<Option<InstanceRestorePoint>>,
+    /// The first failure the span decided to surface (code + message +
+    /// phase), saved BEFORE the cancellable cleanup writes that carry it:
+    /// a hard budget firing while the failure record's own state write is
+    /// slow must not mask the real cause behind ConnectionTimedOut.
+    first_error: std::sync::Mutex<Option<(FailureCode, String, FailurePhase)>>,
 }
 
 /// What a cancelled or failed commit puts back: the instance as it was
@@ -100,6 +105,28 @@ impl ConnectAttemptSlot {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
+    }
+
+    /// Save the first failure the span decided to surface, before the
+    /// cleanup writes that carry it. Idempotent per cause: only the FIRST
+    /// save wins, so a cascade of secondary errors can never overwrite it.
+    fn set_first_error(&self, error: &Error, phase: FailurePhase) {
+        let mut slot = self
+            .first_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            *slot = Some((error.code(), error.message().to_string(), phase));
+        }
+    }
+
+    /// The saved first failure, if any: the real cause a hard-timeout
+    /// boundary must preserve instead of masking with ConnectionTimedOut.
+    fn first_error(&self) -> Option<(FailureCode, String, FailurePhase)> {
+        self.first_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     #[cfg(test)]
@@ -185,6 +212,9 @@ pub(crate) mod budget_holds {
     pub(crate) enum Lane {
         Rebuild,
         Tools,
+        /// The window between the commit block's durable writes and the
+        /// commit stamp: still fully undoable.
+        PreStamp,
     }
 
     type Hold = (u64, Lane, u64, crate::identity::InstanceId, u64);
@@ -269,6 +299,11 @@ const LIVE_PROBE_WINDOW: std::time::Duration = std::time::Duration::from_millis(
 /// under this short cap before the boundary returns; a restore the cap
 /// cuts off is handed to a detached task that keeps retrying.
 const RESTORE_INLINE_WINDOW: std::time::Duration = std::time::Duration::from_millis(300);
+/// The commit-error undo's inline cap: generous, because this pass runs
+/// while the span still owns the gate and must finish before the error
+/// can reach a caller that might drop the runtime. Only a store slower
+/// than this hands the undo to the detached replay owner.
+const COMMIT_UNWIND_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Total window the detached projection restore may retry for before
 /// surfacing the failure in logs: long enough to outlive an extended KV
@@ -541,12 +576,26 @@ impl MCPStore {
                     budget_secs = hard_budget.as_secs(),
                     "[CONNECT] hard timeout: connect span exceeded the budget; recording terminal failure"
                 );
-                let error = Error::new(
-                    FailureCode::ConnectionTimedOut,
-                    format!(
-                        "service instance connect hard timeout: {instance_id}, budget={}s",
-                        hard_budget.as_secs()
-                    ),
+                // The saved first failure is the caller's error too: the
+                // clock only says the span ran out of budget, not why the
+                // attempt failed. The boundary below adopts the same cause.
+                let error = attempt.first_error().map_or_else(
+                    || {
+                        Error::new(
+                            FailureCode::ConnectionTimedOut,
+                            format!(
+                                "service instance connect hard timeout: {instance_id}, budget={}s",
+                                hard_budget.as_secs()
+                            ),
+                        )
+                    },
+                    |(code, message, _)| {
+                        tracing::warn!(
+                            %instance_id,
+                            "[CONNECT] hard timeout surfaces the attempt's earlier failure to the caller"
+                        );
+                        Error::new(code, message)
+                    },
                 );
                 self.record_connect_budget_failure(
                     instance_id,
@@ -685,6 +734,26 @@ impl MCPStore {
                 .await
                 .unwrap();
         }
+        // The verdict: an earlier failure the span already decided to
+        // surface (saved by the abandon path before its cancellable
+        // cleanup) is the REAL cause — the timeout only observed the
+        // aftermath of a cleanup still awaiting a slow write. Preserve it;
+        // only an attempt that died without one is ruled by the clock.
+        let (verdict_error, verdict_phase) = attempt.first_error().map_or_else(
+            || {
+                let fallback = Error::new(error.code(), error.message().to_string());
+                (fallback, attempt.current_phase())
+            },
+            |(code, message, phase)| {
+                tracing::warn!(
+                    %instance_id,
+                    attempt = claimed,
+                    "[CONNECT] hard timeout preserves the attempt's earlier failure as the verdict"
+                );
+                (Error::new(code, message), phase)
+            },
+        );
+        let verdict_error = &verdict_error;
         // The generation this teardown may remove: adjudication read these
         // facts moments ago, and a successor can claim and connect before
         // the removal runs — a removal by instance would kill the
@@ -812,7 +881,12 @@ impl MCPStore {
         if let Some(store) = &store {
             match tokio::time::timeout(
                 RECORD_INLINE_WINDOW,
-                store.park_pending_connect_verdict(instance_id, error, phase, claimed),
+                store.park_pending_connect_verdict(
+                    instance_id,
+                    verdict_error,
+                    verdict_phase,
+                    claimed,
+                ),
             )
             .await
             {
@@ -829,14 +903,14 @@ impl MCPStore {
             // Rebuilt per write rather than cloned: the boundary's error is
             // always the plain ConnectionTimedOut envelope (code + message
             // is all the record needs), and `Error` carries no Clone.
-            let error_code = error.code();
-            let error_message = error.message().to_string();
+            let error_code = verdict_error.code();
+            let error_message = verdict_error.message().to_string();
             let inline = tokio::time::timeout(
                 RECORD_INLINE_WINDOW,
                 store.record_failure_owned(
                     instance_id,
                     Error::new(error_code, error_message.clone()),
-                    phase,
+                    verdict_phase,
                     claimed,
                 ),
             )
@@ -863,7 +937,7 @@ impl MCPStore {
                                     store.park_pending_connect_verdict(
                                         instance_id,
                                         &Error::new(error_code, error_message.clone()),
-                                        phase,
+                                        verdict_phase,
                                         claimed,
                                     ),
                                 )
@@ -874,7 +948,7 @@ impl MCPStore {
                                 .record_failure_owned(
                                     instance_id,
                                     Error::new(error_code, error_message.clone()),
-                                    phase,
+                                    verdict_phase,
                                     claimed,
                                 )
                                 .await
@@ -1012,8 +1086,14 @@ impl MCPStore {
         instance_id: &InstanceId,
         restore: &InstanceRestorePoint,
     ) -> Result<()> {
+        // Ownership arbitration at the commit stamp: the undo gives way
+        // only when a NEWER generation actually committed — a successor
+        // that merely claimed (or claimed and failed) must inherit the
+        // restored surface, not an orphaned half-commit. Our own attempt
+        // never stamped (the commit block failed), so a stamp here always
+        // belongs to a successor.
         let superseded = || {
-            self.kernel.execution.pool.connect_attempt(*instance_id) != restore.attempt
+            self.kernel.execution.pool.connection_committed(*instance_id)
         };
         if superseded() {
             tracing::info!(
@@ -1077,13 +1157,17 @@ impl MCPStore {
             let connect_gate = store.kernel.execution.pool.connect_guard(instance_id).await;
             loop {
                 let gate = connect_gate.lock().await;
-                if store.kernel.execution.pool.connect_attempt(instance_id)
-                    != restore.attempt
-                {
+                // Stamp-based ownership: a successor that COMMITTED owns
+                // the surface and the undo withdraws. A successor that
+                // merely claimed — or claimed and failed without ever
+                // committing — does not orphan the undo: the retry
+                // continues until the surface is back at the last real
+                // commit or a committed successor takes it.
+                if store.kernel.execution.pool.connection_committed(instance_id) {
                     tracing::info!(
                         %instance_id,
                         attempt = restore.attempt,
-                        "[CONNECT] commit rollback abandoned at the gate: a newer attempt owns the instance"
+                        "[CONNECT] commit rollback abandoned at the gate: a newer attempt committed the instance"
                     );
                     break;
                 }
@@ -1156,7 +1240,23 @@ impl MCPStore {
         phase: FailurePhase,
         attempt: &ConnectAttemptSlot,
     ) -> Error {
-        self.kernel.execution.pool.remove(instance_id).await.ok();
+        // The cause is saved BEFORE any cancellable cleanup: the failure
+        // record's own state write can be slow, and a hard budget firing
+        // while this abandon is still awaiting must leave the boundary the
+        // real cause, not a timeout that only observed the aftermath.
+        attempt.set_first_error(&error, phase);
+        // The removal is generation-scoped: on the commit-error path the
+        // gate was already released for the undo owner, so a successor may
+        // have claimed and added its own entry while this abandon ran —
+        // only this attempt's own entry is ours to remove.
+        let entry_epoch = self.kernel.execution.pool.current_connection_epoch(instance_id);
+        if let Some(epoch) = entry_epoch {
+            self.kernel
+                .execution
+                .pool
+                .remove_if_current_generation_is(instance_id, epoch, attempt.claimed())
+                .await;
+        }
         attempt.launch_receipts().request_cancel_all();
         let outcomes = attempt
             .launch_receipts()
@@ -1236,7 +1336,7 @@ impl MCPStore {
         attempt: &ConnectAttemptSlot,
     ) -> Result<()> {
         let connect_gate = self.kernel.execution.pool.connect_guard(instance_id).await;
-        let _connect_gate = connect_gate.lock().await;
+        let mut connect_gate_guard = connect_gate.lock().await;
         // Before the floor read: a verdict parked by a dead predecessor (its
         // replay task died with the runtime) lands HERE if boot missed it, so
         // the persisted state already follows that attempt when the floor is
@@ -1696,16 +1796,19 @@ impl MCPStore {
         .await;
         if let Err(error) = committed {
             tracing::warn!("committing {instance_id} failed; rolling back the half-built connection: {error}");
-            // The undo moves to its detached owner the moment it leaves the
-            // slot — before this span awaits anything — so cancelling the
-            // span between here and the rollback can no longer lose it.
-            // This span still holds the connect gate, so the owner's first
-            // pass starts as soon as the span releases it; the owner keeps
-            // retrying until the restore lands or a newer attempt takes
-            // the surface. The original commit error stays the verdict: a
-            // failed rollback is logged by its owner, never allowed to
-            // replace the error.
+            // The undo belongs to a DETACHED owner, never to this span's
+            // future: a hard budget firing while the owner works must drop
+            // the span, not the undo. The gate is released FIRST so the
+            // owner can serialize its passes on it — holding it here would
+            // deadlock the handoff. From the release a successor may
+            // claim; the owner's commit-stamp checks arbitrate: a
+            // committed successor keeps its surface, a claimed-and-failed
+            // one inherits the restored one. The span still waits out the
+            // first pass inline (bounded), so in the common case the undo
+            // is complete before the error reaches any caller that might
+            // drop the runtime afterwards.
             if let Some(restore) = attempt.take_restore() {
+                drop(connect_gate_guard);
                 match self
                     .kernel
                     .runtime
@@ -1714,7 +1817,21 @@ impl MCPStore {
                     .and_then(std::sync::Weak::upgrade)
                 {
                     Some(store) => {
-                        Self::spawn_commit_rollback(store, instance_id, restore);
+                        let owner = Self::spawn_commit_rollback(store, instance_id, restore);
+                        match tokio::time::timeout(COMMIT_UNWIND_WINDOW, owner).await {
+                            Ok(Ok(())) => {
+                                tracing::info!(
+                                    %instance_id,
+                                    "[CONNECT] commit rollback completed before the error returned"
+                                );
+                            }
+                            outcome => {
+                                tracing::warn!(
+                                    %instance_id,
+                                    "[CONNECT] inline undo pass did not settle ({outcome:?}); the detached owner keeps retrying"
+                                );
+                            }
+                        }
                     }
                     None => {
                         tracing::error!(
@@ -1728,10 +1845,26 @@ impl MCPStore {
                 .abandon_partial_connection(instance_id, error, FailurePhase::Tools, attempt)
                 .await);
         }
-        // The commit landed: nothing left to undo, whatever happens to the
-        // span after this point — a hard budget that fires between here and
-        // the pool stamp must not roll back a committed connection.
-        attempt.clear_restore();
+        // Nothing is cleared here: the snapshot stays until the commit
+        // stamp lands. The window between the durable writes and the stamp
+        // (predecessor settlement, route replay) is still undoable — a
+        // hard budget firing there takes the restore point and rolls the
+        // half-commit back. The commit-ownership moment and the moment the
+        // undo right is given up must be the same moment.
+        // Test-only hold in exactly that window: the cancellation point of
+        // the before-stamp regression, where every durable write has
+        // landed but no commit stamp protects them yet.
+        #[cfg(test)]
+        {
+            let hold_ms = budget_holds::hold_ms(
+                budget_holds::Lane::PreStamp,
+                self.kernel.persistence.kv.injection_scope(),
+                instance_id,
+            );
+            if hold_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+            }
+        }
 
         // A handshake fallback's failed predecessor owes its receipt the
         // same read a teardown gives one: consume what this attempt still
@@ -1774,6 +1907,10 @@ impl MCPStore {
             .execution
             .pool
             .mark_connection_committed(instance_id);
+        // The commit stamp is the ownership moment: from here the undo
+        // right is given up. Everything the span wrote before this line
+        // was still undoable; everything after is a committed connection.
+        attempt.clear_restore();
         self.dispatch_state_in_budget(
             instance_id,
             ServiceStateEvent::ToolSyncSucceeded {

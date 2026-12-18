@@ -13312,4 +13312,268 @@ mod connect_boundary_adoptions {
         );
         std::fs::remove_dir_all(dir).ok();
     }
+
+    /// The full undo surface: everything a half-commit touches must be
+    /// back at the last real commit — bare registry entry, no applied
+    /// revision anywhere, no local ownership, no tools relation, no tools
+    /// entities.
+    async fn undo_surface_clean(store: &MCPStore, id: InstanceId) -> bool {
+        let registry = store
+            .kernel
+            .control
+            .registry
+            .find_instance(id)
+            .await
+            .unwrap();
+        let kv = store.kv();
+        let instance = kv
+            .get_entity("service_instances", &id.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let applied = &instance["applied_config_revision"];
+        let relation = kv.get_relation("instance_tools", &id.to_string()).await.unwrap();
+        let entities = kv.get_all_entities_async("tools").await.unwrap().len();
+        let local = store
+            .kernel
+            .runtime
+            .local_connections
+            .read()
+            .await
+            .contains(&id);
+        registry.tools.is_empty()
+            && registry.applied_config_revision.is_none()
+            && applied.is_null()
+            && !local
+            && relation.is_none()
+            && entities == 0
+    }
+
+    /// The commit-block failure whose connected-event write is faulted:
+    /// every probe in this group arms this and asserts the attempt fails
+    /// with the fault's own cause.
+    fn arm_connected_event_fault(store: &MCPStore) -> crate::kv::test_hooks::ArmedWriteFault {
+        crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+            store_scope: injection_scope(store),
+            kind: "event",
+            write_type: "instance",
+            key_contains: ":connected:".to_string(),
+            value_contains: String::new(),
+            action: crate::kv::test_hooks::FaultAction::Error,
+        })
+    }
+
+    /// A commit error must undo INLINE, before the error reaches the
+    /// caller: the old detached-only owner died with the returning runtime
+    /// and left the half-commit behind (registry, applied stamps, local
+    /// ownership, relation, entities all stuck half-written).
+    #[test]
+    fn commit_rollback_survives_the_runtime_being_dropped() {
+        let id = store_instance_id("commitundoruntime");
+        let first = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = first.block_on(async {
+            let (store, dir) = store_with_hard_budget("undo-runtime", 1);
+            store
+                .add_service(
+                    "commitundoruntime",
+                    execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+                )
+                .await
+                .unwrap();
+            let _fault = arm_connected_event_fault(&store);
+            let error = store.connect_service(id).await.unwrap_err();
+            assert!(
+                error.message().contains("test fault"),
+                "the caller gets the original commit error: {error}"
+            );
+            (store, dir)
+        });
+        // The runtime that owned the detached rollback is gone; the undo
+        // must already have completed inline.
+        drop(first);
+        let second = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        second.block_on(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (store, _) = &store;
+            assert!(
+                undo_surface_clean(store, id).await,
+                "the undo died with the returning runtime"
+            );
+        });
+    }
+
+    /// A successor that merely claims the instance — and then fails
+    /// without ever committing — must not orphan the previous attempt's
+    /// undo: the surface still returns to the last real commit.
+    #[tokio::test]
+    async fn failed_heir_leaves_the_surface_at_the_last_real_commit() {
+        use crate::service::connection::budget_holds as holds;
+        let (store, dir) = store_with_hard_budget("undo-heir", 1);
+        let path = dir.join("pid");
+        let id = store_instance_id("commitundoheir");
+        store
+            .add_service("commitundoheir", execution_stdio_config_with_pid(&path, &[]))
+            .await
+            .unwrap();
+        let _fault = arm_connected_event_fault(&store);
+        // Attempt 1 pauses in the Tools phase, then fails its commit block.
+        let _tools_hold = holds::hold(holds::Lane::Tools, injection_scope(&store), id, 260);
+        let old = {
+            let store = store.clone();
+            tokio::spawn(async move { store.connect_service(id).await })
+        };
+        wait_for_tools_syncing(&store, id).await;
+        // The heir queues on the gate, claims, and dies in the rebuild
+        // lane — never committing.
+        let _rebuild_hold = holds::hold(holds::Lane::Rebuild, injection_scope(&store), id, 5_000);
+        let next = {
+            let store = store.clone();
+            tokio::spawn(async move { store.connect_service(id).await })
+        };
+        let first = old.await.unwrap();
+        assert!(first.is_err(), "the faulted attempt must fail: {first:?}");
+        let heir = next.await.unwrap();
+        assert!(heir.is_err(), "the heir must fail in the rebuild hold: {heir:?}");
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        assert!(
+            undo_surface_clean(&store, id).await,
+            "the heir claimed without ever committing, and the surface stayed half-committed"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A hard budget firing BETWEEN the durable commit writes and the
+    /// commit stamp — the settlement/replay window — still owns the undo:
+    /// the boundary rolls the half-commit back. The old shape cleared the
+    /// snapshot right after the writes, so this window left the residue
+    /// with nobody to undo it.
+    #[tokio::test]
+    async fn cancel_before_the_commit_stamp_rolls_back() {
+        use crate::service::connection::budget_holds as holds;
+        let (store, dir) = store_with_hard_budget("undo-stamp", 1);
+        let path = dir.join("pid");
+        let id = store_instance_id("commitundostamp");
+        store
+            .add_service("commitundostamp", execution_stdio_config_with_pid(&path, &[]))
+            .await
+            .unwrap();
+        let _hold = holds::hold(holds::Lane::PreStamp, injection_scope(&store), id, 5_000);
+        let error = store.connect_service(id).await.unwrap_err();
+        assert!(
+            error.code() == crate::error::FailureCode::ConnectionTimedOut,
+            "the budget rules this attempt: {error}"
+        );
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            undo_surface_clean(&store, id).await,
+            "the undo was released before the commit stamp"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The hard boundary must preserve the attempt's earlier failure: a
+    /// commit error whose failure record's own state write stalls past the
+    /// budget is surfaced as THAT error, never masked by ConnectionTimedOut.
+    #[tokio::test]
+    async fn hard_boundary_preserves_the_first_commit_error() {
+        let (store, dir) = store_with_hard_budget("undo-origin", 1);
+        let path = dir.join("pid");
+        let id = store_instance_id("commitundoorigin");
+        store
+            .add_service("commitundoorigin", execution_stdio_config_with_pid(&path, &[]))
+            .await
+            .unwrap();
+        let _fault = arm_connected_event_fault(&store);
+        // The failure record itself carries the fault's message, so the
+        // delay stalls exactly the cleanup write that hides the cause.
+        let _slow = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+            store_scope: injection_scope(&store),
+            kind: "state",
+            write_type: "service_state",
+            key_contains: id.to_string(),
+            value_contains: "test fault".to_string(),
+            action: crate::kv::test_hooks::FaultAction::Delay(6_000),
+        });
+        let error = store.connect_service(id).await.unwrap_err();
+        assert!(
+            error.message().contains("test fault"),
+            "the hard boundary masked the earlier commit error: {error}"
+        );
+        // The durably parked verdict carries the first cause — queryable at
+        // the instant the caller sees it, even though the fault simulates a
+        // stalled backend whose state writes never land (the delay fault
+        // intercepts continuously; the replay keeps retrying above it).
+        let parked = store
+            .kv()
+            .get_entity("connect_verdicts", &format!("{id}:1"))
+            .await
+            .unwrap();
+        let parked = parked
+            .map(|verdict| format!("{verdict}").contains("test fault"))
+            .unwrap_or(false);
+        assert!(
+            parked,
+            "the parked verdict must carry the first cause: query the connect_verdicts entity"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The detached replay path: an inline undo capped out (simulated by
+    /// the restore-lane hold) hands the snapshot to the replay owner. A
+    /// successor that claims — and then fails without committing — must
+    /// not orphan it: the replay finishes and the surface lands at the
+    /// last real commit.
+    #[tokio::test]
+    async fn commit_rollback_finishes_even_when_a_successor_claims_mid_replay() {
+        use crate::service::connection::budget_holds as holds;
+        let (store, dir) = store_with_hard_budget("undo-replay", 1);
+        let path = dir.join("pid");
+        let id = store_instance_id("commitundoreplay");
+        store
+            .add_service("commitundoreplay", execution_stdio_config_with_pid(&path, &[]))
+            .await
+            .unwrap();
+        let _fault = arm_connected_event_fault(&store);
+        // Keep attempt 1 on the gate through the Tools phase, so the heir
+        // is deterministically AHEAD of the undo owner in the gate queue:
+        // it claims the moment the span releases, before the owner's
+        // first pass.
+        let _tools_hold = holds::hold(holds::Lane::Tools, injection_scope(&store), id, 300);
+        let old = {
+            let store = store.clone();
+            tokio::spawn(async move { store.connect_service(id).await })
+        };
+        wait_for_tools_syncing(&store, id).await;
+        let _rebuild_hold = holds::hold(holds::Lane::Rebuild, injection_scope(&store), id, 5_000);
+        let next = {
+            let store = store.clone();
+            tokio::spawn(async move { store.connect_service(id).await })
+        };
+        let first = old.await.unwrap();
+        assert!(first.is_err(), "the faulted attempt must fail: {first:?}");
+        let heir = next.await.unwrap();
+        assert!(heir.is_err(), "the heir must fail in the rebuild hold: {heir:?}");
+        // The owner's pass serializes behind the heir on the connect gate,
+        // so it starts only after the heir claimed and failed.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut clean = false;
+        while std::time::Instant::now() < deadline {
+            clean = undo_surface_clean(&store, id).await;
+            if clean {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(
+            clean,
+            "the replay orphaned the undo: a claimed-but-failed successor must not discard it"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
 }
