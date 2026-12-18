@@ -9,13 +9,13 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClientAgentBinding {
     pub agent_id: String,
     pub created_at_unix_ms: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClientAgentRegistry {
     #[serde(default)]
     pub bindings: HashMap<String, ClientAgentBinding>,
@@ -33,19 +33,38 @@ pub struct ClientAgentRegistry {
 /// nesting by construction — the lock-free primitives
 /// ([`write_client_agent_binding_from`], [`save_client_agent_registry_bytes`],
 /// [`plan_client_agent_binding_from`]) are only called from code that
-/// already holds the lock.
-pub struct RegistryLockGuard(fs::File);
+/// already holds the lock — and the guard records WHICH lock it is, so the
+/// primitives verify the target registry is actually the one this guard
+/// serializes (a guard for another registry's lock file proves nothing).
+pub struct RegistryLockGuard {
+    file: fs::File,
+    lock_path: std::path::PathBuf,
+}
+
+impl RegistryLockGuard {
+    /// Whether this guard serializes writes to `registry_path`: the lock
+    /// file it holds must be the one derived from that path. A guard for a
+    /// different registry proves nothing about this target and the
+    /// guard-taking primitives refuse it.
+    pub fn is_for_registry(&self, registry_path: &Path) -> bool {
+        self.lock_path == Self::lock_path_for(registry_path)
+    }
+
+    fn lock_path_for(registry_path: &Path) -> std::path::PathBuf {
+        registry_path.with_extension("mcpstore-lock")
+    }
+}
 
 impl Drop for RegistryLockGuard {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.0);
+        let _ = fs2::FileExt::unlock(&self.file);
     }
 }
 
 /// Take the registry's writer lock (blocking: a competing writer finishes
 /// its whole sequence first, then this caller proceeds on fresh state).
 pub fn lock_client_agent_registry(registry_path: &Path) -> Result<RegistryLockGuard> {
-    let lock_path = registry_path.with_extension("mcpstore-lock");
+    let lock_path = RegistryLockGuard::lock_path_for(registry_path);
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -67,7 +86,7 @@ pub fn lock_client_agent_registry(registry_path: &Path) -> Result<RegistryLockGu
             ),
         )
     })?;
-    Ok(RegistryLockGuard(file))
+    Ok(RegistryLockGuard { file, lock_path })
 }
 
 pub fn load_client_agent_registry(path: &Path) -> Result<ClientAgentRegistry> {
@@ -101,12 +120,23 @@ pub fn save_client_agent_registry(path: &Path, registry: &ClientAgentRegistry) -
 /// verify the file still holds them before rolling back. LOCK-FREE
 /// primitive: the caller holds [`lock_client_agent_registry`] across its
 /// whole sequence, and the guard parameter makes that a compile-time fact —
-/// a caller without the lock cannot reach this primitive.
+/// while `is_for_registry` makes "the guard is THE lock for this target" a
+/// runtime fact: a guard for another registry is refused, it proves nothing
+/// about this file.
 fn save_client_agent_registry_bytes(
     path: &Path,
     body: &[u8],
-    _lock: &RegistryLockGuard,
+    lock: &RegistryLockGuard,
 ) -> Result<()> {
+    if !lock.is_for_registry(path) {
+        return Err(Error::new(
+            FailureCode::Internal,
+            format!(
+                "the caller holds the lock of a different registry, not the lock protecting {}: refusing to write under an unrelated guard",
+                path.display()
+            ),
+        ));
+    }
     let temp = path.with_extension("mcpstore-tmp");
     fs::write(&temp, body).map_err(|error| {
         Error::new(
@@ -155,11 +185,17 @@ pub fn plan_client_agent_binding(registry_path: &Path, client_id: &str) -> Resul
     ))
 }
 
-/// Persist the binding on top of the snapshot the caller planned from — no
-/// reload: the written bytes derive from the same version the backup holds.
-/// Returns the exact bytes persisted, so the commit can verify during
-/// compensation that the file still holds them before swapping the backup
-/// back (an independent writer must never be rolled over). The caller holds
+/// Persist the binding on top of the snapshot the caller planned from. Two
+/// runtime facts are verified before anything is written: the caller's lock
+/// is THE lock protecting `registry_path` ([`RegistryLockGuard::is_for_registry`]
+/// — a guard for another registry is refused), and the snapshot still
+/// matches what the file holds under that lock — a snapshot read BEFORE the
+/// lock was taken (or before an independent commit finalized) is refused
+/// instead of silently replacing the committed table. On refusal nothing is
+/// written and the caller replans from a fresh read. Returns the exact
+/// bytes persisted, so the commit can verify during compensation that the
+/// file still holds them before swapping the backup back (an independent
+/// writer must never be rolled over). The caller holds
 /// [`lock_client_agent_registry`] across its whole sequence (plan, backup,
 /// verify, write, ledger, compensate) and the guard parameter makes that a
 /// compile-time fact: a stale snapshot from a caller without the lock can
@@ -169,8 +205,27 @@ pub fn write_client_agent_binding_from(
     registry: &ClientAgentRegistry,
     client_id: &str,
     agent_id: &str,
-    _lock: &RegistryLockGuard,
+    lock: &RegistryLockGuard,
 ) -> Result<Vec<u8>> {
+    if !lock.is_for_registry(registry_path) {
+        return Err(Error::new(
+            FailureCode::Internal,
+            format!(
+                "the caller holds the lock of a different registry, not the lock protecting {}: refusing to write under an unrelated guard",
+                registry_path.display()
+            ),
+        ));
+    }
+    let current = load_client_agent_registry(registry_path)?;
+    if current != *registry {
+        return Err(Error::new(
+            FailureCode::ConfigConflict,
+            format!(
+                "the snapshot this caller planned from no longer matches {} under the registry lock; reload and replan instead of replacing the committed table",
+                registry_path.display()
+            ),
+        ));
+    }
     let mut updated = registry.clone();
     updated.bindings.insert(
         client_id.to_string(),
@@ -184,7 +239,7 @@ pub fn write_client_agent_binding_from(
     );
     let body = serde_json::to_vec_pretty(&updated)
         .map_err(|error| Error::new(FailureCode::Internal, error.to_string()))?;
-    save_client_agent_registry_bytes(registry_path, &body, _lock)?;
+    save_client_agent_registry_bytes(registry_path, &body, lock)?;
     Ok(body)
 }
 
@@ -271,6 +326,81 @@ pub(crate) async fn delete_client_scope(store: &crate::MCPStore, id: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dashi round-16 P1-3, cell "wrong": a guard for ANOTHER registry's
+    /// lock file must not authorize writing this registry. The stale empty
+    /// snapshot would have replaced the committed `alpha` binding.
+    #[test]
+    fn a_guard_for_another_registry_cannot_write_this_one() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("client-agents.json");
+        let other = dir.join("other-registry.json");
+        ensure_client_agent_binding(&target, "alpha").unwrap();
+        let stale = ClientAgentRegistry::default();
+        let wrong_guard = lock_client_agent_registry(&other).unwrap();
+        let error =
+            write_client_agent_binding_from(&target, &stale, "beta", "beta", &wrong_guard)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("different registry"),
+            "the refusal names the guard mismatch: {error}"
+        );
+        // The bytes-level save primitive carries the same refusal.
+        let error = save_client_agent_registry_bytes(&target, b"{}", &wrong_guard).unwrap_err();
+        assert!(
+            error.to_string().contains("different registry"),
+            "the save primitive refuses an unrelated guard: {error}"
+        );
+        drop(wrong_guard);
+        let registry = load_client_agent_registry(&target).unwrap();
+        assert_eq!(
+            registry.bindings.get("alpha").map(|b| b.agent_id.as_str()),
+            Some("alpha"),
+            "the committed binding survived the refused write"
+        );
+        assert!(registry.bindings.get("beta").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// dashi round-16 P1-3, cell "stale": holding the CORRECT lock does not
+    /// resurrect a snapshot read before an independent commit finalized —
+    /// the write is refused, and only a fresh snapshot under the lock can
+    /// proceed.
+    #[test]
+    fn a_snapshot_read_before_the_lock_cannot_replace_the_committed_table() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("client-agents.json");
+        let stale = load_client_agent_registry(&target).unwrap();
+        assert!(stale.bindings.is_empty(), "fixture starts absent");
+        // An independent writer commits while this caller's snapshot ages.
+        ensure_client_agent_binding(&target, "alpha").unwrap();
+        let guard = lock_client_agent_registry(&target).unwrap();
+        let error = write_client_agent_binding_from(&target, &stale, "beta", "beta", &guard)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("no longer matches"),
+            "the refusal names the stale snapshot: {error}"
+        );
+        drop(guard);
+        let registry = load_client_agent_registry(&target).unwrap();
+        assert_eq!(
+            registry.bindings.get("alpha").map(|b| b.agent_id.as_str()),
+            Some("alpha"),
+            "the committed binding survived the refused write"
+        );
+        assert!(registry.bindings.get("beta").is_none());
+        // The honest retry — reload under the lock — succeeds.
+        let guard = lock_client_agent_registry(&target).unwrap();
+        let fresh = load_client_agent_registry(&target).unwrap();
+        write_client_agent_binding_from(&target, &fresh, "beta", "beta", &guard).unwrap();
+        drop(guard);
+        let registry = load_client_agent_registry(&target).unwrap();
+        assert!(registry.bindings.contains_key("alpha"));
+        assert!(registry.bindings.contains_key("beta"));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn deleting_inactive_client_removes_only_its_owned_scope() {
