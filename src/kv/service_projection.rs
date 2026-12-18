@@ -111,7 +111,10 @@ impl MCPStore {
                 Error::new(FailureCode::ServiceNotFound, instance.service_name.clone())
             })?;
 
-        self.upsert_definition_projection(&definition).await?;
+        // The instance entity is the authority surface a rollback is
+        // judged by: write it first, so a slow derived projection write
+        // (which a fault can hold indefinitely) never keeps the authority
+        // half-restored behind it.
         self.kernel
             .persistence
             .kv
@@ -121,6 +124,7 @@ impl MCPStore {
                 serde_json::to_value(Self::instance_entity(&instance)).unwrap_or_default(),
             )
             .await?;
+        self.upsert_definition_projection(&definition).await?;
 
         if let ScopeRef::Agent { agent_id } = &instance.scope {
             self.upsert_agent_instance_relation(agent_id, &instance, instance.added_time)

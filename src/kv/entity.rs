@@ -66,6 +66,25 @@ impl KvLayerManager {
         result
     }
 
+    /// Entity read paired with its store revision, observed atomically:
+    /// callers that rewrite an entity only through its current revision
+    /// start from this instead of a value the revision has already
+    /// outlived.
+    pub async fn get_entity_with_revision(
+        &self,
+        entity_type: &str,
+        key: &str,
+    ) -> Result<Option<(serde_json::Value, openkeyv::Revision)>> {
+        self.ensure_current_schema().await?;
+        Self::validate_entity_type(entity_type)?;
+        let collection = self.entity_collection(entity_type);
+        let started_at = Instant::now();
+        let result = self.active_store().get_with_revision(key, &collection).await;
+        let hit = result.as_ref().ok().map(|value| value.is_some());
+        self.record_request(started_at, hit, result.is_ok());
+        result
+    }
+
     /// Batched entity read: values come back in key order, absent keys as
     /// `None`. One store round trip instead of one per key — the listing
     /// paths hydrate whole tool sets through this.

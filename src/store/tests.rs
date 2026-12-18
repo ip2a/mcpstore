@@ -14142,4 +14142,153 @@ mod connect_boundary_adoptions {
         );
         assert_eq!((new.version, after), (old.version + 1, before + 1));
     }
+
+    /// The slow undo must outlive the returning runtime: the commit
+    /// rollback owner is an OS thread with its own runtime, so a caller
+    /// that receives the error and drops its runtime cannot drop the
+    /// undo with it. The definition write is held 6s per call, so the
+    /// pre-instant surface only comes back if the owner actually runs
+    /// past the caller's exit.
+    #[test]
+    fn meishu_slow_commit_undo_survives_the_returning_runtime() {
+        let id = store_instance_id("commitundoslow");
+        let first = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (store, dir, _fault, _slow, definition_before) = first.block_on(async {
+            let (store, dir) = store_with_hard_budget("undo-slow-runtime", 30);
+            store
+                .add_service(
+                    "commitundoslow",
+                    execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+                )
+                .await
+                .unwrap();
+            let fault = arm_connected_event_fault(&store);
+            let slow = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+                store_scope: injection_scope(&store),
+                kind: "entity",
+                write_type: "service_definitions",
+                key_contains: "commitundoslow".to_string(),
+                value_contains: String::new(),
+                action: crate::kv::test_hooks::FaultAction::Delay(6_000),
+            });
+            let definition_before = store
+                .kv()
+                .get_entity("service_definitions", "commitundoslow")
+                .await
+                .unwrap();
+            let error = store.connect_service(id).await.unwrap_err();
+            assert!(error.message().contains("test fault"), "{error}");
+            (store, dir, fault, slow, definition_before)
+        });
+        drop(first);
+        let second = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        second.block_on(async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let clean = undo_surface_clean(&store, id).await;
+            assert!(clean, "slow undo was lost when the returning runtime exited");
+            // The authority surface is back; the undo's derived definition
+            // write (held 6s per call) only LANDS if the owner is still
+            // alive after the caller's runtime exited — a task tied to
+            // that runtime dies mid-write, and because the half-commit
+            // never touched the definition entity, only the landing write
+            // itself (a revision bump over the pre-connect state) proves
+            // the owner finished its pass.
+            let (_, revision_at_drop) = store
+                .kv()
+                .get_entity_with_revision("service_definitions", "commitundoslow")
+                .await
+                .unwrap()
+                .expect("the definition entity must exist");
+            let until = std::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let now = store
+                    .kv()
+                    .get_entity_with_revision("service_definitions", "commitundoslow")
+                    .await
+                    .unwrap();
+                if let Some((value, revision)) = now.as_ref() {
+                    if revision != &revision_at_drop {
+                        assert!(
+                            Some(value) == definition_before.as_ref(),
+                            "the landed projection write must restore the pre-commit content"
+                        );
+                        eprintln!(
+                            "[meishu] definition projection write landed after the runtime exit"
+                        );
+                        break;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the undo's definition write never landed; the undo owner did not outlive the runtime"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            std::fs::remove_dir_all(dir).ok();
+        });
+    }
+
+    /// An externally abandoned connect must finalize even after its
+    /// runtime is dropped: the cancel guard's finalizer is an OS thread
+    /// carrier, so the pool entry, the state verdict and the fixture
+    /// process are all settled with no runtime left to run them on.
+    #[test]
+    #[cfg(unix)]
+    fn meishu_abandoned_connect_finalizes_after_runtime_drop() {
+        use crate::service::connection::budget_holds as holds;
+        let first = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let id = store_instance_id("abandonedruntime");
+        let (store, dir, pid, _hold) = first.block_on(async {
+            let (store, dir) = store_with_hard_budget("abandoned-runtime", 30);
+            store
+                .add_service(
+                    "abandonedruntime",
+                    execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+                )
+                .await
+                .unwrap();
+            let hold = holds::hold(holds::Lane::Tools, injection_scope(&store), id, 8_000);
+            let task = tokio::spawn({
+                let store = store.clone();
+                async move { store.connect_service(id).await }
+            });
+            wait_for_tools_syncing(&store, id).await;
+            let pid = fixture_pid(&dir.join("pid"));
+            drop(task);
+            (store, dir, pid, hold)
+        });
+        drop(first);
+        let second = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        second.block_on(async {
+            tokio::time::sleep(Duration::from_millis(1_600)).await;
+            let present = store.kernel.execution.pool.contains(id).await;
+            let state = store.kernel.control.state.get(id).await.unwrap().unwrap();
+            let pending = store
+                .kv()
+                .get_entity("connect_verdicts", &format!("{id}:1@control"))
+                .await
+                .unwrap();
+            store.kernel.execution.pool.remove(id).await.ok();
+            let gone = pid_gone(pid).await;
+            std::fs::remove_dir_all(dir).ok();
+            assert!(gone, "the fixture process must be reclaimable");
+            assert!(
+                !present,
+                "runtime exit lost the finalizer: phase={:?} failure={:?} pending={pending:?}",
+                state.phase, state.failure
+            );
+        });
+    }
 }

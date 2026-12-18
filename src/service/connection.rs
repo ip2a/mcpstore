@@ -153,9 +153,6 @@ struct SpanCancelGuard {
     instance_id: InstanceId,
     attempt: Arc<ConnectAttemptSlot>,
     budget: std::time::Duration,
-    /// Captured at construction (async context): a Drop during task
-    /// cancellation must not reach for a runtime handle.
-    runtime: tokio::runtime::Handle,
     completed: std::sync::atomic::AtomicBool,
 }
 
@@ -185,15 +182,40 @@ impl Drop for SpanCancelGuard {
             FailureCode::CallCancelled,
             format!("service instance connect cancelled before completion: {instance_id}"),
         );
-        self.runtime.spawn(async move {
-            tracing::warn!(
+        // The finalizer must not live on the abandoning caller's runtime:
+        // the caller may drop it right after this Drop, and a spawned task
+        // would die with it — the attempt would never be finalized. A
+        // plain OS thread with its own single-thread runtime is the
+        // carrier.
+        let spawn = std::thread::Builder::new()
+            .name(format!("connect-finalizer-{instance_id}"))
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    tracing::error!(
+                        %instance_id,
+                        "[CONNECT] abandoned connect could not start its finalizer runtime; the attempt cannot be finalized"
+                    );
+                    return;
+                };
+                runtime.block_on(async move {
+                    tracing::warn!(
+                        %instance_id,
+                        "[CONNECT] caller abandoned the connect; the detached finalizer settles the attempt"
+                    );
+                    store
+                        .record_connect_budget_failure(instance_id, &error, budget, attempt)
+                        .await;
+                });
+            });
+        if let Err(error) = spawn {
+            tracing::error!(
                 %instance_id,
-                "[CONNECT] caller abandoned the connect; the detached finalizer settles the attempt"
+                "[CONNECT] abandoned connect could not spawn its finalizer: {error}; the attempt cannot be finalized"
             );
-            store
-                .record_connect_budget_failure(instance_id, &error, budget, attempt)
-                .await;
-        });
+        }
     }
 }
 
@@ -542,7 +564,6 @@ impl MCPStore {
                 instance_id,
                 attempt: Arc::clone(&attempt),
                 budget: hard_budget,
-                runtime: tokio::runtime::Handle::current(),
                 completed: std::sync::atomic::AtomicBool::new(false),
             }
         });
@@ -1161,78 +1182,103 @@ impl MCPStore {
 
     /// Hands a failed commit's undo to a detached owner the cancellation
     /// that killed the commit cannot reach: the restore point moves into
-    /// the task before the caller awaits anything, so dropping the span
+    /// the owner before the caller awaits anything, so dropping the span
     /// between the error and the rollback can no longer drop the undo.
-    /// Each pass serializes against same-instance commits on the connect
-    /// gate and re-checks ownership inside it; a pass the inline cap cuts
-    /// off (or that failed on a slow store) retries until the replay
-    /// window runs out. The receiver settles once the undo reached a
-    /// terminal state — restored, superseded by a newer attempt, or
-    /// replay exhausted — so the caller can await it briefly and log the
-    /// outcome without ever owning the rollback itself.
+    /// The owner is an OS thread with its own single-thread runtime — a
+    /// caller that returns the error and drops its runtime must not drop
+    /// the undo with it, and a task spawned on that runtime would. Each
+    /// pass serializes against same-instance commits on the connect gate
+    /// and re-checks ownership inside it; passes run to natural
+    /// completion (the owner blocks no caller — the caller's inline wait
+    /// is bounded separately), because cutting a slow pass and restarting
+    /// it means a sustained slow store could never let any pass finish.
+    /// The replay window bounds the whole loop. The receiver settles once
+    /// the undo reached a terminal state — restored, superseded by a
+    /// newer attempt, or replay exhausted — so the caller can await it
+    /// briefly and log the outcome without ever owning the rollback
+    /// itself.
     fn spawn_commit_rollback(
         store: std::sync::Arc<MCPStore>,
         instance_id: InstanceId,
         restore: InstanceRestorePoint,
     ) -> tokio::sync::oneshot::Receiver<()> {
         let (done, done_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let deadline = std::time::Instant::now() + RESTORE_REPLAY_WINDOW;
-            let connect_gate = store.kernel.execution.pool.connect_guard(instance_id).await;
-            loop {
-                let gate = connect_gate.lock().await;
-                // Stamp-based ownership: a successor that COMMITTED owns
-                // the surface and the undo withdraws. A successor that
-                // merely claimed — or claimed and failed without ever
-                // committing — does not orphan the undo: the retry
-                // continues until the surface is back at the last real
-                // commit or a committed successor takes it.
-                if store.kernel.execution.pool.connection_committed(instance_id) {
-                    tracing::info!(
-                        %instance_id,
-                        attempt = restore.attempt,
-                        "[CONNECT] commit rollback abandoned at the gate: a newer attempt committed the instance"
-                    );
-                    break;
-                }
-                let restored = tokio::time::timeout(
-                    RESTORE_INLINE_WINDOW,
-                    store.restore_instance_commit(&instance_id, &restore),
-                )
-                .await;
-                let settled = match restored {
-                    Ok(Ok(())) => true,
-                    Ok(Err(error)) => {
-                        tracing::warn!(
-                            %instance_id,
-                            "[CONNECT] commit rollback pass failed, retrying: {error}"
-                        );
-                        false
-                    }
-                    Err(_) => {
-                        tracing::warn!(
-                            %instance_id,
-                            "[CONNECT] commit rollback pass exceeded its per-pass cap, retrying"
-                        );
-                        false
-                    }
-                };
-                if settled {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    tracing::error!(
-                        %instance_id,
-                        attempt = restore.attempt,
-                        "[CONNECT] commit rollback never completed within the replay window; the pre-commit snapshot is in the logs and the registry may hold half-committed state"
-                    );
-                    break;
-                }
-                drop(gate);
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // The owner runtime is built before the thread: a build failure
+        // must not leave the caller waiting on a receiver nobody signals.
+        let owner_runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                tracing::error!(
+                    %instance_id,
+                    "[CONNECT] commit rollback could not start its owner runtime: {error}"
+                );
+                let _ = done.send(());
+                return done_rx;
             }
-            let _ = done.send(());
-        });
+        };
+        let spawned = std::thread::Builder::new()
+            .name(format!("commit-rollback-{instance_id}"))
+            .spawn(move || {
+                owner_runtime.block_on(async move {
+                    let deadline = std::time::Instant::now() + RESTORE_REPLAY_WINDOW;
+                    let connect_gate =
+                        store.kernel.execution.pool.connect_guard(instance_id).await;
+                    loop {
+                        let gate = connect_gate.lock().await;
+                        // Stamp-based ownership: a successor that COMMITTED
+                        // owns the surface and the undo withdraws. A
+                        // successor that merely claimed — or claimed and
+                        // failed without ever committing — does not orphan
+                        // the undo: the retry continues until the surface
+                        // is back at the last real commit or a committed
+                        // successor takes it.
+                        if store.kernel.execution.pool.connection_committed(instance_id) {
+                            tracing::info!(
+                                %instance_id,
+                                attempt = restore.attempt,
+                                "[CONNECT] commit rollback abandoned at the gate: a newer attempt committed the instance"
+                            );
+                            break;
+                        }
+                        let settled =
+                            match store.restore_instance_commit(&instance_id, &restore).await {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        %instance_id,
+                                        "[CONNECT] commit rollback pass failed, retrying: {error}"
+                                    );
+                                    false
+                                }
+                            };
+                        if settled {
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            tracing::error!(
+                                %instance_id,
+                                attempt = restore.attempt,
+                                "[CONNECT] commit rollback never completed within the replay window; the pre-commit snapshot is in the logs and the registry may hold half-committed state"
+                            );
+                            break;
+                        }
+                        drop(gate);
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    }
+                });
+                let _ = done.send(());
+            });
+        if let Err(error) = spawned {
+            // The receiver never settles: the caller's inline wait observes
+            // the dropped channel and logs the unsettled outcome.
+            tracing::error!(
+                %instance_id,
+                "[CONNECT] commit rollback could not spawn its owner: {error}; the registry may hold half-committed state"
+            );
+        }
         done_rx
     }
 
