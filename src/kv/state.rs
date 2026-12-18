@@ -63,6 +63,8 @@ impl KvLayerManager {
         state_type: &str,
         key: &str,
     ) -> Result<Option<serde_json::Value>> {
+        #[cfg(test)]
+        super::test_hooks::read_fault_gate(self, state_type, key).await?;
         self.ensure_current_schema().await?;
         let collection = self.state_collection(state_type);
         let started_at = Instant::now();

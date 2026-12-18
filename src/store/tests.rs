@@ -14348,6 +14348,82 @@ mod connect_boundary_adoptions {
         );
     }
 
+    /// A verdict parked for an instance that was deleted while it was in
+    /// flight must be retired by the backfill, not retried forever: the
+    /// deleted-instance not-found carries the machine's NotFound identity,
+    /// which the stale-refusal chain reads as "the instance is gone".
+    #[tokio::test]
+    async fn a_deleted_instances_verdict_is_retired() {
+        let (store, dir) = store_with_hard_budget("verdict-deleted", 10);
+        let id = store_instance_id("deletedinst");
+        store
+            .add_service(
+                "deletedinst",
+                execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+            )
+            .await
+            .unwrap();
+        store.remove_service("deletedinst").await.unwrap();
+        store
+            .park_pending_connect_verdict(
+                id,
+                &crate::error::Error::new(
+                    crate::error::FailureCode::ConnectionTimedOut,
+                    "verdict for a deleted instance",
+                ),
+                crate::state::FailurePhase::Start,
+                1,
+            )
+            .await
+            .unwrap();
+        store.backfill_pending_connect_verdicts().await.unwrap();
+        let berth = store
+            .kv()
+            .get_entity("connect_verdicts", &format!("{id}:1@control"))
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(dir).ok();
+        assert!(
+            berth.is_none(),
+            "a verdict for a deleted instance must be retired, still parked: {berth:?}"
+        );
+    }
+
+    /// The pristine-column query is three-state: an unknown (failed)
+    /// query must not be folded into "written" — that fold turns "needs
+    /// retry" into a final retirement with no adjudication behind it.
+    #[tokio::test]
+    async fn a_unknown_pristine_query_is_not_treated_as_written() {
+        let (store, dir) = store_with_hard_budget("verdict-pristine", 10);
+        let id = store_instance_id("pristineunknown");
+        store
+            .add_service(
+                "pristineunknown",
+                execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+            )
+            .await
+            .unwrap();
+        let untouched = store_instance_id("nevercreated");
+        let absent = store.state_column_is_pristine(untouched).await;
+        assert_eq!(
+            absent,
+            Some(true),
+            "a column with no record is pristine, not written"
+        );
+        let _fault = crate::kv::test_hooks::arm_read(crate::kv::test_hooks::ReadFault {
+            store_scope: injection_scope(&store),
+            read_type: "service_state",
+            key_contains: String::new(),
+            action: crate::kv::test_hooks::FaultAction::Error,
+        });
+        let unknown = store.state_column_is_pristine(id).await;
+        std::fs::remove_dir_all(dir).ok();
+        assert_eq!(
+            unknown, None,
+            "a failed pristine query must stay unknown, not fold to written"
+        );
+    }
+
     /// The slow undo must outlive the returning runtime: the commit
     /// rollback owner is an OS thread with its own runtime, so a caller
     /// that receives the error and drops its runtime cannot drop the

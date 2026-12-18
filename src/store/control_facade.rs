@@ -395,9 +395,13 @@ impl MCPStore {
                     // state moved past this verdict); on a pristine column
                     // it only means nothing started there yet — the verdict
                     // stays parked and a later backfill lands or retires it.
+                    let column_written = matches!(
+                        self.state_column_is_pristine(parsed.instance_id).await,
+                        Some(false)
+                    );
                     let obsolete = refused_as_stale
                         && (record_error.code() == crate::error::FailureCode::ServiceNotFound
-                            || !self.state_column_is_pristine(parsed.instance_id).await);
+                            || column_written);
                     if obsolete {
                         let _ = self
                             .clear_pending_connect_verdict(
@@ -417,14 +421,23 @@ impl MCPStore {
         Ok(())
     }
 
-    /// True when the instance's own state column is still pristine —
-    /// nothing was written past creation (version <= 1). A refusal that
-    /// reads like staleness on such a column is the column not having
-    /// started yet, not an adjudication against this verdict.
-    async fn state_column_is_pristine(&self, instance_id: InstanceId) -> bool {
+    /// Three-state answer: `Some(true)` when the instance's own state
+    /// column is still pristine — nothing was written past creation
+    /// (version <= 1, or the record is absent); `Some(false)` when
+    /// something was written; `None` when the query itself failed. A
+    /// refusal that reads like staleness on a pristine column is the
+    /// column not having started yet, not an adjudication against this
+    /// verdict; an UNKNOWN column must not be treated as written — the
+    /// caller keeps the verdict parked and a later backfill retries the
+    /// query.
+    pub(crate) async fn state_column_is_pristine(
+        &self,
+        instance_id: InstanceId,
+    ) -> Option<bool> {
         match self.kernel.control.state.get(instance_id).await {
-            Ok(Some(state)) => state.version <= 1,
-            _ => false,
+            Ok(Some(state)) => Some(state.version <= 1),
+            Ok(None) => Some(true),
+            Err(_) => None,
         }
     }
 
@@ -522,8 +535,14 @@ impl MCPStore {
                     // started there: that is no adjudication, and the verdict
                     // must stay parked for the next backfill (the next
                     // connect's start write makes the column accept it, and
-                    // its owner's rules arbitrate then).
-                    if self.state_column_is_pristine(instance_id).await {
+                    // its owner's rules arbitrate then). An UNKNOWN column
+                    // (the query failed) is not a written one either — the
+                    // record stays retryable instead of being retired on a
+                    // guess.
+                    if !matches!(
+                        self.state_column_is_pristine(instance_id).await,
+                        Some(false)
+                    ) {
                         RecordOutcome::Retry
                     } else {
                         RecordOutcome::Superseded

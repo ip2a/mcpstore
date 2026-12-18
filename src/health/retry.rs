@@ -102,7 +102,15 @@ impl MCPStore {
                     .find_instance(instance_id)
                     .await
                     .ok_or_else(|| {
+                        // The instance is gone (deleted while a verdict was
+                        // in flight): carry the machine's NotFound so every
+                        // consumer — the backfill's stale-refusal chain
+                        // included — reads this as "the instance is gone",
+                        // not as an unrelated lookup failure.
                         Error::new(FailureCode::ServiceNotFound, instance_id.to_string())
+                            .with_source(
+                                crate::state::ServiceStateManagerError::NotFound(instance_id),
+                            )
                     })?;
                 tracing::warn!(%instance_id, "state record missing; recreating before scheduling recovery");
                 // DesiredState::Running is an inference, not a guess: every
