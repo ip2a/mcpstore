@@ -519,8 +519,8 @@ impl MCPStore {
             }
         }
         Err(Error::new(
-            FailureCode::Internal,
-            format!("Tool '{tool_name}' not found in instance '{instance_id}'"),
+            FailureCode::RouteNotFound,
+            format!("Tool '{tool_name}' not found on this service"),
         ))
     }
 
