@@ -1,4 +1,7 @@
-use crate::state::{HealthMetrics, HealthState, RecoveryState, RuntimePhase, ServiceStateEvent};
+use crate::state::{
+    FailureInfo, FailurePhase, HealthMetrics, HealthState, RecoveryState, RuntimePhase,
+    ServiceStateEvent,
+};
 use crate::store::prelude::*;
 
 impl MCPStore {
@@ -268,7 +271,39 @@ impl MCPStore {
             return Ok(());
         }
         if automatic_retry {
+            // The user stopped the instance after the worker saw a scheduled
+            // recovery; the automatic path must never flip desired back to
+            // Running — only a user-initiated start owns that transition.
+            if service_state.desired == crate::state::DesiredState::Stopped {
+                return Err(Error::new(
+                    FailureCode::Internal,
+                    format!(
+                        "instance stopped by user; scheduled recovery cancelled: {instance_id}"
+                    ),
+                ));
+            }
             if Self::retry_exhausted(&service_state, now) {
+                // Past the hard budget the worker would re-fire this connect
+                // every tick; land the terminal state once so "why no more
+                // attempts" is queryable instead of staying stuck in Waiting.
+                if let RecoveryState::Waiting { attempt, .. } = service_state.recovery {
+                    let failure = service_state.failure.clone().unwrap_or_else(|| FailureInfo {
+                        phase: FailurePhase::Recovery,
+                        code: crate::error::FailureCode::Internal,
+                        retryable: false,
+                        message: "reconnect budget exhausted before the next attempt".to_string(),
+                        since: Self::now_timestamp(),
+                    });
+                    self.kernel
+                        .control
+                        .state
+                        .dispatch(
+                            instance_id,
+                            ServiceStateEvent::RecoveryExhausted { attempts: attempt, failure },
+                            Self::now_timestamp(),
+                        )
+                        .await?;
+                }
                 return Err(Error::new(
                     FailureCode::Internal,
                     format!("Service instance automatic retry exhausted: {instance_id}"),
@@ -279,8 +314,6 @@ impl MCPStore {
                     "Service instance reconnect backoff active: {instance_id}, retry_in={retry_in_secs}s"
                 )));
             }
-        }
-        if automatic_retry {
             match service_state.recovery {
                 RecoveryState::Waiting { attempt, .. } => {
                     self.kernel
@@ -293,19 +326,9 @@ impl MCPStore {
                         )
                         .await?;
                 }
-                RecoveryState::Idle
-                    if service_state.desired == crate::state::DesiredState::Stopped =>
-                {
-                    self.kernel
-                        .control
-                        .state
-                        .dispatch(
-                            instance_id,
-                            ServiceStateEvent::StartRequested,
-                            Self::now_timestamp(),
-                        )
-                        .await?;
-                }
+                // Idle here means the pending recovery was consumed by a stop
+                // (rejected above) or a concurrent connect; no start event is
+                // dispatched from the automatic path.
                 RecoveryState::Idle | RecoveryState::Probing { .. } => {}
                 RecoveryState::Exhausted { .. } => {
                     unreachable!("exhausted recovery rejected above")

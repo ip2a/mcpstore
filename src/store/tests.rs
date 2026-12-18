@@ -5389,6 +5389,463 @@ async fn on_failure_max_retries_caps_lifecycle_restart_attempts() {
 }
 
 #[tokio::test]
+async fn automatic_retry_respects_a_user_stop() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-automatic-retry-user-stop".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    store
+        .add_service(
+            "broken",
+            broken_stdio_config_with_restart_policy(crate::config::RestartPolicy {
+                kind: crate::config::RestartPolicyKind::OnFailure,
+                max_retries: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let id = store_instance_id("broken");
+    store.connect_service(id).await.unwrap_err();
+    let scheduled = store
+        .kernel
+        .control
+        .state
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        scheduled.recovery,
+        crate::state::RecoveryState::Waiting { attempt: 1, .. }
+    ));
+
+    // The user stops the service while a recovery is pending; the stop event
+    // clears the scheduled recovery and flips desired to Stopped.
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            id,
+            crate::state::ServiceStateEvent::StopRequested,
+            MCPStore::now_timestamp(),
+        )
+        .await
+        .unwrap();
+    let stopped = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    assert_eq!(stopped.desired, crate::state::DesiredState::Stopped);
+    assert_eq!(stopped.recovery, crate::state::RecoveryState::Idle);
+
+    // The worker fires against the post-stop view (the end state of the race
+    // window): the automatic path must not resurrect the instance.
+    store.connect_service_internal(id, true).await.unwrap_err();
+    let after = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    assert_eq!(after.desired, crate::state::DesiredState::Stopped);
+    assert_eq!(after.phase, crate::state::RuntimePhase::Stopped);
+    assert_eq!(after.recovery, crate::state::RecoveryState::Idle);
+    assert_eq!(after.failure, None);
+
+    std::fs::remove_file(path).ok();
+}
+
+#[tokio::test]
+async fn reconnect_budget_exhaustion_lands_the_terminal_state() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-reconnect-budget-terminal".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    store
+        .add_service(
+            "broken",
+            broken_stdio_config_with_restart_policy(crate::config::RestartPolicy {
+                kind: crate::config::RestartPolicyKind::OnFailure,
+                max_retries: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let id = store_instance_id("broken");
+    store.connect_service(id).await.unwrap_err();
+
+    // Fabricate the hard reconnect budget having expired (waiting with past
+    // timestamps — the terminal shape the worker must land instead of
+    // re-firing rejected connects forever).
+    let now = MCPStore::now_timestamp_f64();
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            id,
+            crate::state::ServiceStateEvent::RecoveryScheduled {
+                attempt: 5,
+                retry_at: now - 30.0,
+                hard_deadline: now - 10.0,
+            },
+            MCPStore::now_timestamp(),
+        )
+        .await
+        .unwrap();
+    let before = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    assert!(matches!(
+        before.recovery,
+        crate::state::RecoveryState::Waiting { attempt: 5, .. }
+    ));
+
+    store.connect_service_internal(id, true).await.unwrap_err();
+    let after = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    assert!(matches!(
+        after.recovery,
+        crate::state::RecoveryState::Exhausted { attempts: 5 }
+    ));
+    assert!(after.failure.is_some());
+
+    std::fs::remove_file(path).ok();
+}
+
+fn recovery_stdio_config(flag: &std::path::Path, policy: crate::config::RestartPolicy) -> crate::config::ServerConfig {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("satellite/cli/tests/fixtures/recovery_stdio_server.py")
+        .canonicalize()
+        .unwrap();
+    let mut config = config_with_lifecycle(stdio_config(), None, Some(policy));
+    config.command = Some("python3".to_string());
+    config.args = vec![fixture.to_string_lossy().to_string()];
+    config.env = HashMap::from([
+        (
+            "RECOVERY_FLAG_PATH".to_string(),
+            flag.to_string_lossy().to_string(),
+        ),
+        (
+            "RECOVERY_SPAWN_LOG".to_string(),
+            format!("{}.spawns", flag.to_string_lossy()),
+        ),
+    ]);
+    config
+}
+
+#[tokio::test]
+async fn no_policy_runtime_death_never_reschedules() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-no-policy-runtime-death".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let flag = std::env::temp_dir().join(format!(
+        "rr06-no-policy-{}-{}.flag",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&flag, b"up").unwrap();
+    store
+        .add_service(
+            "dies",
+            recovery_stdio_config(
+                &flag,
+                crate::config::RestartPolicy {
+                    kind: crate::config::RestartPolicyKind::No,
+                    max_retries: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let id = store_instance_id("dies");
+    store.connect_service(id).await.unwrap();
+    let live = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    assert_eq!(live.phase, crate::state::RuntimePhase::Running);
+
+    // The upstream dies; the supervisor records the liveness outcome (the
+    // failure threshold is two consecutive failed probes).
+    let supervisor = store
+        .control_supervisor()
+        .expect("supervisor mounted for connected service");
+    for _ in 0..2 {
+        let _ = supervisor
+            .observe_and_commit(
+                id,
+                crate::health::state_machine::HealthObservation {
+                    observed_at: MCPStore::now_timestamp_f64(),
+                    kind: crate::health::state_machine::ObservationKind::Liveness,
+                    succeeded: false,
+                    latency_ms: Some(1.0),
+                },
+            )
+            .await;
+    }
+    let dead = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    assert!(matches!(
+        dead.recovery,
+        crate::state::RecoveryState::Exhausted { attempts: 1 }
+    ));
+    assert_eq!(dead.phase, crate::state::RuntimePhase::Stopped);
+    assert!(dead.failure.is_some());
+    assert!(
+        !store
+            .kernel
+            .execution
+            .pool
+            .is_connected(id)
+            .await
+    );
+
+    // The worker never reschedules under policy No: firing the recovery path
+    // changes nothing and the pool stays down.
+    store.connect_service_internal(id, true).await.unwrap_err();
+    let still = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    assert!(matches!(
+        still.recovery,
+        crate::state::RecoveryState::Exhausted { attempts: 1 }
+    ));
+    assert_eq!(still.desired, crate::state::DesiredState::Running);
+    assert!(
+        !store
+            .kernel
+            .execution
+            .pool
+            .is_connected(id)
+            .await
+    );
+
+    std::fs::remove_file(&flag).ok();
+    std::fs::remove_file(path).ok();
+}
+
+#[tokio::test]
+async fn stdio_recovery_loop_restores_service_and_records_the_cause() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-stdio-recovery-loop".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let flag = std::env::temp_dir().join(format!(
+        "rr06-stdio-loop-{}-{}.flag",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    store
+        .add_service(
+            "revives",
+            recovery_stdio_config(
+                &flag,
+                crate::config::RestartPolicy {
+                    kind: crate::config::RestartPolicyKind::OnFailure,
+                    max_retries: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let id = store_instance_id("revives");
+    // The upstream is down (the fixture refuses to start without the flag).
+    store.connect_service(id).await.unwrap_err();
+    let now = MCPStore::now_timestamp_f64();
+    let failed = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    let (retry_at, hard_deadline) = match failed.recovery {
+        crate::state::RecoveryState::Waiting {
+            attempt: 1,
+            retry_at,
+            hard_deadline,
+        } => (retry_at, hard_deadline),
+        other => panic!("expected waiting recovery, got {other:?}"),
+    };
+    assert!(retry_at > now, "retry must be scheduled in the future");
+    assert!(
+        hard_deadline > retry_at,
+        "the hard budget must outlive the next retry"
+    );
+    assert!(failed.failure.is_some());
+
+    // The upstream comes back; wait out the backoff with real sleeps (sync
+    // reads never yield the runtime to poll the scheduled retry).
+    std::fs::write(&flag, b"up").unwrap();
+    let mut waited = 0.0f64;
+    loop {
+        let state = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        if MCPStore::retry_wait_seconds(&state, MCPStore::now_timestamp_f64()).is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        waited += 0.1;
+        assert!(waited < 6.0, "reconnect backoff never became due");
+    }
+    store.connect_service_internal(id, true).await.unwrap();
+    let recovered = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    assert_eq!(recovered.phase, crate::state::RuntimePhase::Running);
+    assert_eq!(recovered.recovery, crate::state::RecoveryState::Idle);
+    assert_eq!(recovered.failure, None);
+
+    // The original client lists and calls again on the restored transport.
+    let tools = store.list_tools(id).await.unwrap();
+    assert!(
+        tools.iter().any(|tool| tool.name == "noop"),
+        "the restored instance must re-sync its tool list"
+    );
+    let call = store
+        .call_tool(id, "noop", serde_json::json!({}))
+        .await
+        .unwrap();
+    assert!(!call.is_error);
+
+    std::fs::remove_file(&flag).ok();
+    std::fs::remove_file(path).ok();
+}
+
+#[tokio::test]
+async fn always_policy_keeps_scheduling_reconnect_attempts() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-always-policy-schedule".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    store
+        .add_service(
+            "broken",
+            broken_stdio_config_with_restart_policy(crate::config::RestartPolicy {
+                kind: crate::config::RestartPolicyKind::Always,
+                max_retries: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let id = store_instance_id("broken");
+    store.connect_service(id).await.unwrap_err();
+
+    // Jump the counter deep into an attempt sequence: Always never caps by
+    // attempt count (unlike OnFailure with a max), so attempt 10 still
+    // schedules instead of exhausting.
+    let now = MCPStore::now_timestamp_f64();
+    store
+        .kernel
+        .control
+        .state
+        .dispatch(
+            id,
+            crate::state::ServiceStateEvent::RecoveryScheduled {
+                attempt: 9,
+                retry_at: now - 0.001,
+                hard_deadline: now + 900.0,
+            },
+            MCPStore::now_timestamp(),
+        )
+        .await
+        .unwrap();
+    store.connect_service_internal(id, true).await.unwrap_err();
+    let state = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    assert!(matches!(
+        state.recovery,
+        crate::state::RecoveryState::Waiting { attempt: 10, .. }
+    ));
+
+    std::fs::remove_file(path).ok();
+}
+
+#[tokio::test]
+async fn concurrent_recovery_shares_one_successful_spawn() {
+    let path = temp_config_path();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(path.clone()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some("test-concurrent-recovery".to_string()),
+        diagnostics: None,
+        panel: PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let flag = std::env::temp_dir().join(format!(
+        "rr06-concurrent-{}-{}.flag",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    store
+        .add_service(
+            "revives",
+            recovery_stdio_config(
+                &flag,
+                crate::config::RestartPolicy {
+                    kind: crate::config::RestartPolicyKind::OnFailure,
+                    max_retries: None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    let id = store_instance_id("revives");
+    store.connect_service(id).await.unwrap_err();
+    let scheduled = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    assert!(matches!(
+        scheduled.recovery,
+        crate::state::RecoveryState::Waiting { attempt: 1, .. }
+    ));
+
+    // The upstream comes back; two recovery firings race once the backoff is
+    // due (the worker can tick twice across the due boundary).
+    std::fs::write(&flag, b"up").unwrap();
+    let mut waited = 0.0f64;
+    loop {
+        let state = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        if MCPStore::retry_wait_seconds(&state, MCPStore::now_timestamp_f64()).is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        waited += 0.1;
+        assert!(waited < 6.0, "reconnect backoff never became due");
+    }
+    let (first, second) = tokio::join!(
+        store.connect_service_internal(id, true),
+        store.connect_service_internal(id, true),
+    );
+    first.unwrap();
+    second.unwrap();
+
+    // Exactly one successful spawn served both firings.
+    let recovered = store.kernel.control.state.get(id).await.unwrap().unwrap();
+    assert_eq!(recovered.phase, crate::state::RuntimePhase::Running);
+    assert_eq!(recovered.recovery, crate::state::RecoveryState::Idle);
+    let spawn_log = format!("{}.spawns", flag.to_string_lossy());
+    let spawns = std::fs::read_to_string(&spawn_log).unwrap_or_default();
+    assert_eq!(
+        spawns.lines().count(),
+        1,
+        "the racing recoveries must share one successful spawn, got {spawns:?}"
+    );
+
+    std::fs::remove_file(&flag).ok();
+    let _ = std::fs::remove_file(&spawn_log);
+    std::fs::remove_file(path).ok();
+}
+
+#[tokio::test]
 async fn oauth_service_state_and_api_response_do_not_expose_secrets() {
     let path = temp_config_path();
     let store = MCPStore::setup_with_options(StoreOptions {
@@ -6480,6 +6937,67 @@ mod scoped_contract {
         assert_eq!(sibling.health, crate::state::HealthState::Unknown);
         assert_eq!(sibling.recovery, crate::state::RecoveryState::Idle);
         assert_eq!(sibling.failure, None);
+
+        // The store-scope instance burns its whole reconnect budget; the
+        // sibling stays untouched and schedules its own recovery afterwards.
+        let now = MCPStore::now_timestamp_f64();
+        store
+            .kernel
+            .control
+            .state
+            .dispatch(
+                store_id,
+                crate::state::ServiceStateEvent::RecoveryScheduled {
+                    attempt: 4,
+                    retry_at: now - 5.0,
+                    hard_deadline: now - 1.0,
+                },
+                MCPStore::now_timestamp(),
+            )
+            .await
+            .unwrap();
+        store
+            .connect_service_internal(store_id, true)
+            .await
+            .unwrap_err();
+        let burned = store
+            .kernel
+            .control
+            .state
+            .get(store_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            burned.recovery,
+            crate::state::RecoveryState::Exhausted { attempts: 4 }
+        ));
+
+        store.connect_service(agent_id).await.unwrap_err();
+        let agent_scheduled = store
+            .kernel
+            .control
+            .state
+            .get(agent_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            agent_scheduled.recovery,
+            crate::state::RecoveryState::Waiting { attempt: 1, .. }
+        ));
+        let burned_after = store
+            .kernel
+            .control
+            .state
+            .get(store_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            burned_after.recovery,
+            crate::state::RecoveryState::Exhausted { attempts: 4 }
+        ));
 
         std::fs::remove_file(path).ok();
     }
