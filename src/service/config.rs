@@ -167,6 +167,23 @@ impl MCPStore {
         let mut seeded = config.clone();
         for (service_name, server) in &config.mcp_servers {
             let mut server = server.clone();
+            if server.mcpstore.is_none()
+                && owed
+                    .get(service_name)
+                    .into_iter()
+                    .flatten()
+                    .any(|(scope, _)| matches!(scope, crate::identity::ScopeRef::Store))
+            {
+                // A plain third-party entry carries no _mcpstore extension,
+                // but its schema still declares the implicit Store binding.
+                // Registering it would materialize that binding at a fresh
+                // generation the queued event can never clean — exactly the
+                // resurrection the explicit-extension strip above prevents.
+                // The owed sync covers the whole entry: drop it from the
+                // seed so the flushed file loses the stale echo too.
+                seeded.mcp_servers.remove(service_name);
+                continue;
+            }
             if let Some(extension) = server.mcpstore.as_mut() {
                 for (scope, deleted_generation) in
                     owed.get(service_name).into_iter().flatten()

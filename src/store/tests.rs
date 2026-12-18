@@ -11177,6 +11177,19 @@ mod scoped_contract {
         (a, path, ns)
     }
 
+    /// Generation of the file's Store scope, tolerating a stripped entry:
+    /// the plain-seed regression asserts the echo is GONE from the file,
+    /// which would panic the strict r6_file index.
+    fn r6_file_opt(a: &MCPStore) -> Option<u64> {
+        a.kernel
+            .control
+            .config_manager
+            .load()
+            .ok()
+            .and_then(|config| config.mcp_servers.get("svc").cloned())
+            .and_then(|server| server.scopes().store.map(|d| d.generation))
+    }
+
     fn r6_file(a: &MCPStore) -> Option<u64> {
         a.kernel
             .control
@@ -11563,6 +11576,64 @@ mod scoped_contract {
                 "pending stamp must survive a real control-panel startup"
             );
             assert!(r6_instance(&b, agent_scope("agent-1")).await);
+        });
+    }
+
+    /// A plain legacy file (no _mcpstore extension) whose implicit Store
+    /// binding is owed a committed-pending sync must be stripped by the
+    /// seed exactly like an explicit-extension echo: the schema still
+    /// declares the Store scope, so registering the plain entry would
+    /// materialize a fresh generation the queued sync can never clean and
+    /// the binding would resurrect on every restart.
+    #[test]
+    fn dashi_g_restart_after_plain_stamp() {
+        let _guard = super::shared_store_test_guard().blocking_lock();
+        let (path, ns, key) = r6_runtime().block_on(async {
+            let (a, path, ns) = r6_setup("plainstamp").await;
+            faults6::HOLD_UNBIND.store(1, Seq6);
+            let actor = a.clone();
+            tokio::spawn(async move {
+                actor
+                    .remove_service_scope("svc", &store_scope())
+                    .await
+            });
+            r6_wait_park().await;
+            let (key, q) = r6_pending(&a, |v| {
+                v["committed_sync"]["deleted_generation"] == 1
+            })
+            .await;
+            assert!(q.get("claim_unix_ms").is_some());
+            assert_eq!(r6_kv(&a).await, None);
+            assert_eq!(r6_file(&a), Some(1));
+            (path, ns, key)
+        });
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        // The restart sees a plain legacy file: the generation-1 echo
+        // without its _mcpstore extension, still owed its sync.
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["mcpServers"]["svc"]
+            .as_object_mut()
+            .unwrap()
+            .remove("_mcpstore");
+        std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+        r6_runtime().block_on(async {
+            let b = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+            assert_eq!(r6_kv(&b).await, None);
+            b.load_from_config().await.unwrap();
+            wait_queue_drained(&b, 12).await;
+            let recovered = (
+                faults6::CALLS.load(Seq6),
+                r6_file_opt(&b),
+                r6_kv(&b).await,
+                r6_instance(&b, store_scope()).await,
+            );
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(
+                recovered,
+                (1, None, None, false),
+                "a plain legacy echo with a committed-pending debt must not resurrect"
+            );
         });
     }
 
