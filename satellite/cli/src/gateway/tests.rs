@@ -1473,7 +1473,11 @@ mod tests {
         assert_eq!(code, "call_cancelled", "message: {message}");
         assert!(
             message.contains("abandoned and its outcome is unknown"),
-            "the envelope must not claim the work was revoked: {message}"
+            "the envelope must name the abandoned dispatch: {message}"
+        );
+        assert!(
+            !message.contains("revoked"),
+            "the envelope must not claim the work was revoked — its outcome is unknown: {message}"
         );
 
         // Bounded background end: the upstream saw the cancellation.
