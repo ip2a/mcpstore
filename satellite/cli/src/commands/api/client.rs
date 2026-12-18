@@ -1994,6 +1994,21 @@ fn backup_binding_registry(
 /// bytes stay in memory: when the backup path is gone, reassigned, or
 /// unidentifiable, the commit can still restore the true pre-commit state
 /// from here, so no failure path has to describe a file it cannot prove.
+/// The result of re-proving a claim's identity at its path.
+enum ClaimIdentity {
+    /// The path still holds the claim's own inode with the claim's own bytes.
+    Ours,
+    /// The path holds a different file now.
+    Reassigned,
+    /// The path still holds the claim's inode, but its bytes were rewritten
+    /// in place — the content is somebody else's now.
+    RewrittenInPlace,
+    /// The path is gone.
+    Vanished,
+    /// The identity check itself failed; nothing can be proven.
+    Unverifiable(std::io::Error),
+}
+
 #[derive(Debug)]
 struct ClaimedBackup {
     path: std::path::PathBuf,
@@ -2003,24 +2018,57 @@ struct ClaimedBackup {
 }
 
 impl ClaimedBackup {
-    /// Whether the claimed path still refers to THIS claim's file (unix).
+    /// Whether the claimed path still holds THIS claim: its own inode AND
+    /// its own bytes. The inode alone is not identity — an in-place rewrite
+    /// keeps the inode but loses the pre-commit content — so every decision
+    /// that would act on the path re-reads it and compares against the
+    /// bytes the claim owns in memory.
     #[cfg(unix)]
-    fn path_still_ours(&self) -> std::io::Result<bool> {
+    fn claim_identity(&self) -> ClaimIdentity {
         use std::os::unix::fs::MetadataExt;
-        let claimed = self.file.metadata()?.ino();
-        Ok(std::fs::symlink_metadata(&self.path)?.ino() == claimed)
+        let claimed = match self.file.metadata() {
+            Ok(meta) => meta.ino(),
+            Err(error) => return ClaimIdentity::Unverifiable(error),
+        };
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.ino() == claimed => {}
+            Ok(_) => return ClaimIdentity::Reassigned,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return ClaimIdentity::Vanished
+            }
+            Err(error) => return ClaimIdentity::Unverifiable(error),
+        }
+        match std::fs::read(&self.path) {
+            Ok(bytes) if bytes == self.bytes => ClaimIdentity::Ours,
+            Ok(_) => ClaimIdentity::RewrittenInPlace,
+            Err(error) => ClaimIdentity::Unverifiable(error),
+        }
     }
-    /// Off unix the exclusive claim is the only in-protocol writer of that
-    /// path, so presence counts as ours.
+
+    /// Off unix there is no inode to compare: presence plus the exact bytes
+    /// is the identity (the exclusive claim is the only in-protocol writer
+    /// of that path there).
     #[cfg(not(unix))]
-    fn path_still_ours(&self) -> std::io::Result<bool> {
-        std::fs::symlink_metadata(&self.path).map(|_| true)
+    fn claim_identity(&self) -> ClaimIdentity {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return ClaimIdentity::Vanished
+            }
+            Err(error) => return ClaimIdentity::Unverifiable(error),
+        }
+        match std::fs::read(&self.path) {
+            Ok(bytes) if bytes == self.bytes => ClaimIdentity::Ours,
+            Ok(_) => ClaimIdentity::RewrittenInPlace,
+            Err(error) => ClaimIdentity::Unverifiable(error),
+        }
     }
 
     /// Identity-verified removal: the disposition names removed,
-    /// reassigned-and-left-alone, already-gone, or the underlying failure.
+    /// rewritten-and-left-alone, reassigned-and-left-alone, already-gone, or
+    /// the underlying failure.
     fn remove(&self) -> String {
-        remove_claimed_file(&self.file, &self.path, "backup")
+        remove_claimed_file(&self.file, &self.path, "backup", Some(&self.bytes))
     }
 
     /// The verified recovery note for an error message. When the claimed
@@ -2029,33 +2077,28 @@ impl ClaimedBackup {
     /// pinned — the note only ever names a path that really holds the
     /// pre-commit bytes right now.
     fn recovery_note(&self, bindings: &std::path::Path) -> String {
-        match self.path_still_ours() {
-            Ok(true) => format!(
-                "the pre-commit registry is preserved at {}",
+        let why = match self.claim_identity() {
+            ClaimIdentity::Ours => {
+                return format!(
+                    "the pre-commit registry is preserved at {}",
+                    self.path.display()
+                )
+            }
+            ClaimIdentity::Reassigned => "was reassigned to another file".to_string(),
+            ClaimIdentity::RewrittenInPlace => "was rewritten in place".to_string(),
+            ClaimIdentity::Vanished => "is gone".to_string(),
+            ClaimIdentity::Unverifiable(error) => format!("could not be identified ({error})"),
+        };
+        match re_materialize_backup(bindings, self) {
+            Ok(fresh) => format!(
+                "the pre-commit registry copy at {} {why}; the pre-commit bytes are preserved at {}",
+                self.path.display(),
+                fresh.path.display()
+            ),
+            Err(error) => format!(
+                "the pre-commit registry copy at {} {why} and re-materializing the bytes failed: {error}",
                 self.path.display()
             ),
-            Ok(false) => match re_materialize_backup(bindings, self) {
-                Ok(fresh) => format!(
-                    "the pre-commit registry copy at {} was reassigned to another file; the pre-commit bytes are preserved at {}",
-                    self.path.display(),
-                    fresh.path.display()
-                ),
-                Err(error) => format!(
-                    "the pre-commit registry copy at {} was reassigned to another file and re-materializing the bytes failed: {error}",
-                    self.path.display()
-                ),
-            },
-            Err(error) => match re_materialize_backup(bindings, self) {
-                Ok(fresh) => format!(
-                    "the pre-commit registry copy at {} could not be identified ({error}); the pre-commit bytes are preserved at {}",
-                    self.path.display(),
-                    fresh.path.display()
-                ),
-                Err(inner) => format!(
-                    "the pre-commit registry copy at {} could not be identified ({error}) and re-materializing the bytes failed: {inner}",
-                    self.path.display()
-                ),
-            },
         }
     }
 }
@@ -2086,7 +2129,7 @@ fn claim_backup_file(
         #[cfg(not(unix))]
         let _ = mode;
         file.write_all(bytes)
-    }, |file| remove_claimed_file(file, backup, "backup"))?;
+    }, |file| remove_claimed_file(file, backup, "backup", None))?;
     Ok(ClaimedBackup {
         path: backup.to_path_buf(),
         file: claimed,
@@ -2134,17 +2177,49 @@ fn claim_backup_file_with_writer(
 }
 
 /// Remove a file this attempt claimed exclusively — but only if the path
-/// STILL refers to the file this attempt owns. The claim's exclusive create
-/// made the path ours at claim time; by cleanup time an external actor may
-/// have replaced it (their file must never be unlinked by this attempt's
-/// error path). Unix compares inodes through the still-open handle; other
-/// platforms fall back to removing (the exclusive claim is the only writer
-/// of that path in-protocol there). The returned text is the cleanup
-/// disposition for the caller's error: removed, reassigned-and-skipped,
-/// already-gone, or failed with the underlying error. `noun` names the file
-/// in the disposition ("backup", "moved-aside registry", ...) so every
-/// message says what it actually acted on.
-fn remove_claimed_file(file: &std::fs::File, claimed_path: &std::path::Path, noun: &str) -> String {
+/// STILL refers to the file this attempt owns, with the expected bytes when
+/// the caller knows them. The claim's exclusive create made the path ours at
+/// claim time; by cleanup time an external actor may have replaced it (their
+/// file must never be unlinked by this attempt's error path) or rewritten it
+/// in place (same inode, different bytes — not ours to consume). Unix
+/// compares inodes through the still-open handle and the content gate
+/// re-reads the bytes; other platforms fall back to presence plus bytes (the
+/// exclusive claim is the only in-protocol writer of that path there). The
+/// returned text is the cleanup disposition for the caller's error: removed,
+/// reassigned-and-skipped, rewritten-and-skipped, already-gone, or failed
+/// with the underlying error. `noun` names the file in the disposition
+/// ("backup", "moved-aside registry", ...) so every message says what it
+/// actually acted on.
+/// The content gate for an identity-verified removal: when the caller knows
+/// the bytes the file must hold, a same-inode rewrite is NOT identity — the
+/// file refuses to be removed and says so. `None` (no known content) keeps
+/// the inode/presence proof alone. Returns the refusal text when the removal
+/// must not proceed.
+fn content_rewrite_refusal(
+    claimed_path: &std::path::Path,
+    noun: &str,
+    expected: Option<&[u8]>,
+) -> Option<String> {
+    let expected = expected?;
+    match std::fs::read(claimed_path) {
+        Ok(bytes) if bytes != expected => Some(format!(
+            "the claimed {noun} at {} still holds its inode but its bytes were rewritten in place; it was NOT removed and is still on disk",
+            claimed_path.display()
+        )),
+        Ok(_) => None,
+        Err(error) => Some(format!(
+            "the claimed {noun} at {} could not be read for content verification ({error}); it was NOT removed",
+            claimed_path.display()
+        )),
+    }
+}
+
+fn remove_claimed_file(
+    file: &std::fs::File,
+    claimed_path: &std::path::Path,
+    noun: &str,
+    expected: Option<&[u8]>,
+) -> String {
     #[cfg(not(unix))]
     let _ = file; // the fallback removes by path; the handle adds nothing there
     #[cfg(unix)]
@@ -2160,13 +2235,18 @@ fn remove_claimed_file(file: &std::fs::File, claimed_path: &std::path::Path, nou
             }
         };
         match std::fs::symlink_metadata(claimed_path) {
-            Ok(meta) if meta.ino() == claimed_ino => match std::fs::remove_file(claimed_path) {
-                Ok(()) => format!("the claimed {noun} at {} was removed", claimed_path.display()),
-                Err(error) => format!(
-                    "removing the claimed {noun} at {} failed: {error} — the claim file is still on disk",
-                    claimed_path.display()
-                ),
-            },
+            Ok(meta) if meta.ino() == claimed_ino => {
+                if let Some(refusal) = content_rewrite_refusal(claimed_path, noun, expected) {
+                    return refusal;
+                }
+                match std::fs::remove_file(claimed_path) {
+                    Ok(()) => format!("the claimed {noun} at {} was removed", claimed_path.display()),
+                    Err(error) => format!(
+                        "removing the claimed {noun} at {} failed: {error} — the claim file is still on disk",
+                        claimed_path.display()
+                    ),
+                }
+            }
             Ok(_) => format!(
                 "the {} path {} was reassigned to another file after the claim; that file was NOT removed",
                 noun,
@@ -2183,6 +2263,9 @@ fn remove_claimed_file(file: &std::fs::File, claimed_path: &std::path::Path, nou
     }
     #[cfg(not(unix))]
     {
+        if let Some(refusal) = content_rewrite_refusal(claimed_path, noun, expected) {
+            return refusal;
+        }
         match std::fs::remove_file(claimed_path) {
             Ok(()) => format!("the claimed {noun} at {} was removed", claimed_path.display()),
             Err(error) => format!(
@@ -2425,13 +2508,21 @@ fn restore_binding_registry(
     park_compensation(bindings);
     match (backup, consumed) {
         (Some(backup), ConsumedVersion::Ours(snapshot)) => {
-            let restored = if backup.path_still_ours().unwrap_or(false) {
-                install_no_replace(&backup.path, bindings, Some(&backup.bytes))
-            } else {
-                match re_materialize_backup(bindings, &backup) {
+            // The swap-back source must still BE the claim: reassigned AND
+            // rewritten-in-place backups are re-materialized from the bytes
+            // the claim owns in memory — installing a rewritten file would
+            // crown the rewriter's bytes as the registry.
+            let restored = match backup.claim_identity() {
+                ClaimIdentity::Ours => {
+                    install_no_replace(&backup.path, bindings, Some(&backup.bytes))
+                }
+                ClaimIdentity::Reassigned
+                | ClaimIdentity::RewrittenInPlace
+                | ClaimIdentity::Vanished
+                | ClaimIdentity::Unverifiable(_) => match re_materialize_backup(bindings, &backup) {
                     Ok(fresh) => install_no_replace(&fresh.path, bindings, Some(&fresh.bytes)),
                     Err(error) => PutBack::Failed(error),
-                }
+                },
             };
             match restored {
                 PutBack::Returned => finish_restore(original_error, &snapshot, None),
@@ -2663,7 +2754,12 @@ fn classify_consumed(consumed_path: std::path::PathBuf, written: Option<&[u8]>) 
 /// did anyway.
 fn remove_snapshot(snapshot: &ConsumedSnapshot) -> String {
     match &snapshot.file {
-        Some(file) => remove_claimed_file(file, &snapshot.path, "moved-aside registry"),
+        Some(file) => remove_claimed_file(
+            file,
+            &snapshot.path,
+            "moved-aside registry",
+            snapshot.bytes.as_deref(),
+        ),
         None => match std::fs::remove_file(&snapshot.path) {
             Ok(()) => format!(
                 "the moved-aside registry at {} was removed",
@@ -2750,7 +2846,7 @@ fn consume_claim_file(
     consumed_path: &std::path::Path,
 ) -> Option<String> {
     let handle = claim_handle?;
-    let disposition = remove_claimed_file(&handle, consumed_path, "consumed-version claim");
+    let disposition = remove_claimed_file(&handle, consumed_path, "consumed-version claim", None);
     (!removed_cleanly(&disposition)).then_some(disposition)
 }
 
@@ -2787,6 +2883,11 @@ fn install_no_replace(
         .map(|meta| meta.is_dir())
         .unwrap_or(false);
     if !is_dir {
+        // A held handle on the source pins its inode for the consumption
+        // below: the removal re-proves that inode, so a source replaced by
+        // an external actor between the link and the cleanup is never
+        // unlinked on their behalf.
+        let source_handle = std::fs::File::open(source).ok();
         match std::fs::hard_link(source, target) {
             Ok(()) => {
                 if let Some(expected) = expected {
@@ -2794,16 +2895,44 @@ fn install_no_replace(
                         .map(|bytes| bytes != expected)
                         .unwrap_or(true)
                     {
+                        // The source changed between the identity proof and
+                        // the link: this call's link is the only thing at
+                        // the target (the no-replace link created it), so it
+                        // is unlinked through its own handle — wrong bytes
+                        // never sit at the registry path, and a target that
+                        // was already replaced again is left alone and said
+                        // so.
+                        let disposition = std::fs::File::open(target)
+                            .map(|handle| {
+                                remove_claimed_file(&handle, target, "installed copy", None)
+                            })
+                            .unwrap_or_else(|error| {
+                                format!(
+                                    "the installed copy at {} could not be opened for removal ({error}) and is still on disk",
+                                    target.display()
+                                )
+                            });
                         return PutBack::Failed(std::io::Error::other(format!(
-                            "the content installed at {} does not match the bytes this caller meant to install — the source {} changed between its identity check and the link; inspect both paths",
+                            "the content installed at {} does not match the bytes this caller meant to install — the source {} changed between its identity check and the link; {disposition}; inspect both paths",
                             target.display(),
                             source.display()
                         )));
                     }
                 }
-                return match std::fs::remove_file(source) {
-                    Ok(()) => PutBack::Returned,
-                    Err(error) => PutBack::ReturnedWithStray(source.to_path_buf(), error),
+                return match source_handle.as_ref() {
+                    Some(handle) => {
+                        match remove_claimed_file(handle, source, "installed source", None) {
+                            disposition if removed_cleanly(&disposition) => PutBack::Returned,
+                            disposition => PutBack::ReturnedWithStray(
+                                source.to_path_buf(),
+                                std::io::Error::other(disposition),
+                            ),
+                        }
+                    }
+                    None => match std::fs::remove_file(source) {
+                        Ok(()) => PutBack::Returned,
+                        Err(error) => PutBack::ReturnedWithStray(source.to_path_buf(), error),
+                    },
                 };
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -4924,6 +5053,177 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Round-17, P1-1: a backup rewritten IN PLACE keeps its inode, so the
+    /// inode alone cannot bless the swap-back. While the compensation is
+    /// parked, the test rewrites the backup at the same inode with foreign
+    /// bytes — the swap-back must re-materialize the claim's own bytes and
+    /// install THOSE, the rewritten file must not be consumed, and the fully
+    /// clean compensation returns the original error unchanged.
+    #[test]
+    fn a_rewritten_backup_is_never_installed_as_the_registry() {
+        use std::sync::atomic::Ordering;
+        let _seam = super::SEAM_WINDOW.lock().expect("seam lock");
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-rewrite-swap-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let pre = b"{\"pre\":1}" as &[u8];
+        let ours = b"{\"ours\":2}" as &[u8];
+        const REWRITTEN: &[u8] = b"{\"rewriter\":3}";
+        std::fs::write(&bindings, ours).expect("this commit's version is live");
+        let backup = bindings.with_extension("rr17.mcpstore-backup");
+        let claim = super::claim_backup_file(&backup, pre, 0o600).expect("claim the backup");
+
+        *super::HOLD_COMPENSATION.lock().expect("hold mutex") = Some(bindings.clone());
+        let worker = std::thread::spawn({
+            let bindings = bindings.clone();
+            move || {
+                super::restore_binding_registry(
+                    &bindings,
+                    Some(claim),
+                    Some(ours),
+                    mcpstore::Error::new(mcpstore::FailureCode::Internal, "ledger save failed"),
+                )
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !super::COMPENSATION_PARKED.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the compensation never reached its parked classification"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::fs::write(&backup, REWRITTEN).expect("rewrite the backup in place while parked");
+        *super::HOLD_COMPENSATION.lock().expect("hold mutex") = None;
+        let error = worker.join().expect("the compensation joins");
+
+        assert_eq!(
+            std::fs::read(&bindings).expect("registry present").as_slice(),
+            pre,
+            "the swap-back installs the claim's own bytes, never the rewrite"
+        );
+        assert_eq!(
+            std::fs::read(&backup).expect("the rewritten backup stays").as_slice(),
+            REWRITTEN,
+            "the rewritten file is not consumed by the swap-back"
+        );
+        assert_eq!(
+            error.to_string(),
+            "internal: ledger save failed",
+            "a fully clean compensation returns the original error unchanged: {error}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, P1-1: a backup rewritten in place also refuses its own
+    /// cleanup — same inode, different bytes is not identity, so the removal
+    /// leaves it on disk and the disposition says exactly that.
+    #[test]
+    fn a_rewritten_backup_refuses_its_own_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-rewrite-cleanup-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let backup = dir.join("client-agents.keep.mcpstore-backup");
+        const REWRITTEN: &[u8] = b"{\"rewriter\":3}";
+        let claim = super::claim_backup_file(&backup, b"{\"pre\":1}", 0o600).expect("claim");
+        std::fs::write(&backup, REWRITTEN).expect("rewrite the backup in place");
+        let error = super::discard_backup(
+            Some(claim),
+            mcpstore::Error::new(mcpstore::FailureCode::Internal, "seed failure"),
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("rewritten in place"),
+            "the cleanup reports the rewrite: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&backup).expect("the rewrite survives").as_slice(),
+            REWRITTEN,
+            "the rewritten file stays on disk"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, P1-5: the moved-aside registry rewritten IN PLACE between
+    /// its classification and its removal keeps the consumed path's inode —
+    /// the inode alone cannot bless the removal. The cleanup refuses it, the
+    /// rewrite stays on disk, and the registry path is never touched.
+    #[test]
+    fn a_rewritten_consumed_registry_is_never_deleted() {
+        use std::sync::atomic::Ordering;
+        let _seam = super::SEAM_WINDOW.lock().expect("seam lock");
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-consumed-rewrite-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let ours = b"{\"ours\":2}" as &[u8];
+        const SUCCESSOR: &[u8] = b"rewritten-after-classification";
+        std::fs::write(&bindings, ours).expect("this commit's version is live");
+
+        *super::HOLD_COMPENSATION.lock().expect("hold mutex") = Some(bindings.clone());
+        let worker = std::thread::spawn({
+            let bindings = bindings.clone();
+            move || {
+                super::restore_binding_registry(
+                    &bindings,
+                    None,
+                    Some(ours),
+                    mcpstore::Error::new(mcpstore::FailureCode::Internal, "ledger save failed"),
+                )
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !super::COMPENSATION_PARKED.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the compensation never reached its parked classification"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let consumed = std::fs::read_dir(&dir)
+            .expect("list the fixture dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().contains("mcpstore-consumed"))
+            .expect("the compensation's consumed path");
+        std::fs::write(&consumed, SUCCESSOR)
+            .expect("rewrite the consumed registry in place while parked");
+        *super::HOLD_COMPENSATION.lock().expect("hold mutex") = None;
+        let error = worker.join().expect("the compensation joins");
+
+        assert_eq!(
+            std::fs::read(&consumed).expect("rewrite intact").as_slice(),
+            SUCCESSOR,
+            "the rewrite survives the identity-verified removal"
+        );
+        assert!(
+            !bindings.exists(),
+            "the rollback-to-absence target stays reached"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("rewritten in place"),
+            "the removal reports the rewrite: {error}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Dashi round-15, P1-4: the put-back never replaces an occupant. While
     /// the compensation holds the moved-aside version (the seam), a raw
     /// writer lands a newer file at the registry path — the no-replace
@@ -5057,7 +5357,7 @@ mod tests {
             "the original backup path stays absent — never claimed as preserved"
         );
         assert!(
-            text.contains("could not be identified"),
+            text.contains("is gone"),
             "the note says why the original path was not named: {text}"
         );
         std::fs::remove_dir_all(dir).ok();
@@ -5160,7 +5460,7 @@ mod tests {
                 std::fs::write(&backup, FOREIGN).expect("plant the successor file");
                 Err(std::io::Error::other("injected post-claim failure"))
             },
-            |file| super::remove_claimed_file(file, &backup, "backup"),
+            |file| super::remove_claimed_file(file, &backup, "backup", None),
         )
         .expect_err("the injected failure fails the claim");
         let text = error.to_string();
@@ -5204,7 +5504,7 @@ mod tests {
         let error = super::claim_backup_file_with_writer(
             &backup,
             |_file| Err(std::io::Error::other("injected post-claim failure")),
-            |file| super::remove_claimed_file(file, &backup, "backup"),
+            |file| super::remove_claimed_file(file, &backup, "backup", None),
         )
         .expect_err("the injected failure fails the claim");
         assert!(
@@ -5244,7 +5544,7 @@ mod tests {
                     .expect("freeze the fixture dir");
                 Err(std::io::Error::other("injected post-claim failure"))
             },
-            |file| super::remove_claimed_file(file, &backup, "backup"),
+            |file| super::remove_claimed_file(file, &backup, "backup", None),
         )
         .expect_err("the injected failure fails the claim");
         let text = error.to_string();
