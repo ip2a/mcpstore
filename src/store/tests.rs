@@ -11333,6 +11333,78 @@ mod scoped_contract {
             "an unused generation is not a live successor"
         );
     }
+
+    /// The seed entry must flush the generations register_configured_
+    /// definition assigned back into the file: a native file whose entry was
+    /// rewritten while the daemon was down must not keep showing the stale
+    /// generation an unbind will not match (and a later seed must not
+    /// resurrect the binding from it).
+    #[tokio::test]
+    async fn dashi_ab_beta_native_seed() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("seed").await;
+        a.remove_service("svc").await.unwrap();
+        a.add_service("svc", native_config(ScopeDeclarations::store_only()))
+            .await
+            .unwrap();
+        wait_queue_drained(&a, 5).await;
+        r6_observe(&a, "native after public remove + add").await;
+        assert_eq!(
+            (
+                r6_file(&a),
+                r6_kv(&a).await,
+                counter_generation(&a, "svc").await
+            ),
+            (Some(2), Some(2), Some(2))
+        );
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, "native after first load").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        r6_observe(&a, "native unbind returned Ok").await;
+        let after = (r6_file(&a), r6_kv(&a).await);
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, "native after second load").await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (after, r6_kv(&a).await),
+            ((None, None), None),
+            "resurrection after native seed"
+        );
+    }
+
+    /// A plain third-party file entry has no _mcpstore extension: its
+    /// implicit store binding still needs a real allocated identity, and the
+    /// unbind must reach the file so a restart cannot resurrect it.
+    #[tokio::test]
+    async fn dashi_ab_beta_plain_seed() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        faults6::reset();
+        let path = temp_config_path();
+        let ns = format!("rr4-r6-plain-{}", uuid::Uuid::new_v4());
+        let a = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({"mcpServers": {"svc": {"command": "fixture-command", "args": ["--old"]}}})
+                .to_string(),
+        )
+        .unwrap();
+        a.load_from_config().await.unwrap();
+        let first = (r6_kv(&a).await, counter_generation(&a, "svc").await);
+        r6_observe(&a, "plain after first load").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        r6_observe(&a, "plain unbind returned Ok").await;
+        let after = (r6_file(&a), r6_kv(&a).await);
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, "plain after second load").await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (first, after, r6_kv(&a).await),
+            ((Some(1), Some(1)), (None, None), None),
+            "implicit Store needs identity and durable unbind"
+        );
+    }
 }
 
 async fn first_oauth_connection_returns_auth_required_without_network_retry() {

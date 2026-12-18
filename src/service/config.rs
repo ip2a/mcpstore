@@ -125,9 +125,27 @@ impl MCPStore {
             .clear();
         self.kernel.control.registry.clear().await;
         self.kernel.control.auth.clear_statuses().await;
+        // register_configured_definition assigns fresh never-reused
+        // generations (and materializes implicit store bindings); the seed
+        // must flush those assigned identities back into the file, or the
+        // file keeps showing the stale generations an unbind will not match
+        // — the next seed then resurrects the binding from the stale file.
+        let mut seeded = config.clone();
         for (service_name, server) in &config.mcp_servers {
-            self.register_configured_definition(service_name, server)
+            let registered = self
+                .register_configured_definition(service_name, server)
                 .await?;
+            seeded.mcp_servers.insert(service_name.clone(), registered);
+        }
+        let changed = match (
+            serde_json::to_value(&seeded),
+            serde_json::to_value(&config),
+        ) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => true,
+        };
+        if changed {
+            self.kernel.control.config_manager.save(&seeded)?;
         }
         Ok(true)
     }
@@ -272,6 +290,12 @@ impl MCPStore {
         // (usually 0: the field is omitted on the wire); it is never
         // trusted here.
         let mut config = config.clone();
+        // A plain third-party entry has no _mcpstore extension and its
+        // implicit store binding would otherwise stay at the schema-default
+        // generation 0 with no counter entry — no durable identity at all.
+        // Materialize first so the generation loop below assigns every
+        // declared binding a real never-reused generation.
+        config.ensure_native_scopes();
         if let Some(extension) = config.mcpstore.as_mut() {
             for scope in scopes.scopes() {
                 let Some(descriptor) = extension.scopes.descriptor_mut(&scope) else {
