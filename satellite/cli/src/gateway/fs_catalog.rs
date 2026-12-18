@@ -577,6 +577,8 @@ mod tests {
             management: Arc::new(GatewayManagementTools::default()),
             caller: caller.map(str::to_string),
             call_log: GatewayCallLog::new(),
+            tool_call_budget: super::tools::GATEWAY_TOOL_CALL_BUDGET,
+            in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
