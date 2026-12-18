@@ -11555,6 +11555,352 @@ mod scoped_contract {
             assert!(r6_instance(&b, agent_scope("agent-1")).await);
         });
     }
+
+    /// Cross-lease race: a dispossessed holder (A) parks with its in-memory
+    /// rejection while a successor pane (B) takes the lapsed lease, decides
+    /// the same key and wins the stamp. Whatever B's dead-letter write does
+    /// afterwards, A must return without writing anything: the final record
+    /// and its finished time stay exactly B's, and A's post-win write count
+    /// is zero.
+    async fn r6_delta(keep: bool) {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, ns) = r6_setup("delta").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        faults6::HOLD_UNBIND.store(1, Seq6);
+        let caller = a.clone();
+        let task = tokio::spawn(async move {
+            caller
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        r6_wait_park().await;
+        let (key, q) = r6_pending(&a, |v| v.get("claim_unix_ms").is_some()).await;
+        assert_eq!(faults6::CALLS.load(Seq6), 2);
+        assert!(q.get("outcome").is_none());
+        assert_eq!(faults6::DL.load(Seq6), 0);
+        eprintln!("[dashi] delta keep={keep} A parked original claim {key} {q}");
+        if keep {
+            faults6::MODE.store(faults6::FAIL_DL, Seq6);
+        }
+        let b = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+        faults6::B.store(b.kv() as *const _ as usize, Seq6);
+        let winner = if keep {
+            let (k, d) = r6_pending(&b, |v| {
+                v["outcome"] == "rejected" && v.get("next_backfill_unix_ms").is_some()
+            })
+            .await;
+            assert_eq!(k, key);
+            assert!(b
+                .kv()
+                .get_entity("service_event_failures", &key)
+                .await
+                .unwrap()
+                .is_none());
+            d
+        } else {
+            wait_queue_drained(&b, 10).await;
+            b.kv()
+                .get_entity("service_event_failures", &key)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(winner["outcome"], "rejected");
+        assert_eq!(faults6::CALLS.load(Seq6), 3);
+        let initial_dl = faults6::DL.load(Seq6);
+        let elapsed =
+            winner["finished_unix_ms"].as_i64().unwrap() - q["claim_unix_ms"].as_i64().unwrap();
+        assert!(elapsed >= 5000);
+        eprintln!("[dashi] B winner keep={keep} after={elapsed}ms record={winner}");
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        let _ = task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !faults6::OLD_DONE.load(Seq6) {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap();
+        eprintln!(
+            "[dashi] keep={keep} A returned after CAS. DL attempts {} -> {}, stale DL/cleanup attempts={}",
+            initial_dl,
+            faults6::DL.load(Seq6),
+            faults6::OLD_WRITES.load(Seq6)
+        );
+        assert_eq!(faults6::OLD_WRITES.load(Seq6), 0);
+        assert_eq!(initial_dl, faults6::DL.load(Seq6));
+        if keep {
+            let still = a
+                .kv()
+                .get_entity("service_events", &key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(still, winner);
+        }
+        faults6::MODE.store(0, Seq6);
+        wait_queue_drained(&a, 9).await;
+        let final_dl = a
+            .kv()
+            .get_entity("service_event_failures", &key)
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!("[dashi] delta keep={keep} final same-key record={final_dl}");
+        for field in [
+            "op",
+            "service_name",
+            "error_code",
+            "error_message",
+            "outcome",
+            "attempts",
+            "enqueued_unix_ms",
+            "finished_unix_ms",
+        ] {
+            assert_eq!(winner[field], final_dl[field], "{field}");
+        }
+        assert_eq!(faults6::CALLS.load(Seq6), 3);
+        assert!(r6_instance(&a, agent_scope("agent-1")).await);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dashi_de_delta_live_key() {
+        r6_delta(true).await;
+    }
+
+    #[tokio::test]
+    async fn dashi_de_delta_gone_key() {
+        r6_delta(false).await;
+    }
+
+    /// The live holder's rejection survives a transient decision-stamp
+    /// failure: the stamp is re-submitted on the same claim and lands with
+    /// the decision time fixed at the in-memory decision moment — no
+    /// business re-execution, no lease-expiry rerun, no time drift.
+    #[tokio::test]
+    async fn dashi_de_epsilon_unchanged() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("epsilon").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        faults6::MODE.store(faults6::FAIL_STAMP, Seq6);
+        let actor = a.clone();
+        let client = tokio::spawn(async move {
+            actor
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        // The stamp failure is observable while the ring re-submits on the
+        // same claim. Mid-flight, the rejection is already fixed in memory:
+        // one business execution, decision time captured, dead letter
+        // untouched.
+        let (key, claim) = r6_pending(&a, |v| {
+            v.get("claim_unix_ms").is_some() && faults6::STAMP.load(Seq6) > 0
+        })
+        .await;
+        let first = faults6::FIRST_FINISHED.load(Seq6);
+        assert!(first > 0);
+        assert_eq!(faults6::CALLS.load(Seq6), 2);
+        assert_eq!(faults6::DL.load(Seq6), 0);
+        eprintln!(
+            "[dashi] unchanged outage window key={key} claim={claim} stamp_failures={} calls=2 first_finished={first}",
+            faults6::STAMP.load(Seq6)
+        );
+        // The outage clears inside the ring budget: a later re-submission
+        // lands the SAME decision and the caller is consumed normally.
+        faults6::MODE.store(0, Seq6);
+        let reply = client.await.unwrap();
+        eprintln!("[dashi] unchanged live holder client={reply:?}");
+        let rejection = format!(
+            "{}",
+            reply.as_ref().err().expect("the caller must receive the rejection verdict")
+        );
+        assert!(
+            rejection.contains("not declared") && rejection.contains("config_conflict"),
+            "the live holder's own rejection must reach the caller, got: {rejection}"
+        );
+        wait_queue_drained(&a, 10).await;
+        let (key, dl) = a
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the rejection must be durably readable");
+        let last = dl["finished_unix_ms"].as_i64().unwrap();
+        eprintln!(
+            "[dashi] unchanged final calls={} first_finished={first} last_finished={last} diff={}ms key={key} record={dl}",
+            faults6::CALLS.load(Seq6),
+            last - first
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (faults6::CALLS.load(Seq6), last),
+            (2, first),
+            "the same live consumer must preserve its rejection"
+        );
+    }
+
+    /// Control for the epsilon fix: with the stamp landing but the
+    /// dead-letter and bookkeeping writes failing, the caller still learns
+    /// the business reason and recovery backfills a record identical to the
+    /// stamped decision.
+    #[tokio::test]
+    async fn dashi_de_epsilon_dl_fault() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("epsilon").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        faults6::MODE.store(faults6::FAIL_DL | faults6::FAIL_BOOK, Seq6);
+        let err = a
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), crate::error::FailureCode::ConfigConflict);
+        let (key, stamp) = r6_pending(&a, |v| {
+            v["outcome"] == "rejected" && faults6::BOOK.load(Seq6) > 0
+        })
+        .await;
+        assert!(a
+            .kv()
+            .get_entity("service_event_failures", &key)
+            .await
+            .unwrap()
+            .is_none());
+        eprintln!("[dashi] DL and book failed, stamped key={key} {stamp}");
+        faults6::MODE.store(0, Seq6);
+        wait_queue_drained(&a, 8).await;
+        let dl = a
+            .kv()
+            .get_entity("service_event_failures", &key)
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!("[dashi] backfilled calls={} key={key} {dl}", faults6::CALLS.load(Seq6));
+        for field in [
+            "error_code",
+            "error_message",
+            "outcome",
+            "attempts",
+            "finished_unix_ms",
+        ] {
+            assert_eq!(dl[field], stamp[field], "{field}");
+        }
+        assert_eq!(faults6::CALLS.load(Seq6), 2);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Test isolation: the rejection-parking barrier is rr4-namespace
+    /// scoped. A store with an unrelated namespace must never park on it.
+    #[tokio::test]
+    async fn dashi_de_unrelated_namespace() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        faults6::reset();
+        let path = temp_config_path();
+        let a = MCPStore::setup_with_options(store_options(Some(path.clone()))).unwrap();
+        a.add_service("svc", native_config(ScopeDeclarations::store_only()))
+            .await
+            .unwrap();
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        faults6::HOLD_UNBIND.store(1, Seq6);
+        let actor = a.clone();
+        let task = tokio::spawn(async move {
+            actor
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !task.is_finished()
+            && faults6::UNBIND_PARKED.load(Seq6) == 0
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        let parked = faults6::UNBIND_PARKED.load(Seq6);
+        eprintln!(
+            "[dashi] unrelated ns={} HOLD_UNBIND=1 parked={parked} caller_finished={}",
+            a.namespace(),
+            task.is_finished()
+        );
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        let reply = task.await.unwrap();
+        eprintln!("[dashi] unrelated after release {reply:?}");
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            parked, 0,
+            "non-rr4 consumer must not park on a global rr4 test seam"
+        );
+    }
+
+    /// The backfill bookkeeping write must stay a revision CAS: paused
+    /// after its fresh read, a successor can recover and close the same key
+    /// — and when the resumed holder's bookkeeping write finally runs, the
+    /// closed key must NOT reappear.
+    #[tokio::test]
+    async fn dashi_book_after_cleanup() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, ns) = r6_setup("book").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        faults6::BOOK_GATE.store(1, Seq6);
+        faults6::MODE.store(faults6::FAIL_DL, Seq6);
+        let err = a
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), crate::error::FailureCode::ConfigConflict);
+        let (key, stamp) = r6_pending(&a, |v| {
+            v["outcome"] == "rejected" && faults6::BOOK_GATE.load(Seq6) == 2
+        })
+        .await;
+        assert!(stamp.get("outcome_write_attempts").is_none());
+        eprintln!("[dashi] A paused after fresh queue read, before bookkeeping write key={key} stamp={stamp}");
+        faults6::MODE.store(0, Seq6);
+        let options = r6_options(&path, &ns);
+        let k = key.clone();
+        let winner = tokio::task::spawn_blocking(move || {
+            r6_runtime().block_on(async move {
+                let b = MCPStore::setup_with_options(options).unwrap();
+                wait_queue_drained(&b, 5).await;
+                b.kv()
+                    .get_entity("service_event_failures", &k)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(stamp["finished_unix_ms"], winner["finished_unix_ms"]);
+        assert!(a
+            .kv()
+            .get_entity("service_events", &key)
+            .await
+            .unwrap()
+            .is_none());
+        eprintln!("[dashi] B has durably backfilled and removed the key, B runtime dropped. {winner}");
+        faults6::BOOK_GATE.store(3, Seq6);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while faults6::BOOK_GATE.load(Seq6) < 4 {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let observed = a.kv().get_entity("service_events", &key).await.unwrap();
+        eprintln!("[dashi] public KV read after A bookkeeping, before A rescan: {observed:?}");
+        faults6::BOOK_GATE.store(5, Seq6);
+        wait_queue_drained(&a, 6).await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(faults6::CALLS.load(Seq6), 2);
+        assert!(
+            observed.is_none(),
+            "A restored a queue entity B had already closed"
+        );
+    }
 }
 
 async fn first_oauth_connection_returns_auth_required_without_network_retry() {

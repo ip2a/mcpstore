@@ -39,6 +39,19 @@ pub(crate) mod event_faults {
     pub static HOLD_UNBIND: AtomicUsize = AtomicUsize::new(0);
     /// 1 once a holder actually parked (the takeover barrier).
     pub static UNBIND_PARKED: AtomicUsize = AtomicUsize::new(0);
+    /// Backfill bookkeeping barrier: 1 armed → 2 paused after the fresh
+    /// queue read → 3 released → 4 bookkeeping attempt finished.
+    pub static BOOK_GATE: AtomicUsize = AtomicUsize::new(0);
+    /// `finished_unix_ms` of the first decision-stamp CAS attempt (the
+    /// live holder's in-memory decision moment).
+    pub static FIRST_FINISHED: std::sync::atomic::AtomicI64 =
+        std::sync::atomic::AtomicI64::new(0);
+    /// Set once the dispossessed holder's processing frame has returned.
+    pub static OLD_DONE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    /// Durable writes observed from the OLD holder after a successor won
+    /// (must stay zero: the dispossessed holder writes nothing).
+    pub static OLD_WRITES: AtomicUsize = AtomicUsize::new(0);
 
     pub fn reset() {
         for counter in [
@@ -51,8 +64,31 @@ pub(crate) mod event_faults {
             &HELD,
             &HOLD_UNBIND,
             &UNBIND_PARKED,
+            &BOOK_GATE,
+            &OLD_WRITES,
         ] {
             counter.store(0, SeqCst);
+        }
+        FIRST_FINISHED.store(0, SeqCst);
+        OLD_DONE.store(false, SeqCst);
+    }
+
+    /// Record every durable write on the delta namespaces so the
+    /// regressions can prove the dispossessed holder wrote nothing after a
+    /// successor won the same key.
+    pub fn observe_writes(kv: &KvLayerManager, ty: &str, key: &str, op: &str) {
+        if kv.namespace().starts_with("rr4-r6-delta-")
+            && B.load(SeqCst) != 0
+            && (ty == "service_event_failures" || (ty == "service_events" && op == "delete"))
+        {
+            let from_b = kv as *const KvLayerManager as usize == B.load(SeqCst);
+            if !from_b && !OLD_DONE.load(SeqCst) {
+                OLD_WRITES.fetch_add(1, SeqCst);
+            }
+            eprintln!(
+                "[rr4] writer={} op={op} ty={ty} key={key}",
+                if from_b { "B" } else { "A" }
+            );
         }
     }
 
@@ -156,6 +192,9 @@ pub(crate) mod event_faults {
             && matches!(value["outcome"].as_str(), Some("rejected" | "exhausted"))
             && MODE.load(SeqCst) & FAIL_STAMP != 0
         {
+            // Stay armed until the probe clears the mode: the live holder
+            // re-submits its stamp on a store error, and the outage must
+            // keep the claim premise observable for the whole retry ring.
             let n = STAMP.fetch_add(1, SeqCst) + 1;
             eprintln!("[rr4] cas stamp {key} n={n} injected=true");
             return Err(KvError::Store(format!("rr4 injected stamp n={n}")));
@@ -192,6 +231,7 @@ impl KvLayerManager {
     ) -> Result<()> {
         #[cfg(test)]
         if entity_type.starts_with("service_event") && self.namespace().starts_with("rr4-") {
+            event_faults::observe_writes(self, entity_type, key, "put");
             event_faults::intercept_put(entity_type, key, &value).await?;
         }
         self.ensure_current_schema().await?;
@@ -282,7 +322,27 @@ impl KvLayerManager {
         value: serde_json::Value,
     ) -> Result<Option<openkeyv::Revision>> {
         #[cfg(test)]
+        event_faults::observe_writes(self, entity_type, key, "cas");
+        #[cfg(test)]
         if entity_type == "service_events" && self.namespace().starts_with("rr4-") {
+            // Live-holder decision moment for the epsilon/delta regressions:
+            // capture the first decision stamp attempt's finished time so
+            // the tests can prove the same holder preserved its decision
+            // (no business re-execution, no time drift).
+            if value.get("outcome").and_then(serde_json::Value::as_str) == Some("rejected")
+                && (self.namespace().starts_with("rr4-r6-epsilon-")
+                    || self.namespace().starts_with("rr4-r6-delta-"))
+            {
+                use std::sync::atomic::Ordering::SeqCst as CaptureSeq;
+                let now = value["finished_unix_ms"].as_i64().unwrap_or(0);
+                let _ = event_faults::FIRST_FINISHED.compare_exchange(
+                    0,
+                    now,
+                    CaptureSeq,
+                    CaptureSeq,
+                );
+                eprintln!("[rr4] decision CAS attempt {key}");
+            }
             // Test fault-probe: reject the committed-sync stamp as a
             // transient store failure, so the regressions can prove the
             // in-flight event value still carries the committed-pending
@@ -368,6 +428,8 @@ impl KvLayerManager {
     }
 
     pub async fn delete_entity(&self, entity_type: &str, key: &str) -> Result<()> {
+        #[cfg(test)]
+        event_faults::observe_writes(self, entity_type, key, "delete");
         self.ensure_current_schema().await?;
         Self::validate_entity_type(entity_type)?;
         let collection = self.entity_collection(entity_type);

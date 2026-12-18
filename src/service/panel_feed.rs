@@ -17,6 +17,10 @@ const SERVICE_EVENT_FAILURES: &str = "service_event_failures";
 /// 1/2/4/8s); then the event moves to `service_event_failures` carrying its
 /// last error. Deterministic rejections never retry at all.
 const EVENT_MAX_ATTEMPTS: u64 = 5;
+/// Bounded re-submit budget for a decision stamp that keeps failing as a
+/// store error (see the retry loop in record_event_outcome).
+const DECISION_STAMP_RETRIES: usize = 10;
+const DECISION_STAMP_RETRY_DELAY_MS: u64 = 100;
 
 /// How long an execution claim on a queued event is honored before another
 /// consumer may take it over. Only covers the in-memory execution window
@@ -808,7 +812,18 @@ impl MCPStore {
                     ),
                 }
             }
-            Err(error) => self.record_event_outcome(key, &value, &revision, &error).await,
+            Err(error) => {
+                self.record_event_outcome(key, &value, &revision, &error)
+                    .await;
+                #[cfg(test)]
+                if self.namespace().starts_with("rr4-r6-delta-") {
+                    use crate::kv::entity::event_faults as faults;
+                    use std::sync::atomic::Ordering::SeqCst;
+                    if self.kv() as *const _ as usize != faults::B.load(SeqCst) {
+                        faults::OLD_DONE.store(true, SeqCst);
+                    }
+                }
+            }
         }
     }
 
@@ -845,7 +860,21 @@ impl MCPStore {
         let rejection = is_deterministic_rejection(error);
         if rejection || attempts >= EVENT_MAX_ATTEMPTS {
             #[cfg(test)]
-            crate::kv::entity::event_faults::park_before_decision().await;
+            {
+                use crate::kv::entity::event_faults as faults;
+                use std::sync::atomic::Ordering::SeqCst;
+                // The barrier is process-global test state: park only
+                // rr4-namespace stores, and never the delta successor pane
+                // (it must decide the same key while the dispossessed
+                // holder is parked).
+                if self.namespace().starts_with("rr4-")
+                    && !(self.namespace().starts_with("rr4-r6-delta-")
+                        && self.kv() as *const _ as usize
+                            == faults::B.load(SeqCst))
+                {
+                    faults::park_before_decision().await;
+                }
+            }
             let record = serde_json::json!({
                 "op": op,
                 "service_name": service_name,
@@ -882,7 +911,7 @@ impl MCPStore {
             );
             match self
                 .kv()
-                .compare_and_put_entity_revision(SERVICE_EVENTS, key, revision, decided)
+                .compare_and_put_entity_revision(SERVICE_EVENTS, key, revision, decided.clone())
                 .await
             {
                 Ok(Some(_)) => {}
@@ -896,9 +925,62 @@ impl MCPStore {
                     return;
                 }
                 Err(stamp_error) => {
-                    tracing::warn!(
-                        "[STORE] service event {key} decision stamp failed, the claim premise drives recovery: {stamp_error}"
-                    );
+                    // The stamp write failed as a STORE error (not a CAS
+                    // loss): this holder still owns the claim and its
+                    // in-memory decision. Dropping the decision here lets
+                    // the lease expire, the SAME holder re-claim and
+                    // re-execute the business op — a second unbind for an
+                    // event that was already rejected. Re-submit the same
+                    // decided value until it lands or the takeover is
+                    // confirmed. Bounded, because the feed is serial: an
+                    // outage that outlasts the budget degrades loudly to
+                    // lease-expiry recovery instead of wedging every event
+                    // behind this one.
+                    let mut stamp_landed = false;
+                    let mut stamp_taken_over = false;
+                    for _ in 0..DECISION_STAMP_RETRIES {
+                        match self
+                            .kv()
+                            .compare_and_put_entity_revision(
+                                SERVICE_EVENTS,
+                                key,
+                                revision,
+                                decided.clone(),
+                            )
+                            .await
+                        {
+                            Ok(Some(_)) => {
+                                stamp_landed = true;
+                                break;
+                            }
+                            Ok(None) => {
+                                stamp_taken_over = true;
+                                break;
+                            }
+                            Err(retry_error) => {
+                                tracing::warn!(
+                                    "[STORE] service event {key} decision stamp failed, retrying: {retry_error}"
+                                );
+                                tokio::time::sleep(Duration::from_millis(
+                                    DECISION_STAMP_RETRY_DELAY_MS,
+                                ))
+                                .await;
+                            }
+                        }
+                    }
+                    if stamp_landed {
+                        tracing::warn!(
+                            "[STORE] service event {key} decision stamp landed on retry after {stamp_error}"
+                        );
+                    } else if stamp_taken_over {
+                        tracing::warn!(
+                            "[STORE] service event {key} lost its claim before its decision; the new holder owns the outcome"
+                        );
+                    } else {
+                        tracing::warn!(
+                            "[STORE] service event {key} decision stamp kept failing, the claim premise drives recovery: {stamp_error}"
+                        );
+                    }
                     return;
                 }
             }
@@ -1028,6 +1110,27 @@ impl MCPStore {
                     );
                     return;
                 };
+                // Test barrier: pause after the fresh read, before the
+                // bookkeeping write, so the regression can let a successor
+                // recover and close the event inside this window and prove
+                // the revision-CAS below declines to restore a closed key.
+                #[cfg(test)]
+                let book_paused = if self.namespace().starts_with("rr4-r6-book-") {
+                    let paused = crate::kv::entity::event_faults::BOOK_GATE
+                        .swap(2, std::sync::atomic::Ordering::SeqCst)
+                        == 1;
+                    if paused {
+                        while crate::kv::entity::event_faults::BOOK_GATE
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            < 3
+                        {
+                            tokio::time::sleep(Duration::from_millis(3)).await;
+                        }
+                    }
+                    paused
+                } else {
+                    false
+                };
                 let writes = fresh
                     .get("outcome_write_attempts")
                     .and_then(Value::as_u64)
@@ -1058,6 +1161,11 @@ impl MCPStore {
                     Err(put_error) => tracing::warn!(
                         "[STORE] service event {key} backfill bookkeeping also failed: {put_error}"
                     ),
+                }
+                #[cfg(test)]
+                if book_paused {
+                    crate::kv::entity::event_faults::BOOK_GATE
+                        .store(4, std::sync::atomic::Ordering::SeqCst);
                 }
             }
         }
