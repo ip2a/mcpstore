@@ -2360,18 +2360,21 @@ fn discard_backup(
 fn unique_sibling(bindings: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     #[cfg(test)]
     {
-        // Test seam: pin the whole candidate NAME for ONE registry path, so
-        // every attempt lands on the same planted file — the deterministic
-        // way to exhaust the loop. Path-keyed so parallel tests sharing this
-        // process never see each other's pin.
+        // Test seam: pin the whole candidate NAME for ONE registry path AND
+        // ONE purpose (the suffix — backup vs consumed-version candidates
+        // are pinned independently), so every attempt of THAT purpose lands
+        // on the same planted file — the deterministic way to exhaust the
+        // loop. Keyed by (path, purpose) so parallel tests sharing this
+        // process never see each other's pin and a pin never hijacks the
+        // other purpose's candidates.
         let pinned = PINNED_BACKUP_SUFFIX
             .lock()
             .expect("pinned backup suffix mutex")
-            .clone();
-        if let Some((path, pinned)) = pinned {
-            if path == bindings {
-                return bindings.with_extension(pinned);
-            }
+            .iter()
+            .find(|(key, _)| key.0.as_path() == bindings && key.1 == suffix)
+            .map(|(_, pinned)| pinned.clone());
+        if let Some(pinned) = pinned {
+            return bindings.with_extension(pinned);
         }
     }
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2385,8 +2388,8 @@ fn unique_sibling(bindings: &std::path::Path, suffix: &str) -> std::path::PathBu
 }
 
 #[cfg(test)]
-static PINNED_BACKUP_SUFFIX: std::sync::Mutex<Option<(std::path::PathBuf, String)>> =
-    std::sync::Mutex::new(None);
+static PINNED_BACKUP_SUFFIX: std::sync::Mutex<Vec<((std::path::PathBuf, String), String)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Test seam for the raw-writer adversary: a raw writer bypasses the
 /// registry lock entirely, so its version can land between this commit's
@@ -2828,44 +2831,47 @@ fn finish_restore(
     mcpstore::Error::new(code, text)
 }
 
-/// A fresh consumed-version name the compensation owns. On unix the name is
-/// claimed by an EXCLUSIVE create first — the move-aside rename then
-/// replaces only this compensation's own empty claim, so a planted occupier
-/// at a candidate name is never replaced (the claim refuses it and the next
-/// candidate is tried); the claim handle is returned so a move-aside that
-/// never happens still consumes its claim through an identity-verified
-/// removal. Off unix a rename cannot replace an existing name anyway, so a
-/// plain fresh name is used (no claim file, nothing to consume).
+/// A fresh consumed-version name the compensation owns. The name is claimed
+/// by an EXCLUSIVE create first — the move-aside rename then replaces only
+/// this compensation's own empty claim, so a planted occupier at a candidate
+/// name is never replaced (the claim refuses it and the next candidate is
+/// tried); the claim handle is returned so a move-aside that never happens
+/// still consumes its claim through an identity-verified removal. The claim
+/// is NOT a unix nicety: `rename` replaces an existing destination on
+/// Windows too, so without the claim a planted occupier there would be
+/// silently overwritten.
 fn claim_consumed_path(
     bindings: &std::path::Path,
 ) -> std::io::Result<(std::path::PathBuf, Option<std::fs::File>)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        for _ in 0..8 {
-            let candidate = unique_sibling(bindings, "mcpstore-consumed");
-            match std::fs::OpenOptions::new()
+    for _ in 0..8 {
+        let candidate = unique_sibling(bindings, "mcpstore-consumed");
+        let claim = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&candidate)
+            }
+            #[cfg(not(unix))]
+            std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(0o600)
                 .open(&candidate)
-            {
-                Ok(claim) => return Ok((candidate, Some(claim))),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
+        };
+        match claim {
+            Ok(claim) => return Ok((candidate, Some(claim))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
         }
-        // The loop only continues past an AlreadyExists, so exhaustion means
-        // every candidate name stayed occupied.
-        Err(std::io::Error::other(
-            "no candidate consumed-version name could be claimed (every candidate stayed occupied)",
-        ))
     }
-    #[cfg(not(unix))]
-    {
-        let candidate = unique_sibling(bindings, "mcpstore-consumed");
-        Ok((candidate, None))
-    }
+    // The loop only continues past an AlreadyExists, so exhaustion means
+    // every candidate name stayed occupied.
+    Err(std::io::Error::other(
+        "no candidate consumed-version name could be claimed (every candidate stayed occupied)",
+    ))
 }
 
 /// Consume the compensation's claim file after the move-aside never
@@ -4628,6 +4634,7 @@ mod tests {
     /// other, so the pre-commit bytes are NOT resurrected over it; the
     /// backup stays preserved and named.
     #[test]
+    #[cfg(unix)]
     fn compensation_never_overwrites_what_it_cannot_verify() {
         mcpstore::agents::registry::install_for_tests();
         let dir = std::env::temp_dir().join(format!(
@@ -5180,10 +5187,16 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let bindings = dir.join("client-agents.json");
         const PLANTED: &[u8] = b"planted-consumed-occupier";
-        // Pin the candidate NAME: every consumed-name attempt lands on the
-        // planted occupier, so the claim refuses all eight tries.
-        *super::PINNED_BACKUP_SUFFIX.lock().expect("pin mutex") =
-            Some((bindings.clone(), "pinned-consumed".to_string()));
+        // Pin the candidate NAME for the CONSUMED purpose: every
+        // consumed-name attempt lands on the planted occupier, so the claim
+        // refuses all eight tries.
+        super::PINNED_BACKUP_SUFFIX
+            .lock()
+            .expect("pin mutex")
+            .push((
+                (bindings.clone(), "mcpstore-consumed".to_string()),
+                "pinned-consumed".to_string(),
+            ));
         let planted = bindings.with_extension("pinned-consumed");
         std::fs::write(&planted, PLANTED).expect("plant the occupier");
         let ours = b"{\"ours\":2}" as &[u8];
@@ -5222,7 +5235,10 @@ mod tests {
         );
 
         // Unpinned rerun: the compensation claims a fresh name and lands.
-        *super::PINNED_BACKUP_SUFFIX.lock().expect("pin mutex") = None;
+        super::PINNED_BACKUP_SUFFIX
+            .lock()
+            .expect("pin mutex")
+            .retain(|(key, _)| !(key.0.as_path() == bindings && key.1 == "mcpstore-consumed"));
         let error = super::restore_binding_registry(
             &bindings,
             None,
@@ -5249,6 +5265,7 @@ mod tests {
     /// removal window (the test seam), an external actor swaps in their own
     /// file at the consumed name — the removal must preserve it and say so.
     #[test]
+    #[cfg(unix)]
     fn a_reassigned_consumed_path_is_never_deleted() {
         use std::sync::atomic::Ordering;
         let _seam = super::SEAM_WINDOW.lock().expect("seam lock");
@@ -5433,6 +5450,7 @@ mod tests {
     /// the inode alone cannot bless the removal. The cleanup refuses it, the
     /// rewrite stays on disk, and the registry path is never touched.
     #[test]
+    #[cfg(unix)]
     fn a_rewritten_consumed_registry_is_never_deleted() {
         use std::sync::atomic::Ordering;
         let _seam = super::SEAM_WINDOW.lock().expect("seam lock");
@@ -6033,6 +6051,7 @@ mod tests {
     /// to a foreign file first, so a cleanup that unlinks by path alone
     /// destroys the successor instead of reporting it.
     #[test]
+    #[cfg(unix)]
     fn a_reassigned_claim_path_is_never_unlinked() {
         let dir = std::env::temp_dir().join(format!(
             "rr01-claim-reassign-{}",
@@ -6187,10 +6206,16 @@ mod tests {
         // write — and therefore its backup — for the exhaustion to bite.
         let seeded = br#"{"bindings":{"unrelated":{"agent_id":"unrelated","created_at_unix_ms":7}}}"#;
         std::fs::write(&bindings, seeded).expect("seed the binding registry");
-        // Pin the candidate name so every attempt lands on ONE planted file:
-        // the loop burns all eight tries against the same occupied name.
-        *super::PINNED_BACKUP_SUFFIX.lock().expect("pin mutex") =
-            Some((bindings.clone(), "pinned-candidate".to_string()));
+        // Pin the candidate name for the BACKUP purpose so every attempt
+        // lands on ONE planted file: the loop burns all eight tries against
+        // the same occupied name.
+        super::PINNED_BACKUP_SUFFIX
+            .lock()
+            .expect("pin mutex")
+            .push((
+                (bindings.clone(), "mcpstore-backup".to_string()),
+                "pinned-candidate".to_string(),
+            ));
         // The pin replaces the extension WHOLE, so the occupier must sit at
         // exactly the pinned name — that is the collision.
         let planted = bindings.with_extension("pinned-candidate");
@@ -6202,7 +6227,10 @@ mod tests {
             .build()
             .expect("runtime")
             .block_on(async { set_activation(&state, "detected-only", true).await });
-        *super::PINNED_BACKUP_SUFFIX.lock().expect("pin mutex") = None;
+        super::PINNED_BACKUP_SUFFIX
+            .lock()
+            .expect("pin mutex")
+            .retain(|(key, _)| !(key.0.as_path() == bindings && key.1 == "mcpstore-backup"));
         let error = activation.expect_err("every occupied candidate exhausts the preparation");
         assert!(
             error.to_string().contains("every candidate backup name stayed occupied"),
@@ -6219,6 +6247,48 @@ mod tests {
             "the registry is untouched by the exhausted preparation"
         );
         assert!(!ledger.exists(), "no ledger entry is written");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, R17-8: a pin scoped to ONE purpose never hijacks the other
+    /// purpose's candidates. A backup-purpose pin leaves the
+    /// consumed-version claim on fresh names — the retired single-slot seam
+    /// let any pin hijack every candidate of the same registry path.
+    #[test]
+    fn a_backup_pin_never_hijacks_the_consumed_name_candidates() {
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-pin-scope-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        super::PINNED_BACKUP_SUFFIX
+            .lock()
+            .expect("pin mutex")
+            .push((
+                (bindings.clone(), "mcpstore-backup".to_string()),
+                "pinned-backup".to_string(),
+            ));
+        let claimed = super::claim_consumed_path(&bindings).expect("the consumed claim");
+        super::PINNED_BACKUP_SUFFIX
+            .lock()
+            .expect("pin mutex")
+            .retain(|(key, _)| !(key.0.as_path() == bindings && key.1 == "mcpstore-backup"));
+        assert!(
+            !claimed
+                .0
+                .to_string_lossy()
+                .contains("pinned-backup"),
+            "the consumed claim ignores the backup-purpose pin: {}",
+            claimed.0.display()
+        );
+        assert!(
+            claimed.1.is_some(),
+            "the consumed candidate comes with its exclusive claim handle"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -6777,6 +6847,7 @@ mod tests {
     /// assertions run in a child process with a pinned umask (0022 / 0077),
     /// so the suite's ambient umask can never mask the failure.
     #[test]
+    #[cfg(unix)]
     fn backup_and_swap_back_preserve_any_original_mode_under_umask() {
         if std::env::var("MCPSTORE_UMASK_PROBE_CHILD").is_ok() {
             return; // the pinned child below does the real work
