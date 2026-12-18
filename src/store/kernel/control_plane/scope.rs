@@ -546,6 +546,7 @@ impl ControlPlane {
         if store.namespace().starts_with("rr4-")
             && !store.namespace().starts_with("rr4-r6-file-")
             && !store.namespace().starts_with("rr4-r6-instance-")
+            && !store.namespace().starts_with("rr4-r6-sweep-")
         {
             crate::kv::entity::event_faults::park_after_definition_commit().await;
         }
@@ -615,10 +616,6 @@ impl ControlPlane {
             // writer already projected the removal and tore down instances.
             None => return Ok(()),
         };
-        #[cfg(test)]
-        if store.namespace().starts_with("rr4-r6-instance-") {
-            crate::kv::entity::event_faults::park_after_definition_commit().await;
-        }
         // The instance entity revision is captured BEFORE the projection
         // CAS so a successor that re-declares and re-projects the same
         // stable instance id flips it: the delete below then refuses and
@@ -637,6 +634,13 @@ impl ControlPlane {
             )
             .await?;
         if landed {
+            // Test seam: park after the projection CAS landed, before the
+            // conditional instance delete, so the regressions can re-declare
+            // the binding inside this window (rr4- namespaces only).
+            #[cfg(test)]
+            if store.namespace().starts_with("rr4-r6-instance-") {
+                crate::kv::entity::event_faults::park_after_definition_commit().await;
+            }
             let instance_ours = match instance_revision {
                 Some(revision) => store
                     .kv()
@@ -651,22 +655,41 @@ impl ControlPlane {
                 None => true,
             };
             if instance_ours {
-                store.kernel.execution.pool.remove(instance_id).await.ok();
-                store
-                    .kernel
-                    .runtime
-                    .applied_openapi_configs
-                    .write()
-                    .await
-                    .remove(&instance_id);
-                store
-                    .kernel
-                    .control
-                    .registry
-                    .unregister_instance(instance_id)
-                    .await;
-                store.kernel.control.auth.remove_status(instance_id).await;
-                store.remove_instance_projection(instance_id).await?;
+                // Test seam: park after the conditional delete landed, before
+                // the final sweep, so the regressions can re-declare the
+                // binding inside this window too (rr4- namespaces only).
+                #[cfg(test)]
+                if store.namespace().starts_with("rr4-r6-sweep-") {
+                    crate::kv::entity::event_faults::park_after_definition_commit().await;
+                }
+                // Final-sweep ownership proof: our conditional delete just
+                // landed, so the instance entity is absent unless a successor
+                // re-projected it in the window since — and a successor's
+                // world (live registration, tool entities, state, relations)
+                // is not ours to tear down.
+                let successor_reprojected = store
+                    .kv()
+                    .get_entity("service_instances", &instance_id.to_string())
+                    .await?
+                    .is_some();
+                if !successor_reprojected {
+                    store.kernel.execution.pool.remove(instance_id).await.ok();
+                    store
+                        .kernel
+                        .runtime
+                        .applied_openapi_configs
+                        .write()
+                        .await
+                        .remove(&instance_id);
+                    store
+                        .kernel
+                        .control
+                        .registry
+                        .unregister_instance(instance_id)
+                        .await;
+                    store.kernel.control.auth.remove_status(instance_id).await;
+                    store.remove_instance_projection(instance_id).await?;
+                }
             }
         }
         Ok(())

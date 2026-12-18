@@ -11300,6 +11300,16 @@ mod scoped_contract {
         r6_alpha("instance").await;
     }
 
+    /// The final sweep is owned only while the instance entity stays
+    /// absent: a successor that re-declares INSIDE the window between the
+    /// conditional instance delete and the sweep re-creates the entity, and
+    /// the sweep (live teardown, tool entities, state, relations) must not
+    /// touch the successor's world.
+    #[tokio::test]
+    async fn dashi_ab_alpha_sweep() {
+        r6_alpha("sweep").await;
+    }
+
     /// An aborted allocation (generation allocated, durable writes never
     /// landed) is NOT a published successor: the unbind that committed the
     /// removal still owns the world and must clean the file and the instance.
