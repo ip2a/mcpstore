@@ -14196,6 +14196,56 @@ mod connect_boundary_adoptions {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A read-fault guard must revoke its own registration on drop: the
+    /// same store's next read must return promptly instead of waiting out
+    /// the delay the guard was supposed to confine. The delay is long
+    /// enough that a leaked registration fails the released-read assert
+    /// outright.
+    #[tokio::test]
+    async fn a_dropped_read_guard_releases_the_store_reads() {
+        let (store, dir) = store_with_hard_budget("read-guard-release", 10);
+        let id = store_instance_id("readguardrelease");
+        store
+            .add_service(
+                "readguardrelease",
+                execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+            )
+            .await
+            .unwrap();
+        let fault = crate::kv::test_hooks::arm_read(crate::kv::test_hooks::ReadFault {
+            store_scope: injection_scope(&store),
+            read_type: "service_instances",
+            key_contains: String::new(),
+            action: crate::kv::test_hooks::FaultAction::Delay(2_500),
+        });
+        // The fault must demonstrably fire while its guard is alive.
+        let started = std::time::Instant::now();
+        let _seen = store
+            .kv()
+            .get_entity("service_instances", &id.to_string())
+            .await
+            .unwrap();
+        let armed_elapsed = started.elapsed();
+        assert!(
+            armed_elapsed >= std::time::Duration::from_millis(2_000),
+            "the read fault must fire while armed: {armed_elapsed:?}"
+        );
+        drop(fault);
+        // After the drop the SAME read must come back at once.
+        let started = std::time::Instant::now();
+        let _seen = store
+            .kv()
+            .get_entity("service_instances", &id.to_string())
+            .await
+            .unwrap();
+        let released_elapsed = started.elapsed();
+        assert!(
+            released_elapsed < std::time::Duration::from_secs(1),
+            "the dropped guard must release its fault registration: {released_elapsed:?}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// An unreadable parked verdict is actually deleted by the backfill —
     /// a dropped delete future would leave the garbage berth in place
     /// forever, re-read and re-failed on every backfill pass.

@@ -216,9 +216,16 @@ fn open_fd_count() -> usize {
     };
     // An observation that silently reads as zero turns the leak bar into
     // "no growth" for free — the probe must fail loudly instead.
-    std::fs::read_dir(dir)
-        .map(|entries| entries.filter_map(|entry| entry.ok()).count())
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(dir)
         .unwrap_or_else(|error| panic!("open-fd observation failed: {error}"))
+    {
+        match entry {
+            Ok(_) => count += 1,
+            Err(error) => panic!("open-fd observation failed on a directory entry: {error}"),
+        }
+    }
+    count
 }
 
 /// OS thread count of THIS process: /proc on Linux, `ps -M` elsewhere

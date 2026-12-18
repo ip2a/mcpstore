@@ -67,18 +67,44 @@ static READ_FAULTS: Mutex<Vec<(u64, ReadFault)>> = Mutex::new(Vec::new());
 /// to prove the return path does not wait on it.
 static DELETE_FAULTS: Mutex<Vec<(u64, WriteFault)>> = Mutex::new(Vec::new());
 
+/// Which registry an armed fault was written to: the guard's drop must
+/// revoke exactly that registration, or a delayed fault outlives the
+/// guard and poisons every later read on the same store scope.
+#[derive(Debug)]
+enum FaultRegistry {
+    Write,
+    Read,
+    Delete,
+}
+
 /// An armed fault; dropping the guard revokes ITS OWN registration only,
 /// so a test's fault outlives neither the test nor its happy path — while
 /// a second guard on an identical fault stays armed.
 #[derive(Debug)]
-pub(crate) struct ArmedWriteFault(u64);
+pub(crate) struct ArmedWriteFault(u64, FaultRegistry);
 
 impl Drop for ArmedWriteFault {
     fn drop(&mut self) {
-        FAULTS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|(registration, _)| registration != &self.0);
+        match self.1 {
+            FaultRegistry::Write => {
+                FAULTS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .retain(|(registration, _)| registration != &self.0);
+            }
+            FaultRegistry::Read => {
+                READ_FAULTS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .retain(|(registration, _)| registration != &self.0);
+            }
+            FaultRegistry::Delete => {
+                DELETE_FAULTS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .retain(|(registration, _)| registration != &self.0);
+            }
+        }
     }
 }
 
@@ -90,18 +116,16 @@ pub(crate) fn arm(fault: WriteFault) -> ArmedWriteFault {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push((registration, fault));
-    ArmedWriteFault(registration)
+    ArmedWriteFault(registration, FaultRegistry::Write)
 }
 
-/// Arm one scoped DELETE fault (value_contains ignored). Same guard
-/// semantics as [`arm`].
 pub(crate) fn arm_read(fault: ReadFault) -> ArmedWriteFault {
     let id = NEXT_REGISTRATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     READ_FAULTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push((id, fault));
-    ArmedWriteFault(id)
+    ArmedWriteFault(id, FaultRegistry::Read)
 }
 
 pub(crate) fn arm_delete(fault: WriteFault) -> ArmedWriteFault {
@@ -110,7 +134,7 @@ pub(crate) fn arm_delete(fault: WriteFault) -> ArmedWriteFault {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push((registration, fault));
-    ArmedWriteFault(registration)
+    ArmedWriteFault(registration, FaultRegistry::Delete)
 }
 
 /// Applied first thing by the delete facades: same matching rules as the
