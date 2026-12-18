@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn call_ended_without_terminal_response_is_recorded_cancelled() {
         let log = GatewayCallLog::new();
-        let call = log.begin(None, GatewayCallKind::Tool, "demo__slow", None, "", None);
+        let mut call = log.begin(None, GatewayCallKind::Tool, "demo__slow", None, "", None);
         let call_id = call.record.call_id.clone();
         call.set_phase(GatewayCallPhase::CallingUpstream);
         // The handler future is cancelled before any answer: dropping the

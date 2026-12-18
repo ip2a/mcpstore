@@ -508,6 +508,41 @@ fn redact_arguments(raw: &str) -> String {
     }
 }
 
+/// Redact a management payload: argv arrays must keep their operation shape
+/// (an audit that cannot say what command ran is worthless), so only
+/// credential-shaped tokens are masked — the value following a credential
+/// flag, and `KEY=value` assignments whose key is credential-shaped. Any
+/// other payload shape is treated as arguments and leaf-redacted.
+fn redact_management_payload(raw: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return REDACTED.to_string();
+    };
+    if let Some(items) = value.get_mut("argv").and_then(|argv| argv.as_array_mut()) {
+        let mut mask_next = false;
+        for item in items.iter_mut() {
+            let token = item.as_str().map(str::to_string).unwrap_or_default();
+            let normalized = token.trim_start_matches('-').replace('-', "_");
+            if token.starts_with("--") && is_credential_key(&normalized) {
+                mask_next = true;
+                continue;
+            }
+            if mask_next {
+                *item = serde_json::Value::String(REDACTED.to_string());
+                mask_next = false;
+                continue;
+            }
+            if let Some((key, _)) = token.split_once('=') {
+                if is_credential_key(key.trim_start_matches('-')) {
+                    *item = serde_json::Value::String(REDACTED.to_string());
+                }
+            }
+        }
+    } else {
+        redact_leaf_values(&mut value);
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| REDACTED.to_string())
+}
+
 /// Redact a JSON-RPC frame envelope: what the caller sent (`params.arguments`,
 /// `params._meta`) and credential-shaped keys anywhere are redacted; responses
 /// (`result`) stay readable because they are outputs, not parameters.
@@ -646,8 +681,13 @@ impl TelemetryLog {
         }
         if self.requests.capture_payload {
             // Redact before capping: a capped payload no longer parses, and
-            // the redactor would have to replace the whole thing.
-            record.args_json = record.args_json.take().map(|raw| redact_arguments(&raw));
+            // the redactor would have to replace the whole thing. Tool calls
+            // lose every argument leaf; management records keep their argv
+            // shape and lose only credential-shaped tokens.
+            record.args_json = record.args_json.take().map(|raw| match record.kind.as_str() {
+                "management" => redact_management_payload(&raw),
+                _ => redact_arguments(&raw),
+            });
             (record.args_json, record.args_truncated) =
                 cap_payload(record.args_json.take(), self.requests.max_payload_bytes);
             (record.result_json, record.result_truncated) =
@@ -1227,7 +1267,8 @@ pub fn record_once(
         return Ok(());
     }
     if config.capture_payload {
-        record.args_json = record.args_json.take().map(|raw| redact_arguments(&raw));
+        // CLI audit argv keeps its shape; only credential tokens are masked.
+        record.args_json = record.args_json.take().map(|raw| redact_management_payload(&raw));
         (record.args_json, record.args_truncated) =
             cap_payload(record.args_json.take(), config.max_payload_bytes);
         (record.result_json, record.result_truncated) =
@@ -1448,7 +1489,6 @@ mod tests {
         assert_eq!(args["flag"], "[redacted]");
         // shape survives: keys stay searchable
         assert!(args.get("name").is_some());
-
         let envelope = redact_frame_payload(
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call",
                 "params":{"name":"greet","arguments":{"name":"SECRET"},
@@ -1477,6 +1517,39 @@ mod tests {
         // unparseable payloads never pass through raw
         assert_eq!(redact_arguments("not json"), "[redacted]");
         assert_eq!(redact_frame_payload("not json"), "[redacted]");
+    }
+
+    #[test]
+    fn management_argv_keeps_shape_and_loses_credentials() {
+        let redacted = redact_management_payload(
+            r#"{"argv":["add","demo","--namespace","CLI_DEFAULT_SENTINEL",
+                       "--env","PASSWORD=hunter2","--token","sk-live-1",
+                       "--transport","stdio"]}"#,
+        );
+        let payload: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+        let argv: Vec<&str> = payload["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_str().unwrap())
+            .collect();
+        // operation shape survives: an audit that cannot say what ran is worthless
+        assert_eq!(argv[0], "add");
+        assert!(argv.contains(&"CLI_DEFAULT_SENTINEL"));
+        assert!(argv.contains(&"stdio"));
+        // credential-shaped tokens are masked: value after a credential flag,
+        // and KEY=value assignments with a credential key
+        assert!(argv.contains(&"[redacted]"), "exact masked count");
+        let masked = argv.iter().filter(|token| **token == "[redacted]").count();
+        assert_eq!(masked, 2, "--env value and --token value go, nothing else");
+    }
+
+    #[test]
+    fn management_payloads_without_argv_fall_back_to_leaf_redaction() {
+        let redacted = redact_management_payload(r#"{"env":{"API_KEY":"k"},"other":"x"}"#);
+        let payload: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+        assert_eq!(payload["env"], "[redacted]");
+        assert_eq!(payload["other"], "[redacted]");
     }
 
     #[test]
