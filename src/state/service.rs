@@ -472,15 +472,21 @@ impl ServiceState {
                 // one cancelled span) re-delivers a verdict this state
                 // already settled — re-applying would double-count the
                 // retry ladder, bump the version, and emit a second event
-                // for the same verdict. The check lives here, inside the
-                // dispatch lock, so two racing recorders for one attempt
-                // cannot both pass a read-snapshot gate. Unattributed
-                // verdicts (0) keep the legacy always-apply behavior.
+                // for the same verdict. The check spans every recovery state
+                // the verdict's attempt may have moved through (Waiting,
+                // Exhausted, and Probing — the recovery probe of the very
+                // verdict being replayed), so the dedup survives recovery
+                // state changes. The check lives here, inside the dispatch
+                // lock, so two racing recorders for one attempt cannot both
+                // pass a read-snapshot gate. Unattributed verdicts (0) keep
+                // the legacy always-apply behavior.
                 if connect_attempt != 0
                     && connect_attempt == self.connect_attempt
                     && matches!(
                         self.recovery,
-                        RecoveryState::Waiting { .. } | RecoveryState::Exhausted { .. }
+                        RecoveryState::Waiting { .. }
+                            | RecoveryState::Exhausted { .. }
+                            | RecoveryState::Probing { .. }
                     )
                 {
                     return Ok(false);

@@ -135,7 +135,7 @@ impl Drop for GroupKillFaultGuard {
 }
 
 #[cfg(all(test, unix))]
-pub(crate) fn arm_group_kill_fault(pid: u32) -> GroupKillFaultGuard {
+fn arm_group_kill_fault(pid: u32) -> GroupKillFaultGuard {
     let pid = pid as libc::pid_t;
     GROUP_KILL_FAULTS
         .lock()

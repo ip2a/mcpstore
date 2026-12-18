@@ -7,18 +7,29 @@ use serde_json::Value;
 /// The durable vehicle of a terminal verdict whose state write could not
 /// land yet: parked the instant the budget fires, queryable from that
 /// moment, and backfilled by attribution at boot or before the instance's
-/// next connect. Keyed per attempt — one verdict per attempt.
+/// next connect. Keyed per attempt AND per node — the state columns are
+/// per instance@panel, so a verdict belongs to exactly one node's column,
+/// and another node's backfill must never consume (or clear) it.
 const CONNECT_VERDICT_ENTITY: &str = "connect_verdicts";
+
+/// How long any single verdict-parking operation (park read+write, clear)
+/// may take before the caller proceeds without it: a parked verdict left
+/// behind is harmless — the first-writer park and the adopted-cause record
+/// make any later re-application a no-op — while an unbounded wait can
+/// stall the boundary's return past its own budget.
+const VERDICT_OP_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct PendingConnectVerdict {
     instance_id: InstanceId,
     connect_attempt: u64,
     failure: crate::state::FailureInfo,
+    /// The panel whose state column this verdict belongs to.
+    node: String,
 }
 
-fn connect_verdict_key(instance_id: InstanceId, attempt: u64) -> String {
-    format!("{instance_id}:{attempt}")
+fn connect_verdict_key(instance_id: InstanceId, attempt: u64, node: &str) -> String {
+    format!("{instance_id}:{attempt}@{node}")
 }
 
 /// What [`MCPStore::record_failure_owned`] did with a terminal verdict.
@@ -197,16 +208,33 @@ impl MCPStore {
         phase: crate::state::FailurePhase,
         connect_attempt: u64,
     ) -> Result<()> {
+        let node = self.kernel.control.state.panel_id().to_string();
+        let key = connect_verdict_key(instance_id, connect_attempt, &node);
+        // First writer wins: a verdict already parked for this attempt is the
+        // first-decided cause — this park must not overwrite it, and the
+        // recording path below adopts whatever is parked anyway.
+        if self
+            .kernel
+            .persistence
+            .kv
+            .get_entity(CONNECT_VERDICT_ENTITY, &key)
+            .await
+            .map_err(crate::error::Error::from)?
+            .is_some()
+        {
+            return Ok(());
+        }
         let failure = crate::state::FailureInfo::from_error(phase, error);
         self.kernel
             .persistence
             .kv
             .put_entity(
                 CONNECT_VERDICT_ENTITY,
-                &connect_verdict_key(instance_id, connect_attempt),
+                &key,
                 serde_json::json!({
                     "instance_id": instance_id,
                     "connect_attempt": connect_attempt,
+                    "node": node,
                     "failure": failure,
                 }),
             )
@@ -219,15 +247,27 @@ impl MCPStore {
         instance_id: InstanceId,
         connect_attempt: u64,
     ) -> Result<()> {
-        self.kernel
-            .persistence
-            .kv
-            .delete_entity(
-                CONNECT_VERDICT_ENTITY,
-                &connect_verdict_key(instance_id, connect_attempt),
-            )
-            .await
-            .map_err(crate::error::Error::from)
+        let node = self.kernel.control.state.panel_id().to_string();
+        let key = connect_verdict_key(instance_id, connect_attempt, &node);
+        // A wedged delete must not hold the connect boundary past its own
+        // budget: a verdict left parked is harmless — the first-writer park
+        // and the adopted-cause record make any re-application a no-op, and
+        // the next backfill retries this clear.
+        match tokio::time::timeout(
+            VERDICT_OP_WINDOW,
+            self.kernel
+                .persistence
+                .kv
+                .delete_entity(CONNECT_VERDICT_ENTITY, &key),
+        )
+        .await
+        {
+            Ok(result) => result.map_err(crate::error::Error::from),
+            Err(_elapsed) => {
+                tracing::warn!("pending connect verdict clear timed out; leaving {key} parked");
+                Ok(())
+            }
+        }
     }
 
     /// Backfill every parked verdict whose state write never landed. The
@@ -244,7 +284,15 @@ impl MCPStore {
             .kv
             .get_all_entities(CONNECT_VERDICT_ENTITY)
             .await?;
+        let node = self.kernel.control.state.panel_id().to_string();
+        let own_suffix = format!("@{node}");
         for (key, value) in pending {
+            // Only this node's column: a verdict parked by another panel
+            // belongs to that panel's state column — our backfill must
+            // never consume, clear, or project it.
+            if !key.ends_with(&own_suffix) {
+                continue;
+            }
             let parsed = match serde_json::from_value::<PendingConnectVerdict>(value) {
                 Ok(parsed) => parsed,
                 Err(error) => {
@@ -260,6 +308,22 @@ impl MCPStore {
                 parsed.failure.code,
                 parsed.failure.message.clone(),
             );
+            #[cfg(test)]
+            if parsed.instance_id
+                == crate::ServiceInstanceKey::new(
+                    "dashioverlap",
+                    crate::ScopeRef::Store,
+                )
+                .instance_id()
+                && !DASHI_PAUSED.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                DASHI_VERDICT_READ.notify_one();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    DASHI_VERDICT_RESUME.notified(),
+                )
+                .await;
+            }
             let outcome = self
                 .record_failure_in_phase(
                     parsed.instance_id,
@@ -278,16 +342,22 @@ impl MCPStore {
                         .await;
                 }
                 Err(record_error) => {
-                    let obsolete = record_error.code() == crate::error::FailureCode::ServiceNotFound
-                        || std::error::Error::source(&record_error)
-                            .and_then(|cause| cause.downcast_ref::<ServiceStateManagerError>())
-                            .is_some_and(|inner| {
-                                matches!(
-                                    inner,
-                                    ServiceStateManagerError::InvalidTransition(_)
-                                        | ServiceStateManagerError::NotFound(_)
-                                )
-                            });
+                    let refused_as_stale = std::error::Error::source(&record_error)
+                        .and_then(|cause| cause.downcast_ref::<ServiceStateManagerError>())
+                        .is_some_and(|inner| {
+                            matches!(
+                                inner,
+                                ServiceStateManagerError::InvalidTransition(_)
+                                    | ServiceStateManagerError::NotFound(_)
+                            )
+                        });
+                    // A stale refusal on a WRITTEN column is final (the
+                    // state moved past this verdict); on a pristine column
+                    // it only means nothing started there yet — the verdict
+                    // stays parked and a later backfill lands or retires it.
+                    let obsolete = refused_as_stale
+                        && (record_error.code() == crate::error::FailureCode::ServiceNotFound
+                            || !self.state_column_is_pristine(parsed.instance_id).await);
                     if obsolete {
                         let _ = self
                             .clear_pending_connect_verdict(
@@ -305,6 +375,17 @@ impl MCPStore {
             }
         }
         Ok(())
+    }
+
+    /// True when the instance's own state column is still pristine —
+    /// nothing was written past creation (version <= 1). A refusal that
+    /// reads like staleness on such a column is the column not having
+    /// started yet, not an adjudication against this verdict.
+    async fn state_column_is_pristine(&self, instance_id: InstanceId) -> bool {
+        match self.kernel.control.state.get(instance_id).await {
+            Ok(Some(state)) => state.version <= 1,
+            _ => false,
+        }
     }
 
     /// The hard-timeout boundary's failure record, with the ownership
@@ -325,8 +406,34 @@ impl MCPStore {
         {
             return RecordOutcome::Superseded;
         }
+        // A verdict already parked for this attempt IS the first-decided
+        // cause: the second adjudicator (an aborted span's cancel, a
+        // replay's re-delivery) adopts it instead of overwriting with its
+        // own later-observed cause.
+        let mut error = error;
+        let mut phase = phase;
+        if connect_attempt != 0 {
+            let node = self.kernel.control.state.panel_id().to_string();
+            let key = connect_verdict_key(instance_id, connect_attempt, &node);
+            if let Ok(Some(value)) = self
+                .kernel
+                .persistence
+                .kv
+                .get_entity(CONNECT_VERDICT_ENTITY, &key)
+                .await
+            {
+                if let Ok(parked) = serde_json::from_value::<PendingConnectVerdict>(value) {
+                    error = Error::new(parked.failure.code, parked.failure.message);
+                    phase = parked.failure.phase;
+                }
+            }
+        }
         if let Ok(Some(state)) = self.kernel.control.state.get(instance_id).await {
-            if state.desired == crate::state::DesiredState::Stopped {
+            // A pristine state (nothing written since creation) whose
+            // desired says Stopped is just the initial state, not an
+            // explicit stop — it must not supersede the attempt's FIRST
+            // verdict. Only a state somebody actually wrote may.
+            if state.version > 1 && state.desired == crate::state::DesiredState::Stopped {
                 return RecordOutcome::Superseded;
             }
         }
@@ -342,7 +449,17 @@ impl MCPStore {
                         matches!(inner, ServiceStateManagerError::InvalidTransition(_))
                     });
                 if stale {
-                    RecordOutcome::Superseded
+                    // A written state refused the verdict as stale — final.
+                    // A PRISTINE column refused it only because nothing ever
+                    // started there: that is no adjudication, and the verdict
+                    // must stay parked for the next backfill (the next
+                    // connect's start write makes the column accept it, and
+                    // its owner's rules arbitrate then).
+                    if self.state_column_is_pristine(instance_id).await {
+                        RecordOutcome::Retry
+                    } else {
+                        RecordOutcome::Superseded
+                    }
                 } else {
                     RecordOutcome::Retry
                 }
@@ -479,3 +596,10 @@ impl MCPStore {
             .await
     }
 }
+
+#[cfg(test)]
+pub(crate) static DASHI_VERDICT_READ: tokio::sync::Notify = tokio::sync::Notify::const_new();
+#[cfg(test)]
+pub(crate) static DASHI_VERDICT_RESUME: tokio::sync::Notify = tokio::sync::Notify::const_new();
+#[cfg(test)]
+static DASHI_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

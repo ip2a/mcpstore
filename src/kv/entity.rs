@@ -88,6 +88,8 @@ impl KvLayerManager {
     }
 
     pub async fn delete_entity(&self, entity_type: &str, key: &str) -> Result<()> {
+        #[cfg(test)]
+        super::test_hooks::delete_fault_gate(self, "entity", entity_type, key).await?;
         self.ensure_current_schema().await?;
         Self::validate_entity_type(entity_type)?;
         let collection = self.entity_collection(entity_type);

@@ -49,6 +49,10 @@ pub(crate) enum FaultAction {
 }
 
 static FAULTS: Mutex<Vec<(u64, WriteFault)>> = Mutex::new(Vec::new());
+/// Delete faults: separate registry, same shape minus the value match (a
+/// delete carries no value). Lets a regression park a verdict's own clear
+/// to prove the return path does not wait on it.
+static DELETE_FAULTS: Mutex<Vec<(u64, WriteFault)>> = Mutex::new(Vec::new());
 
 /// An armed fault; dropping the guard revokes ITS OWN registration only,
 /// so a test's fault outlives neither the test nor its happy path — while
@@ -74,6 +78,58 @@ pub(crate) fn arm(fault: WriteFault) -> ArmedWriteFault {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push((registration, fault));
     ArmedWriteFault(registration)
+}
+
+/// Arm one scoped DELETE fault (value_contains ignored). Same guard
+/// semantics as [`arm`].
+pub(crate) fn arm_delete(fault: WriteFault) -> ArmedWriteFault {
+    let registration = next_registration();
+    DELETE_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((registration, fault));
+    ArmedWriteFault(registration)
+}
+
+/// Applied first thing by the delete facades: same matching rules as the
+/// write gate, minus the value check.
+pub(crate) async fn delete_fault_gate(
+    layer: &KvLayerManager,
+    kind: &str,
+    write_type: &str,
+    key: &str,
+) -> Result<()> {
+    let action = {
+        let mut guard = DELETE_FAULTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            return Ok(());
+        }
+        let scope = layer.injection_scope();
+        let Some(index) = guard.iter().position(|(_, fault)| {
+            fault.store_scope == scope
+                && fault.kind == kind
+                && fault.write_type == write_type
+                && key.contains(&fault.key_contains)
+        }) else {
+            return Ok(());
+        };
+        if matches!(guard[index].1.action, FaultAction::Delay(_)) {
+            guard[index].1.action.clone()
+        } else {
+            guard.remove(index).1.action
+        }
+    };
+    match action {
+        FaultAction::Delay(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+        FaultAction::Error => {
+            return Err(KvError::Store(format!(
+                "test fault: {kind} delete of {write_type}/{key} failed"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Applied first thing by every write facade: runs the first fault matching

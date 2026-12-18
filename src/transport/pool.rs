@@ -272,10 +272,9 @@ impl ConnectionPool {
     }
 
     /// The attempt that installed the instance's current pool entry, `None`
-    /// when the instance has no entry. A hard-timeout removal proves the
-    /// entry is ITS OWN by epoch AND attempt: an epoch alone can name a
-    /// successor's brand-new generation that replaced this attempt's entry
-    /// while the boundary was still probing liveness.
+    /// when the instance has no entry. Test-side observation of the stamp a
+    /// removal re-verifies (see `remove_if_current_generation_is`).
+    #[cfg(test)]
     pub(crate) fn current_entry_attempt(&self, instance_id: InstanceId) -> Option<u64> {
         self.entry_attempts
             .lock()

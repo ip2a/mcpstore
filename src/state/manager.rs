@@ -108,10 +108,10 @@ impl ServiceStateManager {
         &self,
         instance_id: InstanceId,
     ) -> Result<Option<ServiceState>, ServiceStateManagerError> {
-        self.kv
-            .get_state(SERVICE_STATE_TYPE, &self.own_key(instance_id))
-            .await?
-            .map(serde_json::from_value)
+        let raw = self
+            .bounded(self.kv.get_state(SERVICE_STATE_TYPE, &self.own_key(instance_id)))
+            .await?;
+        raw.map(serde_json::from_value)
             .transpose()
             .map_err(Into::into)
     }
@@ -122,8 +122,7 @@ impl ServiceStateManager {
         instance_id: InstanceId,
     ) -> Result<Option<ServiceState>, ServiceStateManagerError> {
         if let Some(state) = self
-            .kv
-            .get_state(SERVICE_STATE_TYPE, &Self::control_key(instance_id))
+            .bounded(self.kv.get_state(SERVICE_STATE_TYPE, &Self::control_key(instance_id)))
             .await?
             .map(serde_json::from_value::<ServiceState>)
             .transpose()?
@@ -215,9 +214,11 @@ impl ServiceStateManager {
     pub async fn delete(&self, instance_id: InstanceId) -> Result<(), ServiceStateManagerError> {
         let lock = self.instance_lock(instance_id).await;
         let _guard = lock.lock().await;
-        self.kv
-            .delete_state(SERVICE_STATE_TYPE, &self.own_key(instance_id))
-            .await?;
+        self.bounded(
+            self.kv
+                .delete_state(SERVICE_STATE_TYPE, &self.own_key(instance_id)),
+        )
+        .await?;
         self.locks.lock().await.remove(&instance_id);
         Ok(())
     }

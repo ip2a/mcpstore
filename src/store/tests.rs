@@ -7525,7 +7525,7 @@ async fn hard_timeout_parks_a_verdict_that_survives_the_runtime() {
             assert!(
                 store
                     .kv()
-                    .get_entity("connect_verdicts", &format!("{instance_id}:1"))
+                    .get_entity("connect_verdicts", &format!("{instance_id}:1@control"))
                     .await
                     .unwrap()
                     .is_some(),
@@ -7586,7 +7586,7 @@ async fn hard_timeout_parks_a_verdict_that_survives_the_runtime() {
     assert!(
         store
             .kv()
-            .get_entity("connect_verdicts", &format!("{instance_id}:1"))
+            .get_entity("connect_verdicts", &format!("{instance_id}:1@control"))
             .await
             .unwrap()
             .is_none(),
@@ -7692,7 +7692,7 @@ async fn connect_backfills_the_parked_verdict_before_claiming() {
     assert!(
         store
             .kv()
-            .get_entity("connect_verdicts", &format!("{instance_id}:3"))
+            .get_entity("connect_verdicts", &format!("{instance_id}:3@control"))
             .await
             .unwrap()
             .is_none(),
@@ -13204,7 +13204,6 @@ mod connect_boundary_adoptions {
         // The successor connects fully behind the parked boundary.
         store.connect_service(id).await.unwrap();
         let pool = &store.kernel.execution.pool;
-        let pid = fixture_pid(&path);
         let before = store
             .kernel
             .control
@@ -13511,7 +13510,7 @@ mod connect_boundary_adoptions {
         // intercepts continuously; the replay keeps retrying above it).
         let parked = store
             .kv()
-            .get_entity("connect_verdicts", &format!("{id}:1"))
+            .get_entity("connect_verdicts", &format!("{id}:1@control"))
             .await
             .unwrap();
         let parked = parked
@@ -13575,5 +13574,572 @@ mod connect_boundary_adoptions {
             "the replay orphaned the undo: a claimed-but-failed successor must not discard it"
         );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A store whose hard connect budget is 1 s, shaped after the adopted
+    /// verdict-boundary probes: the second element is the fixture pid path.
+    fn dashi_store(tag: &str) -> (std::sync::Arc<MCPStore>, std::path::PathBuf) {
+        let (store, dir) = store_with_hard_budget(&format!("dashi-{tag}"), 1);
+        (store, dir.join("pid"))
+    }
+
+    /// Arm one scoped write fault (delay 0 = one-shot error, otherwise a
+    /// persistent per-write delay), shaped after the adopted probes.
+    fn dashi_fault(
+        store: &MCPStore,
+        kind: &'static str,
+        write_type: &'static str,
+        key: &str,
+        value: &str,
+        delay: u64,
+    ) -> crate::kv::test_hooks::ArmedWriteFault {
+        crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+            store_scope: injection_scope(store),
+            kind,
+            write_type,
+            key_contains: key.to_string(),
+            value_contains: value.to_string(),
+            action: if delay == 0 {
+                crate::kv::test_hooks::FaultAction::Error
+            } else {
+                crate::kv::test_hooks::FaultAction::Delay(delay)
+            },
+        })
+    }
+
+    /// State columns are per instance@node, so a parked verdict belongs to
+    /// exactly one node's column: a foreign panel's verdict must survive our
+    /// backfill untouched — never consumed, never cleared, never projected
+    /// into our own column.
+    #[tokio::test]
+    async fn a_foreign_nodes_verdict_is_never_consumed_by_our_backfill() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let ns = format!("dashi-node-{}", uuid::Uuid::new_v4());
+        let control = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(temp_config_path()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(ns.clone()),
+            diagnostics: None,
+            panel: PanelRole::ControlPanel,
+        })
+        .unwrap();
+        let id = store_instance_id("dashiforeign");
+        control
+            .add_service("dashiforeign", working_stdio_config())
+            .await
+            .unwrap();
+        control.connect_service(id).await.unwrap();
+        let edge = MCPStore::setup_with_options(StoreOptions {
+            config_path: None,
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(ns),
+            diagnostics: None,
+            panel: PanelRole::DataPanel {
+                panel_id: "dashi-edge".into(),
+            },
+        })
+        .unwrap();
+        edge.load_from_source().await.unwrap();
+        let old = control.kernel.control.state.get(id).await.unwrap().unwrap();
+        edge.kernel
+            .control
+            .state
+            .dispatch(
+                id,
+                crate::state::ServiceStateEvent::AttributedStartRequested { attempt: 1 },
+                MCPStore::now_timestamp(),
+            )
+            .await
+            .unwrap();
+        edge.park_pending_connect_verdict(
+            id,
+            &budget_timeout_error(),
+            crate::state::FailurePhase::Tools,
+            1,
+        )
+        .await
+        .unwrap();
+        control.backfill_pending_connect_verdicts().await.unwrap();
+        let new = control.kernel.control.state.get(id).await.unwrap().unwrap();
+        let pending = control
+            .kv()
+            .get_entity("connect_verdicts", &format!("{id}:1@dashi-edge"))
+            .await
+            .unwrap();
+        eprintln!(
+            "D foreign control v{} -> v{} failure={:?}; pending={pending:?}",
+            old.version, new.version, new.failure
+        );
+        control.disconnect_service(id).await.ok();
+        assert!(
+            new == old && pending.is_some(),
+            "control consumed the edge's verdict"
+        );
+    }
+
+    /// The public one-connect boundary of a data panel parks its cancelled
+    /// verdict under ITS node id; the control panel's next connect (whose
+    /// backfill sweeps the whole table) must leave that verdict — and the
+    /// control column of the edge-connected instance — exactly as they were.
+    #[tokio::test]
+    async fn a_public_edge_connect_cannot_rewrite_another_nodes_instance() {
+        use crate::service::connection::budget_holds as holds;
+        let _guard = super::shared_store_test_guard().lock().await;
+        let ns = format!("dashi-public-{}", uuid::Uuid::new_v4());
+        let control = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(temp_config_path()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(ns.clone()),
+            diagnostics: None,
+            panel: PanelRole::ControlPanel,
+        })
+        .unwrap();
+        let id = store_instance_id("dashicross");
+        control
+            .add_service("dashicross", working_stdio_config())
+            .await
+            .unwrap();
+        control
+            .add_service("dashitrigger", working_stdio_config())
+            .await
+            .unwrap();
+        control.connect_service(id).await.unwrap();
+        let edge = MCPStore::setup_with_options(StoreOptions {
+            config_path: None,
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(ns),
+            diagnostics: None,
+            panel: PanelRole::DataPanel {
+                panel_id: "dashi-local".into(),
+            },
+        })
+        .unwrap();
+        edge.load_from_source().await.unwrap();
+        let old = control.kernel.control.state.get(id).await.unwrap().unwrap();
+        let _hold = holds::hold(
+            holds::Lane::Rebuild,
+            injection_scope(&edge),
+            id,
+            60_000,
+        );
+        let _fault = dashi_fault(
+            &edge,
+            "state",
+            "service_state",
+            &id.to_string(),
+            "connect cancelled",
+            60_000,
+        );
+        let task = tokio::spawn({
+            let edge = edge.clone();
+            async move { edge.connect_service(id).await }
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if edge
+                    .kernel
+                    .control
+                    .state
+                    .get(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .phase
+                    == crate::state::RuntimePhase::Starting
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let key = format!("{id}:1@dashi-local");
+        let parked = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(verdict) = edge
+                    .kv()
+                    .get_entity("connect_verdicts", &key)
+                    .await
+                    .unwrap()
+                {
+                    break verdict;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let other = store_instance_id("dashitrigger");
+        control.connect_service(other).await.unwrap();
+        let new = control.kernel.control.state.get(id).await.unwrap().unwrap();
+        let pending = control.kv().get_entity("connect_verdicts", &key).await.unwrap();
+        eprintln!(
+            "D public edge parked={parked} control old v{} {:?} now v{} {:?} failure={:?} pending={pending:?}",
+            old.version, old.phase, new.version, new.phase, new.failure
+        );
+        control.disconnect_service(other).await.ok();
+        control.disconnect_service(id).await.ok();
+        assert_eq!(new.phase, old.phase);
+        assert!(pending.is_some());
+    }
+
+    /// A wedged verdict-delete must not hold the already-adjudicated
+    /// boundary past its own budget: the bounded clear gives up, the
+    /// verdict stays parked (harmless — re-application is a no-op), and the
+    /// caller returns.
+    #[tokio::test]
+    async fn a_wedged_verdict_clear_cannot_block_the_boundary_return() {
+        use crate::service::connection::budget_holds as holds;
+        let (store, _) = dashi_store("clear");
+        let id = store_instance_id("dashiclear");
+        store
+            .add_service("dashiclear", working_stdio_config())
+            .await
+            .unwrap();
+        let _hold = holds::hold(
+            holds::Lane::Rebuild,
+            injection_scope(&store),
+            id,
+            8_000,
+        );
+        let _delete = crate::kv::test_hooks::arm_delete(crate::kv::test_hooks::WriteFault {
+            store_scope: injection_scope(&store),
+            kind: "entity",
+            write_type: "connect_verdicts",
+            key_contains: id.to_string(),
+            value_contains: String::new(),
+            action: crate::kv::test_hooks::FaultAction::Delay(6_000),
+        });
+        let started = std::time::Instant::now();
+        let result =
+            tokio::time::timeout(Duration::from_millis(2_700), store.connect_service(id)).await;
+        eprintln!(
+            "D clear elapsed={:?} outer={result:?}",
+            started.elapsed()
+        );
+        assert!(
+            result.is_ok(),
+            "wedged cleanup blocked an already adjudicated boundary: {result:?}"
+        );
+    }
+
+    /// The cancelled span's detached finalizer is the SECOND adjudicator of
+    /// the same attempt: the boundary parked and recorded first, so the
+    /// finalizer must adopt the first-decided cause instead of parking (or
+    /// landing) its own CallCancelled. Under a persistent write delay the
+    /// state write never lands, so the honest shape of the assertion is:
+    /// CallCancelled never surfaces, and the parked verdict still carries
+    /// the hard timeout.
+    #[tokio::test]
+    async fn a_second_adjudicator_adopts_the_first_decided_cause() {
+        use crate::service::connection::budget_holds as holds;
+        let (store, _) = dashi_store("double");
+        let id = store_instance_id("dashidouble");
+        store
+            .add_service("dashidouble", working_stdio_config())
+            .await
+            .unwrap();
+        let _hold = holds::hold(
+            holds::Lane::Rebuild,
+            injection_scope(&store),
+            id,
+            8_000,
+        );
+        let _slow = dashi_fault(
+            &store,
+            "state",
+            "service_state",
+            &id.to_string(),
+            "connect hard timeout",
+            6_000,
+        );
+        let task = tokio::spawn({
+            let store = store.clone();
+            async move { store.connect_service(id).await }
+        });
+        let key = format!("{id}:1@control");
+        let parked = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(verdict) = store
+                    .kv()
+                    .get_entity("connect_verdicts", &key)
+                    .await
+                    .unwrap()
+                {
+                    break verdict;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let state = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        let after = store.kv().get_entity("connect_verdicts", &key).await.unwrap();
+        eprintln!(
+            "D double parked={parked} after={after:?} failure={:?}",
+            state.failure
+        );
+        assert_ne!(
+            state.failure.as_ref().map(|failure| failure.code),
+            Some(crate::error::FailureCode::CallCancelled),
+            "the second adjudicator landed its own cause over the first-decided one"
+        );
+        let still_first = after
+            .as_ref()
+            .map(|verdict| format!("{verdict}").contains("connect hard timeout"))
+            .unwrap_or(false);
+        assert!(
+            still_first,
+            "the first-decided verdict lost its parked record: {after:?}"
+        );
+    }
+
+    /// An ordinary error (not a hard timeout) whose failure record cannot
+    /// land must not lose its only terminal verdict: the record parks the
+    /// verdict durably and a bounded replay lands it once writes recover.
+    #[tokio::test]
+    async fn an_ordinary_error_parks_its_verdict_when_the_record_fails() {
+        let (store, _) = dashi_store("ordinary");
+        let id = store_instance_id("dashiordinary");
+        store
+            .add_service("dashiordinary", working_stdio_config())
+            .await
+            .unwrap();
+        let _commit = dashi_fault(&store, "event", "instance", ":connected:", "", 0);
+        let _record = dashi_fault(&store, "state", "service_state", &id.to_string(), "test fault", 0);
+        let error = store.connect_service(id).await.unwrap_err();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let state = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        let pending = store
+            .kv()
+            .get_entity("connect_verdicts", &format!("{id}:1@control"))
+            .await
+            .unwrap();
+        eprintln!(
+            "D ordinary error={error} phase={:?} failure={:?} pending={pending:?}",
+            state.phase, state.failure
+        );
+        assert!(
+            state.failure.is_some() || pending.is_some(),
+            "ordinary error lost its only terminal verdict"
+        );
+    }
+
+    /// The very first verdict of a fresh attempt must not be superseded by
+    /// a never-written state that merely still says Stopped: only a state
+    /// somebody actually wrote past creation carries an explicit stop.
+    #[tokio::test]
+    async fn a_first_failure_is_not_superseded_by_the_pristine_initial_state() {
+        let (store, _) = dashi_store("first-state");
+        let id = store_instance_id("dashistart");
+        store
+            .add_service("dashistart", working_stdio_config())
+            .await
+            .unwrap();
+        let _fault = dashi_fault(
+            &store,
+            "state",
+            "service_state",
+            &id.to_string(),
+            "\"phase\":\"starting\"",
+            6_000,
+        );
+        let error = store.connect_service(id).await.unwrap_err();
+        let new = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        let pending = store
+            .kv()
+            .get_entity("connect_verdicts", &format!("{id}:1@control"))
+            .await
+            .unwrap();
+        eprintln!(
+            "D start error={error} v{} {:?} failure={:?} pending={pending:?}",
+            new.version, new.phase, new.failure
+        );
+        assert!(
+            new.failure.is_some() || pending.is_some(),
+            "first claimed failure with no intervening stop was dropped"
+        );
+    }
+
+    /// A settled verdict's replay must stay refused after the recovery
+    /// state moved on (Waiting -> Probing): the dedup spans every recovery
+    /// state the verdict's own attempt may have entered.
+    #[tokio::test]
+    async fn a_settled_verdict_replay_cannot_regress_a_probing_state() {
+        use crate::state::{FailureInfo, FailurePhase, RecoveryDecision, ServiceStateEvent as E};
+        let store = budget_cleanup_store("dashi-retry");
+        let id = store_instance_id("dashirecovery");
+        store
+            .add_service("dashirecovery", working_stdio_config())
+            .await
+            .unwrap();
+        let manager = &store.kernel.control.state;
+        let now = MCPStore::now_timestamp();
+        let verdict = E::AttributedAttemptFailed {
+            failure: FailureInfo::from_error(FailurePhase::Transport, &budget_timeout_error()),
+            recovery: RecoveryDecision::Scheduled {
+                attempt: 1,
+                retry_at: now as f64,
+                hard_deadline: now as f64 + 120.0,
+            },
+            connect_attempt: 1,
+        };
+        let pool = &store.kernel.execution.pool;
+        assert_eq!(pool.claim_connect_attempt(id, 0), 1);
+        manager
+            .dispatch(id, E::AttributedStartRequested { attempt: 1 }, now)
+            .await
+            .unwrap();
+        let settled = manager.dispatch(id, verdict.clone(), now).await.unwrap();
+        assert_eq!(pool.claim_connect_attempt(id, 1), 2);
+        let probing = manager
+            .dispatch(id, E::RecoveryProbeStarted { attempt: 1 }, now)
+            .await
+            .unwrap();
+        let before = store.event_bus().get_history(100).await.len();
+        let replay = manager.dispatch(id, verdict, now).await;
+        let after = store.event_bus().get_history(100).await.len();
+        let current = manager.get(id).await.unwrap().unwrap();
+        eprintln!(
+            "probe settled=v{} {:?} probing=v{} {:?} replay_ok={} current=v{} {:?} events={before}->{after}",
+            settled.version, settled.recovery, probing.version, probing.recovery, replay.is_ok(), current.version, current.recovery
+        );
+        assert_eq!(probing.version, current.version);
+    }
+
+    /// A parked verdict replayed by a backfill that overlapped a recovery
+    /// probe must not regress the Probing state: the replay arrives after
+    /// the probe started and is refused by the same gate.
+    #[tokio::test]
+    async fn a_parked_verdict_replay_cannot_regress_a_probing_state() {
+        use crate::state::{FailurePhase, ServiceStateEvent as E};
+        let store = budget_cleanup_store("dashi-overlap");
+        let id = store_instance_id("dashioverlap");
+        let config = config_with_lifecycle(
+            working_stdio_config(),
+            None,
+            Some(crate::config::RestartPolicy {
+                kind: crate::config::RestartPolicyKind::OnFailure,
+                max_retries: None,
+            }),
+        );
+        store.add_service("dashioverlap", config).await.unwrap();
+        let manager = &store.kernel.control.state;
+        let pool = &store.kernel.execution.pool;
+        let now = MCPStore::now_timestamp();
+        assert_eq!(pool.claim_connect_attempt(id, 0), 1);
+        manager
+            .dispatch(id, E::AttributedStartRequested { attempt: 1 }, now)
+            .await
+            .unwrap();
+        store
+            .park_pending_connect_verdict(id, &budget_timeout_error(), FailurePhase::Transport, 1)
+            .await
+            .unwrap();
+        let paused = tokio::spawn({
+            let store = store.clone();
+            async move { store.backfill_pending_connect_verdicts().await }
+        });
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            crate::store::control_facade::DASHI_VERDICT_READ.notified(),
+        )
+        .await
+        .unwrap();
+        store.backfill_pending_connect_verdicts().await.unwrap();
+        let settled = manager.get(id).await.unwrap().unwrap();
+        assert!(matches!(
+            settled.recovery,
+            crate::state::RecoveryState::Waiting { .. }
+        ));
+        assert_eq!(pool.claim_connect_attempt(id, 1), 2);
+        let probing = manager
+            .dispatch(id, E::RecoveryProbeStarted { attempt: 1 }, now + 10)
+            .await
+            .unwrap();
+        crate::store::control_facade::DASHI_VERDICT_RESUME.notify_one();
+        paused.await.unwrap().unwrap();
+        let current = manager.get(id).await.unwrap().unwrap();
+        eprintln!(
+            "overlap settled=v{} {:?} probing=v{} {:?} current=v{} {:?}",
+            settled.version, settled.recovery, probing.version, probing.recovery, current.version, current.recovery
+        );
+        assert_eq!(current.version, probing.version);
+    }
+
+    /// Two recorders racing on one attempt land exactly one verdict: the
+    /// second's write is refused by the state machine's own gate (this is
+    /// the green companion of the dedup — nothing double-counts even when
+    /// both adjudicators carry different causes).
+    #[tokio::test]
+    async fn a_racing_duplicate_lands_exactly_one_verdict() {
+        let store = budget_cleanup_store("dashi-dupe");
+        let id = store_instance_id("dashidupe");
+        store
+            .add_service("dashidupe", working_stdio_config())
+            .await
+            .unwrap();
+        let manager = &store.kernel.control.state;
+        manager
+            .dispatch(
+                id,
+                crate::state::ServiceStateEvent::AttributedStartRequested { attempt: 1 },
+                MCPStore::now_timestamp(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .kernel
+                .execution
+                .pool
+                .claim_connect_attempt(id, 0),
+            1
+        );
+        let _fault = dashi_fault(
+            &store,
+            "state",
+            "service_state",
+            &id.to_string(),
+            "connect hard timeout",
+            200,
+        );
+        let old = manager.get(id).await.unwrap().unwrap();
+        let events = || async {
+            store
+                .event_bus()
+                .get_history(1000)
+                .await
+                .iter()
+                .filter(|event| event.event_type == "SERVICE_STATE_CHANGED")
+                .count()
+        };
+        let before = events().await;
+        let boundary = store.record_failure_owned(
+            id,
+            budget_timeout_error(),
+            crate::state::FailurePhase::Tools,
+            1,
+        );
+        let cancelled = store.record_failure_owned(
+            id,
+            crate::error::Error::new(crate::error::FailureCode::CallCancelled, "external"),
+            crate::state::FailurePhase::Start,
+            1,
+        );
+        let (landed, second) = tokio::join!(biased; boundary, cancelled);
+        let new = manager.get(id).await.unwrap().unwrap();
+        let after = events().await;
+        eprintln!(
+            "D dupe {landed:?}/{second:?} v{} -> v{} events {before}->{after} failure={:?}",
+            old.version, new.version, new.failure
+        );
+        assert_eq!((new.version, after), (old.version + 1, before + 1));
     }
 }

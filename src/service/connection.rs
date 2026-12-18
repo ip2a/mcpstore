@@ -651,8 +651,8 @@ impl MCPStore {
             return;
         }
         // The phase the span was cancelled in: whichever await it was parked
-        // on when the budget elapsed updated the slot before parking.
-        let phase = attempt.current_phase();
+        // on when the budget elapsed updated the slot before parking — read
+        // fresh at the verdict below, and saved by the abandon path earlier.
         let cleanup_deadline = std::time::Instant::now() + budget;
         // Adjudicate on the pool's attempt counter — an atomic fact — not
         // under the connect gate: a fresh attempt holding the gate must not
@@ -927,58 +927,15 @@ impl MCPStore {
                         "[CONNECT] hard-timeout failure record did not land inline \
                          ({outcome:?}); handing it to the replay task"
                     );
-                    tokio::spawn(async move {
-                        let replay_deadline =
-                            std::time::Instant::now() + RECORD_REPLAY_WINDOW;
-                        loop {
-                            if !parked {
-                                parked = tokio::time::timeout(
-                                    RECORD_INLINE_WINDOW,
-                                    store.park_pending_connect_verdict(
-                                        instance_id,
-                                        &Error::new(error_code, error_message.clone()),
-                                        verdict_phase,
-                                        claimed,
-                                    ),
-                                )
-                                .await
-                                .is_ok_and(|result| result.is_ok());
-                            }
-                            match store
-                                .record_failure_owned(
-                                    instance_id,
-                                    Error::new(error_code, error_message.clone()),
-                                    verdict_phase,
-                                    claimed,
-                                )
-                                .await
-                            {
-                                RecordOutcome::Landed | RecordOutcome::Superseded => {
-                                    let _ = store
-                                        .clear_pending_connect_verdict(
-                                            instance_id,
-                                            claimed,
-                                        )
-                                        .await;
-                                    return;
-                                }
-                                RecordOutcome::Retry => {
-                                    tracing::warn!(
-                                        %instance_id,
-                                        "[CONNECT] hard-timeout failure record rejected, replaying once state writes recover"
-                                    );
-                                }
-                            }
-                            if std::time::Instant::now() >= replay_deadline {
-                                tracing::error!(
-                                    %instance_id,
-                                    "[CONNECT] hard-timeout failure record never landed within the replay window; the parked verdict stays queryable for the next backfill"
-                                );
-                                return;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        }
-                    });
+                    Self::spawn_verdict_replay(
+                        store,
+                        instance_id,
+                        error_code,
+                        error_message,
+                        verdict_phase,
+                        claimed,
+                        parked,
+                    );
                 }
             }
         } else {
@@ -987,6 +944,73 @@ impl MCPStore {
                 "[CONNECT] store handle gone before the hard-timeout failure could be recorded"
             );
         }
+    }
+
+    /// Bound replay of one terminal verdict: parks it if not parked yet,
+    /// re-attempts the owned record every 200 ms, clears the parked copy
+    /// when the verdict lands or is superseded, and gives up after
+    /// RECORD_REPLAY_WINDOW leaving the verdict parked — queryable for the
+    /// next boot or connect. Shared by the hard-timeout boundary (inline
+    /// record did not settle) and the abandon path (ordinary record
+    /// failed): an ordinary error loses its terminal verdict just as hard
+    /// as a timeout when the store wedges, so it rides the same vehicle.
+    fn spawn_verdict_replay(
+        store: std::sync::Arc<crate::store::MCPStore>,
+        instance_id: InstanceId,
+        error_code: crate::error::FailureCode,
+        error_message: String,
+        phase: crate::state::FailurePhase,
+        claimed: u64,
+        mut parked: bool,
+    ) {
+        tokio::spawn(async move {
+            let replay_deadline = std::time::Instant::now() + RECORD_REPLAY_WINDOW;
+            loop {
+                if !parked {
+                    parked = tokio::time::timeout(
+                        RECORD_INLINE_WINDOW,
+                        store.park_pending_connect_verdict(
+                            instance_id,
+                            &Error::new(error_code, error_message.clone()),
+                            phase,
+                            claimed,
+                        ),
+                    )
+                    .await
+                    .is_ok_and(|result| result.is_ok());
+                }
+                match store
+                    .record_failure_owned(
+                        instance_id,
+                        Error::new(error_code, error_message.clone()),
+                        phase,
+                        claimed,
+                    )
+                    .await
+                {
+                    RecordOutcome::Landed | RecordOutcome::Superseded => {
+                        let _ = store
+                            .clear_pending_connect_verdict(instance_id, claimed)
+                            .await;
+                        return;
+                    }
+                    RecordOutcome::Retry => {
+                        tracing::warn!(
+                            %instance_id,
+                            "[CONNECT] failure record rejected, replaying once state writes recover"
+                        );
+                    }
+                }
+                if std::time::Instant::now() >= replay_deadline {
+                    tracing::error!(
+                        %instance_id,
+                        "[CONNECT] failure record never landed within the replay window; the parked verdict stays queryable for the next backfill"
+                    );
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        });
     }
 
     /// Cancel and settle every launch an attempt still owns, under one
@@ -1284,6 +1308,27 @@ impl MCPStore {
                 %instance_id,
                 "[CONNECT] could not record the failure of a half-built connect: {record_error}"
             );
+            // The verdict never landed: park it durably and hand the
+            // landing to the shared bounded replay — an ordinary error's
+            // terminal verdict survives a wedged store exactly like a
+            // hard-timeout one does.
+            if let Some(store) = self
+                .kernel
+                .runtime
+                .self_weak
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+            {
+                Self::spawn_verdict_replay(
+                    store,
+                    instance_id,
+                    error.code(),
+                    error.message().to_string(),
+                    phase,
+                    attempt.claimed(),
+                    false,
+                );
+            }
         }
         error
     }
@@ -1336,7 +1381,7 @@ impl MCPStore {
         attempt: &ConnectAttemptSlot,
     ) -> Result<()> {
         let connect_gate = self.kernel.execution.pool.connect_guard(instance_id).await;
-        let mut connect_gate_guard = connect_gate.lock().await;
+        let connect_gate_guard = connect_gate.lock().await;
         // Before the floor read: a verdict parked by a dead predecessor (its
         // replay task died with the runtime) lands HERE if boot missed it, so
         // the persisted state already follows that attempt when the floor is
