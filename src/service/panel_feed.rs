@@ -591,13 +591,105 @@ impl MCPStore {
         {
             // The close is fenced by the claim's revision: a holder that lost
             // its claim cannot overwrite this decision with a tombstone.
-            Ok(Some(_)) => self.backfill_decided_outcome(key, &closed).await,
+            Ok(Some(_)) => {
+                // An unstamped remove_scope closed on a changed premise may be
+                // closing a COMMITTED removal: the definition commit landed
+                // under the parked or dead holder, its committed-sync stamp
+                // never did. Derive the debt from the durable world now — the
+                // very next reseed must see it, not whenever (or whether) the
+                // original holder regains scheduling.
+                if value.get("op").and_then(Value::as_str) == Some("remove_scope")
+                    && value.get("committed_sync").is_none()
+                {
+                    if let (Ok(service_name), Ok(scope)) = (
+                        event_name(value),
+                        serde_json::from_value::<crate::identity::ScopeRef>(
+                            value.get("scope").cloned().unwrap_or(Value::Null),
+                        ),
+                    ) {
+                        self.record_committed_removal_debt(
+                            &service_name,
+                            &scope,
+                            value.get("scope").cloned().unwrap_or(Value::Null),
+                        )
+                        .await;
+                    }
+                }
+                self.backfill_decided_outcome(key, &closed).await
+            }
             Ok(None) => {} // taken over meanwhile; the new holder decides
             Err(error) => {
                 tracing::warn!(
                     "[STORE] service event {key} stale close failed, will retry: {error}"
                 );
             }
+        }
+    }
+
+    /// Durable witness for a committed-but-unsynced scope removal, derived by
+    /// a closer that cannot know the original holder's in-memory stamp: the
+    /// definition descriptor is already gone (the commit's own durable write)
+    /// and the binding counter names the generation that commit deleted.
+    /// Insert-only CAS: an existing record for the same debt stands.
+    pub(crate) async fn record_committed_removal_debt(
+        &self,
+        service_name: &str,
+        scope: &crate::identity::ScopeRef,
+        scope_json: Value,
+    ) {
+        let descriptor_absent = match self.definition_from_kv(service_name).await {
+            Ok(definition) => definition
+                .as_ref()
+                .map(|definition| definition.scopes.descriptor(scope).is_none())
+                .unwrap_or(true),
+            Err(error) => {
+                tracing::warn!(
+                    "[STORE] sync debt for {service_name} {scope:?} skipped, definition unreadable: {error}"
+                );
+                return;
+            }
+        };
+        if !descriptor_absent {
+            // The binding is live again (a successor rebuilt it): its world
+            // is not this debt's business.
+            return;
+        }
+        let scope_tag = match scope {
+            crate::identity::ScopeRef::Store => "store".to_string(),
+            crate::identity::ScopeRef::Agent { agent_id } => format!("agent:{agent_id}"),
+        };
+        let counter_key = format!("{service_name}:{scope_tag}");
+        let deleted_generation = match self
+            .kv()
+            .get_entity(crate::kv::collections::BINDING_GENERATIONS, &counter_key)
+            .await
+        {
+            Ok(Some(value)) => value.get("generation").and_then(Value::as_u64),
+            _ => None,
+        };
+        let Some(deleted_generation) = deleted_generation else {
+            tracing::warn!(
+                "[STORE] sync debt for {service_name} {scope:?} skipped, no binding generation counter"
+            );
+            return;
+        };
+        let debt_key = format!("{service_name}:{scope_tag}:{deleted_generation}:sync-debt");
+        let debt = serde_json::json!({
+            "committed_sync": {
+                "service_name": service_name,
+                "scope": scope_json,
+                "deleted_generation": deleted_generation,
+                "at_unix_ms": chrono::Utc::now().timestamp_millis(),
+            },
+        });
+        if let Err(error) = self
+            .kv()
+            .compare_and_put_entity(SERVICE_SYNC_DEBTS, &debt_key, None, debt)
+            .await
+        {
+            tracing::warn!(
+                "[STORE] service sync debt {debt_key} could not be recorded: {error}"
+            );
         }
     }
 

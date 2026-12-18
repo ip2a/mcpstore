@@ -8073,8 +8073,9 @@ mod scoped_contract {
         faults::MODE.store(0, SeqCst);
 
         // Recovery: once the claim lease lapses, the premise (bindings
-        // unchanged since the claim) no longer holds — close stale, backfill,
-        // clean up. Never re-execute against the new binding.
+        // unchanged since the claim) no longer holds — the holder's rejection
+        // (rejected, never replayed) is resubmitted, backfilled, and cleaned
+        // up. Never re-execute against the new binding.
         let deadline = Instant::now() + Duration::from_secs(13);
         loop {
             let pending = store
@@ -12132,29 +12133,26 @@ mod scoped_contract {
             .is_empty());
         eprintln!("[meishu] B closed the unstamped expired claim before A's stamp");
 
+        // The closer must record the committed-sync debt itself: the seed
+        // must see it even while the original holder is still parked —
+        // scheduling must never decide whether the file echo resurrects.
+        let debts = a
+            .kv()
+            .get_all_entities_async("service_sync_debts")
+            .await
+            .unwrap();
+        assert!(
+            !debts.is_empty(),
+            "the closer must derive and record the committed-sync debt itself, not wait for the parked holder"
+        );
+        eprintln!(
+            "[meishu] durable debts recorded by the closer while A is parked: {}",
+            debts.len()
+        );
+
         faults6::HOLD_UNBIND.store(0, Seq6);
         let reply = task.await.unwrap();
         eprintln!("[meishu] A after stamp CAS loss and file failure: {reply:?}");
-        // The caller's wait already returned, so the runtime only advances
-        // the released holder when this body actually yields: poll for the
-        // durable takeover record with real sleeps.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let debts = loop {
-            let debts = a
-                .kv()
-                .get_all_entities_async("service_sync_debts")
-                .await
-                .unwrap();
-            if !debts.is_empty() {
-                break debts;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the released holder never recorded its durable sync debt"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        eprintln!("[meishu] durable debts after A released: {}", debts.len());
         std::fs::set_permissions(&path, original).unwrap();
         let before = (
             r6_file(&a),
@@ -12172,6 +12170,97 @@ mod scoped_contract {
         );
     }
 
+    /// The crash-window belt: a taker that rewrites the claim on the expired
+    /// lease and dies before any close leaves no closer to derive the debt.
+    /// The dispossessed holder's own durable sync-debt record is then the
+    /// only witness of the committed removal, and the seed must consume it
+    /// instead of resurrecting the file echo.
+    #[tokio::test]
+    async fn dashi_gamma_debt_survives_an_abandoned_claim() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, ns) = r6_setup("casloss-taker").await;
+        let original = r6_freeze(&path);
+        faults6::HOLD_UNBIND.store(1, Seq6);
+        let actor = a.clone();
+        let task = tokio::spawn(async move {
+            actor.remove_service_scope("svc", &store_scope()).await
+        });
+        r6_wait_park().await;
+        assert_eq!(r6_kv(&a).await, None);
+
+        // The taker wins the claim with a raw revision CAS and dies before
+        // any close: nothing will ever derive the debt from a close.
+        let mut events = a
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        if events.len() != 1 {
+            panic!("expected exactly the queued unbind event, got {events:?}");
+        }
+        let (key, value) = events.drain().next().expect("len checked above");
+        let (_, revision) = a
+            .kv()
+            .get_entity_with_revision("service_events", &key)
+            .await
+            .unwrap()
+            .expect("the queued event must still exist");
+        let mut claimed = value.clone();
+        if let Some(object) = claimed.as_object_mut() {
+            object.insert(
+                "claim_unix_ms".to_string(),
+                serde_json::json!(chrono::Utc::now().timestamp_millis()),
+            );
+        }
+        assert!(
+            a.kv()
+                .compare_and_put_entity_revision("service_events", &key, &revision, claimed)
+                .await
+                .unwrap()
+                .is_some(),
+            "the abandoned taker's claim rewrite must land"
+        );
+        eprintln!("[dashi] the taker rewrote the claim and died");
+
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        let reply = task.await.unwrap();
+        eprintln!("[dashi] A after the abandoned-claim stamp CAS loss: {reply:?}");
+        // The caller's wait already returned, so the runtime only advances
+        // the released holder when this body actually yields: poll for the
+        // dispossessed holder's durable debt with real sleeps.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let debts = loop {
+            let debts = a
+                .kv()
+                .get_all_entities_async("service_sync_debts")
+                .await
+                .unwrap();
+            if !debts.is_empty() {
+                break debts;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dispossessed holder never recorded its durable sync debt"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        eprintln!("[dashi] durable debts after A released: {}", debts.len());
+        std::fs::set_permissions(&path, original).unwrap();
+        let before = (
+            r6_file(&a),
+            r6_kv(&a).await,
+            r6_instance(&a, store_scope()).await,
+        );
+        a.load_from_config().await.unwrap();
+        let after = r6_kv(&a).await;
+        eprintln!("[dashi] before reseed={before:?}; after reseed={after:?}");
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (before, after),
+            ((Some(1), None, true), None),
+            "an abandoned claim must not strand the committed removal without its durable debt"
+        );
+    }
 }
 
 async fn first_oauth_connection_returns_auth_required_without_network_retry() {
