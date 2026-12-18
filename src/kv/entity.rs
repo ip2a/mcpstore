@@ -283,6 +283,22 @@ impl KvLayerManager {
     ) -> Result<Option<openkeyv::Revision>> {
         #[cfg(test)]
         if entity_type == "service_events" && self.namespace().starts_with("rr4-") {
+            // Test fault-probe: reject the committed-sync stamp as a
+            // transient store failure, so the regressions can prove the
+            // in-flight event value still carries the committed-pending
+            // debt into its backoff write (rr4-r6-nostamp- namespaces
+            // only; the conditions self-limit once attempts or an
+            // outcome appear on the value).
+            if self.namespace().starts_with("rr4-r6-nostamp-")
+                && value.get("committed_sync").is_some()
+                && value.get("outcome").is_none()
+                && value.get("attempts").is_none()
+            {
+                eprintln!("[rr4] reject committed_sync CAS key={key}");
+                return Err(KvError::Store(
+                    "test fault: committed_sync stamp write failed".into(),
+                ));
+            }
             event_faults::intercept_cas(entity_type, key, &value).await?;
         }
         self.ensure_current_schema().await?;

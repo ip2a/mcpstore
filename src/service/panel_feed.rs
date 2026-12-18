@@ -642,12 +642,26 @@ impl MCPStore {
                 *revision = new_revision;
                 *value = stamped;
             }
-            Ok(None) => tracing::warn!(
-                "[STORE] service event {key} lost its claim before the committed-sync stamp; the sync proceeds best-effort"
-            ),
-            Err(error) => tracing::warn!(
-                "[STORE] service event {key} committed-sync stamp failed: {error}; the sync proceeds best-effort"
-            ),
+            Ok(None) => {
+                tracing::warn!(
+                    "[STORE] service event {key} lost its claim before the committed-sync stamp; the sync proceeds best-effort"
+                );
+                // The queue write lost, but this attempt still owes the sync.
+                // If the sync below fails transiently, the backoff write
+                // serializes THIS in-memory value: without the stamp the next
+                // claim would re-run the business half, deterministically
+                // reject "not declared", and dead-letter with the file sync
+                // still owed. Keep the stamp (revision untouched — the write
+                // did not land) so the debt travels with the event.
+                *value = stamped;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "[STORE] service event {key} committed-sync stamp failed: {error}; the sync proceeds best-effort"
+                );
+                // Same debt-retention as the CAS-loss arm above.
+                *value = stamped;
+            }
         }
     }
 

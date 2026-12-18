@@ -125,6 +125,40 @@ impl MCPStore {
             .clear();
         self.kernel.control.registry.clear().await;
         self.kernel.control.auth.clear_statuses().await;
+        // Committed-pending unbinds whose file/instance sync is still owed:
+        // a remove_scope whose definition commit landed but whose post-commit
+        // writes did not. Re-registering the file's stale echo here would
+        // resurrect the binding at a FRESH generation the queued event can
+        // never clean (its sync is fenced to the deleted generation) — so
+        // scopes whose file generation does not exceed the committed
+        // deletion are stripped from the seed entirely: no allocation, no
+        // instance, no definition entry, and the flushed file drops the
+        // stale echo. The queued event's re-entrant sync finishes the owed
+        // cleanup idempotently; a scope rebuilt AFTER the commit (file
+        // generation beyond it) is a successor and seeds normally.
+        let mut owed: std::collections::HashMap<String, Vec<(crate::identity::ScopeRef, u64)>> =
+            std::collections::HashMap::new();
+        for (_, event) in self
+            .kv()
+            .get_all_entities_async(crate::service::panel_feed::SERVICE_EVENTS)
+            .await?
+        {
+            let Some(stamp) = event.get("committed_sync") else {
+                continue;
+            };
+            let Some(service) = stamp.get("service_name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Ok(scope) = serde_json::from_value::<crate::identity::ScopeRef>(
+                stamp.get("scope").cloned().unwrap_or(Value::Null),
+            ) else {
+                continue;
+            };
+            let Some(generation) = stamp.get("deleted_generation").and_then(Value::as_u64) else {
+                continue;
+            };
+            owed.entry(service.to_string()).or_default().push((scope, generation));
+        }
         // register_configured_definition assigns fresh never-reused
         // generations (and materializes implicit store bindings); the seed
         // must flush those assigned identities back into the file, or the
@@ -132,8 +166,35 @@ impl MCPStore {
         // — the next seed then resurrects the binding from the stale file.
         let mut seeded = config.clone();
         for (service_name, server) in &config.mcp_servers {
+            let mut server = server.clone();
+            if let Some(extension) = server.mcpstore.as_mut() {
+                for (scope, deleted_generation) in
+                    owed.get(service_name).into_iter().flatten()
+                {
+                    let stale = match scope {
+                        crate::identity::ScopeRef::Store => extension
+                            .scopes
+                            .store
+                            .as_ref()
+                            .is_some_and(|d| d.generation <= *deleted_generation),
+                        crate::identity::ScopeRef::Agent { agent_id } => extension
+                            .scopes
+                            .agents
+                            .get(agent_id.as_str())
+                            .is_some_and(|d| d.generation <= *deleted_generation),
+                    };
+                    if stale {
+                        match scope {
+                            crate::identity::ScopeRef::Store => extension.scopes.store = None,
+                            crate::identity::ScopeRef::Agent { agent_id } => {
+                                extension.scopes.agents.remove(agent_id.as_str());
+                            }
+                        }
+                    }
+                }
+            }
             let registered = self
-                .register_configured_definition(service_name, server)
+                .register_configured_definition(service_name, &server)
                 .await?;
             seeded.mcp_servers.insert(service_name.clone(), registered);
         }

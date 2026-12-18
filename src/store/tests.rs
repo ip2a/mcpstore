@@ -11405,6 +11405,156 @@ mod scoped_contract {
             "implicit Store needs identity and durable unbind"
         );
     }
+
+    async fn r6_pending(a: &MCPStore, check: impl Fn(&serde_json::Value) -> bool) -> (String, serde_json::Value) {
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            let queue = a.kv().get_all_entities_async("service_events").await.unwrap();
+            if let Some(pair) = queue.into_iter().find(|(_, v)| check(v)) {
+                return pair;
+            }
+            assert!(Instant::now() < until, "pending state never observed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A remove_scope whose definition commit landed but whose file sync hit
+    /// a transient failure must resume through the committed-sync stamp: the
+    /// backoff value carries the debt (either from the landed stamp write or
+    /// retained in memory when it failed), the resumed claim runs ONLY the
+    /// sync half, and no second unbind is ever executed or dead-lettered.
+    async fn r6_gamma(tag: &str, freeze: bool) {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup(tag).await;
+        let original = freeze.then(|| r6_freeze(&path));
+        let actor = a.clone();
+        let remove = tokio::spawn(async move {
+            actor
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        if let Some(permissions) = original {
+            let (_, q) = r6_pending(&a, |v| {
+                v["attempts"] == 1 && v.get("claim_unix_ms").is_none()
+            })
+            .await;
+            r6_observe(&a, &format!("{tag} backoff")).await;
+            assert!(
+                q["committed_sync"].is_object(),
+                "backoff value must carry the committed-pending debt"
+            );
+            assert_eq!(r6_kv(&a).await, None);
+            assert_eq!(r6_file(&a), Some(1));
+            assert_eq!(faults6::CALLS.load(Seq6), 1);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+        let result = remove.await.unwrap();
+        eprintln!("[dashi] {tag} reply={result:?}");
+        wait_queue_drained(&a, 10).await;
+        r6_observe(&a, &format!("{tag} drained")).await;
+        let final_state = (
+            faults6::CALLS.load(Seq6),
+            r6_file(&a),
+            r6_kv(&a).await,
+            r6_instance(&a, store_scope()).await,
+            a.kv()
+                .get_all_entities_async("service_event_failures")
+                .await
+                .unwrap()
+                .len(),
+        );
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, &format!("{tag} reseed")).await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (final_state, r6_kv(&a).await),
+            ((1, None, None, false, 0), None),
+            "sync must resume without executing a second unbind"
+        );
+        assert!(r6_instance(&a, agent_scope("agent-1")).await);
+    }
+
+    #[tokio::test]
+    async fn dashi_g_resume() {
+        r6_gamma("resume", true).await;
+    }
+
+    #[tokio::test]
+    async fn dashi_g_no_stamp_file_ok() {
+        r6_gamma("nostamp", false).await;
+    }
+
+    #[tokio::test]
+    async fn dashi_g_no_stamp_file_fails() {
+        r6_gamma("nostamp", true).await;
+    }
+
+    fn r6_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// A real control-panel startup (fresh runtime over the same shared
+    /// store) while a committed-pending unbind sits in the queue: the seed
+    /// must NOT re-register the file's stale echo (that would resurrect the
+    /// binding at a fresh generation the queued sync can never clean), and
+    /// the resumed event finishes exactly the owed sync with no second
+    /// business execution.
+    #[test]
+    fn dashi_g_restart_after_real_stamp() {
+        let _guard = super::shared_store_test_guard().blocking_lock();
+        let (path, ns, key) = r6_runtime().block_on(async {
+            let (a, path, ns) = r6_setup("crash").await;
+            faults6::HOLD_UNBIND.store(1, Seq6);
+            let actor = a.clone();
+            tokio::spawn(async move {
+                actor
+                    .remove_service_scope("svc", &store_scope())
+                    .await
+            });
+            r6_wait_park().await;
+            let (key, q) = r6_pending(&a, |v| {
+                v["committed_sync"]["deleted_generation"] == 1
+            })
+            .await;
+            assert!(q.get("claim_unix_ms").is_some());
+            assert_eq!(r6_kv(&a).await, None);
+            assert_eq!(r6_file(&a), Some(1));
+            r6_observe(&a, "crash before runtime destroyed").await;
+            (path, ns, key)
+        });
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        r6_runtime().block_on(async {
+            let b = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+            let before = b
+                .kv()
+                .get_entity("service_events", &key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(before["committed_sync"]["deleted_generation"], 1);
+            assert_eq!(r6_kv(&b).await, None);
+            b.load_from_config().await.unwrap();
+            r6_observe(&b, "crash real startup before lease expiry").await;
+            wait_queue_drained(&b, 12).await;
+            r6_observe(&b, "crash recovered and drained").await;
+            let recovered = (
+                faults6::CALLS.load(Seq6),
+                r6_file(&b),
+                r6_kv(&b).await,
+                r6_instance(&b, store_scope()).await,
+            );
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(
+                recovered,
+                (1, None, None, false),
+                "pending stamp must survive a real control-panel startup"
+            );
+            assert!(r6_instance(&b, agent_scope("agent-1")).await);
+        });
+    }
 }
 
 async fn first_oauth_connection_returns_auth_required_without_network_retry() {
