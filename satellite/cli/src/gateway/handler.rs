@@ -204,6 +204,7 @@ impl GatewayServer {
             caller,
             call_log,
             tool_call_budget: super::tools::GATEWAY_TOOL_CALL_BUDGET,
+            routing_probe_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
@@ -816,6 +817,15 @@ impl ServerHandler for GatewayServer {
             // (override renames and new tools apply on the next call without
             // waiting for an event).
             let resolution = async {
+                // Probe seam: the routing segment's own spend, injected by
+                // tests so budget attribution and the ledger can be observed
+                // dynamically instead of assumed static.
+                let routing_probe_delay = std::time::Duration::from_millis(
+                    self.routing_probe_delay_ms.load(std::sync::atomic::Ordering::SeqCst),
+                );
+                if !routing_probe_delay.is_zero() {
+                    tokio::time::sleep(routing_probe_delay).await;
+                }
                 if session_key.as_deref() != self.session_key.as_deref() {
                     match self.catalog.fresh_bindings(session_key.as_deref()).await {
                         Ok(mut bindings) => bindings.remove(tool_name.as_str()).ok_or_else(|| {
@@ -849,6 +859,7 @@ impl ServerHandler for GatewayServer {
                     // Elapsed: the routing phase alone consumed the shared
                     // budget and nothing was dispatched.
                     Err(_elapsed) => {
+                        call.record.routing_ms = Some(call.started.elapsed().as_millis() as u64);
                         return Ok(llm_error_result(&mcpstore::Error::new(
                             mcpstore::error::FailureCode::CallTimedOut,
                             "gateway tool-call budget expired in the routing phase before the tool was dispatched",
@@ -883,6 +894,9 @@ impl ServerHandler for GatewayServer {
                 let mut client_cancelled_rx = client_cancelled_rx.clone();
                 let already_cancelled = *client_cancelled_rx.borrow();
                 if already_cancelled {
+                    // The cancel landed while the call was still queued:
+                    // record what routing had already spent, dispatch nothing.
+                    call.record.routing_ms = Some(call.started.elapsed().as_millis() as u64);
                     return Ok(llm_error_result(&mcpstore::Error::new(
                         mcpstore::error::FailureCode::CallCancelled,
                         "client cancelled the request; no upstream call was dispatched",

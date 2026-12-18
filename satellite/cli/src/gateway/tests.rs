@@ -54,6 +54,7 @@ mod tests {
             caller: None,
             call_log: GatewayCallLog::new(),
             tool_call_budget: super::super::tools::GATEWAY_TOOL_CALL_BUDGET,
+            routing_probe_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         let catalog = server.catalog_handle();
@@ -426,6 +427,7 @@ mod tests {
             caller: None,
             call_log: GatewayCallLog::new(),
             tool_call_budget: super::super::tools::GATEWAY_TOOL_CALL_BUDGET,
+            routing_probe_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1293,10 +1295,20 @@ mod tests {
     }
 
     /// Mount the shared gateway over a store whose "probe" instance is the
-    /// counting upstream, and return the session plus the upstream witnesses.
+    /// counting upstream, and return the session, the server (for the
+    /// routing-probe seam and the budget), the call log and the upstream
+    /// witnesses.
     async fn gateway_over_counting_upstream(
         budget: std::time::Duration,
-    ) -> (GatewaySession, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        routing_probe_delay: std::time::Duration,
+    ) -> (
+        GatewaySession,
+        GatewayServer,
+        Arc<GatewayCallLog>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+    ) {
         let (upstream_url, started, completed, abandoned) = serve_counting_upstream().await;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -1350,24 +1362,40 @@ mod tests {
             scope: ScopeRef::Store,
             ..Default::default()
         };
+        let call_log = GatewayCallLog::new();
         let mut server =
-            GatewayServer::from_store(Arc::clone(&store), &options, None, GatewayCallLog::new())
+            GatewayServer::from_store(Arc::clone(&store), &options, None, Arc::clone(&call_log))
                 .await
                 .unwrap();
         server.tool_call_budget = budget;
+        server.routing_probe_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(
+            routing_probe_delay.as_millis() as u64,
+        ));
+        let server_handle = server.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = super::super::transport::streamable_http_router(server, "/mcp");
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let session = GatewaySession::open(&format!("http://{addr}/mcp")).await;
-        (session, started, completed, abandoned)
+        (
+            session,
+            server_handle,
+            call_log,
+            started,
+            completed,
+            abandoned,
+        )
     }
 
     #[tokio::test]
     async fn shared_budget_expires_in_the_execution_phase_and_the_next_independent_call_completes()
     {
-        let (mut session, started, completed, abandoned) =
-            gateway_over_counting_upstream(std::time::Duration::from_millis(700)).await;
+        let (mut session, _server, _call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_millis(700),
+                std::time::Duration::ZERO,
+            )
+            .await;
 
         // The 5s tool runs against a 700ms shared budget: the envelope names
         // the execution phase and how much routing spent, and the call is
@@ -1426,8 +1454,12 @@ mod tests {
     async fn client_cancel_abandons_the_dispatch_without_claiming_revocation() {
         // A 10s budget keeps the timeout arm out of the way; the 5s tool
         // stays in flight until the client cancels it.
-        let (mut session, started, completed, abandoned) =
-            gateway_over_counting_upstream(std::time::Duration::from_secs(10)).await;
+        let (mut session, _server, _call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::ZERO,
+            )
+            .await;
 
         let id = session.next_id;
         session.next_id += 1;
@@ -1492,5 +1524,286 @@ mod tests {
         assert_eq!(completed.load(Ordering::SeqCst), 0);
     }
 
+    /// Latest ledger state of the named routed call.
+    fn latest_routed_call(call_log: &GatewayCallLog, name: &str) -> GatewayCallRecord {
+        call_log
+            .snapshot_after(0)
+            .into_iter()
+            .rev()
+            .find(|record| record.name == name)
+            .unwrap_or_else(|| panic!("no routed call recorded for {name}"))
+    }
 
+    /// Milliseconds of routing spend the envelope claims, parsed from the
+    /// "routing took Nms" figure.
+    fn envelope_routing_ms(message: &str) -> u64 {
+        message
+            .split("routing took ")
+            .nth(1)
+            .and_then(|rest| rest.split("ms").next())
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                panic!("envelope must carry a routing millisecond figure: {message}")
+            })
+    }
+
+    /// The routing ledger is dynamic, not a constant zero: with the seam at
+    /// zero it reads ≈0 (the review's observed baseline), an injected routing
+    /// delay drives it up on that call alone, and zeroing it again drops the
+    /// reading back — per-call accounting, never sticky.
+    #[tokio::test]
+    async fn routing_ledger_tracks_the_injected_routing_delay_per_call() {
+        let (mut session, mut server, call_log, _started, _completed, _abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::ZERO,
+            )
+            .await;
+
+        // Baseline: unmodified routing costs ≈0ms and the ledger says so.
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 20 }))
+            .await;
+        assert_eq!(result["isError"], serde_json::Value::Bool(false));
+        assert!(
+            latest_routed_call(&call_log, "counted_write")
+                .routing_ms
+                .unwrap()
+                < 100,
+            "zero-injection routing must read ≈0ms in the ledger",
+        );
+
+        // Inject 400ms into the routing segment: the ledger follows.
+        server.routing_probe_delay_ms.store(400, Ordering::SeqCst);
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 20 }))
+            .await;
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(false),
+            "the injected routing delay must not fail the call: {result}"
+        );
+        let routing_ms = latest_routed_call(&call_log, "counted_write")
+            .routing_ms
+            .unwrap();
+        assert!(
+            routing_ms >= 350,
+            "the injected 400ms routing delay must reach the routing ledger, got {routing_ms}ms"
+        );
+        assert!(
+            routing_ms <= 1500,
+            "the ledger must not overstate the routing spend, got {routing_ms}ms"
+        );
+
+        // Back to zero on the very next call: the reading is per-call.
+        server.routing_probe_delay_ms.store(0, Ordering::SeqCst);
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 20 }))
+            .await;
+        assert_eq!(result["isError"], serde_json::Value::Bool(false));
+        assert!(
+            latest_routed_call(&call_log, "counted_write")
+                .routing_ms
+                .unwrap()
+                < 100,
+            "after the injection is removed the ledger must read ≈0ms again",
+        );
+    }
+
+    /// The execution-phase expiry envelope reports the routing spend it
+    /// inherited from the shared budget: inject 300ms of routing against a
+    /// 700ms budget and the envelope names the execution phase AND a routing
+    /// figure that matches the injection — both segments readable from one
+    /// envelope, matching the ledger's own routing reading.
+    #[tokio::test]
+    async fn execution_phase_envelope_reports_the_routing_spend_of_the_shared_budget() {
+        let (mut session, _server, call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_millis(700),
+                std::time::Duration::from_millis(300),
+            )
+            .await;
+
+        let began = std::time::Instant::now();
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 5000 }))
+            .await;
+        let elapsed = began.elapsed();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_timed_out", "message: {message}");
+        assert!(
+            message.contains("execution phase"),
+            "the envelope must name the phase where the budget ran out: {message}"
+        );
+        let reported = envelope_routing_ms(&message);
+        assert!(
+            reported >= 250,
+            "the injected 300ms routing spend must surface in the envelope: {message}"
+        );
+        assert!(
+            reported <= 550,
+            "the envelope must not overstate the routing spend: {message}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "the budget, not the 5s tool, bounded the call: {elapsed:?}"
+        );
+        let routing_ms = latest_routed_call(&call_log, "counted_write")
+            .routing_ms
+            .unwrap();
+        assert!(
+            routing_ms >= 250 && routing_ms <= 550,
+            "the ledger's routing reading must agree with the envelope: {routing_ms}ms vs {message}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "the call dispatched once before the shared budget expired"
+        );
+
+        // The abandoned dispatch ends bounded, as on every expiry path.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !abandoned.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the abandoned dispatch never reached the upstream as a cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+    }
+
+    /// Routing delay alone exhausts the shared budget: the envelope names the
+    /// routing phase, nothing is dispatched, and the ledger records the
+    /// routing segment as the spender — the budget is attributable to
+    /// routing, not only to execution.
+    #[tokio::test]
+    async fn routing_delay_alone_exhausts_the_shared_budget_before_dispatch() {
+        let (mut session, _server, call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_millis(400),
+                std::time::Duration::from_millis(1200),
+            )
+            .await;
+
+        let began = std::time::Instant::now();
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 20 }))
+            .await;
+        assert!(
+            began.elapsed() >= std::time::Duration::from_millis(380),
+            "the routing segment must spend the budget before the expiry fires: {:?}",
+            began.elapsed()
+        );
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_timed_out", "message: {message}");
+        assert!(
+            message.contains("routing phase before the tool was dispatched"),
+            "the envelope must name the routing phase as the spender: {message}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            0,
+            "a routing-phase expiry dispatches nothing"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        assert!(
+            !abandoned.load(Ordering::SeqCst),
+            "nothing was dispatched, so nothing can be abandoned"
+        );
+        let routing_ms = latest_routed_call(&call_log, "counted_write")
+            .routing_ms
+            .unwrap();
+        assert!(
+            routing_ms >= 350,
+            "the ledger must record the routing segment that spent the budget, got {routing_ms}ms"
+        );
+    }
+
+    /// A cancel that lands while the call is still queued — registered in the
+    /// in-flight registry, routing not yet resolved — dispatches exactly zero
+    /// times: no upstream started, nothing completed, nothing abandoned, and
+    /// the reply is the pre-dispatch cancelled envelope carrying what routing
+    /// had already spent when the cancel was noticed.
+    #[tokio::test]
+    async fn cancel_while_queued_dispatches_zero_times() {
+        let (mut session, _server, call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(2000),
+            )
+            .await;
+
+        let id = session.next_id;
+        session.next_id += 1;
+        let post = session.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 20 } }
+        }));
+        let response = tokio::spawn(async move {
+            post.send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        });
+
+        // The record is published at begin(), before routing resolves: seeing
+        // it means the call is registered and still pre-dispatch. The cancel
+        // then lands inside the 2s routing window with a wide margin.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let queued = call_log
+                .snapshot_after(0)
+                .iter()
+                .any(|record| record.name == "counted_write");
+            if queued {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the queued call never registered in the call log"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        session.cancel(id).await;
+
+        let reply = match tokio::time::timeout(std::time::Duration::from_secs(8), response).await {
+            Ok(reply) => reply.unwrap(),
+            Err(_elapsed) => {
+                panic!(
+                    "no response within 8s of the queued cancel: started={} completed={}",
+                    started.load(Ordering::SeqCst),
+                    completed.load(Ordering::SeqCst),
+                );
+            }
+        };
+        let result = reply["result"].clone();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_cancelled", "message: {message}");
+        assert!(
+            message.contains("no upstream call was dispatched"),
+            "the cancel must land while still queued: {message}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            0,
+            "a queued cancel dispatches exactly zero times"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        assert!(
+            !abandoned.load(Ordering::SeqCst),
+            "nothing was dispatched, so nothing can be abandoned"
+        );
+        let routing_ms = latest_routed_call(&call_log, "counted_write")
+            .routing_ms
+            .unwrap();
+        assert!(
+            routing_ms >= 1000,
+            "routing ran to completion before the queued cancel was checked, ledger must show it: {routing_ms}ms"
+        );
+    }
 }
