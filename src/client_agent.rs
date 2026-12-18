@@ -283,30 +283,42 @@ pub fn ensure_client_agent_binding_checked(
 
 /// A plugin owns only its same-id agent scope, never a shared/custom mount
 /// target from an old ledger. Without a binding, a coincidentally named user
-/// scope is not evidence of ownership. The binding removal is the retry
-/// marker: it lands LAST, so a crash mid-way leaves the binding on disk and
-/// the next uninstall re-runs the (idempotent) scope cleanup and finishes.
-/// The writer lock never spans an await: the scope cleanup yields the
-/// executor (the reset path waits on event consumption), and a blocking
-/// `flock` from a competing writer on the same thread would starve the very
-/// task that has to run to release the lock — so the async cleanup runs
-/// lock-free first, and the lock guards only the synchronous registry edit.
+/// scope is not evidence of ownership.
+fn owns_exclusive_scope(registry: &ClientAgentRegistry, id: &str) -> bool {
+    registry.bindings.get(id).is_some_and(|binding| {
+        binding.agent_id == id
+            && !registry
+                .bindings
+                .iter()
+                .any(|(client, other)| client != id && other.agent_id == binding.agent_id)
+    })
+}
+
+/// Remove the client's binding and, when it solely owned its same-id agent
+/// scope, that scope's data and shell. The ownership decision is made UNDER
+/// the registry lock, against the FINALIZED registry: an in-flight commit
+/// holds this lock until it finishes — including its failure compensation —
+/// so the decision can never act on an uncommitted binding (dash round-16
+/// row: a user shell deleted because a still-open activation's write was
+/// visible) or on a compensation's transient absence (a binding skipped
+/// because the rollback had the file moved aside when the decision read it).
+/// The scope cleanup itself yields the executor (the reset path waits on
+/// event consumption), and a blocking `flock` from a competing writer on
+/// the same thread would starve the very task that has to run to release
+/// the lock — so the async cleanup runs lock-free after the decision, and
+/// the lock guards the synchronous binding removal (the retry marker: it
+/// lands LAST, so a crash mid-way leaves the binding on disk and the next
+/// uninstall re-runs the (idempotent) scope cleanup and finishes).
 pub(crate) async fn delete_client_scope(store: &crate::MCPStore, id: &str) -> Result<()> {
     let path = store
         .config_manager()
         .app_config_path()
         .with_file_name("client-agents.json");
-    let owns_scope = {
-        let registry = load_client_agent_registry(&path)?;
-        registry.bindings.get(id).is_some_and(|binding| {
-            binding.agent_id == id
-                && !registry
-                    .bindings
-                    .iter()
-                    .any(|(client, other)| client != id && other.agent_id == binding.agent_id)
-        })
+    let owns = {
+        let _lock = lock_client_agent_registry(&path)?;
+        owns_exclusive_scope(&load_client_agent_registry(&path)?, id)
     };
-    if owns_scope {
+    if owns {
         let scope = crate::ScopeRef::Agent {
             agent_id: id.to_owned(),
         };
@@ -399,6 +411,70 @@ mod tests {
         let registry = load_client_agent_registry(&target).unwrap();
         assert!(registry.bindings.contains_key("alpha"));
         assert!(registry.bindings.contains_key("beta"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// dashi round-16 P1-2, misdelete row: a delete that decides from a
+    /// lock-free read acts on a commit that is still mid-flight (the user
+    /// shell gets deleted for a binding that never finalized). The decision
+    /// now happens under the registry lock, so it WAITS for the commit —
+    /// and the binding it then sees is real: the sole-owned scope is
+    /// cleaned, not skipped, and not stolen.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_delete_decision_waits_for_the_commit_to_finalize() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let store = crate::MCPStore::setup_with_options(crate::StoreOptions {
+            config_path: Some(dir.join("mcp.json").to_string_lossy().into_owned()),
+            store: Some(crate::JsonStoreConfig::memory()),
+            namespace: Some(uuid::Uuid::new_v4().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let bindings = dir.join("client-agents.json");
+        store
+            .add_service(
+                "shared",
+                serde_json::from_value(serde_json::json!({
+                    "command":"fixture", "_mcpstore": { "scopes": { "store": {}, "agents": { "alpha": {}, "other": {} } } }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let holding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder_flag = std::sync::Arc::clone(&holding);
+        let holder = {
+            let bindings = bindings.clone();
+            std::thread::spawn(move || {
+                // Commit first (this takes and releases the lock itself),
+                // then HOLD the lock to emulate a commit that has not
+                // finalized yet — a second flock on the same thread would
+                // self-conflict, so the hold must come after the write.
+                write_client_agent_binding(&bindings, "alpha", "alpha").unwrap();
+                let lock = lock_client_agent_registry(&bindings).unwrap();
+                holder_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(lock);
+            })
+        };
+        while !holding.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        delete_client_scope(&store, "alpha").await.unwrap();
+        holder.join().unwrap();
+        let registry = load_client_agent_registry(&bindings).unwrap();
+        assert!(
+            registry.bindings.is_empty(),
+            "the finalized binding was removed by the delete"
+        );
+        let scopes = &store.show_config_entry().await.unwrap().mcp_servers["shared"].scopes();
+        assert!(
+            !scopes.agents.contains_key("alpha"),
+            "the sole-owned scope was cleaned, not skipped or stolen"
+        );
+        assert!(scopes.agents.contains_key("other"));
+        assert!(store.find_agent("alpha").await.unwrap().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 
