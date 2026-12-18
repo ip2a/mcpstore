@@ -6953,6 +6953,7 @@ fn fixture_pid(pid_path: &std::path::Path) -> u32 {
         .expect("pid file holds a pid")
 }
 
+#[cfg(unix)]
 async fn pid_gone(pid: u32) -> bool {
     for _ in 0..100 {
         if ps_stat(pid).await.is_none() {
@@ -7412,7 +7413,6 @@ async fn hard_timeout_parks_a_verdict_that_survives_the_runtime() {
     let pid_path_for_r1 = pid_path.clone();
     let namespace_for_r1 = namespace.clone();
     let path_for_r1 = path.clone();
-    let instance_id = store_instance_id("heir");
     std::thread::spawn(move || {
         let rt1 = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -7437,7 +7437,7 @@ async fn hard_timeout_parks_a_verdict_that_survives_the_runtime() {
             // scope, so the guard must arm after the store exists; tasks
             // are dropped, never polled, at runtime shutdown, so nothing
             // can consult the gate after this block returns.
-            let fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+            let _fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
                 store_scope: store.kernel.persistence.kv.injection_scope(),
                 kind: "state",
                 write_type: "service_state",
@@ -7644,6 +7644,7 @@ async fn connect_backfills_the_parked_verdict_before_claiming() {
 /// and surface the ORIGINAL error: registry tool surface restored, tools
 /// relation and entities gone, pool empty, failure recorded in the Tools
 /// phase, and the fixture process reaped.
+#[cfg(unix)]
 async fn assert_commit_fault_rolls_back(
     store: &MCPStore,
     instance_id: InstanceId,

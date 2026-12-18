@@ -171,7 +171,7 @@ impl ServiceStateManager {
         // A duplicate verdict (settled attempt re-delivered) moves nothing:
         // skip the CAS write and the fan-out entirely, the stored state is
         // already the verdict's landing.
-        if !current.apply(event.clone(), now)? {
+        if !current.apply_tracked(event.clone(), now)? {
             return Ok(current);
         }
         // Column creation uses create-if-absent; updates keep CAS.

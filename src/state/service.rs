@@ -334,11 +334,24 @@ impl ServiceState {
         }
     }
 
-    /// Apply one event. `Ok(true)` = the state moved (the caller must
-    /// persist the new version and publish); `Ok(false)` = a duplicate
-    /// verdict for an already-settled attempt — nothing changed, so the
-    /// caller must neither bump the version nor emit an event.
+    /// Apply one event. A duplicate verdict for an already-settled attempt
+    /// is a silent no-op, not an error: external callers cannot observe
+    /// whether the state moved, and the duplicate flag stays internal to
+    /// the crate (see [`Self::apply_tracked`]).
     pub fn apply(
+        &mut self,
+        event: ServiceStateEvent,
+        now: i64,
+    ) -> Result<(), ServiceStateError> {
+        self.apply_tracked(event, now).map(|_| ())
+    }
+
+    /// The tracked form of [`Self::apply`]: `Ok(true)` = the state moved
+    /// (the caller must persist the new version and publish); `Ok(false)` =
+    /// a duplicate verdict for an already-settled attempt — nothing
+    /// changed, so the caller must neither bump the version nor emit an
+    /// event.
+    pub(crate) fn apply_tracked(
         &mut self,
         event: ServiceStateEvent,
         now: i64,
@@ -774,7 +787,7 @@ mod tests {
         let settled_recovery = state.recovery.clone();
 
         let reapplied = state
-            .apply(
+            .apply_tracked(
                 ServiceStateEvent::AttributedAttemptFailed {
                     failure: failure(FailurePhase::Start, false),
                     recovery: RecoveryDecision::Exhausted { attempts: 9 },
@@ -1127,7 +1140,7 @@ mod tests {
         legacy.apply(verdict(), 4).unwrap();
         assert_eq!(legacy.phase, RuntimePhase::Stopped);
         assert_eq!(legacy.connect_attempt, 0);
-        assert!(legacy.apply(verdict(), 5).unwrap(), "legacy verdicts always re-apply");
+        assert!(legacy.apply_tracked(verdict(), 5).unwrap(), "legacy verdicts always re-apply");
 
         // The same payload WITH attribution dedups against itself, pinning
         // that the split variants — not the payload — carry the semantics.
@@ -1142,7 +1155,7 @@ mod tests {
                 connect_attempt: 2,
             }
         };
-        assert!(attributed.apply(attributed_verdict(), 3).unwrap());
-        assert!(!attributed.apply(attributed_verdict(), 4).unwrap());
+        assert!(attributed.apply_tracked(attributed_verdict(), 3).unwrap());
+        assert!(!attributed.apply_tracked(attributed_verdict(), 4).unwrap());
     }
 }
