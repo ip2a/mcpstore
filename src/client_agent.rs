@@ -414,14 +414,14 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// dashi round-16 P1-2, misdelete row: a delete that decides from a
-    /// lock-free read acts on a commit that is still mid-flight (the user
-    /// shell gets deleted for a binding that never finalized). The decision
-    /// now happens under the registry lock, so it WAITS for the commit —
-    /// and the binding it then sees is real: the sole-owned scope is
-    /// cleaned, not skipped, and not stolen.
+    /// dashi round-16 P1-2, miss-shaped cell: the commit writes its binding
+    /// WHILE it holds the lock (emulating `bind_client_entry`'s write phase).
+    /// A delete that decides from a lock-free read starts BEFORE the write
+    /// lands, sees an empty registry, and skips the sole-owned scope's
+    /// cleanup. The decision must wait for the lock — the write has already
+    /// landed by the time it can proceed.
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_delete_decision_waits_for_the_commit_to_finalize() {
+    async fn the_delete_decision_cannot_precede_the_commit_it_must_see() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir(&dir).unwrap();
         let store = crate::MCPStore::setup_with_options(crate::StoreOptions {
@@ -447,14 +447,12 @@ mod tests {
         let holder = {
             let bindings = bindings.clone();
             std::thread::spawn(move || {
-                // Commit first (this takes and releases the lock itself),
-                // then HOLD the lock to emulate a commit that has not
-                // finalized yet — a second flock on the same thread would
-                // self-conflict, so the hold must come after the write.
-                write_client_agent_binding(&bindings, "alpha", "alpha").unwrap();
                 let lock = lock_client_agent_registry(&bindings).unwrap();
                 holder_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(300));
+                let registry = load_client_agent_registry(&bindings).unwrap();
+                write_client_agent_binding_from(&bindings, &registry, "alpha", "alpha", &lock)
+                    .unwrap();
                 drop(lock);
             })
         };
@@ -471,10 +469,79 @@ mod tests {
         let scopes = &store.show_config_entry().await.unwrap().mcp_servers["shared"].scopes();
         assert!(
             !scopes.agents.contains_key("alpha"),
-            "the sole-owned scope was cleaned, not skipped or stolen"
+            "the sole-owned scope was cleaned, not skipped"
         );
         assert!(scopes.agents.contains_key("other"));
         assert!(store.find_agent("alpha").await.unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// dashi round-16 P1-2, misdelete row: a binding written by a commit
+    /// that has NOT finalized (the emulation compensates it away, as a
+    /// failed activation does) grants no ownership. A delete that decided
+    /// from a lock-free read during the flight deleted the pre-existing
+    /// user shell for a binding that never survived; the decision under the
+    /// lock only proceeds after the compensation and sees no binding at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unfinalized_binding_grants_no_ownership() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&dir).unwrap();
+        let store = crate::MCPStore::setup_with_options(crate::StoreOptions {
+            config_path: Some(dir.join("mcp.json").to_string_lossy().into_owned()),
+            store: Some(crate::JsonStoreConfig::memory()),
+            namespace: Some(uuid::Uuid::new_v4().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let bindings = dir.join("client-agents.json");
+        store
+            .add_service(
+                "shared",
+                serde_json::from_value(serde_json::json!({
+                    "command":"fixture", "_mcpstore": { "scopes": { "store": {}, "agents": { "alpha": {}, "other": {} } } }
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let holding = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder_flag = std::sync::Arc::clone(&holding);
+        let holder = {
+            let bindings = bindings.clone();
+            std::thread::spawn(move || {
+                let lock = lock_client_agent_registry(&bindings).unwrap();
+                // The commit's write phase, under its lock.
+                let registry = load_client_agent_registry(&bindings).unwrap();
+                write_client_agent_binding_from(&bindings, &registry, "alpha", "alpha", &lock)
+                    .unwrap();
+                holder_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                // The commit fails and compensates: the pre-commit table is
+                // restored under the same lock (empty here).
+                let fresh = load_client_agent_registry(&bindings).unwrap();
+                let mut restored = fresh.clone();
+                restored.bindings.remove("alpha");
+                let body = serde_json::to_vec_pretty(&restored).unwrap();
+                save_client_agent_registry_bytes(&bindings, &body, &lock).unwrap();
+                drop(lock);
+            })
+        };
+        while !holding.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        delete_client_scope(&store, "alpha").await.unwrap();
+        holder.join().unwrap();
+        let registry = load_client_agent_registry(&bindings).unwrap();
+        assert!(
+            registry.bindings.is_empty(),
+            "the compensated commit leaves no binding"
+        );
+        let scopes = &store.show_config_entry().await.unwrap().mcp_servers["shared"].scopes();
+        assert!(
+            scopes.agents.contains_key("alpha"),
+            "the user shell was NOT deleted for an unfinalized binding"
+        );
+        assert!(scopes.agents.contains_key("other"));
         fs::remove_dir_all(dir).unwrap();
     }
 
