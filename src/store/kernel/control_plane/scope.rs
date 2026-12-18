@@ -44,6 +44,13 @@ impl ControlPlane {
         scope: &ScopeRef,
         mut descriptor: ScopeDescriptor,
     ) -> Result<InstanceId> {
+        // Serial ownership domain: the whole declare mutation (generation
+        // allocation, file save, definition projection, instance registration)
+        // excludes the committed-removal sweep of the same binding, so a
+        // re-declare can never interleave with a teardown between its
+        // ownership proof and its deletes.
+        let binding_lock = self.binding_scope_lock(service_name, scope);
+        let _binding_section = binding_lock.lock().await;
         let instance_id =
             ServiceInstanceKey::new(service_name.to_string(), scope.clone()).instance_id();
 
@@ -547,6 +554,7 @@ impl ControlPlane {
             && !store.namespace().starts_with("rr4-r6-file-")
             && !store.namespace().starts_with("rr4-r6-instance-")
             && !store.namespace().starts_with("rr4-r6-sweep-")
+            && !store.namespace().starts_with("rr4-r6-postgate-")
         {
             crate::kv::entity::event_faults::park_after_definition_commit().await;
         }
@@ -616,6 +624,12 @@ impl ControlPlane {
             // writer already projected the removal and tore down instances.
             None => return Ok(()),
         };
+        // Serial ownership domain (the declare side takes the same mutex): from
+        // here through the sweep the binding's other writer is excluded, so the
+        // proof captured below cannot be interleaved away by a concurrent
+        // re-declare.
+        let binding_lock = self.binding_scope_lock(service_name, scope);
+        let _binding_section = binding_lock.lock().await;
         // The instance entity revision is captured BEFORE the projection
         // CAS so a successor that re-declares and re-projects the same
         // stable instance id flips it: the delete below then refuses and
@@ -673,6 +687,15 @@ impl ControlPlane {
                     .await?
                     .is_some();
                 if !successor_reprojected {
+                    // Test seam: park after the sweep gate passed, before the
+                    // live teardown, so the regression can prove the serial
+                    // binding domain holds the whole sweep: a re-declare
+                    // started here stays parked on the binding mutex until
+                    // this section releases (rr4- namespaces only).
+                    #[cfg(test)]
+                    if store.namespace().starts_with("rr4-r6-postgate-") {
+                        crate::kv::entity::event_faults::park_after_definition_commit().await;
+                    }
                     store.kernel.execution.pool.remove(instance_id).await.ok();
                     store
                         .kernel

@@ -11264,7 +11264,13 @@ mod scoped_contract {
     /// `instance`), a successor patch rebuilds the binding at generation 2 on
     /// every surface while it sits there, and the released holder must leave
     /// the successor's world untouched on all three surfaces.
-    async fn r6_alpha(tag: &str) {
+    ///
+    /// `successor_parks_on_binding_domain`: windows inside the serial binding
+    /// section hold the same mutex the re-declare takes, so the successor's
+    /// patch stays parked until the sweep releases; windows before the
+    /// section (the file stop) let the successor complete inside the park and
+    /// exercise the ownership gates against a finished successor.
+    async fn r6_alpha(tag: &str, successor_parks_on_binding_domain: bool) {
         let _guard = super::shared_store_test_guard().lock().await;
         let (a, path, _) = r6_setup(tag).await;
         faults6::HOLD_UNBIND.store(1, Seq6);
@@ -11277,15 +11283,45 @@ mod scoped_contract {
         r6_wait_park().await;
         assert_eq!(r6_kv(&a).await, None);
         r6_observe(&a, &format!("{tag} parked")).await;
-        a.patch_service_scope_auth("svc", &store_scope(), None, None)
-            .await
-            .unwrap();
-        assert_eq!(r6_kv(&a).await, Some(2));
-        assert_eq!(r6_file(&a), Some(2));
-        assert!(r6_instance(&a, store_scope()).await);
-        r6_observe(&a, &format!("{tag} patch done")).await;
+        let parked_patch = if successor_parks_on_binding_domain {
+            let patcher = a.clone();
+            let patch = tokio::spawn(async move {
+                patcher
+                    .patch_service_scope_auth("svc", &store_scope(), None, None)
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // The holder stripped the gen-1 file entry before parking; a
+            // parked re-declare leaves the file stripped, a completed one
+            // would have re-saved it at generation 2.
+            assert_eq!(
+                r6_file(&a),
+                None,
+                "the re-declare must stay parked on the serial binding domain"
+            );
+            r6_observe(&a, &format!("{tag} patch parked on the binding domain"))
+                .await;
+            Some(patch)
+        } else {
+            a.patch_service_scope_auth("svc", &store_scope(), None, None)
+                .await
+                .unwrap();
+            assert_eq!(r6_kv(&a).await, Some(2));
+            assert_eq!(r6_file(&a), Some(2));
+            assert!(r6_instance(&a, store_scope()).await);
+            r6_observe(&a, &format!("{tag} patch done")).await;
+            None
+        };
         faults6::HOLD_UNBIND.store(0, Seq6);
         eprintln!("[dashi] {tag} unbind result={:?}", remove.await.unwrap());
+        if let Some(patch) = parked_patch {
+            patch.await.unwrap().unwrap();
+            assert_eq!(r6_kv(&a).await, Some(2));
+            assert_eq!(r6_file(&a), Some(2));
+            assert!(r6_instance(&a, store_scope()).await);
+            r6_observe(&a, &format!("{tag} patch landed after release"))
+                .await;
+        }
         wait_queue_drained(&a, 8).await;
         r6_observe(&a, &format!("{tag} drained")).await;
         let before = (
@@ -11308,22 +11344,30 @@ mod scoped_contract {
 
     #[tokio::test]
     async fn dashi_ab_alpha_file() {
-        r6_alpha("file").await;
+        r6_alpha("file", false).await;
     }
 
     #[tokio::test]
     async fn dashi_ab_alpha_instance() {
-        r6_alpha("instance").await;
+        r6_alpha("instance", true).await;
     }
 
-    /// The final sweep is owned only while the instance entity stays
-    /// absent: a successor that re-declares INSIDE the window between the
-    /// conditional instance delete and the sweep re-creates the entity, and
-    /// the sweep (live teardown, tool entities, state, relations) must not
-    /// touch the successor's world.
+    /// The sweep section holds the serial binding domain: a re-declare
+    /// started inside it stays parked on the binding mutex until the sweep
+    /// releases, and its rebuilt world (file, KV definition, store instance,
+    /// sibling agent instance) must be fully intact afterwards.
     #[tokio::test]
     async fn dashi_ab_alpha_sweep() {
-        r6_alpha("sweep").await;
+        r6_alpha("sweep", true).await;
+    }
+
+    /// The sweep gate passing must not end the ownership proof: a re-declare
+    /// started after the gate read is parked on the serial binding domain
+    /// until the whole teardown (live surfaces, projections) has finished,
+    /// and only then rebuilds — every surface of its world must survive.
+    #[tokio::test]
+    async fn dashi_ab_alpha_postgate() {
+        r6_alpha("postgate", true).await;
     }
 
     /// An aborted allocation (generation allocated, durable writes never
@@ -12127,6 +12171,7 @@ mod scoped_contract {
             "a lost committed-sync stamp must not strand the file debt"
         );
     }
+
 }
 
 async fn first_oauth_connection_returns_auth_required_without_network_retry() {

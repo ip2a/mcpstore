@@ -210,6 +210,7 @@ impl MCPStore {
                     auth: auth_coordinator.clone(),
                     state: state_manager,
                     refresh_mutex: tokio::sync::Mutex::new(()),
+                    binding_scope_locks: std::sync::Mutex::new(Default::default()),
                 },
                 execution: ExecutionEngine {
                     pool,
