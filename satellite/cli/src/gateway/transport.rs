@@ -318,6 +318,7 @@ pub(crate) fn streamable_http_router(server: GatewayServer, path: &str) -> axum:
     let caller = server.caller.clone();
     let binding = server.fs_binding();
     let path = normalize_http_path(path);
+    let in_flight = Arc::clone(&server.in_flight);
     let serving = server.clone();
     let service: StreamableHttpService<GatewayServer, LocalSessionManager> =
         StreamableHttpService::new(
@@ -355,6 +356,71 @@ pub(crate) fn streamable_http_router(server: GatewayServer, path: &str) -> axum:
         .layer(axum::middleware::from_fn(move |request, next| {
             fs_binding_guard(binding.clone(), request, next)
         }))
+        .layer(axum::middleware::from_fn(move |request, next| {
+            intercept_client_cancellations(Arc::clone(&in_flight), request, next)
+        }))
+}
+
+/// Client cancellations for the stateless serving: rmcp drops
+/// `notifications/cancelled` POSTs before any handler sees them (each POST
+/// is served statelessly, so there is no cross-request state to correlate
+/// through), and a cancelled call that keeps running is exactly the bug
+/// class RR-04 exists for. This layer intercepts the notification, signals
+/// the matching in-flight call's watch channel (keyed by JSON-RPC request
+/// id, serialized identically on both sides), and answers 202. Everything
+/// else passes through untouched.
+async fn intercept_client_cancellations(
+    in_flight: std::sync::Arc<
+        std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    >,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let request_bytes = match axum::body::to_bytes(body, RELAX_STATELESS_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        // Same rejection rmcp would produce for an oversized body.
+        Err(_) => {
+            use axum::response::IntoResponse;
+            return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+    };
+    let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&request_bytes);
+    let is_cancellation = parsed.as_ref().is_ok_and(|value| {
+        value.get("method").and_then(serde_json::Value::as_str)
+            == Some("notifications/cancelled")
+            && value.get("id").is_none()
+    });
+    if !is_cancellation {
+        return next
+            .run(axum::extract::Request::from_parts(
+                parts,
+                axum::body::Body::from(request_bytes),
+            ))
+            .await;
+    }
+    if let Some(request_id) = parsed
+        .as_ref()
+        .ok()
+        .and_then(|value| value.get("params"))
+        .and_then(|params| params.get("requestId"))
+    {
+        // The handler side keys the registry with this same serialization.
+        let key = serde_json::to_string(request_id).unwrap_or_default();
+        if let Some(sender) = in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+        {
+            sender.send_replace(true);
+        }
+    }
+    // Notifications take no reply beyond the acceptance status.
+    use axum::response::IntoResponse;
+    axum::http::StatusCode::ACCEPTED.into_response()
 }
 
 /// Body size cap for the inclusive-gateway shim; requests larger than this
@@ -901,6 +967,8 @@ mod frame_tests {
             management: std::sync::Arc::new(GatewayManagementTools::default()),
             caller: None,
             call_log: GatewayCallLog::new(),
+            tool_call_budget: super::tools::GATEWAY_TOOL_CALL_BUDGET,
+            in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
 
         assert!(gateway_frame_sink(&server).is_none());

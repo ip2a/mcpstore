@@ -918,6 +918,16 @@ pub(crate) struct GatewayServer {
     /// Caller identity for this mount (`/mcp/<id>` segment); None = generic `/mcp`.
     caller: Option<String>,
     call_log: Arc<GatewayCallLog>,
+    /// One shared budget for a logical tool call: catalog refresh, routing
+    /// and execution spend it together, no phase resets it.
+    tool_call_budget: std::time::Duration,
+    /// Client-cancellation registry for the stateless HTTP serving. rmcp
+    /// drops cancelled-notification POSTs before any handler runs, so the
+    /// router intercepts them and signals the matching call's watch channel,
+    /// keyed by JSON-RPC request id. Server clones share this one Arc.
+    in_flight: Arc<
+        std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    >,
 }
 
 /// Management tool families a mount can expose. Immutable per mount; one Arc
