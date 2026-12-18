@@ -56,6 +56,20 @@ pub(crate) mod event_faults {
         }
     }
 
+    /// Dispossessed-holder barrier: the rejecting holder parks after its
+    /// in-memory decision but before the decision stamp, so the regression
+    /// can let the claim lease lapse, have a second consumer take over and
+    /// close the event, and only then release the dispossessed holder.
+    pub(crate) async fn park_before_decision() {
+        if HOLD_UNBIND.load(SeqCst) == 0 {
+            return;
+        }
+        UNBIND_PARKED.store(1, SeqCst);
+        while HOLD_UNBIND.load(SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Takeover barrier: the unbind holder parks right after its definition
     /// CAS landed so the regression can rebuild the binding inside the window
     /// before the holder's post-commit half runs.
@@ -71,7 +85,7 @@ pub(crate) mod event_faults {
 
     /// Intercept plain puts: dead-letter writes (with the B barrier) and
     /// backfill bookkeeping writes.
-    pub(crate) async fn intercept_put(entity_type: &str, key: &str, value: &Value) -> Result<()> {
+    pub(crate) async fn intercept_put(entity_type: &str, key: &str, _value: &Value) -> Result<()> {
         let mode = MODE.load(SeqCst);
         let (counter, bit) = if entity_type == "service_event_failures" {
             // Barrier: while the probe wants B to hold a stale read, the
@@ -88,11 +102,6 @@ pub(crate) mod event_faults {
                 .expect("B did not read a pending value");
             }
             (&DL, FAIL_DL)
-        } else if entity_type == "service_events"
-            && MODE.load(SeqCst) != 0
-            && value.get("outcome_write_attempts").is_some()
-        {
-            (&BOOK, FAIL_BOOK)
         } else {
             return Ok(());
         };
@@ -109,8 +118,40 @@ pub(crate) mod event_faults {
         Ok(())
     }
 
-    /// Intercept CAS puts: decision stamps (rejected/exhausted).
-    pub(crate) fn intercept_cas(entity_type: &str, key: &str, value: &Value) -> Result<()> {
+    /// Intercept CAS puts: decision stamps (rejected/exhausted). Under the
+    /// two-consumer barrier the decision stamp also waits for B to be HOLDING
+    /// its pre-decision snapshot: the stamp is the first durable step, so the
+    /// barrier must anchor on it (B's delayed read only recognizes undecided
+    /// values).
+    pub(crate) async fn intercept_cas(
+        entity_type: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<()> {
+        // Backfill bookkeeping CAS (checked first: a stamped bookkeeping
+        // value carries the decided `outcome` too).
+        if entity_type == "service_events" && value.get("outcome_write_attempts").is_some() {
+            let injected = MODE.load(SeqCst) & FAIL_BOOK != 0;
+            if injected {
+                let n = BOOK.fetch_add(1, SeqCst) + 1;
+                eprintln!("[rr4] cas bookkeeping {key} n={n} injected=true");
+                return Err(KvError::Store(format!("rr4 injected bookkeeping n={n}")));
+            }
+            return Ok(());
+        }
+        if entity_type == "service_events"
+            && matches!(value["outcome"].as_str(), Some("rejected" | "exhausted"))
+            && MODE.load(SeqCst) & HOLD_B != 0
+            && HELD.load(SeqCst) == 0
+        {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while HELD.load(SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("B did not read a pending value before the decision stamp");
+        }
         if entity_type == "service_events"
             && matches!(value["outcome"].as_str(), Some("rejected" | "exhausted"))
             && MODE.load(SeqCst) & FAIL_STAMP != 0
@@ -242,7 +283,7 @@ impl KvLayerManager {
     ) -> Result<Option<openkeyv::Revision>> {
         #[cfg(test)]
         if entity_type == "service_events" && self.namespace().starts_with("rr4-") {
-            event_faults::intercept_cas(entity_type, key, &value)?;
+            event_faults::intercept_cas(entity_type, key, &value).await?;
         }
         self.ensure_current_schema().await?;
         if !value.is_object() {

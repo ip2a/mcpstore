@@ -354,13 +354,22 @@ impl ControlPlane {
             .await
     }
 
-    pub(crate) async fn apply_remove_service_scope(
+    /// Business half of an unbind: verify the request still owns the binding
+    /// it locked (generation premise) and commit the removal through a
+    /// revision CAS. Returns the generation this commit deleted — the caller
+    /// owes the file/instance sync for exactly that generation and must
+    /// persist that debt BEFORE running
+    /// [`Self::sync_removed_service_scope`], so a crash or a failing sync
+    /// resumes the owed work instead of re-running this half (whose re-read
+    /// would deterministically reject "not declared" with the sync still
+    /// owed — the stale file binding would resurrect on the next seed).
+    pub(crate) async fn commit_remove_service_scope(
         &self,
         store: &MCPStore,
         service_name: &str,
         scope: &ScopeRef,
         premise: Option<&Value>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         #[cfg(test)]
         if store.namespace().starts_with("rr4-") {
             // Test fault-probe: count business unbind invocations so the
@@ -492,7 +501,44 @@ impl ControlPlane {
                 ),
             ));
         }
+        Ok(deleted_generation)
+    }
 
+    /// The re-entrant post-commit half of an unbind: the generation fence,
+    /// the scoped file delete, the projection CAS and the instance teardown.
+    /// Idempotent, and safe to run long after the commit it belongs to: the
+    /// fence re-proves this holder still owns the deleted generation's world,
+    /// and the file write touches only entries still holding exactly that
+    /// generation. Runs both for a fresh commit and for the committed-pending
+    /// resume of an event whose sync failed or whose holder died.
+    pub(crate) async fn sync_removed_service_scope(
+        &self,
+        store: &MCPStore,
+        service_name: &str,
+        scope: &ScopeRef,
+        deleted_generation: u64,
+    ) -> Result<()> {
+        match self
+            .sync_removed_service_scope_inner(store, service_name, scope, deleted_generation)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => Err(Error::new(
+                FailureCode::Internal,
+                format!(
+                    "the committed removal of the {scope:?} binding of service '{service_name}' is still owed its file and instance sync: {error}"
+                ),
+            )),
+        }
+    }
+
+    async fn sync_removed_service_scope_inner(
+        &self,
+        store: &MCPStore,
+        service_name: &str,
+        scope: &ScopeRef,
+        deleted_generation: u64,
+    ) -> Result<()> {
         // Test seam: park after the definition commit, before any post-commit
         // write, so the takeover regressions can rebuild the binding inside
         // this window (rr4- namespaces only; compiled out of production).

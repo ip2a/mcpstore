@@ -507,6 +507,11 @@ impl MCPStore {
         if let Some(claimed_at) = value.get("claim_unix_ms").and_then(Value::as_i64) {
             if chrono::Utc::now().timestamp_millis() >= claimed_at + CLAIM_LEASE_MS
                 && value.get("claim_premise") != Some(&premise)
+                // A committed-pending stamp means the op DID complete its
+                // commit — the premise mismatch is its own doing. The event
+                // must resume the owed sync (the generation fence re-proves
+                // ownership), never close as stale with the sync still owed.
+                && value.get("committed_sync").is_none()
             {
                 self.close_stale_event(key, &value, &revision).await;
                 return;
@@ -601,6 +606,51 @@ impl MCPStore {
         }
     }
 
+    /// Persist the committed-pending stamp of a remove_scope whose definition
+    /// commit just landed, claim-fenced: `service_name` + the event's own raw
+    /// scope value + the deleted generation. The stamp routes every later
+    /// scan to the re-entrant sync ([`Self::committed_sync_of`]) and holds
+    /// the stale-close off — the debt is finished, never re-decided. On CAS
+    /// loss or failure the sync still proceeds this attempt (best effort);
+    /// recovery then owns the outcome exactly as before this stamp existed.
+    async fn stamp_committed_sync(
+        &self,
+        key: &str,
+        revision: &mut Revision,
+        value: &mut Value,
+        service_name: &str,
+        deleted_generation: u64,
+    ) {
+        let mut stamped = value.clone();
+        if let Some(object) = stamped.as_object_mut() {
+            object.insert(
+                "committed_sync".to_string(),
+                serde_json::json!({
+                    "service_name": service_name,
+                    "scope": value.get("scope").cloned().unwrap_or(Value::Null),
+                    "deleted_generation": deleted_generation,
+                    "at_unix_ms": chrono::Utc::now().timestamp_millis(),
+                }),
+            );
+        }
+        match self
+            .kv()
+            .compare_and_put_entity_revision(SERVICE_EVENTS, key, revision, stamped.clone())
+            .await
+        {
+            Ok(Some(new_revision)) => {
+                *revision = new_revision;
+                *value = stamped;
+            }
+            Ok(None) => tracing::warn!(
+                "[STORE] service event {key} lost its claim before the committed-sync stamp; the sync proceeds best-effort"
+            ),
+            Err(error) => tracing::warn!(
+                "[STORE] service event {key} committed-sync stamp failed: {error}; the sync proceeds best-effort"
+            ),
+        }
+    }
+
     /// Fingerprint of the bindings an op actually reads and writes: the
     /// definition revision plus, per declared scope, its descriptor revision
     /// and write generation. A claim stores it; recovery compares it against
@@ -661,7 +711,15 @@ impl MCPStore {
     /// writes lose their CAS and the new holder's premise check owns the
     /// outcome — a lost holder can never overwrite a decision it cannot see.
     async fn execute_claimed_event(&self, key: &str, value: Value, revision: Revision) {
-        match self.apply_service_event_value(&value).await {
+        // Mutable through the op: a remove_scope stamps its committed-pending
+        // state mid-op, and the updated value+revision must flow into the
+        // tombstone and the failure bookkeeping below.
+        let mut value = value;
+        let mut revision = revision;
+        match self
+            .apply_service_event_value(key, &mut revision, &mut value)
+            .await
+        {
             Ok(()) => {
                 // Stamp the success before removing the queue entry: a crash
                 // here leaves a tombstone that the entry check above turns
@@ -772,6 +830,8 @@ impl MCPStore {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let rejection = is_deterministic_rejection(error);
         if rejection || attempts >= EVENT_MAX_ATTEMPTS {
+            #[cfg(test)]
+            crate::kv::entity::event_faults::park_before_decision().await;
             let record = serde_json::json!({
                 "op": op,
                 "service_name": service_name,
@@ -782,10 +842,56 @@ impl MCPStore {
                 "enqueued_unix_ms": enqueued,
                 "finished_unix_ms": now_ms,
             });
-            match self.kv()
-                .put_entity(SERVICE_EVENT_FAILURES, key, record)
+            // The decision is persisted into the queue FIRST, claim-fenced:
+            // only a holder that still owns the execution right may record
+            // the outcome — a holder taken over mid-flight loses this CAS
+            // and exits without ever touching the dead-letter store, so a
+            // dispossessed holder can never overwrite the new holder's
+            // decision. With the decision durable, a failing dead-letter
+            // write can never flip the outcome back to replayable backoff
+            // bookkeeping (whose expiry would re-execute an already-decided
+            // op): the stamped value drives the unbounded, paced backfill,
+            // carrying the reasons, attempts and timestamps decided here —
+            // never re-derived. If even the stamp fails, the claimed value
+            // with its premise remains the durable processing state and
+            // recovery owns the outcome (re-execute on unchanged premise,
+            // stale close otherwise — a rejection decided only in memory is
+            // re-derived safely because the premise is untouched).
+            let mut decided = value.clone();
+            stamp_decided_outcome(
+                &mut decided,
+                if rejection { "rejected" } else { "exhausted" },
+                error.code(),
+                error.message(),
+                attempts,
+                now_ms,
+            );
+            match self
+                .kv()
+                .compare_and_put_entity_revision(SERVICE_EVENTS, key, revision, decided)
                 .await
             {
+                Ok(Some(_)) => {}
+                // The claim was taken over meanwhile: the new holder's
+                // premise check decides; our in-memory decision is dropped,
+                // never written over theirs.
+                Ok(None) => {
+                    tracing::warn!(
+                        "[STORE] service event {key} lost its claim before its decision; the new holder owns the outcome"
+                    );
+                    return;
+                }
+                Err(stamp_error) => {
+                    tracing::warn!(
+                        "[STORE] service event {key} decision stamp failed, the claim premise drives recovery: {stamp_error}"
+                    );
+                    return;
+                }
+            }
+            // Dead-letter record: an existing entity is rewritten only
+            // through its current revision, so a concurrent writer's record
+            // is never clobbered; an absent entity is created.
+            match self.write_event_failure_record(key, &record).await {
                 Ok(()) => {
                     // The record is readable; only now may the event leave
                     // the queue — a waiter that sees the key gone must be
@@ -800,54 +906,14 @@ impl MCPStore {
                             "[STORE] service event {key} closed but still queued: {delete_error}"
                         ),
                     }
-                    return;
                 }
                 Err(record_error) => {
-                    // The reason must be readable before the event leaves the
-                    // queue, but a failed dead-letter write must NOT downgrade
-                    // a decided outcome back to replayable backoff
-                    // bookkeeping — the backoff expiry would re-execute an op
-                    // that was already decided, and re-reading changed state
-                    // could flip the original rejection into a legal removal.
-                    // Stamp the decision into the queued event instead, fenced
-                    // by the claim revision: from here scans only backfill the
-                    // dead letter and clean up, they never re-execute. If even
-                    // the stamp fails, the claimed value with its premise
-                    // remains the durable processing state and recovery owns
-                    // the outcome (re-execute on unchanged premise, stale
-                    // close otherwise — a rejection decided only in memory is
-                    // re-derived safely because the premise is untouched).
                     tracing::warn!(
-                        "[STORE] service event {key} outcome unrecorded, stamping the decision into the queue: {record_error}"
+                        "[STORE] service event {key} decided but its dead-letter record failed, recovery backfills: {record_error}"
                     );
-                    let mut stamped = value.clone();
-                    stamp_decided_outcome(
-                        &mut stamped,
-                        if rejection { "rejected" } else { "exhausted" },
-                        error.code(),
-                        error.message(),
-                        attempts,
-                        now_ms,
-                    );
-                    match self
-                        .kv()
-                        .compare_and_put_entity_revision(SERVICE_EVENTS, key, revision, stamped)
-                        .await
-                    {
-                        Ok(Some(_)) => {}
-                        // The claim was taken over meanwhile: the new holder's
-                        // premise check decides; our in-memory decision is
-                        // dropped, never written over theirs.
-                        Ok(None) => tracing::warn!(
-                            "[STORE] service event {key} lost its claim before the decision stamp"
-                        ),
-                        Err(stamp_error) => tracing::warn!(
-                            "[STORE] service event {key} decision stamp also failed, the claim premise drives recovery: {stamp_error}"
-                        ),
-                    }
-                    return;
                 }
             }
+            return;
         }
         // Transient within budget: keep the event queued; the pending value
         // itself carries the failure so waiters and inspectors see progress.
@@ -929,23 +995,31 @@ impl MCPStore {
                 .and_then(Value::as_i64)
                 .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
         });
-        match self
-            .kv()
-            .put_entity(SERVICE_EVENT_FAILURES, key, record)
-            .await
-        {
+        match self.write_event_failure_record(key, &record).await {
             Ok(()) => self.cleanup_terminal_event(key).await,
             Err(error) => {
                 tracing::warn!(
                     "[STORE] service event {key} decided outcome backfill failed, will retry: {error}"
                 );
-                let mut stamped = value.clone();
-                let writes = stamped
+                // Pace the next attempt on the FRESH queued entity, landed
+                // through a revision CAS: a plain put here would overwrite
+                // whatever landed between this scan's read and this write.
+                let Ok(Some((mut fresh, revision))) = self
+                    .kv()
+                    .get_entity_with_revision(SERVICE_EVENTS, key)
+                    .await
+                else {
+                    tracing::warn!(
+                        "[STORE] service event {key} backfill bookkeeping skipped: the event is gone"
+                    );
+                    return;
+                };
+                let writes = fresh
                     .get("outcome_write_attempts")
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
                     + 1;
-                if let Some(object) = stamped.as_object_mut() {
+                if let Some(object) = fresh.as_object_mut() {
                     object.insert(
                         "outcome_write_attempts".to_string(),
                         serde_json::json!(writes),
@@ -958,18 +1032,65 @@ impl MCPStore {
                         ),
                     );
                 }
-                if let Err(put_error) = self.kv().put_entity(SERVICE_EVENTS, key, stamped).await {
-                    tracing::warn!(
+                match self
+                    .kv()
+                    .compare_and_put_entity_revision(SERVICE_EVENTS, key, &revision, fresh)
+                    .await
+                {
+                    Ok(Some(_)) => {}
+                    Ok(None) => tracing::warn!(
+                        "[STORE] service event {key} backfill bookkeeping lost its CAS; the next scan repaces"
+                    ),
+                    Err(put_error) => tracing::warn!(
                         "[STORE] service event {key} backfill bookkeeping also failed: {put_error}"
-                    );
+                    ),
                 }
             }
         }
     }
 
-    async fn apply_service_event_value(&self, value: &Value) -> Result<()> {
-        let op = value.get("op").and_then(Value::as_str).unwrap_or("");
-        match op {
+    /// Write the dead-letter record without clobbering a decision another
+    /// writer already stored: an existing entity is rewritten only through
+    /// its current revision (a conflict exits — the stored record stands;
+    /// records for one key carry one decision, so concurrent writers here
+    /// are writing the same decided content); an absent entity is created.
+    async fn write_event_failure_record(&self, key: &str, record: &Value) -> Result<()> {
+        match self
+            .kv()
+            .get_entity_with_revision(SERVICE_EVENT_FAILURES, key)
+            .await?
+        {
+            Some((_, revision)) => self
+                .kv()
+                .compare_and_put_entity_revision(
+                    SERVICE_EVENT_FAILURES,
+                    key,
+                    &revision,
+                    record.clone(),
+                )
+                .await
+                .map(|_| ())
+                .map_err(crate::Error::from),
+            None => self
+                .kv()
+                .put_entity(SERVICE_EVENT_FAILURES, key, record.clone())
+                .await
+                .map_err(crate::Error::from),
+        }
+    }
+
+    async fn apply_service_event_value(
+        &self,
+        key: &str,
+        revision: &mut Revision,
+        value: &mut Value,
+    ) -> Result<()> {
+        let op = value
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        match op.as_str() {
             "add" | "update" => {
                 let service_name = event_name(value)?;
                 let config: ServerConfig = event_field(value, "config")?;
@@ -1000,15 +1121,40 @@ impl MCPStore {
                     .await?;
             }
             "remove_scope" => {
-                self.kernel
-                    .control
-                    .apply_remove_service_scope(
-                        self,
-                        event_name(value)?,
-                        &event_field(value, "scope")?,
-                        value.get("claim_premise"),
-                    )
-                    .await?;
+                let service_name = event_name(value)?.to_owned();
+                let scope: ScopeRef = event_field(value, "scope")?;
+                if let Some(generation) = committed_sync_of(value, &service_name, &scope) {
+                    // Committed-pending resume: the definition commit landed
+                    // in an earlier attempt (or under a holder that died
+                    // since); finish exactly the owed file/instance sync.
+                    // Re-running the business half here would deterministically
+                    // reject "not declared" and close the event with the stale
+                    // file binding still able to resurrect on the next seed.
+                    self.kernel
+                        .control
+                        .sync_removed_service_scope(self, &service_name, &scope, generation)
+                        .await?;
+                } else {
+                    let generation = self
+                        .kernel
+                        .control
+                        .commit_remove_service_scope(
+                            self,
+                            &service_name,
+                            &scope,
+                            value.get("claim_premise"),
+                        )
+                        .await?;
+                    // The commit landed: persist the pending-sync debt BEFORE
+                    // syncing, so a crash in between resumes instead of
+                    // resurrecting.
+                    self.stamp_committed_sync(key, revision, value, &service_name, generation)
+                        .await;
+                    self.kernel
+                        .control
+                        .sync_removed_service_scope(self, &service_name, &scope, generation)
+                        .await?;
+                }
             }
             "reset_scope" => {
                 self.kernel
@@ -1047,6 +1193,22 @@ impl MCPStore {
         self.kernel.control.config_manager.save(&stored)?;
         Ok(())
     }
+}
+
+/// The committed-pending stamp of a remove_scope event, when it matches the
+/// event's own target: `Some(deleted_generation)` routes the execution to the
+/// re-entrant sync half. Anything else (absent, another op's residue, a
+/// target that does not match) means no resume — the business half runs.
+fn committed_sync_of(value: &Value, service_name: &str, scope: &ScopeRef) -> Option<u64> {
+    let stamp = value.get("committed_sync")?;
+    let scope_json = serde_json::to_value(scope).ok()?;
+    if stamp.get("service_name").and_then(Value::as_str) != Some(service_name) {
+        return None;
+    }
+    if stamp.get("scope") != Some(&scope_json) {
+        return None;
+    }
+    stamp.get("deleted_generation").and_then(Value::as_u64)
 }
 
 fn event_name(value: &Value) -> Result<&str> {
