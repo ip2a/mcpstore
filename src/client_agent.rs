@@ -89,6 +89,37 @@ pub fn lock_client_agent_registry(registry_path: &Path) -> Result<RegistryLockGu
     Ok(RegistryLockGuard { file, lock_path })
 }
 
+/// Non-blocking variant of [`lock_client_agent_registry`]: `Ok(None)` means
+/// another writer holds the lock RIGHT NOW (the caller learns the fact
+/// without queueing behind it). This is the observable the lock-scope proof
+/// probes: while a commit holds the registry lock across its whole
+/// plan-write-commit-compensate sequence — including every parked test
+/// window inside that span — a competing writer's try must report the lock
+/// as held, not slip in.
+pub fn try_lock_client_agent_registry(registry_path: &Path) -> Result<Option<RegistryLockGuard>> {
+    let lock_path = RegistryLockGuard::lock_path_for(registry_path);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| {
+            Error::new(
+                FailureCode::Internal,
+                format!("Failed to open {}: {error}", lock_path.display()),
+            )
+        })?;
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => Ok(Some(RegistryLockGuard { file, lock_path })),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(Error::new(
+            FailureCode::Internal,
+            format!("Failed to lock {}: {error}", lock_path.display()),
+        )),
+    }
+}
+
 pub fn load_client_agent_registry(path: &Path) -> Result<ClientAgentRegistry> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {

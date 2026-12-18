@@ -1919,6 +1919,8 @@ fn bind_client_entry(
                 true
             }
         };
+    #[cfg(test)]
+    park_before_save(bindings);
     match mcpstore::client_wire::wire_gateway(id, ledger) {
         Ok(entry) => {
             drop_backup(backup.as_ref());
@@ -3241,6 +3243,43 @@ static HOLD_COMPENSATION: std::sync::Mutex<Option<std::path::PathBuf>> =
 #[cfg(test)]
 static COMPENSATION_PARKED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+static HOLD_BEFORE_SAVE: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static BEFORE_SAVE_PARKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test seam: park the commit AFTER its registry write and BEFORE its ledger
+/// save, keyed to ONE fixture path like the compensation seam — the window
+/// where the lock-scope proof probes that the registry lock is still held
+/// (the four shorten-hold mutations release it around the save, and the
+/// probe must catch the lock vacated there).
+#[cfg(test)]
+fn park_before_save(bindings: &std::path::Path) {
+    use std::sync::atomic::Ordering;
+    let held_for_us = |bindings: &std::path::Path| {
+        HOLD_BEFORE_SAVE
+            .lock()
+            .expect("hold mutex")
+            .as_deref()
+            == Some(bindings)
+    };
+    if !held_for_us(bindings) {
+        return;
+    }
+    BEFORE_SAVE_PARKED.store(true, Ordering::SeqCst);
+    if !held_for_us(bindings) {
+        BEFORE_SAVE_PARKED.store(false, Ordering::SeqCst);
+        return;
+    }
+    while held_for_us(bindings) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    BEFORE_SAVE_PARKED.store(false, Ordering::SeqCst);
+}
 
 /// The hold/parked seam state is process-global; the two tests that use the
 /// park seam take this lock for their whole body (through the worker join)
@@ -6289,6 +6328,224 @@ mod tests {
             claimed.1.is_some(),
             "the consumed candidate comes with its exclusive claim handle"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, R17-6: while the commit is parked inside its LEDGER save,
+    /// the registry lock is still HELD — a competing writer's try reports
+    /// the lock as taken, and it is free again only after the commit
+    /// settles. The retired shapes released the lock before the ledger and
+    /// re-acquired it later; this probe catches the vacated lock.
+    #[test]
+    #[cfg(unix)]
+    fn the_commit_holds_the_registry_lock_through_the_ledger_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-scope-ledger-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let ledger = dir.join("ledger.json");
+        // A binding that differs from the client id forces a real write —
+        // the commit sequence with its backup and its registry save.
+        std::fs::write(
+            &bindings,
+            br#"{"bindings":{"alpha":{"agent_id":"legacy-scope","created_at_unix_ms":1}}}"#,
+        )
+        .expect("seed the binding registry");
+        let c_path = std::ffi::CString::new(ledger.as_os_str().as_encoded_bytes())
+            .expect("fifo path");
+        unsafe {
+            assert_eq!(libc::mkfifo(c_path.as_ptr(), 0o600), 0, "mkfifo succeeds");
+        }
+        let worker = std::thread::spawn({
+            let bindings = bindings.clone();
+            let ledger = ledger.clone();
+            move || super::bind_client_entry(&bindings, &ledger, "alpha")
+        });
+        // Rendezvous: the non-blocking writer open retries until the
+        // commit's ledger read actually parks on the fifo.
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut fifo = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&ledger)
+            {
+                Ok(file) => break file,
+                Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the commit never reached its ledger read within 5s"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => panic!("open the ledger fifo for writing: {error}"),
+            }
+        };
+        // THE PROBE: parked inside the ledger save, the commit still holds
+        // the registry lock.
+        match mcpstore::client_agent::try_lock_client_agent_registry(&bindings) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                panic!("the registry lock was vacated while the commit sat in its ledger save")
+            }
+            Err(error) => panic!("the lock probe failed: {error}"),
+        }
+        fifo.write_all(br#"{"entries":[]}"#)
+            .expect("deliver the ledger payload");
+        drop(fifo);
+        let entry = worker
+            .join()
+            .expect("the commit joins")
+            .expect("the commit lands once the ledger save unblocks");
+        assert!(
+            entry.client_id == "alpha",
+            "the commit landed for the seeded client: {entry:?}"
+        );
+        // And the lock is free again only after the commit settles.
+        match mcpstore::client_agent::try_lock_client_agent_registry(&bindings) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the registry lock is still held after the commit settled"),
+            Err(error) => panic!("the release probe failed: {error}"),
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, R17-6: while the commit is parked in its COMPENSATION (the
+    /// ledger save failed and the pre-commit registry is being restored),
+    /// the registry lock is still HELD — the shape that releases before
+    /// compensating lets a competing writer commit into the restore.
+    #[test]
+    fn the_commit_holds_the_registry_lock_through_the_compensation() {
+        let _seam = super::SEAM_WINDOW.lock().expect("seam lock");
+        use std::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-scope-comp-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let ledger = dir.join("ledger.json");
+        std::fs::write(&ledger, br#"{"entries":[]}"#).expect("seed the ledger");
+        std::fs::write(
+            &bindings,
+            br#"{"bindings":{"alpha":{"agent_id":"legacy-scope","created_at_unix_ms":1}}}"#,
+        )
+        .expect("seed the binding registry");
+        // The ledger save fails at its temp path, sending the commit into
+        // its compensation, which parks on the hold seam.
+        std::fs::create_dir_all(ledger.with_extension("mcpstore-tmp"))
+            .expect("poison the ledger temp");
+        *super::HOLD_COMPENSATION.lock().expect("hold mutex") = Some(bindings.clone());
+        let worker = std::thread::spawn({
+            let bindings = bindings.clone();
+            let ledger = ledger.clone();
+            move || super::bind_client_entry(&bindings, &ledger, "alpha")
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !super::COMPENSATION_PARKED.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the commit never reached its parked compensation"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // THE PROBE: parked in the compensation, the commit still holds the
+        // registry lock.
+        match mcpstore::client_agent::try_lock_client_agent_registry(&bindings) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                panic!("the registry lock was vacated while the commit sat in its compensation")
+            }
+            Err(error) => panic!("the lock probe failed: {error}"),
+        }
+        *super::HOLD_COMPENSATION.lock().expect("hold mutex") = None;
+        let error = worker
+            .join()
+            .expect("the commit joins")
+            .expect_err("the poisoned ledger save fails the commit");
+        assert!(
+            error.to_string().contains("Failed to save"),
+            "the commit failed at its ledger save: {error}"
+        );
+        match mcpstore::client_agent::try_lock_client_agent_registry(&bindings) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the registry lock is still held after the compensation"),
+            Err(error) => panic!("the release probe failed: {error}"),
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, R17-6: while the commit is parked BETWEEN its registry
+    /// write and its ledger save, the registry lock is still HELD — the two
+    /// shapes that release-and-reacquire around the write (entry release, or
+    /// save-only holding) vacate the lock exactly here.
+    #[test]
+    fn the_commit_holds_the_registry_lock_between_write_and_ledger_save() {
+        let _seam = super::SEAM_WINDOW.lock().expect("seam lock");
+        use std::sync::atomic::Ordering;
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-scope-presave-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bindings = dir.join("client-agents.json");
+        let ledger = dir.join("ledger.json");
+        std::fs::write(&ledger, br#"{"entries":[]}"#).expect("seed the ledger");
+        std::fs::write(
+            &bindings,
+            br#"{"bindings":{"alpha":{"agent_id":"legacy-scope","created_at_unix_ms":1}}}"#,
+        )
+        .expect("seed the binding registry");
+        *super::HOLD_BEFORE_SAVE.lock().expect("hold mutex") = Some(bindings.clone());
+        let worker = std::thread::spawn({
+            let bindings = bindings.clone();
+            let ledger = ledger.clone();
+            move || super::bind_client_entry(&bindings, &ledger, "alpha")
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !super::BEFORE_SAVE_PARKED.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the commit never reached its pre-save park"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // THE PROBE: parked between the registry write and the ledger save,
+        // the commit still holds the registry lock.
+        match mcpstore::client_agent::try_lock_client_agent_registry(&bindings) {
+            Ok(None) => {}
+            Ok(Some(_)) => panic!(
+                "the registry lock was vacated between the registry write and the ledger save"
+            ),
+            Err(error) => panic!("the lock probe failed: {error}"),
+        }
+        *super::HOLD_BEFORE_SAVE.lock().expect("hold mutex") = None;
+        let entry = worker
+            .join()
+            .expect("the commit joins")
+            .expect("the commit lands once unparked");
+        assert!(
+            entry.client_id == "alpha",
+            "the commit landed for the seeded client: {entry:?}"
+        );
+        match mcpstore::client_agent::try_lock_client_agent_registry(&bindings) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the registry lock is still held after the commit settled"),
+            Err(error) => panic!("the release probe failed: {error}"),
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 
