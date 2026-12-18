@@ -3,7 +3,7 @@ use super::{
     field_validation::validate_allowed,
     health_validation::validate_health_check_config,
     server_validation::validate_server_settings,
-    AppConfig, ConfigError, Result,
+    AppConfig, ConfigError, Result, ToolExecutionConfig,
 };
 
 pub fn validate_app_config(config: &AppConfig) -> Result<()> {
@@ -15,12 +15,28 @@ pub fn validate_app_config(config: &AppConfig) -> Result<()> {
     validate_gateway_config(config, &mut errors);
     validate_health_check_config(&config.health_check, &mut errors);
     validate_diagnostics_config(config, &mut errors);
+    validate_tool_execution_config(&config.tool_execution, &mut errors);
     validate_plugins_config(config, &mut errors);
 
     if !errors.is_empty() {
         return Err(ConfigError::Invalid(errors.join("; ")));
     }
     Ok(())
+}
+
+fn validate_tool_execution_config(config: &ToolExecutionConfig, errors: &mut Vec<String>) {
+    if config.max_in_flight < 1 || config.max_in_flight > 1024 {
+        errors.push(format!(
+            "tool_execution.max_in_flight={} out of range [1, 1024]",
+            config.max_in_flight
+        ));
+    }
+    if config.max_waiting_calls > 10_000 {
+        errors.push(format!(
+            "tool_execution.max_waiting_calls={} out of range [0, 10000]",
+            config.max_waiting_calls
+        ));
+    }
 }
 
 fn validate_plugins_config(config: &AppConfig, errors: &mut Vec<String>) {

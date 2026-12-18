@@ -25,6 +25,8 @@ pub struct AppConfig {
     pub service_defaults: ServiceDefaultsConfig,
     #[serde(default)]
     pub diagnostics: DiagnosticsConfig,
+    #[serde(default)]
+    pub tool_execution: ToolExecutionConfig,
     /// Per-panel placement decisions, data-panel only. Keys are `"{scope}.{service}"`
     /// (e.g. `"agentA.github"`, `"store.context7"`); the only meaningful value is
     /// `"delegate"` (the control panel executes). Missing entries, an absent section or
@@ -49,8 +51,35 @@ impl Default for AppConfig {
             health_check: HealthCheckConfig::default(),
             service_defaults: ServiceDefaultsConfig::default(),
             diagnostics: DiagnosticsConfig::default(),
+            tool_execution: ToolExecutionConfig::default(),
             placement: HashMap::new(),
             plugins: PluginsConfig::default(),
+        }
+    }
+}
+
+/// Per-instance tool-call isolation limits. One instance saturating its own
+/// window must never make callers of other instances wait or fail; beyond the
+/// window plus its wait queue the caller gets an explicit busy result
+/// (`rate_limited`) instead of an unbounded parked future.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolExecutionConfig {
+    /// Tool calls allowed to be in flight at one upstream instance. Calls
+    /// beyond this park (bounded by `max_waiting_calls`) waiting for a slot.
+    #[serde(default = "default_tool_max_in_flight")]
+    pub max_in_flight: usize,
+    /// Callers allowed to wait for an in-flight slot at one instance. A call
+    /// arriving when both limits are full is rejected immediately with
+    /// `rate_limited` instead of queueing.
+    #[serde(default = "default_tool_max_waiting_calls")]
+    pub max_waiting_calls: usize,
+}
+
+impl Default for ToolExecutionConfig {
+    fn default() -> Self {
+        Self {
+            max_in_flight: default_tool_max_in_flight(),
+            max_waiting_calls: default_tool_max_waiting_calls(),
         }
     }
 }

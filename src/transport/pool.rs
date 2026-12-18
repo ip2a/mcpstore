@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::RwLock;
@@ -33,6 +34,105 @@ pub(crate) const CONNECT_MAX_PARALLEL: usize = 4;
 /// recorded as a terminal failure — no eternal `starting`, panel-visible.
 pub(crate) const CONNECT_HARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
+/// Per-instance tool-call window: `max_in_flight` permits bound the calls
+/// actually dispatched upstream, and at most `max_waiting_calls` callers may
+/// park waiting for a permit. A call arriving when both are full is rejected
+/// immediately with `rate_limited` — never queued. A waiter whose future is
+/// dropped (client cancelled, gateway budget expired) releases its queue
+/// slot without ever dispatching.
+///
+/// The window lives in the POOL, not in the connection: admission runs
+/// BEFORE the per-connection mutex is taken, so a parked waiter never holds
+/// that mutex — later callers can still reach the window and observe the
+/// busy rejection instead of queueing invisibly on the connection lock.
+#[derive(Debug)]
+pub(crate) struct CallWindow {
+    permits: Arc<tokio::sync::Semaphore>,
+    waiting: std::sync::atomic::AtomicUsize,
+    max_waiting_calls: usize,
+    max_in_flight: usize,
+}
+
+impl CallWindow {
+    fn new(max_in_flight: usize, max_waiting_calls: usize) -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::const_new(max_in_flight.max(1))),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
+            max_waiting_calls,
+            max_in_flight: max_in_flight.max(1),
+        }
+    }
+
+    /// Admit one tool call: a free permit is taken immediately; otherwise the
+    /// caller joins the bounded wait queue, and past it is rejected busy. The
+    /// returned permit MUST be held until the call's upstream work ends —
+    /// dropping it releases the slot for the next caller.
+    async fn admit(&self, instance_id: InstanceId) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        match self.permits.clone().try_acquire_owned() {
+            Ok(permit) => return Ok(permit),
+            // Closed semaphores never happen: the permit count is fixed at
+            // construction and `close` is never called.
+            Err(tokio::sync::TryAcquireError::Closed) => {}
+            Err(tokio::sync::TryAcquireError::NoPermits) => {}
+        }
+        let ticket = WaitingTicket {
+            window: self,
+            active: true,
+        };
+        let waiting = ticket.slot();
+        if waiting >= self.max_waiting_calls {
+            return Err(Error::new(
+                FailureCode::RateLimited,
+                format!(
+                    "instance {instance_id} is at capacity: {max_in_flight} calls in flight and {waiting} already waiting \
+                     (tool_execution.max_in_flight={max_in_flight}, max_waiting_calls={max_waiting}); \
+                     the call was rejected instead of queueing",
+                    max_in_flight = self.max_in_flight,
+                    max_waiting = self.max_waiting_calls,
+                ),
+            ));
+        }
+        let permit = self.permits.clone().acquire_owned().await;
+        // Drop the ACTIVE ticket in every path from here: a cancelled or
+        // errored acquire never dispatched (slot released), and a successful
+        // acquire left the queue (no longer waiting). The ticket is what
+        // makes the future-cancellation case leak-proof.
+        drop(ticket);
+        permit.map_err(|error| {
+            Error::new(
+                FailureCode::Internal,
+                format!("instance call window closed unexpectedly: {error}"),
+            )
+        })
+    }
+}
+
+/// One parked place in the wait queue. Dropping the ticket — normally, or
+/// because the awaiting future was cancelled — gives the slot back.
+struct WaitingTicket<'a> {
+    window: &'a CallWindow,
+    active: bool,
+}
+
+impl WaitingTicket<'_> {
+    fn slot(&self) -> usize {
+        self.window
+            .waiting
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for WaitingTicket<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.window
+                .waiting
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+
 pub struct ConnectionPool {
     /// One mutex per connection: transport-level awaits (connect, disconnect,
     /// ping) must never serialize unrelated instances. The map lock is only
@@ -57,6 +157,14 @@ pub struct ConnectionPool {
     supervisor: Arc<Mutex<Option<Arc<InstanceSupervisor>>>>,
     stdio_stderr: CoreStdioStderrOptions,
     upstream_frames: CoreFrameCaptureOptions,
+    /// Per-instance tool-call window sizing, applied to every connection this
+    /// pool opens.
+    tool_execution: crate::store::CoreToolExecutionOptions,
+    /// Per-instance tool-call windows (R05-A). Arc-shared like the
+    /// connections map: pool clones dispatch through the same underlying
+    /// connection, so their capacity accounting must be one and the same
+    /// window. The map lock is std and never held across an await.
+    call_windows: Arc<std::sync::Mutex<HashMap<InstanceId, Arc<CallWindow>>>>,
     /// Frame-telemetry sink. None until the host attaches one; read lazily at
     /// connect time so late attachment still covers the next connection.
     frame_telemetry: Arc<std::sync::OnceLock<Option<Arc<dyn crate::telemetry::FrameTelemetry>>>>,
@@ -79,6 +187,8 @@ impl Clone for ConnectionPool {
             supervisor: Arc::clone(&self.supervisor),
             stdio_stderr: self.stdio_stderr.clone(),
             upstream_frames: self.upstream_frames.clone(),
+            tool_execution: self.tool_execution.clone(),
+            call_windows: Arc::clone(&self.call_windows),
             frame_telemetry: Arc::clone(&self.frame_telemetry),
             process_monitor: Arc::clone(&self.process_monitor),
         }
@@ -93,6 +203,7 @@ impl ConnectionPool {
         kv: Arc<KvLayerManager>,
         stdio_stderr: CoreStdioStderrOptions,
         upstream_frames: CoreFrameCaptureOptions,
+        tool_execution: crate::store::CoreToolExecutionOptions,
     ) -> Self {
         Self {
             connections: Arc::new(RwLock::new(HashMap::new())),
@@ -106,6 +217,8 @@ impl ConnectionPool {
             supervisor: Arc::new(Mutex::new(None)),
             stdio_stderr,
             upstream_frames,
+            tool_execution,
+            call_windows: Arc::new(std::sync::Mutex::new(HashMap::new())),
             frame_telemetry: Arc::new(std::sync::OnceLock::new()),
             process_monitor: Arc::new(
                 crate::health::process_monitor::ProcessResourceMonitor::default(),
@@ -140,6 +253,22 @@ impl ConnectionPool {
             .unwrap()
             .entry(instance_id)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// The call window for one instance (created on first use). Shared across
+    /// pool clones — they dispatch through the same underlying connection.
+    fn call_window(&self, instance_id: InstanceId) -> Arc<CallWindow> {
+        self.call_windows
+            .lock()
+            .unwrap()
+            .entry(instance_id)
+            .or_insert_with(|| {
+                Arc::new(CallWindow::new(
+                    self.tool_execution.max_in_flight,
+                    self.tool_execution.max_waiting_calls,
+                ))
+            })
             .clone()
     }
 
@@ -233,6 +362,7 @@ impl ConnectionPool {
     }
 
     pub async fn remove(&self, instance_id: InstanceId) -> Result<()> {
+        self.call_windows.lock().unwrap().remove(&instance_id);
         let conn = self.connections.write().await.remove(&instance_id);
         if let Some(conn) = conn {
             conn.lock().await.disconnect().await.ok();
@@ -386,8 +516,25 @@ impl ConnectionPool {
         options: McpExecutionOptions,
     ) -> Result<McpToolExecutionHandle> {
         let conn = self.connection(instance_id).await?;
-        let conn = conn.lock().await;
-        conn.start_tool_call(tool_name, args, meta, options).await
+        // Admit BEFORE taking the connection mutex (R05-A): a parked waiter
+        // must never hold that mutex, or every later caller would queue on it
+        // without ever reaching the window — the busy rejection would never
+        // be observed. The permit travels on the returned handle and is
+        // released when the handle drops (wait() returns, cancellation,
+        // drop), covering the whole upstream lifetime of the dispatch.
+        let permit = self.call_window(instance_id).admit(instance_id).await?;
+        let dispatch = {
+            let conn = conn.lock().await;
+            conn.start_tool_call(tool_name, args, meta, options).await
+        };
+        match dispatch {
+            Ok(mut handle) => {
+                handle.hold_window_permit(permit);
+                Ok(handle)
+            }
+            // The dispatch never went upstream; release the slot immediately.
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn call_tool(
@@ -692,5 +839,113 @@ impl ConnectionPool {
                     .await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod call_window_tests {
+    use super::*;
+    use crate::identity::ScopeRef;
+    use std::sync::Arc;
+
+    fn test_instance(name: &str) -> InstanceId {
+        crate::identity::ServiceInstanceKey::new(name, ScopeRef::Store).instance_id()
+    }
+
+    fn is_rate_limited(error: &Error) -> bool {
+        error.code() == FailureCode::RateLimited && error.message().contains("at capacity")
+    }
+
+    /// A contended caller past `max_waiting_calls` gets the explicit busy
+    /// result instead of queueing (R05-A). Under the uncapped-window mutation
+    /// this caller would be admitted and the assertion fails.
+    #[tokio::test]
+    async fn window_rejects_callers_beyond_capacity_with_a_busy_result() {
+        let window = Arc::new(CallWindow::new(1, 0));
+        let instance = test_instance("capped");
+
+        let first = window.admit(instance).await.expect("first call admitted");
+        let second = window.admit(instance).await;
+        let error = second.expect_err("caller past 1 in flight + 0 waiting must be rejected");
+        assert!(
+            is_rate_limited(&error),
+            "busy result must be rate_limited and name the capacity, got: {error}"
+        );
+        drop(first);
+        // The freed slot is immediately reusable.
+        let third = window.admit(instance).await.expect("slot is recoverable");
+        drop(third);
+    }
+
+    /// Bounded spin on the window's waiting counter: every settle expectation
+    /// carries a deadline so a counter that never settles fails the probe
+    /// instead of hanging the suite.
+    async fn wait_until_waiting(window: &CallWindow, expected: usize) {
+        tokio::time::timeout(std::time::Duration::from_millis(1000), async {
+            while window.waiting.load(std::sync::atomic::Ordering::SeqCst) != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the waiting counter must settle within 1s");
+    }
+
+    /// A waiter whose future is dropped (client cancel, budget expiry) gives
+    /// its queue slot back without dispatching; the freed slot admits the
+    /// next caller (R05-A). Under the no-decrement mutation the cancelled
+    /// waiter's slot stays occupied: the drain below never settles, and the
+    /// next park-path caller is rejected busy.
+    #[tokio::test]
+    async fn window_waiter_cancellation_recovers_the_queue_slot() {
+        let window = Arc::new(CallWindow::new(1, 1));
+        let instance = test_instance("parked");
+
+        let first = window.admit(instance).await.expect("first call admitted");
+        let parked = {
+            let window = Arc::clone(&window);
+            tokio::spawn(async move { window.admit(instance).await })
+        };
+        // Wait until the second caller is actually parked in the queue.
+        wait_until_waiting(&window, 1).await;
+        let rejected = {
+            let window = Arc::clone(&window);
+            tokio::spawn(async move { window.admit(instance).await })
+        };
+        let rejected = rejected.await.expect("rejection is immediate, not parked");
+        let rejected = rejected.expect_err("caller past 1 in flight + 1 waiting must be rejected");
+        assert!(
+            is_rate_limited(&rejected),
+            "busy result must be rate_limited and name the capacity, got: {rejected}"
+        );
+
+        // Cancel the parked waiter: its future drops, the queue slot frees.
+        parked.abort();
+        wait_until_waiting(&window, 0).await;
+
+        // The freed slot must admit the next caller through the park path:
+        // `first` stays held, so the admit cannot take the fast path.
+        let next = {
+            let window = Arc::clone(&window);
+            tokio::spawn(async move { window.admit(instance).await })
+        };
+        drop(first);
+        let next = tokio::time::timeout(std::time::Duration::from_millis(1000), next)
+            .await
+            .expect("the next caller must park in the freed queue slot, not hang or be rejected")
+            .expect("the parking task must join")
+            .expect("the freed queue slot must admit the next caller");
+        // A following waiter must be able to park in the recovered slot too.
+        let follower = {
+            let window = Arc::clone(&window);
+            tokio::spawn(async move { window.admit(instance).await })
+        };
+        let granted = tokio::time::timeout(std::time::Duration::from_millis(1000), async {
+            drop(next); // free the in-flight slot so the parked follower can be granted
+            follower.await
+        })
+        .await
+        .expect("the follower must park in the recovered slot, not be rejected")
+        .expect("the follower must be granted the recovered slot");
+        drop(granted);
     }
 }
