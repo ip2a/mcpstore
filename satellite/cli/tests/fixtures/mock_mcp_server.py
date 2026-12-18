@@ -8,6 +8,14 @@ mcp = FastMCP("mcpstore-cli-fixture")
 label = os.getenv("MCPSTORE_FIXTURE_LABEL")
 call_log_path = os.getenv("MCPSTORE_FIXTURE_CALL_LOG")
 
+# Presence of this file at process start makes the server exit before the
+# MCP handshake: first connect succeeds while it is absent, and every later
+# respawn (call-triggered reconnect) fails fast — a stable disconnected
+# upstream for mount-lifecycle probes.
+_die_file = os.getenv("MCPSTORE_FIXTURE_DIE_FILE")
+if _die_file and os.path.exists(_die_file):
+    raise SystemExit(9)
+
 
 def labeled(default: str) -> str:
     return f"{label}: {default}" if label else default

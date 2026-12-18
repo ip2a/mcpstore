@@ -3108,6 +3108,369 @@ async fn fs_directory_follows_its_mount_inner() -> TestResult {
     Ok(())
 }
 
+/// Published files keep obeying their mount across lifecycle changes: a
+/// transient disconnect, a refresh that cannot reach the mount, an unbind,
+/// and a mount re-pointed at another scope each leave the directory untouched
+/// and route every call through the bound mount — never to a same-named
+/// instance in another scope, counted by the fixtures' own call logs.
+#[cfg(unix)]
+#[tokio::test]
+async fn fs_executions_obey_the_mount_across_lifecycle_changes() -> TestResult {
+    run_test_with_timeout(
+        "fs_executions_obey_the_mount_across_lifecycle_changes",
+        fs_executions_obey_the_mount_across_lifecycle_changes_inner(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn fs_executions_obey_the_mount_across_lifecycle_changes_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    let store_log = temp_dir.join("store-calls.log");
+    let research_log = temp_dir.join("research-calls.log");
+    let die_flag = temp_dir.join("store-die-flag");
+    let template = ("MCPSTORE_FIXTURE_TEMPLATE", "1".to_string());
+    for (args, step) in [
+        (
+            fixture_add_args(
+                &config_path,
+                "demo",
+                &[
+                    template.clone(),
+                    ("MCPSTORE_FIXTURE_CALL_LOG", store_log.display().to_string()),
+                    ("MCPSTORE_FIXTURE_FS", "1".to_string()),
+                    (
+                        "MCPSTORE_FIXTURE_DIE_FILE",
+                        die_flag.display().to_string(),
+                    ),
+                ],
+            ),
+            "add store demo",
+        ),
+        (
+            fixture_add_agent_args(
+                &config_path,
+                "demo",
+                "research",
+                &[
+                    template.clone(),
+                    ("MCPSTORE_FIXTURE_LABEL", "research".to_string()),
+                    (
+                        "MCPSTORE_FIXTURE_CALL_LOG",
+                        research_log.display().to_string(),
+                    ),
+                ],
+            ),
+            "add research demo",
+        ),
+    ] {
+        assert_success(&run_cli(&args), step);
+    }
+    let daemon = TestDaemon::start(&[
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ])
+    .await?;
+    daemon.connect_service("demo", "scope=store").await?;
+    daemon
+        .connect_service("demo", "scope=agent&agent_id=research")
+        .await?;
+    let port = reserve_local_port();
+    let mount = format!("http://127.0.0.1:{port}/mcp");
+    let gateway_child = spawn_gateway_on(&daemon, port, &[]).await?;
+    let home = temp_dir.join("home");
+    let root = temp_dir.join("lifecycle-fs");
+    let text_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let publish_output = run_fs(
+        &home,
+        &fs_publish_args(&mount, "store", None, &root, None),
+        &[],
+    );
+    assert_success(&publish_output, "publish the store scope");
+
+    // What the two instances were asked, in order: the actual instance count
+    // behind every verdict below.
+    let asked = |log: &Path| -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let entry = root.join("tools/greet");
+    let run = |entry: &Path, args: &[&str]| -> Output {
+        Command::new(entry)
+            .args(args)
+            .current_dir(&temp_dir)
+            .env("HOME", &home)
+            .output()
+            .unwrap_or_else(|cause| panic!("failed to run {}: {cause}", entry.display()))
+    };
+    // Byte-for-byte disk state: no lifecycle change may delete or modify the
+    // published directory behind the user's back.
+    let disk = || -> Vec<(String, Vec<u8>)> {
+        files_under(&root)
+            .into_iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    std::fs::read(root.join(&path)).expect("a published file"),
+                )
+            })
+            .collect()
+    };
+    let baseline = disk();
+
+    // ===== Healthy: one call reaches the store instance, never research. ==
+    let ran = |args: &[&str], log_len_before: usize| {
+        let output = run(&entry, args);
+        assert!(
+            output.status.success() && text_of(&output.stdout) == "Hello, Ann!",
+            "{args:?}: status={}\nstdout=\n{}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        );
+        let store = asked(&store_log);
+        assert_eq!(
+            store.iter().filter(|call| call.as_str() == "tool:greet").count(),
+            log_len_before + 1,
+            "{args:?}: the store instance must answer exactly one more call"
+        );
+    };
+    ran(&["--name=Ann"], 0);
+    assert!(
+        asked(&research_log).is_empty(),
+        "the research instance must never be asked by a store directory"
+    );
+    assert_eq!(disk(), baseline, "a healthy call must not touch the disk");
+
+    // ===== Transient disconnect: the directory stays, the call still goes to
+    // its own mount (no direct service line, no research answer), and the
+    // same entry works again once the service is back. A respawning upstream
+    // would make the call transparently reconnect (the mount is still bound
+    // and the same instance answers), so the probe pins the outage: the
+    // fixture refuses to come back (die file), and the disconnect stays a
+    // real outage. =====
+    let disconnect = reqwest::Client::new()
+        .post(format!(
+            "{}/services/demo/disconnect?scope=store",
+            daemon.core_url()
+        ))
+        .send()
+        .await
+        .map_err(|error| format!("disconnect failed: {error}"))?;
+    assert!(
+        disconnect.status().is_success(),
+        "disconnect rejected: {}",
+        disconnect.text().await.unwrap_or_default()
+    );
+    std::fs::write(&die_flag, b"die").map_err(|error| format!("touch die flag: {error}"))?;
+    let store_calls_after_disconnect = asked(&store_log).len();
+    let disconnected = run(&entry, &["--name=Ann"]);
+    assert!(
+        !disconnected.status.success(),
+        "a disconnected mount must not answer success: {}",
+        text_of(&disconnected.stdout)
+    );
+    let disconnected_error = text_of(&disconnected.stderr);
+    // The mount refuses out of its own surface: either the live catalog has
+    // already dropped the tool (unknown-tool answer) or the call raced the
+    // invalidation and the funnel answered the failed reconnect (transient
+    // envelope). Both say "not available right now" from the bound mount;
+    // neither is a success, a direct service line or another scope's answer.
+    let combined = format!("{}{disconnected_error}", text_of(&disconnected.stdout));
+    let transient_envelope = serde_json::from_str::<serde_json::Value>(
+        text_of(&disconnected.stdout).trim(),
+    )
+    .ok()
+    .and_then(|result| {
+        result["content"][0]["text"]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+    })
+    .map(|envelope| {
+        matches!(
+            envelope["code"].as_str().unwrap_or_default(),
+            "not_connected"
+                | "connection_spawn_failed"
+                | "connection_refused"
+                | "connection_timed_out"
+                | "connection_closed"
+                | "handshake_failed"
+                | "handshake_rejected"
+                | "handshake_uncorrelated"
+                | "service_unavailable"
+        )
+    })
+    .unwrap_or(false);
+    assert!(
+        combined.contains("Unknown tool") || transient_envelope,
+        "the disconnected entry must refuse with the mount's own answer (unknown-tool or \
+         transient envelope), got: {combined}"
+    );
+    eprintln!("[probe] invoke during disconnect: {combined}");
+    assert_eq!(
+        asked(&store_log).len(),
+        store_calls_after_disconnect,
+        "the failed call must not reach the service behind the gateway"
+    );
+    assert!(
+        asked(&research_log).is_empty(),
+        "the disconnected call must never fall through to the research instance"
+    );
+    assert_eq!(disk(), baseline, "a transient disconnect must not touch the disk");
+    std::fs::remove_file(&die_flag).map_err(|error| format!("clear die flag: {error}"))?;
+    daemon.connect_service("demo", "scope=store").await?;
+    ran(&["--name=Ann"], asked(&store_log).len() - 1);
+    assert_eq!(disk(), baseline, "a reconnect must not touch the disk");
+
+    // ===== Refresh that cannot reach the mount: the complete old generation
+    // stays on disk, generation unchanged; recovery switches exactly once to
+    // the complete new generation, with no mixed files and no research
+    // content attributed to the store directory. =====
+    let _ = gateway_child.shutdown().await;
+    let refresh = || {
+        run_fs(
+            &home,
+            &[
+                "refresh".to_string(),
+                "--root".to_string(),
+                root.display().to_string(),
+            ],
+            &[],
+        )
+    };
+    let failed_refresh = refresh();
+    assert!(
+        !failed_refresh.status.success(),
+        "refresh without the mount must fail: {}",
+        text_of(&failed_refresh.stdout)
+    );
+    eprintln!(
+        "[probe] refresh failure: {}",
+        text_of(&failed_refresh.stderr)
+    );
+    assert_eq!(disk(), baseline, "a failed refresh must not touch the disk");
+    let manifest: serde_json::Value = serde_json::from_str(&published_text(
+        &root,
+        ".mcpstore/fs.json",
+    ))?;
+    assert_eq!(manifest["generation"], 1, "the old generation must stay");
+
+    let recovered_child = spawn_gateway_on(&daemon, port, &[]).await?;
+    let refreshed = refresh();
+    assert_success(&refreshed, "refresh after recovery");
+    assert!(
+        text_of(&refreshed.stdout).contains("generation 2"),
+        "{}",
+        text_of(&refreshed.stdout)
+    );
+    // The switch is complete: same tree shape, every entry byte-identical,
+    // and only the manifest carries the new generation.
+    assert_eq!(
+        files_under(&root),
+        baseline.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(),
+        "the recovered generation must have the same tree shape"
+    );
+    for (path, bytes) in &baseline {
+        if path == ".mcpstore/fs.json" {
+            continue;
+        }
+        assert_eq!(
+            std::fs::read(root.join(path)).expect("a recovered entry"),
+            *bytes,
+            "{path}: the recovered generation must carry the same bytes"
+        );
+    }
+    let refreshed_manifest: serde_json::Value =
+        serde_json::from_str(&published_text(&root, ".mcpstore/fs.json"))?;
+    assert_eq!(refreshed_manifest["generation"], 2);
+    // From here the disk baseline is the recovered generation: the lifecycle
+    // changes below may not move it either.
+    let baseline = disk();
+    for path in files_under(&root) {
+        if path.ends_with(".json") && path.contains("prompts") {
+            let bytes = std::fs::read(root.join(&path))?;
+            assert!(
+                !bytes.windows("research:".len()).any(|w| w == b"research:"),
+                "{path}: store directory must not carry research-attributed content"
+            );
+        }
+    }
+    assert!(
+        asked(&research_log).is_empty(),
+        "a store refresh must not read the research instance"
+    );
+
+    // ===== Unbind: the old script's tool is gone from the mount, the script
+    // refuses, and neither instance is called — the same-named research
+    // instance least of all. =====
+    let unbind = reqwest::Client::new()
+        .delete(format!(
+            "{}/services/demo/scopes/store",
+            daemon.core_url()
+        ))
+        .send()
+        .await
+        .map_err(|error| format!("unbind failed: {error}"))?;
+    assert!(
+        unbind.status().is_success(),
+        "unbind rejected: {}",
+        unbind.text().await.unwrap_or_default()
+    );
+    let store_calls_after_unbind = asked(&store_log).len();
+    let unbound = run(&entry, &["--name=Ann"]);
+    assert!(
+        !unbound.status.success(),
+        "an unbound tool must refuse, got: {}",
+        text_of(&unbound.stdout)
+    );
+    let unbound_error = text_of(&unbound.stderr);
+    eprintln!("[probe] invoke after unbind: {unbound_error}");
+    assert_eq!(
+        asked(&store_log).len(),
+        store_calls_after_unbind,
+        "the refused call must not reach the unbound instance"
+    );
+    assert!(
+        asked(&research_log).is_empty(),
+        "the refused call must not mis-call the same-named research instance"
+    );
+    assert_eq!(disk(), baseline, "an unbind must not touch the disk");
+
+    // ===== Mount re-pointed at another scope: the directory's own surface
+    // assertion refuses the call without reaching the research instance. ===
+    let _ = recovered_child.shutdown().await;
+    let research_child = spawn_gateway_on(
+        &daemon,
+        port,
+        &[
+            "--scope".to_string(),
+            "agent".to_string(),
+            "--agent".to_string(),
+            "research".to_string(),
+        ],
+    )
+    .await?;
+    let re_pointed = run(&entry, &["--name=Ann"]);
+    assert!(
+        !re_pointed.status.success(),
+        "a re-pointed mount must refuse, got: {}",
+        text_of(&re_pointed.stdout)
+    );
+    let re_pointed_error = text_of(&re_pointed.stderr);
+    eprintln!("[probe] invoke against re-pointed mount: {re_pointed_error}");
+    assert!(
+        asked(&research_log).is_empty(),
+        "the re-pointed call must not mis-call the research instance"
+    );
+    assert_eq!(disk(), baseline, "a re-pointed mount must not touch the disk");
+    let _ = research_child.shutdown().await;
+    Ok(())
+}
+
 /// Run `mcpstore fs` as `run_fs` does, with `stdin` piped into it.
 #[cfg(unix)]
 fn run_fs_with_stdin(home: &Path, args: &[String], env: &[(&str, String)], stdin: &[u8]) -> Output {
