@@ -14424,6 +14424,123 @@ mod connect_boundary_adoptions {
         );
     }
 
+    /// The reload's rebuilt pool entry claims a fresh attempt number: an
+    /// in-flight attempt's hard-timeout boundary (its epoch re-read after
+    /// a pause names the reload's new generation) must never be able to
+    /// prove the new entry its own and reap it.
+    #[tokio::test]
+    async fn a_reloads_rebuilt_entry_is_not_reapable_by_the_in_flight_attempt() {
+        let (store, dir) = store_with_hard_budget("reload-stamp", 30);
+        let id = store_instance_id("reloadstamp");
+        store
+            .add_service(
+                "reloadstamp",
+                execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+            )
+            .await
+            .unwrap();
+        // Attempt 1 claimed; the rebuilt entry must not carry its number,
+        // and the reload must not shift the attempt numbering.
+        assert_eq!(store.kernel.execution.pool.claim_connect_attempt(id, 0), 1);
+        store.load_from_db().await.unwrap();
+        let stamp = store.kernel.execution.pool.current_entry_attempt(id);
+        let epoch = store.kernel.execution.pool.current_connection_epoch(id);
+        std::fs::remove_dir_all(dir).ok();
+        assert_ne!(
+            stamp,
+            Some(1),
+            "the reload must not stamp the rebuilt entry with the in-flight attempt number (stamp={stamp:?}, epoch={epoch:?})"
+        );
+        assert_eq!(
+            store.kernel.execution.pool.connect_attempt(id),
+            1,
+            "the reload must not advance the attempt counter"
+        );
+        // And with the entry stamped above, attempt 1's boundary —
+        // carrying the re-read epoch — must withdraw.
+        assert!(
+            !store
+                .kernel
+                .execution
+                .pool
+                .remove_if_current_generation_is(id, epoch.unwrap(), 1)
+                .await,
+            "attempt 1's boundary must not reap the reload-installed entry"
+        );
+    }
+
+    /// An old verdict parked before a restart cannot revive on a reused
+    /// attempt number: the fresh pool counts from zero, but the connect's
+    /// claim floor rises above every parked berth — the new incarnation's
+    /// attempt is strictly newer than anything the previous life parked,
+    /// so the old berth can only ever be refused as stale, never
+    /// adjudicate the healthy connection it never saw.
+    #[tokio::test]
+    async fn meishu_parked_verdict_cannot_revive_on_a_reused_attempt() {
+        let (old, old_dir) = store_with_hard_budget("verdict-old-runtime", 10);
+        let id = store_instance_id("restartverdict");
+        old.add_service(
+            "restartverdict",
+            execution_stdio_config_with_pid(&old_dir.join("pid"), &[]),
+        )
+        .await
+        .unwrap();
+        old.park_pending_connect_verdict(
+            id,
+            &crate::error::Error::new(
+                crate::error::FailureCode::ConnectionTimedOut,
+                "verdict from before restart",
+            ),
+            crate::state::FailurePhase::Start,
+            1,
+        )
+        .await
+        .unwrap();
+
+        let (store, dir) = store_with_hard_budget("verdict-new-runtime", 10);
+        copy_cache_snapshot(&old, &store).await;
+        store.load_from_db().await.unwrap();
+        let mut pristine = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        pristine.version = 1;
+        pristine.connect_attempt = 0;
+        store
+            .kv()
+            .put_state(
+                "service_state",
+                &format!("{id}@control"),
+                serde_json::to_value(pristine).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.kernel.execution.pool.connect_attempt(id), 0);
+        store.connect_service(id).await.unwrap();
+        let running = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        assert_eq!(running.phase, crate::state::RuntimePhase::Running);
+        assert_eq!(
+            running.connect_attempt, 2,
+            "the claim must rise above the parked attempt 1"
+        );
+
+        store.backfill_pending_connect_verdicts().await.unwrap();
+        let after = store.kernel.control.state.get(id).await.unwrap().unwrap();
+        let berth = store
+            .kv()
+            .get_entity("connect_verdicts", &format!("{id}:1@control"))
+            .await
+            .unwrap();
+        store.disconnect_service(id).await.ok();
+        std::fs::remove_dir_all(old_dir).ok();
+        std::fs::remove_dir_all(dir).ok();
+        assert!(
+            after.phase == crate::state::RuntimePhase::Running && after.failure.is_none(),
+            "the old verdict rewrote the healthy reused attempt: {after:?}"
+        );
+        assert!(
+            berth.is_none(),
+            "the stale pre-restart berth must be retired, still parked: {berth:?}"
+        );
+    }
+
     /// The slow undo must outlive the returning runtime: the commit
     /// rollback owner is an OS thread with its own runtime, so a caller
     /// that receives the error and drops its runtime cannot drop the

@@ -1470,9 +1470,15 @@ impl MCPStore {
             .await?
             .map(|state| state.connect_attempt)
             .unwrap_or(0);
+        // A verdict parked for a previous incarnation keeps its number
+        // durably; a fresh pool after a restart counts from zero. The
+        // claim floor rises above every parked berth so a reused number
+        // can never let an old verdict adjudicate a connection it never
+        // saw.
+        let parked_floor = self.max_parked_verdict_attempt(instance_id).await?;
         attempt.claim(self.kernel.execution.pool.claim_connect_attempt(
             instance_id,
-            persisted_attempt,
+            persisted_attempt.max(parked_floor),
         ));
         let lifecycle_phase = if automatic_retry {
             crate::state::FailurePhase::Recovery

@@ -247,6 +247,47 @@ impl MCPStore {
         Ok(())
     }
 
+    /// The highest attempt number any parked verdict for this instance
+    /// carries. A fresh connect's claim floor takes this into account, so
+    /// a verdict parked before a restart can never share its number with
+    /// the new incarnation's attempt — the number reuse that would let
+    /// the old verdict adjudicate a healthy connection it never saw.
+    /// Bounded by the verdict op window: a store wedged at this read
+    /// fails the connect loudly instead of silently reusing a parked
+    /// number.
+    pub(crate) async fn max_parked_verdict_attempt(&self, instance_id: InstanceId) -> Result<u64> {
+        let parked = match tokio::time::timeout(
+            VERDICT_OP_WINDOW,
+            self.kernel
+                .persistence
+                .kv
+                .get_all_entities(CONNECT_VERDICT_ENTITY),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_elapsed) => {
+                return Err(crate::error::Error::new(
+                    crate::error::FailureCode::Internal,
+                    "parked verdict attempt scan exceeded its window; refusing to reuse a parked attempt number",
+                ));
+            }
+        };
+        let prefix = format!("{instance_id}:");
+        Ok(parked
+            .keys()
+            .filter(|key| key.starts_with(&prefix))
+            .filter_map(|key| {
+                key[prefix.len()..]
+                    .split('@')
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .max()
+            .unwrap_or(0))
+    }
+
     pub(crate) async fn clear_pending_connect_verdict(
         &self,
         instance_id: InstanceId,
