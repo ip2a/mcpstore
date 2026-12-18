@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 use crate::config::McpStoreExtension;
+use crate::kv::models::ServiceDefinitionEntity;
 use crate::store::prelude::*;
 
 impl MCPStore {
@@ -239,11 +240,16 @@ impl MCPStore {
         Ok(())
     }
 
+    /// Registers the definition and its instances, assigning every declared
+    /// scope a server-side binding identity. Returns the identity-assigned
+    /// config: callers that persist the config elsewhere (the mcp.json file
+    /// sync) must use it, so every persisted surface carries the same
+    /// generation the KV definition committed.
     pub(crate) async fn register_configured_definition(
         &self,
         service_name: &str,
         config: &ServerConfig,
-    ) -> Result<()> {
+    ) -> Result<ServerConfig> {
         let now = chrono::Utc::now().timestamp();
         let scopes = config.scopes();
         let existing_instances = self
@@ -256,7 +262,29 @@ impl MCPStore {
             .filter(|instance| instance.service_name == service_name)
             .map(|instance| (instance.instance_id, instance))
             .collect::<std::collections::HashMap<_, _>>();
-        self.sync_definition_projection(service_name, config, now)
+        // Server-assigned binding identity: every (re)write of a binding
+        // through this funnel (add, import, seed, reset-rebuild) takes a
+        // fresh never-reused generation from the shared counter — the same
+        // write-epoch semantics as the declare path — so a definition is
+        // never committed with the schema-default generation 0 that a stale
+        // queued unbind (premise 0) could match. Descriptors arriving with
+        // the event carry whatever generation the caller echoed back
+        // (usually 0: the field is omitted on the wire); it is never
+        // trusted here.
+        let mut config = config.clone();
+        if let Some(extension) = config.mcpstore.as_mut() {
+            for scope in scopes.scopes() {
+                let Some(descriptor) = extension.scopes.descriptor_mut(&scope) else {
+                    continue;
+                };
+                descriptor.generation = self
+                    .kernel
+                    .control
+                    .next_binding_generation(self, service_name, &scope)
+                    .await?;
+            }
+        }
+        self.sync_definition_projection(service_name, &config, now)
             .await?;
 
         let mut declared_instance_ids = std::collections::HashSet::new();
@@ -347,7 +375,7 @@ impl MCPStore {
             self.kernel.control.auth.remove_status(instance_id).await;
             self.remove_instance_projection(instance_id).await?;
         }
-        Ok(())
+        Ok(config)
     }
 
     pub(crate) async fn sync_definition_projection(
@@ -384,6 +412,68 @@ impl MCPStore {
             .register_definition(definition.clone())
             .await;
         self.upsert_definition_projection(&definition).await
+    }
+
+    /// Same projection as [`Self::sync_definition_projection`], but the KV
+    /// entity lands through a revision CAS against `expected_revision` and
+    /// the in-memory registry is only refreshed when the write landed.
+    /// `Ok(false)` means another writer rewrote the definition entity in
+    /// between: their state is newer, and this caller must not clobber it —
+    /// the caller treats it as having lost ownership of the definition.
+    pub(crate) async fn sync_definition_projection_if_unchanged(
+        &self,
+        service_name: &str,
+        config: &ServerConfig,
+        now: i64,
+        expected_revision: &openkeyv::Revision,
+    ) -> Result<bool> {
+        let extension = config.mcpstore.as_ref();
+        let added_time = self
+            .kernel
+            .control
+            .registry
+            .find_definition(service_name)
+            .await
+            .map(|definition| definition.added_time)
+            .unwrap_or(now);
+        let definition = ServiceDefinition {
+            service_name: service_name.to_string(),
+            base_config: config.base_config(),
+            scopes: config.scopes(),
+            lifecycle: extension.and_then(|value| value.lifecycle.clone()),
+            handshake_mode: extension.and_then(|value| value.handshake_mode),
+            protocol_version: extension.and_then(|value| value.protocol_version.clone()),
+            base_revision: config.definition_revision(),
+            metadata: extension
+                .map(|value| value.extra.clone())
+                .unwrap_or_default(),
+            added_time,
+        };
+        let entity = ServiceDefinitionEntity::from(&definition);
+        match self
+            .kernel
+            .persistence
+            .kv
+            .compare_and_put_entity_revision(
+                "service_definitions",
+                service_name,
+                expected_revision,
+                serde_json::to_value(entity).unwrap_or_default(),
+            )
+            .await
+        {
+            Ok(Some(_)) => {
+                self.kernel
+                    .control
+                    .registry
+                    .register_definition(definition)
+                    .await;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(crate::kv::KvError::Conflict(_)) => Ok(false),
+            Err(error) => Err(Error::from(error)),
+        }
     }
 
     pub(crate) fn server_config_from_definition(

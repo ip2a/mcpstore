@@ -355,6 +355,13 @@ impl ScopeDeclarations {
         }
     }
 
+    pub fn descriptor_mut(&mut self, scope: &ScopeRef) -> Option<&mut ScopeDescriptor> {
+        match scope {
+            ScopeRef::Store => self.store.as_mut(),
+            ScopeRef::Agent { agent_id } => self.agents.get_mut(agent_id),
+        }
+    }
+
     pub fn scopes(&self) -> Vec<ScopeRef> {
         let mut scopes = Vec::with_capacity(self.agents.len() + usize::from(self.store.is_some()));
         if self.store.is_some() {

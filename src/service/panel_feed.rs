@@ -973,11 +973,12 @@ impl MCPStore {
             "add" | "update" => {
                 let service_name = event_name(value)?;
                 let config: ServerConfig = event_field(value, "config")?;
-                self.register_configured_definition(service_name, &config)
+                let assigned = self
+                    .register_configured_definition(service_name, &config)
                     .await?;
                 self.connect_desired_running_instances(Some(service_name))
                     .await;
-                self.sync_mcp_json(service_name, Some(&config))?;
+                self.sync_mcp_json(service_name, Some(&assigned))?;
             }
             "remove" => {
                 let service_name = event_name(value)?;

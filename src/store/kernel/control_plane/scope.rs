@@ -175,7 +175,7 @@ impl ControlPlane {
     /// counter survives reset — it is execution metadata, not user state —
     /// so a generation value is never reused across delete, rebuild or
     /// restart, which is the property a queued unbind's fence relies on.
-    async fn next_binding_generation(
+    pub(crate) async fn next_binding_generation(
         &self,
         store: &MCPStore,
         service_name: &str,
@@ -214,11 +214,33 @@ impl ControlPlane {
                         ),
                     )
                 })?;
-            let current = value
-                .get("generation")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let next = current.saturating_add(1);
+            // Strict counter decode: an entity that exists but does not carry
+            // an explicit generation >= 1 is corruption — guessing a value
+            // here could re-issue a generation some earlier binding already
+            // used, which is exactly the reuse the fence exists to prevent.
+            // Refuse loudly instead of inventing an identity.
+            let current = value.get("generation").and_then(Value::as_u64).ok_or_else(|| {
+                Error::new(
+                    FailureCode::Internal,
+                    format!(
+                        "binding generation counter '{key}' does not carry an explicit u64 generation; refusing to allocate a possibly-reused identity"
+                    ),
+                )
+            })?;
+            if current == 0 {
+                return Err(Error::new(
+                    FailureCode::Internal,
+                    format!(
+                        "binding generation counter '{key}' holds generation 0; the counter must always hold the last allocated generation >= 1"
+                    ),
+                ));
+            }
+            let next = current.checked_add(1).ok_or_else(|| {
+                Error::new(
+                    FailureCode::Internal,
+                    format!("binding generation counter '{key}' is exhausted"),
+                )
+            })?;
             match store
                 .kv()
                 .compare_and_put_entity_revision(
@@ -396,6 +418,9 @@ impl ControlPlane {
             })
             .transpose()?;
         let mut committed = false;
+        // The generation this holder's commit actually deleted, captured from
+        // the descriptor verified against the premise inside the CAS loop.
+        let mut deleted_generation = 0u64;
         for _ in 0..3 {
             let Some((entity, revision)) = store
                 .kv()
@@ -420,6 +445,7 @@ impl ControlPlane {
                     format!("Scope {scope:?} is not declared for service '{service_name}'"),
                 ));
             };
+            deleted_generation = current.generation;
             if let Some(expected) = expected_generation {
                 if current.generation != expected {
                     return Err(Error::new(
@@ -467,32 +493,131 @@ impl ControlPlane {
             ));
         }
 
-        let server = server.clone();
+        // Test seam: park after the definition commit, before any post-commit
+        // write, so the takeover regressions can rebuild the binding inside
+        // this window (rr4- namespaces only; compiled out of production).
+        #[cfg(test)]
+        if store.namespace().starts_with("rr4-") {
+            crate::kv::entity::event_faults::park_after_definition_commit().await;
+        }
+
+        // Generation fence over the whole post-commit half. Everything below
+        // used to run on the pre-commit snapshot; if a successor rebuilt or
+        // rewrote the binding while this holder sat between its definition
+        // commit and its cleanup, those stale writes would tear the
+        // successor's binding out of the file, the projections and the live
+        // instance pool. The counter names the last allocated generation for
+        // this binding: it must still be the generation this commit deleted
+        // (an absent counter matches only a legacy generation-0 binding).
+        // Anything else means the successor now owns this binding's world and
+        // this holder must not write any of it — the event closes normally.
+        let fence_key = format!(
+            "{service_name}:{}",
+            crate::service::panel_feed::scope_tag(scope)
+        );
+        let last_allocated = store
+            .kv()
+            .get_entity(BINDING_GENERATIONS, &fence_key)
+            .await?
+            .and_then(|entity| entity.get("generation").and_then(Value::as_u64));
+        let expected_fence = (deleted_generation != 0).then_some(deleted_generation);
+        if last_allocated != expected_fence {
+            return Ok(());
+        }
+
+        // The file write is scoped to what this commit deleted: re-read the
+        // file's CURRENT state and remove the scope only where the file still
+        // holds the exact deleted generation. A stale whole-config save would
+        // otherwise clobber every concurrent change that landed since the
+        // snapshot — a successor's rebuild or an unrelated service added in
+        // the meantime.
         if store.kernel.runtime.sync_config_file {
-            store.kernel.control.config_manager.save(&config)?;
+            let mut current_file = store.kernel.control.config_manager.load_or_empty()?;
+            let mut touched = false;
+            if let Some(entry) = current_file.mcp_servers.get_mut(service_name) {
+                if let Some(extension) = entry.mcpstore.as_mut() {
+                    let holder = match scope {
+                        ScopeRef::Store => extension.scopes.store.as_mut(),
+                        ScopeRef::Agent { agent_id } => {
+                            extension.scopes.agents.get_mut(agent_id)
+                        }
+                    };
+                    if let Some(descriptor) = holder {
+                        if descriptor.generation == deleted_generation {
+                            match scope {
+                                ScopeRef::Store => extension.scopes.store = None,
+                                ScopeRef::Agent { agent_id } => {
+                                    extension.scopes.agents.remove(agent_id);
+                                }
+                            }
+                            touched = true;
+                        }
+                    }
+                }
+            }
+            if touched {
+                store.kernel.control.config_manager.save(&current_file)?;
+            }
         }
 
         let instance_id =
             ServiceInstanceKey::new(service_name.to_string(), scope.clone()).instance_id();
-        store.kernel.execution.pool.remove(instance_id).await.ok();
-        store
-            .kernel
-            .runtime
-            .applied_openapi_configs
-            .write()
-            .await
-            .remove(&instance_id);
-        store
-            .kernel
-            .control
-            .registry
-            .unregister_instance(instance_id)
-            .await;
-        store.kernel.control.auth.remove_status(instance_id).await;
-        store
-            .sync_definition_projection(service_name, &server, chrono::Utc::now().timestamp())
-            .await?;
-        store.remove_instance_projection(instance_id).await?;
+
+        // The KV definition entity is already committed (the CAS above); the
+        // remaining projection duty is the in-memory registry plus the
+        // instance projection. Derive the definition from a fresh post-commit
+        // entity read — never from the pre-commit snapshot — and land the
+        // entity write through a revision CAS: if another writer rewrote the
+        // definition in between, their state wins, this holder writes nothing
+        // and — because it no longer provably owns the binding's world — also
+        // leaves the live instance alone (the successor's own registration
+        // projects whichever instances its definition declares).
+        match store
+            .kv()
+            .get_entity_with_revision("service_definitions", service_name)
+            .await?
+        {
+            Some((entity, revision)) => {
+                let definition: ServiceDefinitionEntity =
+                    serde_json::from_value(entity).map_err(|error| {
+                        Error::new(
+                            FailureCode::ConfigInvalid,
+                            format!("definition entity for '{service_name}' is invalid: {error}"),
+                        )
+                    })?;
+                let server =
+                    MCPStore::server_config_from_definition(&ServiceDefinition::from(definition))?;
+                let landed = store
+                    .sync_definition_projection_if_unchanged(
+                        service_name,
+                        &server,
+                        chrono::Utc::now().timestamp(),
+                        &revision,
+                    )
+                    .await?;
+                if landed {
+                    store.kernel.execution.pool.remove(instance_id).await.ok();
+                    store
+                        .kernel
+                        .runtime
+                        .applied_openapi_configs
+                        .write()
+                        .await
+                        .remove(&instance_id);
+                    store
+                        .kernel
+                        .control
+                        .registry
+                        .unregister_instance(instance_id)
+                        .await;
+                    store.kernel.control.auth.remove_status(instance_id).await;
+                    store.remove_instance_projection(instance_id).await?;
+                }
+            }
+            // The service was removed wholesale by a later writer; that
+            // writer already projected the removal and tore down instances.
+            None => {}
+        }
         Ok(())
     }
 }

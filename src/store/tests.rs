@@ -8408,6 +8408,521 @@ mod scoped_contract {
         std::fs::remove_file(path).ok();
     }
 
+    /// RR-03 · round 6 (P1-β): bindings born outside the declare path are
+    /// never committed with the schema-default generation 0. The add funnel
+    /// (`register_configured_definition`, shared by public add, import,
+    /// seed and reset-rebuild) re-issues identity from the shared counter,
+    /// so a stale queued unbind whose premise names generation 0 cannot
+    /// match — let alone tear down — the rebuilt binding it predates.
+    #[tokio::test]
+    async fn rebuilt_bindings_carry_server_assigned_identity_against_zero_premises() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let first = store_scope_generation(&store, "svc").await;
+        assert!(
+            first >= 1,
+            "a fresh add committed the schema-default generation 0"
+        );
+        assert_eq!(
+            counter_generation(&store, "svc").await,
+            Some(first),
+            "counter and descriptor generation drifted apart on add"
+        );
+
+        // Rebuild through the public paths (full remove + add — the
+        // reset-recovery sequence from the round-5 fault log), then attack
+        // it with a stale unbind whose premise still names the pre-identity
+        // generation 0.
+        store.remove_service("svc").await.unwrap();
+        wait_queue_drained(&store, 8).await;
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let rebuilt = store_scope_generation(&store, "svc").await;
+        assert!(
+            rebuilt > first,
+            "generation reused across remove/add rebuild: {first} -> {rebuilt}"
+        );
+
+        let stale_zero = json!([{
+            "service": "svc",
+            "definition": 1,
+            "scopes": [{"scope": "store", "generation": 0, "revision": 1}],
+        }]);
+        let scope = store_scope();
+        let error = store
+            .kernel
+            .control
+            .apply_remove_service_scope(&store, "svc", &scope, Some(&stale_zero))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+        assert!(
+            error
+                .message()
+                .contains("changed since the unbind was queued"),
+            "zero-premise fence message: {}",
+            error.message()
+        );
+        assert!(
+            store
+                .show_config_entry()
+                .await
+                .unwrap()
+                .mcp_servers["svc"]
+                .scopes()
+                .store
+                .is_some(),
+            "the zero-premise unbind deleted the rebuilt binding"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (P1-β): a counter entity that exists but does not
+    /// carry an explicit generation >= 1 is corruption — allocation must
+    /// refuse loudly instead of silently re-issuing generation 1, which
+    /// could collide with an identity some earlier binding already used.
+    #[tokio::test]
+    async fn a_damaged_generation_counter_refuses_allocation() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let healthy = store_scope_generation(&store, "svc").await;
+        assert!(healthy >= 1);
+
+        let tag = format!("svc:{}", crate::service::panel_feed::scope_tag(&store_scope()));
+        for (damaged, message) in [
+            (
+                json!({}),
+                "does not carry an explicit u64 generation",
+            ),
+            (
+                json!({ "generation": 0 }),
+                "holds generation 0",
+            ),
+            (
+                json!({ "generation": u64::MAX }),
+                "is exhausted",
+            ),
+        ] {
+            store
+                .kv()
+                .put_entity("binding_generations", &tag, damaged)
+                .await
+                .unwrap();
+            let error = store
+                .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), crate::error::FailureCode::Internal);
+            assert!(
+                error.message().contains(message),
+                "damaged counter {message:?}: {}",
+                error.message()
+            );
+            // The binding must be untouched by the refused allocation.
+            assert_eq!(
+                store_scope_generation(&store, "svc").await,
+                healthy,
+                "a refused allocation still rewrote the binding"
+            );
+        }
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (P1-α): a successor that rebuilds the binding between
+    /// a holder's definition commit and its post-commit half survives every
+    /// stale write. The generation fence dispossesses the holder — no file
+    /// rewrite, no projection, no instance teardown — the successor's world
+    /// stands, and the event closes normally.
+    #[tokio::test]
+    async fn a_dispossessed_unbind_holder_never_touches_the_successors_rebuild() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        // A declare seeds the counter so the premise and the fence compare
+        // explicit generations.
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let holder_generation = store_scope_generation(&store, "svc").await;
+        let premise = json!([{
+            "service": "svc",
+            "definition": 1,
+            "scopes": [{"scope": "store", "generation": holder_generation, "revision": 1}],
+        }]);
+
+        // Park the holder right after its definition commit.
+        faults::HOLD_UNBIND.store(1, SeqCst);
+        let holder_store = std::sync::Arc::clone(&store);
+        let holder_scope = store_scope();
+        let holder = tokio::spawn(async move {
+            holder_store
+                .kernel
+                .control
+                .apply_remove_service_scope(
+                    &holder_store,
+                    "svc",
+                    &holder_scope,
+                    Some(&premise),
+                )
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while faults::UNBIND_PARKED.load(SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the holder never reached its post-commit park"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The definition commit landed: the scope is gone from the KV
+        // definition while the holder waits.
+        let entity = store
+            .kv()
+            .get_entity("service_definitions", "svc")
+            .await
+            .unwrap()
+            .unwrap();
+        let committed: crate::kv::models::ServiceDefinitionEntity =
+            serde_json::from_value(entity).unwrap();
+        assert!(
+            committed.scopes.store.is_none(),
+            "the holder parked before its definition commit"
+        );
+
+        // The successor rebuilds the binding inside the window.
+        store
+            .declare_service_scope(
+                "svc",
+                &store_scope(),
+                descriptor(json!({"args": ["--successor"]})),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let successor_generation = store_scope_generation(&store, "svc").await;
+        assert!(
+            successor_generation > holder_generation,
+            "the successor reused the deleted generation"
+        );
+
+        // Release the holder: it must return without writing anything.
+        faults::HOLD_UNBIND.store(0, SeqCst);
+        holder.await.unwrap().unwrap();
+
+        // The successor's binding survives in the KV view, the file, and the
+        // counter.
+        let scopes = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            scopes.store.is_some()
+                && serde_json::to_value(&scopes.store).unwrap()["config"]["args"][0]
+                    == "--successor",
+            "the dispossessed holder destroyed the successor's rebuild"
+        );
+        let file_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            file_text.contains("--successor"),
+            "the dispossessed holder rewrote the stale config over the file: {file_text}"
+        );
+        assert_eq!(
+            counter_generation(&store, "svc").await,
+            Some(successor_generation),
+            "the dispossessed holder disturbed the generation counter"
+        );
+        let successor_instance =
+            ServiceInstanceKey::new("svc".to_string(), store_scope()).instance_id();
+        assert!(
+            store
+                .kernel
+                .control
+                .registry
+                .find_instance(successor_instance)
+                .await
+                .is_some(),
+            "the dispossessed holder tore down the successor's live instance"
+        );
+        faults::reset();
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (P1-α): the fenced file save is scoped to the binding
+    /// this commit deleted. An unrelated service added to the file inside the
+    /// takeover window survives the save; the stale whole-config write it
+    /// replaces would have erased it.
+    #[tokio::test]
+    async fn a_fenced_unbind_save_keeps_a_concurrent_service_added_to_the_file() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let holder_generation = store_scope_generation(&store, "svc").await;
+        let premise = json!([{
+            "service": "svc",
+            "definition": 1,
+            "scopes": [{"scope": "store", "generation": holder_generation, "revision": 1}],
+        }]);
+
+        faults::HOLD_UNBIND.store(1, SeqCst);
+        let holder_store = std::sync::Arc::clone(&store);
+        let holder_scope = store_scope();
+        let holder = tokio::spawn(async move {
+            holder_store
+                .kernel
+                .control
+                .apply_remove_service_scope(
+                    &holder_store,
+                    "svc",
+                    &holder_scope,
+                    Some(&premise),
+                )
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while faults::UNBIND_PARKED.load(SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the holder never reached its post-commit park"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // An unrelated service joins the file inside the window.
+        store
+            .add_service(
+                "svc2",
+                native_config(ScopeDeclarations {
+                    store: Some(descriptor(json!({"args": ["--svc2-file"]}))),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let file_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            file_text.contains("--svc2-file"),
+            "svc2 never reached the file: {file_text}"
+        );
+
+        faults::HOLD_UNBIND.store(0, SeqCst);
+        holder.await.unwrap().unwrap();
+
+        // The unbind committed: svc's store binding is gone from the file,
+        // and svc2's entry survived the scoped save untouched.
+        let file: Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            file["mcpServers"]["svc"]["_mcpstore"]["scopes"]["store"].is_null(),
+            "the unbind did not clean svc's store scope from the file: {file}"
+        );
+        assert_eq!(
+            file["mcpServers"]["svc2"]["_mcpstore"]["scopes"]["store"]["config"]["args"][0],
+            "--svc2-file",
+            "the fenced save clobbered the concurrent service: {file}"
+        );
+        faults::reset();
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (P1-α): the conditional definition projection reports
+    /// a lost revision race instead of writing, and skips the in-memory
+    /// registry refresh — the concurrent writer's newer definition stands.
+    #[tokio::test]
+    async fn a_lost_definition_projection_cas_reports_loss_and_writes_nothing() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let (_, revision) = store
+            .kv()
+            .get_entity_with_revision("service_definitions", "svc")
+            .await
+            .unwrap()
+            .unwrap();
+        let stale_view = store.definition_server_config("svc").await.unwrap().unwrap();
+
+        // A concurrent writer rewrites the definition behind the helper's
+        // back.
+        store
+            .declare_service_scope(
+                "svc",
+                &store_scope(),
+                descriptor(json!({"args": ["--later"]})),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+
+        let landed = store
+            .sync_definition_projection_if_unchanged(
+                "svc",
+                &stale_view,
+                chrono::Utc::now().timestamp(),
+                &revision,
+            )
+            .await
+            .unwrap();
+        assert!(!landed, "a stale-revision projection reported success");
+
+        // The newer definition stands in KV, and the in-memory registry was
+        // not rewound to the stale view.
+        let scopes = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            scopes.store.is_some()
+                && serde_json::to_value(&scopes.store).unwrap()["config"]["args"][0] == "--later",
+            "the lost projection clobbered the newer definition"
+        );
+        let registry_view = store
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .unwrap();
+        let registry_args = registry_view
+            .scopes
+            .store
+            .as_ref()
+            .map(|descriptor| {
+                descriptor.config.get("args").and_then(Value::as_array).map(|args| args[0].clone())
+            })
+            .flatten();
+        assert_eq!(
+            registry_args,
+            Some(json!("--later")),
+            "the lost projection rewound the in-memory registry"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
     /// RR-03 · round 5 (§三.1): generations are never reused — an identical
     /// re-declare, a content change, a reset-driven rebuild and a store
     /// restart each continue the counter.

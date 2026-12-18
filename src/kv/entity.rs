@@ -34,10 +34,38 @@ pub(crate) mod event_faults {
     pub static B: AtomicUsize = AtomicUsize::new(0);
     /// 1 once B is holding its stale read (the two-consumer barrier).
     pub static HELD: AtomicUsize = AtomicUsize::new(0);
+    /// 1 = park an unbind holder between its definition CAS commit and its
+    /// post-commit half; 0 releases it.
+    pub static HOLD_UNBIND: AtomicUsize = AtomicUsize::new(0);
+    /// 1 once a holder actually parked (the takeover barrier).
+    pub static UNBIND_PARKED: AtomicUsize = AtomicUsize::new(0);
 
     pub fn reset() {
-        for counter in [&MODE, &DL, &STAMP, &BOOK, &CALLS, &B, &HELD] {
+        for counter in [
+            &MODE,
+            &DL,
+            &STAMP,
+            &BOOK,
+            &CALLS,
+            &B,
+            &HELD,
+            &HOLD_UNBIND,
+            &UNBIND_PARKED,
+        ] {
             counter.store(0, SeqCst);
+        }
+    }
+
+    /// Takeover barrier: the unbind holder parks right after its definition
+    /// CAS landed so the regression can rebuild the binding inside the window
+    /// before the holder's post-commit half runs.
+    pub(crate) async fn park_after_definition_commit() {
+        if HOLD_UNBIND.load(SeqCst) == 0 {
+            return;
+        }
+        UNBIND_PARKED.store(1, SeqCst);
+        while HOLD_UNBIND.load(SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
 
