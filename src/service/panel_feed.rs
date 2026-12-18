@@ -637,6 +637,16 @@ impl MCPStore {
         scope: &crate::identity::ScopeRef,
         scope_json: Value,
     ) {
+        // The descriptor-absent proof and the counter read are atomic only
+        // under the binding's serial domain: a re-declare holding the same
+        // mutex either completed before the proof (descriptor present — its
+        // world is not this debt's business) or waits until the debt has
+        // recorded the genuinely deleted generation. Without the lock a
+        // successor could slip in between the two reads, the counter would
+        // name the successor's fresh generation, and the next reseed would
+        // strip the successor's own binding.
+        let binding_lock = self.kernel.control.binding_scope_lock(service_name, scope);
+        let _binding_section = binding_lock.lock().await;
         let descriptor_absent = match self.definition_from_kv(service_name).await {
             Ok(definition) => definition
                 .as_ref()
@@ -653,6 +663,13 @@ impl MCPStore {
             // The binding is live again (a successor rebuilt it): its world
             // is not this debt's business.
             return;
+        }
+        #[cfg(test)]
+        if self.namespace().starts_with("rr4-r6-casloss-trace-") {
+            use std::sync::atomic::Ordering::SeqCst;
+            crate::kv::entity::event_faults::DERIVATION_PARKED.store(1, SeqCst);
+            crate::kv::entity::event_faults::park_after_definition_commit().await;
+            crate::kv::entity::event_faults::DERIVATION_PARKED.store(0, SeqCst);
         }
         let scope_tag = match scope {
             crate::identity::ScopeRef::Store => "store".to_string(),

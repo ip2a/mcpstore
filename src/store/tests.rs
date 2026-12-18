@@ -12265,6 +12265,142 @@ mod scoped_contract {
             "an abandoned claim must not strand the committed removal without its durable debt"
         );
     }
+
+    /// The closer-side debt derivation is atomic under the binding's serial
+    /// domain: a successor re-declare either completed before the descriptor
+    /// proof (the debt is skipped — its world is not the debt's business) or
+    /// stays parked on the binding mutex until the debt has recorded the
+    /// genuinely deleted generation. Without that domain the successor could
+    /// slip in between the descriptor proof and the counter read, the debt
+    /// would name the successor's fresh generation, and the next reseed
+    /// would strip the successor's own binding.
+    #[tokio::test]
+    async fn dashi_gamma_close_debt_records_the_deleted_generation() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, ns) = r6_setup("casloss-trace").await;
+        let original = r6_freeze(&path);
+        faults6::HOLD_UNBIND.store(1, Seq6);
+        let actor = a.clone();
+        let task = tokio::spawn(async move {
+            actor.remove_service_scope("svc", &store_scope()).await
+        });
+        r6_wait_park().await;
+        assert_eq!(r6_kv(&a).await, None);
+
+        // The closer (B) closes the expired unstamped claim; its derivation
+        // parks between the descriptor proof and the counter read.
+        let b = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+        let closer = b.clone();
+        let closed = tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let events = closer
+                    .kv()
+                    .get_all_entities_async("service_events")
+                    .await
+                    .unwrap();
+                if events
+                    .values()
+                    .any(|value| {
+                        value.get("outcome").and_then(Value::as_str) == Some("stale")
+                    })
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the closer never closed the expired unstamped claim"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        closed.await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while faults6::DERIVATION_PARKED.load(Seq6) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the closer's debt derivation never reached its park"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // The successor re-declares inside the parked derivation window: on
+        // the serial domain it must stay parked on the binding mutex (the
+        // file keeps the holder's untouched gen-1 entry), not complete.
+        let patcher = b.clone();
+        let patch = tokio::spawn(async move {
+            patcher
+                .patch_service_scope_auth("svc", &store_scope(), None, None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            r6_file(&b),
+            Some(1),
+            "the re-declare must stay parked on the serial binding domain"
+        );
+
+        std::fs::set_permissions(&path, original).unwrap();
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        let _ = task.await;
+        // The closer writes the debt on its own task: drive it with real
+        // sleeps (the read helpers below are sync-backed and never yield).
+        // The debt's CONTENT is the discriminator — the closer derives it,
+        // not the dispossessed holder.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let debts = loop {
+            let debts = b
+                .kv()
+                .get_all_entities_async("service_sync_debts")
+                .await
+                .unwrap();
+            if !debts.is_empty() {
+                break debts;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the closer never recorded its derived sync debt"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let mut generations = debts
+            .values()
+            .filter_map(|value| {
+                value
+                    .get("committed_sync")
+                    .and_then(|stamp| stamp.get("deleted_generation"))
+                    .and_then(Value::as_u64)
+            })
+            .collect::<Vec<_>>();
+        generations.sort_unstable();
+        assert!(
+            !generations.is_empty() && generations.iter().all(|&generation| generation == 1),
+            "the debts must name the deleted generation 1, got {generations:?}"
+        );
+        patch.await.unwrap().unwrap();
+        assert_eq!(r6_file(&b), Some(2));
+        assert_eq!(r6_kv(&b).await, Some(2));
+        assert!(r6_instance(&b, store_scope()).await);
+
+        wait_queue_drained(&b, 8).await;
+        let before = (
+            r6_file(&b),
+            r6_kv(&b).await,
+            r6_instance(&b, store_scope()).await,
+        );
+        b.load_from_config().await.unwrap();
+        let after = r6_kv(&b).await;
+        eprintln!("[dashi] before reseed={before:?}; after reseed={after:?}");
+        std::fs::remove_file(path).unwrap();
+        // Each re-declare takes a fresh generation, so the reseed surfaces a
+        // new number — what matters is that the successor's binding survives
+        // with its file and instance intact.
+        assert_eq!(
+            (before, after.map(|generation| generation >= 2)),
+            ((Some(2), Some(2), true), Some(true)),
+            "the successor's world must survive the closer's debt"
+        );
+    }
 }
 
 async fn first_oauth_connection_returns_auth_required_without_network_retry() {

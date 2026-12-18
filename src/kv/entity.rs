@@ -32,6 +32,9 @@ pub(crate) mod event_faults {
     pub static CALLS: AtomicUsize = AtomicUsize::new(0);
     /// KvLayerManager pointer identifying the consumer instance probed as B.
     pub static B: AtomicUsize = AtomicUsize::new(0);
+    /// The closer-side debt derivation is parked between its descriptor proof
+    /// and its counter read (rr4-r6-casloss-trace- namespaces only).
+    pub static DERIVATION_PARKED: AtomicUsize = AtomicUsize::new(0);
     /// 1 once B is holding its stale read (the two-consumer barrier).
     pub static HELD: AtomicUsize = AtomicUsize::new(0);
     /// 1 = park an unbind holder between its definition CAS commit and its
@@ -66,6 +69,7 @@ pub(crate) mod event_faults {
             &UNBIND_PARKED,
             &BOOK_GATE,
             &OLD_WRITES,
+            &DERIVATION_PARKED,
         ] {
             counter.store(0, SeqCst);
         }
