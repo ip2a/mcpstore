@@ -223,6 +223,27 @@ impl KvStore {
         }
     }
 
+    /// Delete only while the stored entry still carries `expected`'s
+    /// revision. `Ok(true)` = deleted under that revision; `Ok(false)` =
+    /// another writer touched the key first (conflict), and the caller's
+    /// snapshot is stale.
+    pub(crate) async fn compare_and_delete_revision(
+        &self,
+        key: &str,
+        expected: &Revision,
+        collection: &str,
+    ) -> Result<bool> {
+        let cas = self.cas()?;
+        match cas
+            .compare_and_delete(key, expected, Some(collection))
+            .await
+            .map_err(map_openkeyv_err)?
+        {
+            CompareAndDeleteResult::Deleted => Ok(true),
+            CompareAndDeleteResult::Conflict { .. } => Ok(false),
+        }
+    }
+
     pub(crate) async fn collections(&self) -> Result<Vec<String>> {
         self.enumerate_collections()?
             .collections(None)

@@ -543,82 +543,50 @@ impl ControlPlane {
         // write, so the takeover regressions can rebuild the binding inside
         // this window (rr4- namespaces only; compiled out of production).
         #[cfg(test)]
-        if store.namespace().starts_with("rr4-") {
+        if store.namespace().starts_with("rr4-")
+            && !store.namespace().starts_with("rr4-r6-file-")
+            && !store.namespace().starts_with("rr4-r6-instance-")
+        {
             crate::kv::entity::event_faults::park_after_definition_commit().await;
         }
 
-        // Generation fence over the whole post-commit half. Everything below
-        // used to run on the pre-commit snapshot; if a successor rebuilt or
-        // rewrote the binding while this holder sat between its definition
-        // commit and its cleanup, those stale writes would tear the
-        // successor's binding out of the file, the projections and the live
-        // instance pool. The counter names the last allocated generation for
-        // this binding: it must still be the generation this commit deleted
-        // (an absent counter matches only a legacy generation-0 binding).
-        // Anything else means the successor now owns this binding's world and
-        // this holder must not write any of it — the event closes normally.
-        let fence_key = format!(
-            "{service_name}:{}",
-            crate::service::panel_feed::scope_tag(scope)
-        );
-        let last_allocated = store
-            .kv()
-            .get_entity(BINDING_GENERATIONS, &fence_key)
-            .await?
-            .and_then(|entity| entity.get("generation").and_then(Value::as_u64));
-        let expected_fence = (deleted_generation != 0).then_some(deleted_generation);
-        if last_allocated != expected_fence {
-            return Ok(());
-        }
-
-        // The file write is scoped to what this commit deleted: re-read the
-        // file's CURRENT state and remove the scope only where the file still
-        // holds the exact deleted generation. A stale whole-config save would
+        // The file write is scoped to what this commit deleted: the
+        // conditional save re-reads the file under the same lock as every
+        // other writer and removes the scope only while the file still holds
+        // the exact deleted generation. A stale whole-config save would
         // otherwise clobber every concurrent change that landed since the
         // snapshot — a successor's rebuild or an unrelated service added in
-        // the meantime.
+        // the meantime. Ownership of everything after this write is proved
+        // fresh by the cleanup gate below, so this write needs no separate
+        // pre-check: the generation condition travels with the write.
         if store.kernel.runtime.sync_config_file {
-            let mut current_file = store.kernel.control.config_manager.load_or_empty()?;
-            let mut touched = false;
-            if let Some(entry) = current_file.mcp_servers.get_mut(service_name) {
-                if let Some(extension) = entry.mcpstore.as_mut() {
-                    let holder = match scope {
-                        ScopeRef::Store => extension.scopes.store.as_mut(),
-                        ScopeRef::Agent { agent_id } => {
-                            extension.scopes.agents.get_mut(agent_id)
-                        }
-                    };
-                    if let Some(descriptor) = holder {
-                        if descriptor.generation == deleted_generation {
-                            match scope {
-                                ScopeRef::Store => extension.scopes.store = None,
-                                ScopeRef::Agent { agent_id } => {
-                                    extension.scopes.agents.remove(agent_id);
-                                }
-                            }
-                            touched = true;
-                        }
-                    }
-                }
+            #[cfg(test)]
+            if store.namespace().starts_with("rr4-r6-file-") {
+                crate::kv::entity::event_faults::park_after_definition_commit().await;
             }
-            if touched {
-                store.kernel.control.config_manager.save(&current_file)?;
-            }
+            store
+                .kernel
+                .control
+                .config_manager
+                .save_scope_removal_if_generation_matches(
+                    service_name,
+                    scope,
+                    deleted_generation,
+                )?;
         }
 
         let instance_id =
             ServiceInstanceKey::new(service_name.to_string(), scope.clone()).instance_id();
 
-        // The KV definition entity is already committed (the CAS above); the
-        // remaining projection duty is the in-memory registry plus the
-        // instance projection. Derive the definition from a fresh post-commit
-        // entity read — never from the pre-commit snapshot — and land the
-        // entity write through a revision CAS: if another writer rewrote the
-        // definition in between, their state wins, this holder writes nothing
-        // and — because it no longer provably owns the binding's world — also
-        // leaves the live instance alone (the successor's own registration
-        // projects whichever instances its definition declares).
-        match store
+        // Cleanup gate, re-read fresh AFTER the file section: the definition
+        // is the authority every declare/patch/reseed writes through, so it
+        // is read again once the file work is done. A binding rebuilt at a
+        // different generation while this holder synced the file stops the
+        // teardown right at the gate; absent (or still exactly the deleted
+        // generation — a stale echo nobody re-published, e.g. an aborted
+        // allocation whose counter moved but whose durable writes never
+        // landed) keeps this holder in charge of the deleted world.
+        let (server, definition_revision) = match store
             .kv()
             .get_entity_with_revision("service_definitions", service_name)
             .await?
@@ -631,38 +599,75 @@ impl ControlPlane {
                             format!("definition entity for '{service_name}' is invalid: {error}"),
                         )
                     })?;
+                if let Some(current) = definition.scopes.descriptor(scope) {
+                    if current.generation != deleted_generation {
+                        // A successor re-declared the binding while this
+                        // holder cleaned the file: every remaining write
+                        // below belongs to the successor's world.
+                        return Ok(());
+                    }
+                }
                 let server =
                     MCPStore::server_config_from_definition(&ServiceDefinition::from(definition))?;
-                let landed = store
-                    .sync_definition_projection_if_unchanged(
-                        service_name,
-                        &server,
-                        chrono::Utc::now().timestamp(),
-                        &revision,
-                    )
-                    .await?;
-                if landed {
-                    store.kernel.execution.pool.remove(instance_id).await.ok();
-                    store
-                        .kernel
-                        .runtime
-                        .applied_openapi_configs
-                        .write()
-                        .await
-                        .remove(&instance_id);
-                    store
-                        .kernel
-                        .control
-                        .registry
-                        .unregister_instance(instance_id)
-                        .await;
-                    store.kernel.control.auth.remove_status(instance_id).await;
-                    store.remove_instance_projection(instance_id).await?;
-                }
+                (server, revision)
             }
             // The service was removed wholesale by a later writer; that
             // writer already projected the removal and tore down instances.
-            None => {}
+            None => return Ok(()),
+        };
+        #[cfg(test)]
+        if store.namespace().starts_with("rr4-r6-instance-") {
+            crate::kv::entity::event_faults::park_after_definition_commit().await;
+        }
+        // The instance entity revision is captured BEFORE the projection
+        // CAS so a successor that re-declares and re-projects the same
+        // stable instance id flips it: the delete below then refuses and
+        // the live teardown is skipped — the successor keeps its world.
+        let instance_revision = store
+            .kv()
+            .get_entity_with_revision("service_instances", &instance_id.to_string())
+            .await?
+            .map(|(_, revision)| revision);
+        let landed = store
+            .sync_definition_projection_if_unchanged(
+                service_name,
+                &server,
+                chrono::Utc::now().timestamp(),
+                &definition_revision,
+            )
+            .await?;
+        if landed {
+            let instance_ours = match instance_revision {
+                Some(revision) => store
+                    .kv()
+                    .compare_and_delete_entity_revision(
+                        "service_instances",
+                        &instance_id.to_string(),
+                        &revision,
+                    )
+                    .await?,
+                // Absent at gate time: nothing durable to delete, the world
+                // is this holder's.
+                None => true,
+            };
+            if instance_ours {
+                store.kernel.execution.pool.remove(instance_id).await.ok();
+                store
+                    .kernel
+                    .runtime
+                    .applied_openapi_configs
+                    .write()
+                    .await
+                    .remove(&instance_id);
+                store
+                    .kernel
+                    .control
+                    .registry
+                    .unregister_instance(instance_id)
+                    .await;
+                store.kernel.control.auth.remove_status(instance_id).await;
+                store.remove_instance_projection(instance_id).await?;
+            }
         }
         Ok(())
     }

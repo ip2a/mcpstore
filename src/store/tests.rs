@@ -11137,9 +11137,204 @@ mod scoped_contract {
         );
         std::fs::remove_file(path).ok();
     }
+
+    // -----------------------------------------------------------------------
+    // Round-6 adoption: binding-world ownership regressions (dashi probes).
+    // Helpers observe the three durable surfaces of one binding: the config
+    // file generation, the KV definition generation and the live instance.
+    // -----------------------------------------------------------------------
+
+    use crate::kv::entity::event_faults as faults6;
+    use std::sync::atomic::Ordering::SeqCst as Seq6;
+
+    fn r6_options(path: &str, ns: &str) -> StoreOptions {
+        StoreOptions {
+            config_path: Some(path.to_string()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(ns.to_string()),
+            diagnostics: None,
+            panel: PanelRole::ControlPanel,
+        }
+    }
+
+    /// Store binding at generation 1 (file seeded with a legacy 777 that the
+    /// first declare replaces), agent-1 co-declared, queue drained.
+    async fn r6_setup(tag: &str) -> (Arc<MCPStore>, String, String) {
+        faults6::reset();
+        let path = temp_config_path();
+        let ns = format!("rr4-r6-{tag}-{}", uuid::Uuid::new_v4());
+        let a = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+        let mut config = native_config(ScopeDeclarations {
+            store: Some(descriptor(serde_json::json!({"args": ["--first"]}))),
+            agents: HashMap::from([("agent-1".to_string(), descriptor(serde_json::json!({})))]),
+        });
+        config.mcpstore.as_mut().unwrap().scopes.store.as_mut().unwrap().generation = 777;
+        a.add_service("svc", config).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        assert_eq!(store_scope_generation(&a, "svc").await, 1);
+        assert_eq!(counter_generation(&a, "svc").await, Some(1));
+        assert_eq!(r6_file(&a), Some(1));
+        (a, path, ns)
+    }
+
+    fn r6_file(a: &MCPStore) -> Option<u64> {
+        a.kernel
+            .control
+            .config_manager
+            .load()
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes()
+            .store
+            .map(|d| d.generation)
+    }
+
+    async fn r6_kv(a: &MCPStore) -> Option<u64> {
+        a.show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes()
+            .store
+            .map(|d| d.generation)
+    }
+
+    async fn r6_instance(a: &MCPStore, scope: ScopeRef) -> bool {
+        a.kv()
+            .get_entity("service_instances", &instance_id("svc", scope).to_string())
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    async fn r6_observe(a: &MCPStore, label: &str) {
+        let registry = a
+            .kernel
+            .control
+            .registry
+            .find_instance(instance_id("svc", store_scope()))
+            .await;
+        eprintln!(
+            "[dashi] {label} file={:?} kv={:?} counter={:?} registry={} store_instance={} agent_instance={} calls={}",
+            r6_file(a),
+            r6_kv(&a).await,
+            counter_generation(a, "svc").await,
+            registry.is_some(),
+            r6_instance(a, store_scope()).await,
+            r6_instance(a, agent_scope("agent-1")).await,
+            faults6::CALLS.load(Seq6)
+        );
+    }
+
+    fn r6_freeze(path: &str) -> std::fs::Permissions {
+        let permissions = std::fs::metadata(path).unwrap().permissions();
+        let mut frozen = permissions.clone();
+        frozen.set_readonly(true);
+        std::fs::set_permissions(path, frozen).unwrap();
+        permissions
+    }
+
+    async fn r6_wait_park() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while faults6::UNBIND_PARKED.load(Seq6) == 0 {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The unbind parks (file section for `file`, instance teardown for
+    /// `instance`), a successor patch rebuilds the binding at generation 2 on
+    /// every surface while it sits there, and the released holder must leave
+    /// the successor's world untouched on all three surfaces.
+    async fn r6_alpha(tag: &str) {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup(tag).await;
+        faults6::HOLD_UNBIND.store(1, Seq6);
+        let owner = a.clone();
+        let remove = tokio::spawn(async move {
+            owner
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        r6_wait_park().await;
+        assert_eq!(r6_kv(&a).await, None);
+        r6_observe(&a, &format!("{tag} parked")).await;
+        a.patch_service_scope_auth("svc", &store_scope(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(r6_kv(&a).await, Some(2));
+        assert_eq!(r6_file(&a), Some(2));
+        assert!(r6_instance(&a, store_scope()).await);
+        r6_observe(&a, &format!("{tag} patch done")).await;
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        eprintln!("[dashi] {tag} unbind result={:?}", remove.await.unwrap());
+        wait_queue_drained(&a, 8).await;
+        r6_observe(&a, &format!("{tag} drained")).await;
+        let before = (
+            r6_file(&a),
+            r6_kv(&a).await,
+            r6_instance(&a, store_scope()).await,
+            r6_instance(&a, agent_scope("agent-1")).await,
+        );
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, &format!("{tag} reseed")).await;
+        let reloaded = r6_kv(&a).await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            before,
+            (Some(2), Some(2), true, true),
+            "successor must survive on all surfaces"
+        );
+        assert!(reloaded.is_some());
+    }
+
+    #[tokio::test]
+    async fn dashi_ab_alpha_file() {
+        r6_alpha("file").await;
+    }
+
+    #[tokio::test]
+    async fn dashi_ab_alpha_instance() {
+        r6_alpha("instance").await;
+    }
+
+    /// An aborted allocation (generation allocated, durable writes never
+    /// landed) is NOT a published successor: the unbind that committed the
+    /// removal still owns the world and must clean the file and the instance.
+    #[tokio::test]
+    async fn dashi_g_aborted_allocation() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("allocation").await;
+        let original = r6_freeze(&path);
+        let failed = a
+            .patch_service_scope_auth("svc", &store_scope(), None, None)
+            .await
+            .unwrap_err();
+        eprintln!("[dashi] allocation failed before declaration publication: {failed}");
+        std::fs::set_permissions(&path, original).unwrap();
+        r6_observe(&a, "allocation failed patch").await;
+        assert_eq!(r6_kv(&a).await, Some(1));
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        r6_observe(&a, "allocation successful unbind").await;
+        let result = (
+            r6_file(&a),
+            r6_kv(&a).await,
+            r6_instance(&a, store_scope()).await,
+        );
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, "allocation reseed").await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (result, r6_kv(&a).await),
+            ((None, None, false), None),
+            "an unused generation is not a live successor"
+        );
+    }
 }
 
-#[tokio::test]
 async fn first_oauth_connection_returns_auth_required_without_network_retry() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

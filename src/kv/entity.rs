@@ -302,6 +302,34 @@ impl KvLayerManager {
         result
     }
 
+    /// Delete an entity only while it still carries `expected`'s revision.
+    /// `Ok(false)` covers both "entity absent" and "rewritten by another
+    /// writer": in neither case does this caller provably own the key's
+    /// world, so destructive follow-ups (live teardown, projection cleanup)
+    /// must be skipped rather than forced.
+    pub async fn compare_and_delete_entity_revision(
+        &self,
+        entity_type: &str,
+        key: &str,
+        expected: &openkeyv::Revision,
+    ) -> Result<bool> {
+        let Some((_, revision)) = self.get_entity_with_revision(entity_type, key).await? else {
+            return Ok(false);
+        };
+        if &revision != expected {
+            return Ok(false);
+        }
+        Self::validate_entity_type(entity_type)?;
+        let collection = self.entity_collection(entity_type);
+        let started_at = Instant::now();
+        let (_route, store) = self.write_store().await;
+        let result = store
+            .compare_and_delete_revision(key, &revision, &collection)
+            .await;
+        self.record_request(started_at, Some(result.is_ok()), result.is_ok());
+        result
+    }
+
     /// Batched entity read: values come back in key order, absent keys as
     /// `None`. One store round trip instead of one per key — the listing
     /// paths hydrate whole tool sets through this.
