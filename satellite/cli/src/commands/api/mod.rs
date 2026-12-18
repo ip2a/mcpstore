@@ -81,6 +81,9 @@ pub struct ApiState {
     /// Host-side telemetry persistence for history/detail/stats queries. The
     /// recording path goes through the store's sink; queries need the concrete type.
     telemetry: Arc<Mutex<Option<std::sync::Arc<crate::telemetry::TelemetryLog>>>>,
+    /// Shared sampler for the daemon's own process and the gateway child.
+    /// Held across polls so CPU% keeps its delta window.
+    process_monitor: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<mcpstore::ProcessResourceMonitor>>>,
     http_client: reqwest::Client,
 }
 
@@ -204,6 +207,7 @@ pub fn state_for_store(store: Arc<MCPStore>) -> Arc<ApiState> {
         gateway_boot: Arc::new(Mutex::new(None)),
         gateway_launch: Arc::new(tokio::sync::Mutex::new(())),
         telemetry: Arc::new(Mutex::new(None)),
+        process_monitor: Arc::new(std::sync::OnceLock::new()),
         http_client: host_http_client(),
     })
 }
@@ -222,6 +226,15 @@ impl ApiState {
 
     pub(crate) fn telemetry(&self) -> Option<std::sync::Arc<crate::telemetry::TelemetryLog>> {
         self.telemetry.lock().unwrap().clone()
+    }
+
+    pub(crate) fn process_monitor(
+        &self,
+    ) -> std::sync::Arc<mcpstore::ProcessResourceMonitor> {
+        std::sync::Arc::clone(
+            self.process_monitor
+                .get_or_init(|| std::sync::Arc::new(mcpstore::ProcessResourceMonitor::default())),
+        )
     }
 }
 
@@ -282,6 +295,7 @@ pub fn core_router(state: Arc<ApiState>) -> Router {
         .route("/health", get(app::health))
         .route("/v1/daemon/meta", get(app::daemon_meta))
         .route("/v1/daemon/status", get(app::daemon_status))
+        .route("/diagnostics/events", get(app::diagnostics_events))
         .with_state(state.clone())
         .merge(client::gateway_internal_router(Arc::clone(&state)))
         .merge(resource_routes(Arc::clone(&state)))

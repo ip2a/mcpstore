@@ -229,6 +229,7 @@ mod tests {
 
     fn record() -> GatewayCallRecord {
         GatewayCallRecord {
+            error_code: None,
             seq: 1,
             call_id: "persistent-call".to_string(),
             phase: GatewayCallPhase::CallingUpstream,

@@ -628,6 +628,512 @@ async fn gateway_command_exposes_session_scope_over_stdio_inner(redis_url: Strin
 
 /// Shared `mcpstore add` arguments for the fixture server plus the
 /// catalog-scale knobs the search tests need.
+#[tokio::test]
+async fn diagnostic_readings_distinguish_calls_and_stay_redacted() -> TestResult {
+    run_test_with_timeout(
+        "diagnostic_readings_distinguish_calls_and_stay_redacted",
+        diagnostic_readings_distinguish_calls_and_stay_redacted_inner(),
+    )
+    .await
+}
+
+/// One slow gateway call observed end to end: in-flight (calling_upstream with
+/// its instance), then terminal with the failure-code vocabulary. Returns the
+/// records list.
+async fn poll_until_record(
+    client: &reqwest::Client,
+    core_url: &str,
+    label: &str,
+    deadline_secs: u64,
+    predicate: &dyn Fn(&serde_json::Value) -> bool,
+) -> Result<serde_json::Value, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline_secs);
+    let mut last_seen = serde_json::Value::Null;
+    while tokio::time::Instant::now() < deadline {
+        let body: serde_json::Value = client
+            .get(format!("{core_url}/gateway/requests"))
+            .send()
+            .await.map_err(|error| error.to_string())?
+            .json()
+            .await.map_err(|error| error.to_string())?;
+        for record in body["data"]["requests"].as_array().cloned().unwrap_or_default() {
+            if record["name"] == *label && predicate(&record) {
+                return Ok(record);
+            }
+            last_seen = record;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!(
+        "no record for {label} matched within {deadline_secs}s; last seen: {last_seen}"
+    ))
+}
+
+/// Gateway JSON-RPC session id, or None when the mount answers session-less.
+async fn gateway_probe_session(
+    client: &reqwest::Client,
+    base: &str,
+) -> Result<Option<String>, String> {
+    let response = client
+        .post(format!("{base}/mcp"))
+        .header("Accept", "application/json")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "rr12-probe", "version": "0"}
+            }
+        }))
+        .send()
+        .await.map_err(|error| error.to_string())?;
+    let sid = response
+        .headers()
+        .get("Mcp-Session-Id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    if let Some(sid) = &sid {
+        client
+            .post(format!("{base}/mcp"))
+            .header("Accept", "application/json")
+            .header("Mcp-Session-Id", sid)
+            .json(&serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .send()
+            .await.map_err(|error| error.to_string())?;
+    }
+    Ok(sid)
+}
+
+/// One tools/call over the gateway mount; returns the JSON-RPC answer.
+async fn gateway_probe_call(
+    client: &reqwest::Client,
+    base: &str,
+    sid: Option<&str>,
+    id: u64,
+    name: &str,
+    arguments: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut request = client
+        .post(format!("{base}/mcp"))
+        .header("Accept", "application/json")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }));
+    if let Some(sid) = sid {
+        request = request.header("Mcp-Session-Id", sid);
+    }
+    let response = request.send().await.map_err(|error| error.to_string())?;
+    if response.status() != 200 {
+        return Err(format!("gateway call status {}", response.status()));
+    }
+    let mut text = response.text().await.map_err(|error| error.to_string())?;
+    if text.starts_with("event:") {
+        text = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .collect::<Vec<_>>()
+            .join("");
+    }
+    serde_json::from_str(&text).map_err(|error| error.to_string())
+}
+
+async fn diagnostic_readings_distinguish_calls_and_stay_redacted_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    // The writer hold file starts absent, so the daemon boots with a live
+    // writer; the probe creates it only around the backlog burst.
+    let hold_file = temp_dir.join("telemetry-writer-hold");
+    let hold_env = hold_file.display().to_string();
+    assert_success(
+        &run_cli(&fixture_add_args(&config_path, "demo", &[])),
+        "add demo",
+    );
+    assert_success(
+        &run_cli(&fixture_add_args(
+            &config_path,
+            "slowpoke",
+            &[
+                ("MCPSTORE_FIXTURE_SLOW_SECS", "50".to_string()),
+                ("MCPSTORE_FIXTURE_TOOLS", "slow".to_string()),
+            ],
+        )),
+        "add slowpoke",
+    );
+    let daemon = TestDaemon::start_with_env(
+        &[
+            "--config-path".to_string(),
+            config_path.display().to_string(),
+        ],
+        &[("MCPSTORE_TELEMETRY_WRITER_HOLD_FILE", hold_env.as_str())],
+    )
+    .await?;
+    let client = reqwest::Client::new();
+    let core_url = daemon.core_url();
+
+    daemon.connect_service("demo", "scope=store").await?;
+    daemon.connect_service("slowpoke", "scope=store").await?;
+    let gateway = spawn_gateway(&daemon, &["--scope".to_string(), "store".to_string()]).await?;
+    let base = format!("http://127.0.0.1:{}", gateway.port);
+    let session = gateway_probe_session(&client, &base).await?;
+
+    // Cancellation is NOT observable at the gateway and that is the current
+    // product boundary, probed here as a documented negative: the gateway
+    // serves every POST statelessly (its own serve loop, empty cancel pool),
+    // so a client's notifications/cancelled cannot reach the in-flight
+    // handler, and a transport hangup does not drop the handler either — the
+    // call only ends at the budget with call_timed_out (asserted below). The
+    // cancel vocabulary itself is pinned by a unit test on the record guard
+    // (gateway::tests), and the store layer records call_cancelled for
+    // callers that abandon their own execution future (CLI/SDK face).
+
+    // ---- redaction at the write path: args never stored raw, results kept ----
+    let answer = gateway_probe_call(
+        &client,
+        &base,
+        session.as_deref(),
+        12,
+        "greet",
+        serde_json::json!({"name": "SECRET-VALUE-42"}),
+    )
+    .await?;
+    assert_eq!(
+        answer["result"]["content"][0]["text"], "Hello, SECRET-VALUE-42!",
+        "healthy call still answers normally: {answer}"
+    );
+    let history: serde_json::Value = client
+        .get(format!("{core_url}/gateway/requests/history?tool=greet&limit=5"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let greet_row = history["data"]["requests"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["tool"] == "greet"))
+        .ok_or("greet history row missing")?;
+    let args_json = greet_row["args_json"]
+        .as_str()
+        .ok_or("args_json missing from history row")?;
+    assert!(
+        args_json.contains("[redacted]") && !args_json.contains("SECRET-VALUE-42"),
+        "arguments must be stored redacted: {args_json}"
+    );
+    assert!(
+        greet_row["result_json"]
+            .as_str()
+            .is_some_and(|raw| raw.contains("Hello, SECRET-VALUE-42!")),
+        "results are outputs, not parameters — they stay readable"
+    );
+    let detail: serde_json::Value = client
+        .get(format!(
+            "{core_url}/gateway/requests/detail/{}",
+            greet_row["id"].as_i64().ok_or("row id missing")?
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let detail_args = detail["data"]["args_json"].as_str().unwrap_or_default();
+    assert!(
+        detail_args.contains("[redacted]") && !detail_args.contains("SECRET-VALUE-42"),
+        "detail face redacts arguments too: {detail_args}"
+    );
+    // ---- backlog and drain: fill the queue while the writer is held ----
+    std::fs::write(&hold_file, b"hold")?;
+    let burst = {
+        let client = client.clone();
+        let base = base.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            for round in 0..75u32 {
+                let mut handles = Vec::new();
+                for worker in 0..16u32 {
+                    let client = client.clone();
+                    let base = base.clone();
+                    let session = session.clone();
+                    handles.push(tokio::spawn(async move {
+                        let _ = gateway_probe_call(
+                            &client,
+                            &base,
+                            session.as_deref(),
+                            1000 + (round * 16 + worker) as u64,
+                            "greet",
+                            serde_json::json!({"name": format!("burst-{worker}")}),
+                        )
+                        .await;
+                    }));
+                }
+                for handle in handles {
+                    let _ = handle.await;
+                }
+            }
+        })
+    };
+    let mut dropped_during = 0u64;
+    let mut queue_during = 0u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tokio::time::Instant::now() < deadline {
+        let status: serde_json::Value = client
+            .get(format!("{core_url}/v1/daemon/status"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        dropped_during = status["data"]["telemetry"]["dropped_total"].as_u64().unwrap_or(0);
+        queue_during = status["data"]["telemetry"]["queue_len"].as_u64().unwrap_or(0);
+        if dropped_during > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        dropped_during > 0,
+        "a held writer must accumulate drops once the 1024 queue fills"
+    );
+    assert!(
+        queue_during > 0,
+        "queue occupancy gauge must be observable while records wait"
+    );
+
+    // Stop pushing before judging the drain: the workload must be done.
+    let _ = burst.await;
+
+    // Release the writer: the queue drains to zero, the cumulative counter
+    // never resets.
+    std::fs::remove_file(&hold_file)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut dropped_after = dropped_during;
+    loop {
+        let status: serde_json::Value = client
+            .get(format!("{core_url}/v1/daemon/status"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let queue = status["data"]["telemetry"]["queue_len"].as_u64().unwrap_or(0);
+        dropped_after = status["data"]["telemetry"]["dropped_total"].as_u64().unwrap_or(0);
+        if queue == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "queue never drained after the hold was released (dropped={dropped_after})"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        dropped_after >= dropped_during,
+        "drop counts are cumulative and monotonic: a drain must not reset them"
+    );
+    // once quiet, the cumulative counter is stable — instantaneous and
+    // cumulative readings are different things
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stable: serde_json::Value = client
+        .get(format!("{core_url}/v1/daemon/status"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        stable["data"]["telemetry"]["dropped_total"].as_u64().unwrap_or(0),
+        dropped_after,
+        "quiet system: the cumulative counter holds still"
+    );
+    assert_eq!(
+        stable["data"]["telemetry"]["queue_len"].as_u64().unwrap_or(0),
+        0,
+        "baseline: the queue is empty again"
+    );
+
+    // ---- separate resource readings with confirmed process attribution ----
+    let status: serde_json::Value = client
+        .get(format!("{core_url}/v1/daemon/status"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        status["data"]["pid"].as_u64(),
+        Some(daemon.pid() as u64),
+        "daemon status must attribute to the daemon process itself"
+    );
+    assert!(
+        status["data"]["resources"]["rss_bytes"].as_u64().unwrap_or(0) > 0,
+        "daemon RSS reading missing: {status}"
+    );
+    assert!(
+        status["data"]["uptime_s"].as_u64().unwrap_or(0) > 0,
+        "daemon uptime must be the real process uptime, not a hardcoded 0"
+    );
+    let gateway_status: serde_json::Value = client
+        .get(format!(
+            "{core_url}/gateway/status?port={}",
+            gateway.port
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let gw_pid = gateway_status["data"]["pid"]
+        .as_u64()
+        .ok_or("gateway status carries no pid")?;
+    assert_ne!(
+        gw_pid,
+        daemon.pid() as u64,
+        "gateway reading must attribute to the gateway child, not the daemon"
+    );
+    assert!(
+        gateway_status["data"]["resources"]["rss_bytes"].as_u64().unwrap_or(0) > 0,
+        "gateway child RSS reading missing: {gateway_status}"
+    );
+
+    // ---- in-flight, per-instance attribution, then the budget verdict ----
+    // The fixture stdio server serves tools serially, so every slow branch
+    // runs LAST: nothing else may queue behind it.
+    let slow_call = {
+        let client = client.clone();
+        let base = base.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            gateway_probe_call(&client, &base, session.as_deref(), 10, "slow", serde_json::json!({"notes": "w"})).await
+        })
+    };
+    let in_flight = poll_until_record(
+        &client,
+        &core_url,
+        "slow",
+        15,
+        &|record| {
+            record["phase"] == "calling_upstream" && record["instance_id"].is_string()
+        },
+    )
+    .await?;
+    assert_eq!(
+        in_flight["service_name"], "slowpoke",
+        "in-flight record must name its instance"
+    );
+
+    // ---- slow call terminates via the gateway budget with the code attached ----
+    let timed_out = poll_until_record(
+        &client,
+        &core_url,
+        "slow",
+        60,
+        &|record| record["error_code"] == "call_timed_out",
+    )
+    .await?;
+    assert_eq!(timed_out["phase"], "failed");
+    assert_eq!(
+        timed_out["instance_id"], in_flight["instance_id"],
+        "timeout attributes to the same instance the call went to"
+    );
+    let _ = slow_call.await;
+
+    // per-instance distinction: the healthy greet and the slow call name
+    // different instances
+    let records: serde_json::Value = client
+        .get(format!("{core_url}/gateway/requests"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let greet_instance = records["data"]["requests"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["name"] == "greet" && row["phase"] == "succeeded")
+        })
+        .and_then(|row| row["instance_id"].as_str())
+        .ok_or("no succeeded greet record for the instance distinction")?;
+    assert_ne!(
+        greet_instance,
+        in_flight["instance_id"].as_str().unwrap_or(""),
+        "healthy and slow calls must attribute to different instances"
+    );
+
+    // ---- recovery correlates with catalog refresh events ----
+    let recovery_started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    let disconnect = daemon.daemon_cli(&[
+        "disconnect".to_string(),
+        "slowpoke".to_string(),
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ]);
+    assert_success(&disconnect, "disconnect slowpoke");
+    let reconnect = daemon.daemon_cli(&[
+        "connect".to_string(),
+        "slowpoke".to_string(),
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ]);
+    assert_success(&reconnect, "reconnect slowpoke");
+    // A tool-route write is what fires the catalog-refresh event on this
+    // path (set_tool_route publishes MCP_TOOLS_CHANGED). The recovery above
+    // and this refresh must be alignable in ONE timestamped history.
+    let route_put: serde_json::Value = client
+        .put(format!(
+            "{core_url}/services/demo/tool_routes/greet?scope=store"
+        ))
+        .json(&serde_json::json!({"display_name": "Greet (probed)"}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        route_put["success"], true,
+        "tool route write must succeed: {route_put}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let events: serde_json::Value = client
+            .get(format!("{core_url}/diagnostics/events?count=500"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        let entries = events["data"].as_array().cloned().unwrap_or_default();
+        let recovery_seen = entries.iter().any(|event| {
+            event["event_type"].as_str() == Some("SERVICE_STATE_CHANGED")
+                && event["timestamp"]
+                    .as_i64()
+                    .is_some_and(|ts| ts >= recovery_started - 1_000)
+        });
+        let refresh_seen = entries.iter().any(|event| {
+            event["event_type"].as_str() == Some("MCP_TOOLS_CHANGED")
+                && event["timestamp"]
+                    .as_i64()
+                    .is_some_and(|ts| ts >= recovery_started - 1_000)
+        });
+        if recovery_seen && refresh_seen {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "recovery and refresh must be correlatable in one history (started \
+             {recovery_started}); recovery_seen={recovery_seen} refresh_seen={refresh_seen}; \
+             seen: {:?}",
+            entries
+                .iter()
+                .map(|event| format!(
+                    "{}@{}",
+                    event["event_type"].as_str().unwrap_or("?"),
+                    event["timestamp"].as_i64().unwrap_or(0)
+                ))
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let _ = gateway.shutdown().await;
+    Ok(())
+}
+
 fn fixture_add_args(
     config_path: &Path,
     service_name: &str,
@@ -1718,6 +2224,9 @@ async fn gateway_client_mount_scope_isolation_and_live_lifecycle_inner() -> Test
 /// dropping the fixture stops its gateways and kills only that daemon, never
 /// the user's real one.
 struct TestDaemon {
+    socket: PathBuf,
+    pid_path: PathBuf,
+    home: PathBuf,
     child: tokio::process::Child,
     /// Where the daemon's HTTP API listens.
     core: std::net::SocketAddr,
@@ -1731,6 +2240,15 @@ impl TestDaemon {
 
     async fn start(
         store_args: &[String],
+    ) -> Result<std::sync::Arc<Self>, Box<dyn std::error::Error>> {
+        Self::start_with_env(store_args, &[]).await
+    }
+
+    /// Daemon with extra environment — the diagnostics probe needs the
+    /// telemetry writer hold seam and fixture knobs.
+    async fn start_with_env(
+        store_args: &[String],
+        extra_env: &[(&str, &str)],
     ) -> Result<std::sync::Arc<Self>, Box<dyn std::error::Error>> {
         let config_path = store_args
             .windows(2)
@@ -1760,6 +2278,7 @@ impl TestDaemon {
             .env("MCPSTORE_SOCKET", &socket)
             .env("MCPSTORE_PID", &pid)
             .env("HOME", &home)
+            .envs(extra_env.iter().map(|(key, value)| (*key, *value)))
             .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
             .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
@@ -1782,7 +2301,13 @@ impl TestDaemon {
                 .await
                 .is_ok_and(|response| response.status().is_success())
             {
-                return Ok(std::sync::Arc::new(Self { child, core }));
+                return Ok(std::sync::Arc::new(Self {
+                    child,
+                    core,
+                    socket,
+                    pid_path: pid,
+                    home,
+                }));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1791,6 +2316,18 @@ impl TestDaemon {
 
     fn pid(&self) -> u32 {
         self.child.id().expect("daemon pid")
+    }
+
+    /// CLI against this daemon over the kernel socket (daemon mode).
+    fn daemon_cli(&self, args: &[String]) -> Output {
+        Command::new(cli_bin())
+            .args(args)
+            .current_dir(repo_root())
+            .env("MCPSTORE_SOCKET", &self.socket)
+            .env("MCPSTORE_PID", &self.pid_path)
+            .env("HOME", &self.home)
+            .output()
+            .expect("failed to run mcpstore cli against the daemon")
     }
 
     async fn connect_service(&self, service_name: &str, scope_query: &str) -> TestResult {

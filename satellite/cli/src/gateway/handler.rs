@@ -530,7 +530,11 @@ impl ServerHandler for GatewayServer {
                     .await,
             };
             let error = result.as_ref().err().map(ToString::to_string);
-            call.finish(result.is_ok(), error);
+            let code = result
+                .as_ref()
+                .err()
+                .map(|error| error.code().as_str().to_string());
+            call.finish(result.is_ok(), error, code);
             deserialize_item::<ReadResourceResult>(
                 result.map_err(map_store_error)?,
                 "read resource result",
@@ -611,7 +615,11 @@ impl ServerHandler for GatewayServer {
                 )
                 .await;
             let error = result.as_ref().err().map(ToString::to_string);
-            call.finish(result.is_ok(), error);
+            let code = result
+                .as_ref()
+                .err()
+                .map(|error| error.code().as_str().to_string());
+            call.finish(result.is_ok(), error, code);
             deserialize_item::<GetPromptResult>(result.map_err(map_store_error)?, "prompt result")
                 .map(Into::into)
         }
@@ -808,6 +816,10 @@ impl ServerHandler for GatewayServer {
             if let Some(session_key) = session_key.as_deref() {
                 execution_options = execution_options.with_session_key(session_key);
             }
+            // The record carries the FailureCode vocabulary alongside the
+            // human text, so per-instance readings can tell a timed-out call
+            // from a cancelled one without parsing prose.
+            let mut store_code: Option<String> = None;
             let response: Result<CallToolResponse, ErrorData> =
                 tokio::time::timeout(super::tools::GATEWAY_TOOL_CALL_BUDGET, async {
                     let execution = match store
@@ -821,17 +833,25 @@ impl ServerHandler for GatewayServer {
                         .await
                     {
                         Ok(execution) => execution,
-                        Err(error) => return Ok(llm_error_result(&error)),
+                        Err(error) => {
+                            store_code = Some(error.code().as_str().to_string());
+                            return Ok(llm_error_result(&error));
+                        }
                     };
                     let result = match execution.wait().await {
                         Ok(McpToolExecution::Immediate { result }) => result,
                         Ok(McpToolExecution::Task { .. }) => {
-                            return Ok(llm_error_result(&mcpstore::Error::new(
+                            let error = mcpstore::Error::new(
                                 mcpstore::error::FailureCode::ToolFailed,
                                 "gateway tool call unexpectedly returned a task",
-                            )));
+                            );
+                            store_code = Some(error.code().as_str().to_string());
+                            return Ok(llm_error_result(&error));
                         }
-                        Err(error) => return Ok(llm_error_result(&error)),
+                        Err(error) => {
+                            store_code = Some(error.code().as_str().to_string());
+                            return Ok(llm_error_result(&error));
+                        }
                     };
 
                     Ok(project_call_result(result))
@@ -843,10 +863,12 @@ impl ServerHandler for GatewayServer {
                     // store layer itself hung — answer with the translated
                     // timeout rather than letting the agent's client time out
                     // blind
-                    Ok(llm_error_result(&mcpstore::Error::new(
+                    let error = mcpstore::Error::new(
                         mcpstore::error::FailureCode::CallTimedOut,
                         "gateway tool-call budget expired while the upstream call was pending",
-                    )))
+                    );
+                    store_code = Some(error.code().as_str().to_string());
+                    Ok(llm_error_result(&error))
                 });
             let success = match &response {
                 Ok(CallToolResponse::Complete(result)) => result.is_error != Some(true),
@@ -864,7 +886,7 @@ impl ServerHandler for GatewayServer {
                     _ => None,
                 }
             };
-            call.finish(success, error);
+            call.finish(success, error, store_code);
             if management_tool {
                 record_management_call(
                     &management_store,

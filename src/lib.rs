@@ -15,6 +15,9 @@ pub mod error;
 pub mod events;
 pub mod facade;
 pub(crate) mod health;
+// Self-observation surface for the daemon's own process and the gateway child
+// (RR-12 readings). The monitor keeps CPU delta windows across polls.
+pub use health::process_monitor::{ProcessResourceMonitor, ProcessResourceSample};
 pub mod http_limit;
 pub mod identity;
 pub mod kv;

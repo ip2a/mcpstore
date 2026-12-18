@@ -489,13 +489,31 @@ mod tests {
     }
 
     #[test]
+    fn call_ended_without_terminal_response_is_recorded_cancelled() {
+        let log = GatewayCallLog::new();
+        let call = log.begin(None, GatewayCallKind::Tool, "demo__slow", None, "", None);
+        let call_id = call.record.call_id.clone();
+        call.set_phase(GatewayCallPhase::CallingUpstream);
+        // The handler future is cancelled before any answer: dropping the
+        // guard must leave a failed terminal with the cancel vocabulary.
+        drop(call);
+        let records = log.snapshot_after(0);
+        let record = records
+            .iter()
+            .find(|record| record.call_id == call_id)
+            .expect("dropped call still publishes a record");
+        assert_eq!(record.phase, GatewayCallPhase::Failed);
+        assert_eq!(record.error_code.as_deref(), Some("call_cancelled"));
+    }
+
+    #[test]
     fn call_log_collapses_phases_and_supports_incremental_reads() {
         let log = GatewayCallLog::new();
         let mut call = log.begin(None, GatewayCallKind::Tool, "demo__echo", None, "", None);
         let call_id = call.record.call_id.clone();
         let routing_seq = log.latest_seq();
         call.set_phase(GatewayCallPhase::CallingUpstream);
-        call.finish(true, None);
+        call.finish(true, None, None);
 
         let records = log.snapshot_after(0);
         assert_eq!(records.len(), 1);
@@ -542,7 +560,7 @@ mod tests {
                 None,
             );
             call.set_phase(GatewayCallPhase::CallingUpstream);
-            call.finish(true, None);
+            call.finish(true, None, None);
         }
 
         let records = log.snapshot_after(0);
@@ -715,7 +733,7 @@ mod tests {
         let log = GatewayCallLog::open(&path, &config).unwrap();
         let call = log.begin(None, GatewayCallKind::Tool, "memory__call", None, "", None);
         let call_id = call.record.call_id.clone();
-        call.finish(true, None);
+        call.finish(true, None, None);
         assert_eq!(log.snapshot_after(0).len(), 1);
         assert_eq!(log.snapshot_after(0)[0].call_id, call_id);
         drop(log);

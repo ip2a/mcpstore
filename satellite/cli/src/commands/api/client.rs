@@ -63,6 +63,20 @@ pub(super) async fn gateway_status(
     let descriptor = options.launch_descriptor();
     let (running, pid, summary, boot) = gateway_status_inner(&state)?;
     let starting = boot.as_ref().is_some_and(|boot| boot.phase.is_starting());
+    // Separate resource reading for the gateway child: same sampler as the
+    // daemon's self-observation, different process — attribution stays with
+    // the PID reported here.
+    let resources = match pid {
+        Some(pid) => {
+            let monitor = state.process_monitor();
+            tokio::task::spawn_blocking(move || {
+                monitor.sample_trees(&[pid]).get(&pid).cloned()
+            })
+            .await
+            .unwrap_or(None)
+        }
+        None => None,
+    };
     // The surfaces a running gateway actually serves (summary wins over the
     // query's defaults when a launch is live).
     let (served_scope, served_agents) = summary
@@ -96,6 +110,7 @@ pub(super) async fn gateway_status(
             "running": running,
             "starting": starting,
             "pid": pid,
+            "resources": resources,
             "host": options.host,
             "port": options.port,
             "path": options.path,
