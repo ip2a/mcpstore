@@ -2968,6 +2968,18 @@ pub(crate) async fn disable_client(state: &ApiState, id: &str) -> mcpstore::Resu
     mcpstore::agents::registry::disable(id, &wired_state_path(state))
 }
 
+/// The ledger revoke must wait for any in-flight binding commit: that commit
+/// holds the registry lock for its whole plan-write-commit-compensate
+/// sequence — including a parked compensation — and only then settles the
+/// ledger. Taking the same lock here serializes the revoke behind it, so an
+/// uninstall that lands while a commit is mid-flight can never revoke an
+/// entry the commit is about to write (which would leave the entry behind).
+fn unwire_under_registry_lock(id: &str, ledger: &std::path::Path) -> mcpstore::Result<()> {
+    let bindings = ledger.with_file_name("client-agents.json");
+    let _registry_lock = mcpstore::client_agent::lock_client_agent_registry(&bindings)?;
+    mcpstore::client_wire::unwire_gateway(id, ledger).map(|_| ())
+}
+
 pub(crate) async fn uninstall_client(state: &ApiState, id: &str) -> mcpstore::Result<()> {
     let _launch = state.gateway_launch.lock().await;
     let ledger = wired_state_path(state);
@@ -2978,7 +2990,7 @@ pub(crate) async fn uninstall_client(state: &ApiState, id: &str) -> mcpstore::Re
         Some(backend) => {
             backend
                 .commit_mounts(|mounts| {
-                    mcpstore::client_wire::unwire_gateway(id, &ledger)?;
+                    unwire_under_registry_lock(id, &ledger)?;
                     mounts.remove_client_mount(&format!("/mcp/{id}"), id);
                     mounts.publish();
                     Ok(())
@@ -2986,7 +2998,7 @@ pub(crate) async fn uninstall_client(state: &ApiState, id: &str) -> mcpstore::Re
                 .await?;
         }
         None => {
-            mcpstore::client_wire::unwire_gateway(id, &ledger)?;
+            unwire_under_registry_lock(id, &ledger)?;
         }
     }
     mcpstore::agents::market::uninstall(&state.store, id).await
@@ -6464,5 +6476,223 @@ mod tests {
             wired.entries.iter().any(|entry| entry.client_id == "alpha"),
             "a cancelled uninstall persists nothing"
         );
+    }
+
+    /// A throwaway HOME/USERPROFILE for tests that must touch the real
+    /// plugin-directory layout; the mutex serializes env access across the
+    /// parallel harness (same discipline as the SDK document tests).
+    fn cli_home_guard(tag: &str) -> CliHomeGuard {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let root = std::env::temp_dir()
+            .join(format!("mcpstore-cli-home-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("temp home");
+        let previous_home = std::env::var_os("HOME");
+        let previous_profile = std::env::var_os("USERPROFILE");
+        std::env::set_var("HOME", &root);
+        std::env::set_var("USERPROFILE", &root);
+        CliHomeGuard {
+            _serial: serial,
+            root,
+            previous_home,
+            previous_profile,
+        }
+    }
+
+    struct CliHomeGuard {
+        _serial: std::sync::MutexGuard<'static, ()>,
+        root: std::path::PathBuf,
+        previous_home: Option<std::ffi::OsString>,
+        previous_profile: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for CliHomeGuard {
+        fn drop(&mut self) {
+            match &self.previous_home {
+                Some(home) => std::env::set_var("HOME", home),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.previous_profile {
+                Some(profile) => std::env::set_var("USERPROFILE", profile),
+                None => std::env::remove_var("USERPROFILE"),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// P1-6: the ledger revoke must not jump an in-flight binding commit.
+    /// The commit holds the registry lock until its own ledger write lands;
+    /// a revoke that skips that lock lands between the commit's removal and
+    /// its write and leaves the entry behind. The holder RE-ADDS the entry
+    /// while holding the lock: the uninstall must wait out the hold and
+    /// remove what the holder wrote — never the pre-hold state.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_ledger_revoke_waits_for_the_registry_lock_to_vacate() {
+        // The uninstall's market stage reads the real plugin layout, so the
+        // HOME swap must cover this body too: the guard's mutex serializes
+        // against the other HOME-swapped test, and this test's own empty
+        // home pins the expected "not installed" market failure.
+        let _home = cli_home_guard("ledger-revoke-lock");
+        let (store, dir) = isolated_store();
+        let state = state_for_store(Arc::clone(&store));
+        let ledger = dir.join("gateway-wired.json");
+        mcpstore::client_wire::wire_gateway("alpha", &ledger).expect("seed the wired ledger");
+        let bindings = ledger.with_file_name("client-agents.json");
+
+        let holding = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let proceed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder = {
+            let holding = Arc::clone(&holding);
+            let proceed = Arc::clone(&proceed);
+            let bindings = bindings.clone();
+            let ledger = ledger.clone();
+            std::thread::spawn(move || {
+                let lock = mcpstore::client_agent::lock_client_agent_registry(&bindings)
+                    .expect("holder takes the registry lock");
+                holding.store(true, std::sync::atomic::Ordering::SeqCst);
+                while !proceed.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                // The commit's ledger write happens under the same hold.
+                mcpstore::client_wire::wire_gateway("alpha", &ledger)
+                    .expect("holder wires alpha");
+                drop(lock);
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !holding.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock holder never took the lock"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let st = Arc::clone(&state);
+        let request = tokio::spawn(async move { uninstall_client(&st, "alpha").await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !request.is_finished(),
+            "the uninstall parks while the commit holds the registry lock"
+        );
+        proceed.store(true, std::sync::atomic::Ordering::SeqCst);
+        holder.join().expect("the holder joins");
+        let outcome = request
+            .await
+            .expect("the uninstall joins");
+        // The market stage fails (no plugin planted here — the home guard
+        // gives this test its own empty home) — the error proves the revoke
+        // already happened; this test observes the ledger sequencing.
+        assert!(
+            outcome
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.to_string().contains("not installed")),
+            "the uninstall completes its revoke and fails at the market stage: {outcome:?}"
+        );
+        let wired = mcpstore::client_wire::load_wired_state(&ledger).expect("ledger readable");
+        assert!(
+            !wired.entries.iter().any(|entry| entry.client_id == "alpha"),
+            "the revoke that waited out the hold removes the holder's entry"
+        );
+    }
+
+    /// P1-6, compensation row: a binding commit parked inside its
+    /// compensation still holds the registry lock. The uninstall must wait
+    /// out the park and then decide on the FINALIZED registry: the restore
+    /// puts the legacy binding back, and the uninstall's delete removes
+    /// exactly that binding while the unrelated one survives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uninstall_waits_out_a_parked_compensation_and_cleans_the_restored_scope() {
+        let _home = cli_home_guard("uninstall-parked-compensation");
+        // The market stage needs the manifest at the real plugin layout.
+        let alpha_dir = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .expect("temp home")
+            .join(".mcpstore")
+            .join("plugins")
+            .join("alpha");
+        std::fs::create_dir_all(&alpha_dir).expect("plant the plugin dir");
+        std::fs::write(alpha_dir.join("plugin.toml"), "[plugin]\nid = \"alpha\"\n")
+            .expect("plant the manifest");
+
+        let (store, dir) = isolated_store();
+        let state = state_for_store(Arc::clone(&store));
+        let ledger = dir.join("gateway-wired.json");
+        let bindings = ledger.with_file_name("client-agents.json");
+        std::fs::write(
+            &bindings,
+            br#"{"bindings":{"alpha":{"agent_id":"legacy-scope","created_at_unix_ms":1},"beta":{"agent_id":"beta","created_at_unix_ms":2}}}"#,
+        )
+        .expect("seed the binding registry");
+        // No pre-seeded ledger entry for alpha: wire_gateway short-circuits
+        // on an existing entry without touching the disk, and this test
+        // needs the bind's ledger write to actually land at the poisoned
+        // temp path and fail there.
+
+        // The bind's ledger write fails at the poisoned temp path, so the
+        // commit compensates — and the seam parks that compensation while it
+        // still holds the registry lock. The seam is process-global: take
+        // the window lock for the whole body.
+        let seam = super::SEAM_WINDOW
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let tmp = ledger.with_extension("mcpstore-tmp");
+        std::fs::create_dir_all(&tmp).expect("poison the ledger temp");
+        *super::HOLD_COMPENSATION
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(bindings.clone());
+        let worker = {
+            let bindings = bindings.clone();
+            let ledger = ledger.clone();
+            std::thread::spawn(move || super::bind_client_entry(&bindings, &ledger, "alpha"))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !super::COMPENSATION_PARKED.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the commit never reached its compensation"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let st = Arc::clone(&state);
+        let request = tokio::spawn(async move { uninstall_client(&st, "alpha").await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !request.is_finished(),
+            "the uninstall parks while the compensation holds the registry lock"
+        );
+
+        std::fs::remove_dir_all(&tmp).expect("unpoison the ledger temp");
+        *super::HOLD_COMPENSATION
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        let outcome = request.await.expect("the uninstall joins");
+        assert!(
+            outcome.is_ok(),
+            "the waited-out uninstall completes: {outcome:?}"
+        );
+        let bind_error = worker.join().expect("the commit worker joins");
+        assert!(bind_error.is_err(), "the commit still failed at its ledger write");
+
+        let registry: mcpstore::client_agent::ClientAgentRegistry =
+            serde_json::from_slice(&std::fs::read(&bindings).expect("registry readable"))
+                .expect("registry parses");
+        assert!(
+            !registry.bindings.contains_key("alpha"),
+            "the uninstall removes the restored legacy binding"
+        );
+        assert!(
+            registry.bindings.contains_key("beta"),
+            "the unrelated binding survives"
+        );
+        let wired = mcpstore::client_wire::load_wired_state(&ledger).expect("ledger readable");
+        assert!(
+            !wired.entries.iter().any(|entry| entry.client_id == "alpha"),
+            "the waited-out revoke removes the wired entry"
+        );
+        drop(seam);
     }
 }
