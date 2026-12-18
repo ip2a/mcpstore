@@ -208,6 +208,10 @@ pub enum GatewayCallKind {
 #[serde(rename_all = "snake_case")]
 pub enum GatewayCallPhase {
     Routing,
+    /// Resolved to an instance but not yet admitted by the pool's per-instance
+    /// call window: the call is parked in the bounded wait queue, still
+    /// attributed to the instance it resolved to.
+    Queued,
     CallingUpstream,
     Succeeded,
     Failed,
@@ -284,7 +288,7 @@ impl GatewayCallLog {
         for record in &mut saved {
             if !matches!(
                 record.phase,
-                GatewayCallPhase::Routing | GatewayCallPhase::CallingUpstream
+                GatewayCallPhase::Routing | GatewayCallPhase::Queued | GatewayCallPhase::CallingUpstream
             ) {
                 continue;
             }
@@ -512,7 +516,7 @@ impl GatewayCallLog {
         for record in &mut saved {
             if !matches!(
                 record.phase,
-                GatewayCallPhase::Routing | GatewayCallPhase::CallingUpstream
+                GatewayCallPhase::Routing | GatewayCallPhase::Queued | GatewayCallPhase::CallingUpstream
             ) {
                 continue;
             }
