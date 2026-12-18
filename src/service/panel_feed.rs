@@ -611,6 +611,7 @@ impl MCPStore {
                             &service_name,
                             &scope,
                             value.get("scope").cloned().unwrap_or(Value::Null),
+                            value.get("claim_premise"),
                         )
                         .await;
                     }
@@ -627,43 +628,41 @@ impl MCPStore {
     }
 
     /// Durable witness for a committed-but-unsynced scope removal, derived by
-    /// a closer that cannot know the original holder's in-memory stamp: the
-    /// definition descriptor is already gone (the commit's own durable write)
-    /// and the binding counter names the generation that commit deleted.
-    /// Insert-only CAS: an existing record for the same debt stands.
+    /// a closer that cannot know the original holder's in-memory stamp. The
+    /// deleted generation comes from the closed claim's own premise — the
+    /// generation the claim locked and the commit (when it landed) verified
+    /// and deleted — so it cannot drift with a successor that re-declares in
+    /// any process while the derivation is in flight. Over-debt is harmless:
+    /// the seed strips only generations at or below the debt and consumes
+    /// debts it cannot act on. Insert-only CAS: an existing record for the
+    /// same debt stands.
     pub(crate) async fn record_committed_removal_debt(
         &self,
         service_name: &str,
         scope: &crate::identity::ScopeRef,
         scope_json: Value,
+        claim_premise: Option<&Value>,
     ) {
-        // The descriptor-absent proof and the counter read are atomic only
-        // under the binding's serial domain: a re-declare holding the same
-        // mutex either completed before the proof (descriptor present — its
-        // world is not this debt's business) or waits until the debt has
-        // recorded the genuinely deleted generation. Without the lock a
-        // successor could slip in between the two reads, the counter would
-        // name the successor's fresh generation, and the next reseed would
-        // strip the successor's own binding.
-        let binding_lock = self.kernel.control.binding_scope_lock(service_name, scope);
-        let _binding_section = binding_lock.lock().await;
-        let descriptor_absent = match self.definition_from_kv(service_name).await {
-            Ok(definition) => definition
-                .as_ref()
-                .map(|definition| definition.scopes.descriptor(scope).is_none())
-                .unwrap_or(true),
-            Err(error) => {
-                tracing::warn!(
-                    "[STORE] sync debt for {service_name} {scope:?} skipped, definition unreadable: {error}"
-                );
-                return;
-            }
-        };
-        if !descriptor_absent {
-            // The binding is live again (a successor rebuilt it): its world
-            // is not this debt's business.
+        let Some(premise) = claim_premise else {
+            tracing::warn!(
+                "[STORE] sync debt for {service_name} {scope:?} skipped, the closed claim carries no premise"
+            );
             return;
-        }
+        };
+        let Some(deleted_generation) =
+            premise_generation(premise, service_name, scope)
+        else {
+            tracing::warn!(
+                "[STORE] sync debt for {service_name} {scope:?} skipped, the claim premise names no binding generation"
+            );
+            return;
+        };
+        // No liveness skip here: a premise change implies the binding's
+        // scope entry moved (base changes bump every generation), so a
+        // descriptor still at the claimed generation can only be a transient
+        // cross-process view lag — and skipping the debt there could miss a
+        // real one. Over-debt is harmless: the seed strips only generations
+        // <= the debt and consumes debts it cannot act on.
         #[cfg(test)]
         if self.namespace().starts_with("rr4-r6-casloss-trace-") {
             use std::sync::atomic::Ordering::SeqCst;
@@ -674,21 +673,6 @@ impl MCPStore {
         let scope_tag = match scope {
             crate::identity::ScopeRef::Store => "store".to_string(),
             crate::identity::ScopeRef::Agent { agent_id } => format!("agent:{agent_id}"),
-        };
-        let counter_key = format!("{service_name}:{scope_tag}");
-        let deleted_generation = match self
-            .kv()
-            .get_entity(crate::kv::collections::BINDING_GENERATIONS, &counter_key)
-            .await
-        {
-            Ok(Some(value)) => value.get("generation").and_then(Value::as_u64),
-            _ => None,
-        };
-        let Some(deleted_generation) = deleted_generation else {
-            tracing::warn!(
-                "[STORE] sync debt for {service_name} {scope:?} skipped, no binding generation counter"
-            );
-            return;
         };
         let debt_key = format!("{service_name}:{scope_tag}:{deleted_generation}:sync-debt");
         let debt = serde_json::json!({

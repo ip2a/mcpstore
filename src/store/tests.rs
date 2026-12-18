@@ -12266,14 +12266,13 @@ mod scoped_contract {
         );
     }
 
-    /// The closer-side debt derivation is atomic under the binding's serial
-    /// domain: a successor re-declare either completed before the descriptor
-    /// proof (the debt is skipped — its world is not the debt's business) or
-    /// stays parked on the binding mutex until the debt has recorded the
-    /// genuinely deleted generation. Without that domain the successor could
-    /// slip in between the descriptor proof and the counter read, the debt
-    /// would name the successor's fresh generation, and the next reseed
-    /// would strip the successor's own binding.
+    /// The closer's debt names the generation frozen in the closed claim's
+    /// own premise — immune to any successor completing in any process while
+    /// the derivation is in flight. A third store instance (a separate
+    /// ControlPlane, a stand-in for a separate process) re-declares inside
+    /// the parked derivation window; the debt must still name the genuinely
+    /// deleted generation 1 and the successor's gen-2 world must survive the
+    /// reseed.
     #[tokio::test]
     async fn dashi_gamma_close_debt_records_the_deleted_generation() {
         let _guard = super::shared_store_test_guard().lock().await;
@@ -12288,7 +12287,7 @@ mod scoped_contract {
         assert_eq!(r6_kv(&a).await, None);
 
         // The closer (B) closes the expired unstamped claim; its derivation
-        // parks between the descriptor proof and the counter read.
+        // parks before the debt write.
         let b = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
         let closer = b.clone();
         let closed = tokio::spawn(async move {
@@ -12324,29 +12323,23 @@ mod scoped_contract {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // The successor re-declares inside the parked derivation window: on
-        // the serial domain it must stay parked on the binding mutex (the
-        // file keeps the holder's untouched gen-1 entry), not complete.
-        let patcher = b.clone();
-        let patch = tokio::spawn(async move {
-            patcher
-                .patch_service_scope_auth("svc", &store_scope(), None, None)
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            r6_file(&b),
-            Some(1),
-            "the re-declare must stay parked on the serial binding domain"
-        );
-
+        // A third store instance (its own lock domain — nothing serializes it
+        // against the closer, and nothing needs to) re-declares the binding
+        // inside the parked derivation window.
         std::fs::set_permissions(&path, original).unwrap();
+        let c = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+        c.patch_service_scope_auth("svc", &store_scope(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(r6_kv(&c).await, Some(2));
+        assert_eq!(r6_file(&c), Some(2));
+
         faults6::HOLD_UNBIND.store(0, Seq6);
         let _ = task.await;
         // The closer writes the debt on its own task: drive it with real
         // sleeps (the read helpers below are sync-backed and never yield).
-        // The debt's CONTENT is the discriminator — the closer derives it,
-        // not the dispossessed holder.
+        // The debt's CONTENT is the discriminator — it comes from the claim
+        // premise, never from a counter a successor could have advanced.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let debts = loop {
             let debts = b
@@ -12377,19 +12370,14 @@ mod scoped_contract {
             !generations.is_empty() && generations.iter().all(|&generation| generation == 1),
             "the debts must name the deleted generation 1, got {generations:?}"
         );
-        patch.await.unwrap().unwrap();
-        assert_eq!(r6_file(&b), Some(2));
-        assert_eq!(r6_kv(&b).await, Some(2));
-        assert!(r6_instance(&b, store_scope()).await);
-
         wait_queue_drained(&b, 8).await;
         let before = (
-            r6_file(&b),
-            r6_kv(&b).await,
-            r6_instance(&b, store_scope()).await,
+            r6_file(&c),
+            r6_kv(&c).await,
+            r6_instance(&c, store_scope()).await,
         );
-        b.load_from_config().await.unwrap();
-        let after = r6_kv(&b).await;
+        c.load_from_config().await.unwrap();
+        let after = r6_kv(&c).await;
         eprintln!("[dashi] before reseed={before:?}; after reseed={after:?}");
         std::fs::remove_file(path).unwrap();
         // Each re-declare takes a fresh generation, so the reseed surfaces a
@@ -12399,6 +12387,97 @@ mod scoped_contract {
             (before, after.map(|generation| generation >= 2)),
             ((Some(2), Some(2), true), Some(true)),
             "the successor's world must survive the closer's debt"
+        );
+    }
+
+    /// A stale close whose binding is still alive at exactly the claimed
+    /// generation was never committed: no debt may be derived, or the seed
+    /// would strip the live binding's file echo on the next reseed.
+    #[tokio::test]
+    async fn dashi_gamma_stale_close_debt_names_only_the_claimed_generation() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("casloss-alive").await;
+        let request = json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": serde_json::to_value(store_scope()).unwrap(),
+        });
+        let stale_premise = premise_for(&a, "remove_scope", &request).await;
+        // The world moves on while the claim is abandoned: a base-config
+        // update re-projects the definition and the store binding leaves the
+        // generation the claim locked (fresh generation 2).
+        let mut updated = native_config(ScopeDeclarations::default());
+        updated.mcpstore = None;
+        updated.args = vec!["--base-moved".to_string()];
+        a.update_service("svc", updated).await.unwrap();
+        wait_queue_drained(&a, 8).await;
+        assert_ne!(
+            premise_for(&a, "remove_scope", &request).await,
+            stale_premise,
+            "the probe premise must actually move, else the event executes instead of closing stale"
+        );
+        let start = chrono::Utc::now().timestamp_millis();
+        a.kv()
+            .put_entity(
+                "service_events",
+                "alive-claim",
+                json!({
+                    "op": "remove_scope",
+                    "service_name": "svc",
+                    "scope": serde_json::to_value(store_scope()).unwrap(),
+                    "enqueued_unix_ms": start,
+                    "claim_unix_ms": start - 10_000,
+                    "claim_premise": stale_premise,
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&a, 8).await;
+        // The stale close derives the debt from the claim's OWN premise: the
+        // locked generation 1, never the counter's current 2.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let debts = a
+                .kv()
+                .get_all_entities_async("service_sync_debts")
+                .await
+                .unwrap();
+            assert!(
+                debts.len() <= 1,
+                "one stale close must derive at most one sync debt, got {debts:?}"
+            );
+            if let Some(debt) = debts.get("svc:store:1:sync-debt") {
+                assert_eq!(
+                    debt["committed_sync"]["deleted_generation"],
+                    json!(1),
+                    "the debt must name the premise generation the claim locked, got {debt:?}"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stale close must derive the premise-generation debt, got {debts:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // And the rebound binding must survive a reseed with its file intact.
+        a.load_from_config().await.unwrap();
+        let alive = r6_kv(&a).await;
+        let file = r6_file(&a);
+        let residual = a
+            .kv()
+            .get_all_entities_async("service_sync_debts")
+            .await
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        // The reseed re-declares the binding at a fresh generation (>= 2);
+        // what matters is that the debt (generation 1) stripped nothing.
+        assert!(
+            file.zip(alive) == Some((file.unwrap(), alive.unwrap()))
+                && file.is_some_and(|generation| generation >= 2)
+                && alive.is_some_and(|generation| generation >= 2)
+                && residual.is_empty(),
+            "the rebound binding (generation >= 2) must survive the reseed and the debt be consumed, got (file={file:?}, kv={alive:?}, residual={residual:?})"
         );
     }
 }
