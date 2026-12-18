@@ -1143,6 +1143,325 @@ async fn diagnostic_readings_distinguish_calls_and_stay_redacted_inner() -> Test
     Ok(())
 }
 
+/// Queue/cancel/recycle readings with TWO instances under a (1 in flight,
+/// 1 waiting) window: a slow holder fills the slow instance's window, the
+/// next slow call shows the queued phase attributed to that instance while
+/// the sibling instance answers untouched, a cancellation of the queued call
+/// lands as call_cancelled on the right instance with zero upstream
+/// dispatch, cancelling the in-flight holder recycles the slot, and the next
+/// call on the same instance is admitted and succeeds.
+const QUEUE_WINDOW_APP_CONFIG: &str = "[tool_execution]\nmax_in_flight = 1\nmax_waiting_calls = 1\n";
+
+/// POST a bare `notifications/cancelled` at the gateway mount; returns the
+/// HTTP status (the interception layer answers 202 itself).
+async fn gateway_probe_cancel(
+    client: &reqwest::Client,
+    base: &str,
+    request_id: u64,
+) -> Result<u16, String> {
+    let response = client
+        .post(format!("{base}/mcp"))
+        .header("Accept", "application/json")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": request_id}
+        }))
+        .send()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(response.status().as_u16())
+}
+
+#[tokio::test]
+async fn diagnostic_readings_show_queue_cancel_and_recycle_per_instance() -> TestResult {
+    run_test_with_timeout(
+        "diagnostic_readings_show_queue_cancel_and_recycle_per_instance",
+        diagnostic_readings_show_queue_cancel_and_recycle_per_instance_inner(),
+    )
+    .await
+}
+
+async fn diagnostic_readings_show_queue_cancel_and_recycle_per_instance_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    let witness_dir = temp_dir.join("witness");
+    std::fs::create_dir_all(&witness_dir)?;
+    // Instance one: strictly-serial controllable-delay upstream (the window
+    // under test). Instance two: the healthy fixture, for the sibling
+    // distinction while the window is saturated.
+    assert_success(
+        &run_cli(&window_fixture_add_args(
+            "slow-holding",
+            &config_path,
+            &format!(
+                "{}:{}",
+                repo_root().join("satellite/python").display(),
+                repo_root().join("satellite/cli/tests/fixtures").display()
+            ),
+            &slow_fixture_script(),
+            "slow_echo",
+            0,
+            "slow-hold",
+            &witness_dir,
+        )),
+        "add slow-holding",
+    );
+    assert_success(
+        &run_cli(&fixture_add_args(&config_path, "demo", &[])),
+        "add demo",
+    );
+    let daemon =
+        TestDaemon::start_with_app_config(&["--config-path".to_string(), config_path.display().to_string()], QUEUE_WINDOW_APP_CONFIG)
+            .await?;
+    let client = reqwest::Client::new();
+    let core_url = daemon.core_url();
+
+    daemon.connect_service("slow-holding", "scope=store").await?;
+    daemon.connect_service("demo", "scope=store").await?;
+    let gateway = spawn_gateway(&daemon, &["--scope".to_string(), "store".to_string()]).await?;
+    let base = format!("http://127.0.0.1:{}", gateway.port);
+    let session = gateway_probe_session(&client, &base).await?;
+
+    // The gateway answers a rejected or cancelled call with an `isError`
+    // result whose text is the failure envelope JSON.
+    let envelope = |answer: &serde_json::Value| -> Option<(String, String)> {
+        if answer["result"]["isError"].as_bool() != Some(true) {
+            return None;
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(answer["result"]["content"][0]["text"].as_str()?).ok()?;
+        Some((
+            value["code"].as_str()?.to_string(),
+            value["message"].as_str()?.to_string(),
+        ))
+    };
+
+    // ---- the holder fills the slow instance's window ----
+    let holder = {
+        let client = client.clone();
+        let base = base.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            gateway_probe_call(
+                &client,
+                &base,
+                session.as_deref(),
+                101,
+                "slow_echo",
+                serde_json::json!({"payload": "hold", "ms": 8000}),
+            )
+            .await
+        })
+    };
+    let holder_in_flight = poll_until_record(
+        &client,
+        &core_url,
+        "slow_echo",
+        15,
+        &|record| record["phase"] == "calling_upstream" && record["instance_id"].is_string(),
+    )
+    .await?;
+    assert_eq!(
+        holder_in_flight["service_name"], "slow-holding",
+        "the holder must attribute to the slow instance"
+    );
+    let slow_instance = holder_in_flight["instance_id"]
+        .as_str()
+        .ok_or("holder instance id missing")?
+        .to_string();
+    let holder_call_id = holder_in_flight["call_id"]
+        .as_str()
+        .ok_or("holder call id missing")?
+        .to_string();
+
+    // ---- the next slow call queues, attributed to the same instance ----
+    let queued = {
+        let client = client.clone();
+        let base = base.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            gateway_probe_call(
+                &client,
+                &base,
+                session.as_deref(),
+                102,
+                "slow_echo",
+                serde_json::json!({"payload": "queued-one", "ms": 300}),
+            )
+            .await
+        })
+    };
+    let queued_record = poll_until_record(
+        &client,
+        &core_url,
+        "slow_echo",
+        15,
+        &|record| {
+            record["phase"] == "queued"
+                && record["call_id"].as_str() != Some(holder_call_id.as_str())
+        },
+    )
+    .await?;
+    assert_eq!(
+        queued_record["service_name"], "slow-holding",
+        "the queued reading must attribute to the slow instance"
+    );
+    assert_eq!(
+        queued_record["instance_id"].as_str(),
+        Some(slow_instance.as_str()),
+        "the queued call belongs to the instance it resolved to"
+    );
+    let queued_call_id = queued_record["call_id"]
+        .as_str()
+        .ok_or("queued call id missing")?
+        .to_string();
+
+    // ---- the sibling instance answers untouched while the window is full ----
+    let sibling_answer = gateway_probe_call(
+        &client,
+        &base,
+        session.as_deref(),
+        103,
+        "greet",
+        serde_json::json!({"name": "saturated"}),
+    )
+    .await?;
+    assert_eq!(
+        sibling_answer["result"]["content"][0]["text"], "Hello, saturated!",
+        "the healthy instance must not care about the slow window: {sibling_answer}"
+    );
+    let sibling_record = poll_until_record(
+        &client,
+        &core_url,
+        "greet",
+        15,
+        &|record| record["phase"] == "succeeded",
+    )
+    .await?;
+    assert_ne!(
+        sibling_record["instance_id"].as_str(),
+        Some(slow_instance.as_str()),
+        "healthy and slow instances must attribute separately"
+    );
+
+    // ---- cancel the queued call: call_cancelled on the right instance,
+    //      and the upstream never sees it ----
+    let status = gateway_probe_cancel(&client, &base, 102).await?;
+    assert_eq!(status, 202, "the gateway must acknowledge the cancellation");
+    let queued_answer = queued
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("queued call should answer after cancel: {error}"))?;
+    let (code, message) =
+        envelope(&queued_answer).ok_or("a cancelled call must answer an error envelope")?;
+    assert_eq!(code, "call_cancelled", "cancel envelope code: {message}");
+    assert!(
+        message.contains("waiting for an instance slot")
+            && message.contains("no upstream call was dispatched"),
+        "a queued-cancel envelope must name the abandoned state: {message}"
+    );
+    let queued_terminal = poll_until_record(
+        &client,
+        &core_url,
+        "slow_echo",
+        15,
+        &|record| {
+            record["call_id"] == queued_call_id.as_str() && record["error_code"] == "call_cancelled"
+        },
+    )
+    .await?;
+    assert_eq!(queued_terminal["phase"], "failed");
+    assert_eq!(
+        queued_terminal["instance_id"].as_str(),
+        Some(slow_instance.as_str()),
+        "the cancellation record must attribute to the queued call's own instance"
+    );
+    let (dispatched_total, _) = window_witness_totals(&witness_dir);
+    assert_eq!(
+        dispatched_total, 1,
+        "only the holder may have reached the upstream; a cancelled queued call dispatches nothing"
+    );
+
+    // ---- cancel the in-flight holder: same vocabulary, same instance ----
+    let status = gateway_probe_cancel(&client, &base, 101).await?;
+    assert_eq!(status, 202);
+    let holder_answer = holder
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("holder call should answer after cancel: {error}"))?;
+    let (code, message) =
+        envelope(&holder_answer).ok_or("a cancelled holder must answer an error envelope")?;
+    assert_eq!(code, "call_cancelled", "holder cancel envelope code: {message}");
+    assert!(
+        message.contains("the dispatched upstream call was abandoned"),
+        "an in-flight-cancel envelope must name the abandoned dispatch: {message}"
+    );
+    let holder_terminal = poll_until_record(
+        &client,
+        &core_url,
+        "slow_echo",
+        15,
+        &|record| {
+            record["call_id"] == holder_call_id.as_str() && record["error_code"] == "call_cancelled"
+        },
+    )
+    .await?;
+    assert_eq!(
+        holder_terminal["instance_id"].as_str(),
+        Some(slow_instance.as_str()),
+        "the in-flight cancellation must attribute to the holder's own instance"
+    );
+
+    // ---- the recycled window admits the next call on the same instance ----
+    let fresh = tokio::time::timeout(Duration::from_secs(20), async {
+        gateway_probe_call(
+            &client,
+            &base,
+            session.as_deref(),
+            104,
+            "slow_echo",
+            serde_json::json!({"payload": "fresh", "ms": 300}),
+        )
+        .await
+    })
+    .await
+    .map_err(|_| "a freed window must admit the next call promptly (permit leaked?)".to_string())?
+    .map_err(|error| format!("fresh call failed: {error}"))?;
+    if let Some((code, message)) = envelope(&fresh) {
+        panic!(
+            "the recycled window must admit the fresh call, got {code}: {message}"
+        );
+    }
+    let fresh_record = poll_until_record(
+        &client,
+        &core_url,
+        "slow_echo",
+        15,
+        &|record| {
+            record["phase"] == "succeeded"
+                && record["instance_id"].as_str() == Some(slow_instance.as_str())
+        },
+    )
+    .await?;
+    assert_eq!(
+        fresh_record["error_code"], serde_json::Value::Null,
+        "the post-recycle call must carry no failure code"
+    );
+    let (dispatched_total, peak) = window_witness_totals(&witness_dir);
+    assert_eq!(
+        dispatched_total, 2,
+        "the upstream saw exactly the holder and the fresh call (the cancelled queue entry never arrived)"
+    );
+    assert_eq!(
+        peak, 1,
+        "the serial upstream serves one call at a time"
+    );
+
+    let _ = gateway.shutdown().await;
+    Ok(())
+}
+
 fn fixture_add_args(
     config_path: &Path,
     service_name: &str,
