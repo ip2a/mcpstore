@@ -23,6 +23,7 @@ impl KvLayerManager {
             "service_instances",
             "service_events",
             "service_event_failures",
+            "service_sync_debts",
             "sessions",
             "store",
             "tool_call_requests",

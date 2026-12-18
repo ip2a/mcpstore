@@ -11,7 +11,13 @@ use crate::kv::KvLayerManager;
 use crate::store::prelude::*;
 use crate::store::PanelRole;
 
+pub(crate) const SERVICE_SYNC_DEBTS: &str = "service_sync_debts";
 pub(crate) const SERVICE_EVENTS: &str = "service_events";
+/// Durable takeover records for committed-sync debts whose queue stamp
+/// lost its CAS: the queue entity was rewritten or closed by another
+/// holder, so the stamp can only live in memory on the losing attempt.
+/// The seed reads these alongside the queue stamps and consumes them
+/// once the file flush removed (or outgrew) their echoes.
 const SERVICE_EVENT_FAILURES: &str = "service_event_failures";
 /// Transient apply failures retry at most this many times (backoff
 /// 1/2/4/8s); then the event moves to `service_event_failures` carrying its
@@ -657,7 +663,30 @@ impl MCPStore {
                 // reject "not declared", and dead-letter with the file sync
                 // still owed. Keep the stamp (revision untouched — the write
                 // did not land) so the debt travels with the event.
+                let debt_stamp = stamped.get("committed_sync").cloned();
                 *value = stamped;
+                // The in-memory stamp dies with this holder: record the debt
+                // durably so a restart still strips the file echo after the
+                // queue entity was rewritten or closed by another holder.
+                // Insert-only: an existing record for the same debt is
+                // already enough.
+                let debt_key = format!("{key}:sync-debt");
+                if let Err(error) = self
+                    .kv()
+                    .compare_and_put_entity(
+                        SERVICE_SYNC_DEBTS,
+                        &debt_key,
+                        None,
+                        serde_json::json!({
+                            "committed_sync": debt_stamp.unwrap_or(Value::Null),
+                        }),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "[STORE] service event {key} could not record its committed-sync debt durably: {error}"
+                    );
+                }
             }
             Err(error) => {
                 tracing::warn!(
@@ -1267,6 +1296,10 @@ impl MCPStore {
                             value.get("claim_premise"),
                         )
                         .await?;
+                    #[cfg(test)]
+                    if self.namespace().starts_with("rr4-r6-casloss-") {
+                        crate::kv::entity::event_faults::park_after_definition_commit().await;
+                    }
                     // The commit landed: persist the pending-sync debt BEFORE
                     // syncing, so a crash in between resumes instead of
                     // resurrecting.

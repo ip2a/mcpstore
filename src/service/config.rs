@@ -104,6 +104,31 @@ impl MCPStore {
         Ok(())
     }
 
+    /// Fold one durable value's committed_sync stamp into the owed map.
+    /// Both queue events and standalone sync-debt records share the shape.
+    fn collect_owed_stamp(
+        value: &Value,
+        owed: &mut std::collections::HashMap<String, Vec<(crate::identity::ScopeRef, u64)>>,
+    ) {
+        let Some(stamp) = value.get("committed_sync") else {
+            return;
+        };
+        let Some(service) = stamp.get("service_name").and_then(Value::as_str) else {
+            return;
+        };
+        let Ok(scope) = serde_json::from_value::<crate::identity::ScopeRef>(
+            stamp.get("scope").cloned().unwrap_or(Value::Null),
+        ) else {
+            return;
+        };
+        let Some(generation) = stamp.get("deleted_generation").and_then(Value::as_u64) else {
+            return;
+        };
+        owed.entry(service.to_string())
+            .or_default()
+            .push((scope, generation));
+    }
+
     /// Startup seed: the control panel pours mcp.json into the source of truth (registered into kv + registry).
     /// Returns false = nothing to seed (no config_path / empty file); the caller falls
     /// back to hydrating from the shared store.
@@ -143,21 +168,21 @@ impl MCPStore {
             .get_all_entities_async(crate::service::panel_feed::SERVICE_EVENTS)
             .await?
         {
-            let Some(stamp) = event.get("committed_sync") else {
-                continue;
-            };
-            let Some(service) = stamp.get("service_name").and_then(Value::as_str) else {
-                continue;
-            };
-            let Ok(scope) = serde_json::from_value::<crate::identity::ScopeRef>(
-                stamp.get("scope").cloned().unwrap_or(Value::Null),
-            ) else {
-                continue;
-            };
-            let Some(generation) = stamp.get("deleted_generation").and_then(Value::as_u64) else {
-                continue;
-            };
-            owed.entry(service.to_string()).or_default().push((scope, generation));
+            Self::collect_owed_stamp(&event, &mut owed);
+        }
+        // The committed-sync debt also lives in its own durable record: a
+        // stamp whose queue CAS lost (the event was rewritten or closed by
+        // another holder) keeps its takeover record here. Both surfaces
+        // feed the same owed map; the records are consumed below, after
+        // the flush succeeded.
+        let mut debt_keys: Vec<String> = Vec::new();
+        for (key, debt) in self
+            .kv()
+            .get_all_entities_async(crate::service::panel_feed::SERVICE_SYNC_DEBTS)
+            .await?
+        {
+            Self::collect_owed_stamp(&debt, &mut owed);
+            debt_keys.push(key);
         }
         // register_configured_definition assigns fresh never-reused
         // generations (and materializes implicit store bindings); the seed
@@ -224,6 +249,16 @@ impl MCPStore {
         };
         if changed {
             self.kernel.control.config_manager.save(&seeded)?;
+        }
+        // One-shot recovery records: consumed once the flush either removed
+        // their echoes or proved the world moved past them. A failed save
+        // aborts the seed above, so the records survive for the next
+        // restart.
+        for key in debt_keys {
+            self.kv()
+                .delete_entity(crate::service::panel_feed::SERVICE_SYNC_DEBTS, &key)
+                .await
+                .ok();
         }
         Ok(true)
     }

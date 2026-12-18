@@ -11982,6 +11982,80 @@ mod scoped_contract {
             "A restored a queue entity B had already closed"
         );
     }
+
+    /// A committed-sync stamp that loses its queue CAS (another holder
+    /// rewrote or closed the event on the expired claim) must leave a
+    /// durable takeover record: the losing holder's in-memory stamp dies
+    /// with it, its backoff write fails on the stale revision, and without
+    /// the record a restart would re-seed the file echo the committed
+    /// removal was supposed to clean. Real CAS loss, real file fault, real
+    /// restart - the echo must not resurrect.
+    #[tokio::test]
+    async fn meishu_gamma_cas_loss_file_fails() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, ns) = r6_setup("casloss").await;
+        let original = r6_freeze(&path);
+        faults6::HOLD_UNBIND.store(1, Seq6);
+        let actor = a.clone();
+        let task = tokio::spawn(async move {
+            actor.remove_service_scope("svc", &store_scope()).await
+        });
+        r6_wait_park().await;
+        assert_eq!(r6_kv(&a).await, None);
+        assert_eq!(r6_file(&a), Some(1));
+
+        // A has committed the definition but has not stamped the debt. B
+        // takes the expired claim, observes the changed premise, and closes
+        // the still-unstamped event stale. This makes A's stamp CAS lose.
+        let b = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+        wait_queue_drained(&b, 10).await;
+        assert!(a
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap()
+            .is_empty());
+        eprintln!("[meishu] B closed the unstamped expired claim before A's stamp");
+
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        let reply = task.await.unwrap();
+        eprintln!("[meishu] A after stamp CAS loss and file failure: {reply:?}");
+        // The caller's wait already returned, so the runtime only advances
+        // the released holder when this body actually yields: poll for the
+        // durable takeover record with real sleeps.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let debts = loop {
+            let debts = a
+                .kv()
+                .get_all_entities_async("service_sync_debts")
+                .await
+                .unwrap();
+            if !debts.is_empty() {
+                break debts;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the released holder never recorded its durable sync debt"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        eprintln!("[meishu] durable debts after A released: {}", debts.len());
+        std::fs::set_permissions(&path, original).unwrap();
+        let before = (
+            r6_file(&a),
+            r6_kv(&a).await,
+            r6_instance(&a, store_scope()).await,
+        );
+        a.load_from_config().await.unwrap();
+        let after = r6_kv(&a).await;
+        eprintln!("[meishu] before reseed={before:?}; after reseed={after:?}");
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (before, after),
+            ((Some(1), None, true), None),
+            "a lost committed-sync stamp must not strand the file debt"
+        );
+    }
 }
 
 async fn first_oauth_connection_returns_auth_required_without_network_retry() {
