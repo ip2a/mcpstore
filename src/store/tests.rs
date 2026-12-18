@@ -5982,7 +5982,12 @@ async fn connect_budget_cleanup_tears_down_an_uncommitted_transport() {
         .kernel
         .execution
         .pool
-        .add(instance_id, "halfbuilt", config)
+        .add(
+            instance_id,
+            "halfbuilt",
+            config,
+            store.kernel.execution.pool.connect_attempt(instance_id),
+        )
         .await;
     store
         .kernel
@@ -6050,33 +6055,47 @@ async fn connect_budget_cleanup_tears_down_an_uncommitted_transport() {
 
 /// A hard-timeout teardown adjudicates on facts read moments earlier; a
 /// successor can claim and connect inside that window. The removal is
-/// generation-atomic: an entry that now belongs to a newer connection is
-/// left alone with its commit stamp, and only the teardown's own
-/// generation is removed — by the entry AND its stamps together.
+/// generation-atomic AND attempt-atomic: the boundary reads the epoch
+/// after its liveness probe, so the epoch it carries can already be the
+/// successor's brand-new generation — matching that epoch alone would
+/// kill a Ready successor. Only entry + owning attempt together prove
+/// the removal targets its own install.
 #[tokio::test]
 async fn timed_out_teardown_cannot_remove_a_newer_generations_entry() {
     let store = budget_cleanup_store("test-epoch-teardown");
     let path = store.config_manager().path().to_path_buf();
     let pool = &store.kernel.execution.pool;
     let instance_id = store_instance_id("epochteardown");
-    // The timed-out attempt's residue...
-    pool.add(instance_id, "epochteardown", working_stdio_config())
+    // The timed-out attempt's residue: attempt 1 owns it...
+    assert_eq!(pool.claim_connect_attempt(instance_id, 0), 1);
+    pool.add(instance_id, "epochteardown", working_stdio_config(), 1)
         .await;
     let stale_epoch = pool.current_connection_epoch(instance_id).unwrap();
     // ...and the successor that replaced it inside the cleanup window:
-    // fresh entry, stamped committed.
-    pool.add(instance_id, "epochteardown", working_stdio_config())
+    // attempt 2, fresh entry, stamped committed.
+    assert_eq!(pool.claim_connect_attempt(instance_id, 1), 2);
+    pool.add(instance_id, "epochteardown", working_stdio_config(), 2)
         .await;
     let successor_epoch = pool.current_connection_epoch(instance_id).unwrap();
     assert_ne!(stale_epoch, successor_epoch);
+    assert_eq!(pool.current_entry_attempt(instance_id), Some(2));
     pool.mark_connection_committed(instance_id);
 
     // The stale teardown must withdraw, not kill the successor.
     assert!(
         !pool
-            .remove_if_current_epoch_is(instance_id, stale_epoch)
+            .remove_if_current_generation_is(instance_id, stale_epoch, 1)
             .await,
         "a removal whose generation was replaced must leave the entry alone"
+    );
+    // The epoch-boundary face: the stale boundary carries the SUCCESSOR's
+    // epoch (read after its liveness probe) but its own stale attempt —
+    // the epoch matches, the attempt does not, and the successor survives.
+    assert!(
+        !pool
+            .remove_if_current_generation_is(instance_id, successor_epoch, 1)
+            .await,
+        "a removal whose epoch was re-read as the successor's must leave the Ready entry alone"
     );
     assert!(
         pool.contains(instance_id).await,
@@ -6086,19 +6105,38 @@ async fn timed_out_teardown_cannot_remove_a_newer_generations_entry() {
         pool.connection_committed(instance_id),
         "the successor's commit stamp must survive the stale teardown"
     );
+    assert_eq!(
+        pool.current_entry_attempt(instance_id),
+        Some(2),
+        "the successor's ownership stamp must survive the stale teardown"
+    );
 
     // The right generation removes exactly its own entry and stamps.
     assert!(
-        pool.remove_if_current_epoch_is(instance_id, successor_epoch)
+        pool.remove_if_current_generation_is(instance_id, successor_epoch, 2)
             .await,
         "the owner generation's removal must proceed"
     );
     assert!(!pool.contains(instance_id).await);
     assert!(pool.current_connection_epoch(instance_id).is_none());
+    assert!(pool.current_entry_attempt(instance_id).is_none());
     assert!(
         !pool.connection_committed(instance_id),
         "removing an entry revokes its own commit stamp"
     );
+
+    // An older attempt's dead residue stays reapable: attempt 3's boundary
+    // (hung before its own add) removes attempt 2's leftover generation.
+    assert_eq!(pool.claim_connect_attempt(instance_id, 2), 3);
+    pool.add(instance_id, "epochteardown", working_stdio_config(), 2)
+        .await;
+    let residue_epoch = pool.current_connection_epoch(instance_id).unwrap();
+    assert!(
+        pool.remove_if_current_generation_is(instance_id, residue_epoch, 3)
+            .await,
+        "a newer boundary must reap an older attempt's dead residue"
+    );
+    assert!(!pool.contains(instance_id).await);
     std::fs::remove_file(path).ok();
 }
 
@@ -6151,8 +6189,13 @@ async fn timed_out_teardown_without_an_entry_removes_nothing() {
     );
     assert!(!pool.contains(instance_id).await);
     // A successor connecting after the empty teardown owns its entry.
-    pool.add(instance_id, "emptyteardown", working_stdio_config())
-        .await;
+    pool.add(
+        instance_id,
+        "emptyteardown",
+        working_stdio_config(),
+        pool.connect_attempt(instance_id),
+    )
+    .await;
     assert!(pool.contains(instance_id).await);
     std::fs::remove_file(path).ok();
 }
@@ -6285,7 +6328,13 @@ async fn busy_connection_mutex_cannot_stall_the_boundary() {
     let pool = &store.kernel.execution.pool;
     let instance_id = store_instance_id("busylock");
     let hanging = hanging_stdio_config(&fixture_dir);
-    pool.add(instance_id, "busylock", hanging).await;
+    pool.add(
+        instance_id,
+        "busylock",
+        hanging,
+        pool.connect_attempt(instance_id),
+    )
+    .await;
     // The in-flight handshake holds the connection mutex for the whole
     // protocol timeout (well past the test probe window).
     let handshake = {
@@ -9337,7 +9386,12 @@ async fn connect_rebuilds_an_uncommitted_pool_entry_instead_of_reusing_it() {
         .kernel
         .execution
         .pool
-        .add(instance_id, "rebuild", config)
+        .add(
+            instance_id,
+            "rebuild",
+            config,
+            store.kernel.execution.pool.connect_attempt(instance_id),
+        )
         .await;
     store
         .kernel
@@ -13059,7 +13113,13 @@ mod connect_boundary_adoptions {
             .mcpstore
             .get_or_insert_with(Default::default)
             .handshake_mode = Some(crate::config::HandshakeMode::Discover);
-        pool.add(id, "publiccleanup", config).await;
+        pool.add(
+            id,
+            "publiccleanup",
+            config,
+            pool.connect_attempt(id),
+        )
+        .await;
         let result = pool.connect(id).await;
         let pid = fixture_pid(&dir.join("pid"));
         let live = unsafe { libc::kill(pid as i32, 0) } == 0;
@@ -13085,6 +13145,170 @@ mod connect_boundary_adoptions {
         assert!(
             pid_gone(pid).await,
             "the retired generation must be reaped"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Wait until the instance's tools status reaches Syncing: the span is
+    /// inside the Tools phase, its transport already launched.
+    async fn wait_for_tools_syncing(store: &MCPStore, id: InstanceId) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while store
+                .kernel
+                .control
+                .state
+                .get(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .tools
+                .status
+                != crate::state::ToolsStatus::Syncing
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The epoch window: a terminal boundary parked between its
+    /// adjudication and its epoch read, while a successor claims, adds, and
+    /// fully commits behind it. Resumed, the boundary carries the
+    /// successor's brand-new epoch — matching the epoch alone would kill a
+    /// Ready connection. The removal withdraws on the attempt stamp: the
+    /// successor's entry, commit stamp, live transport, and readable state
+    /// all survive.
+    #[tokio::test]
+    async fn parked_epoch_boundary_leaves_the_ready_successor_alone() {
+        use crate::service::connection::{DASHI_ENTER, DASHI_RESUME, budget_holds as holds};
+        let (store, dir) = store_with_hard_budget("epoch-boundary", 1);
+        let path = dir.join("pid");
+        let id = store_instance_id("dashiepoch");
+        store
+            .add_service("dashiepoch", execution_stdio_config_with_pid(&path, &[]))
+            .await
+            .unwrap();
+        // Park the timed-out attempt inside the rebuild lane so its budget
+        // expires while the span is still mid-flight.
+        let hold = holds::hold(holds::Lane::Rebuild, injection_scope(&store), id, 8_000);
+        let old = {
+            let store = store.clone();
+            tokio::spawn(async move { store.connect_service(id).await })
+        };
+        // The old attempt's boundary arrived at its epoch read: park it.
+        tokio::time::timeout(Duration::from_secs(4), DASHI_ENTER.notified())
+            .await
+            .unwrap();
+        drop(hold);
+        // The successor connects fully behind the parked boundary.
+        store.connect_service(id).await.unwrap();
+        let pool = &store.kernel.execution.pool;
+        let pid = fixture_pid(&path);
+        let before = store
+            .kernel
+            .control
+            .state
+            .get(id)
+            .await
+            .unwrap()
+            .unwrap();
+        let call = store
+            .call_tool(id, "noop", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(
+            format!("{call:?}").contains("fixture-noop"),
+            "the Ready successor must serve tools before the boundary resumes: {call:?}"
+        );
+        DASHI_RESUME.notify_one();
+        let old_result = old.await.unwrap();
+        assert!(
+            old_result.is_err(),
+            "the timed-out attempt must fail, not adopt the successor's success: {old_result:?}"
+        );
+        let after = store
+            .kernel
+            .control
+            .state
+            .get(id)
+            .await
+            .unwrap()
+            .unwrap();
+        let survived =
+            pool.connection_committed(id) && pool.is_connected(id).await;
+        store.disconnect_service(id).await.ok();
+        // The noop call legitimately bumps the version (health metrics);
+        // what the boundary must never touch is the verdict face: phase,
+        // health, tools, attempt, and the absence of a failure record.
+        let untouched = before.phase == after.phase
+            && before.health == after.health
+            && before.tools.status == after.tools.status
+            && before.connect_attempt == after.connect_attempt
+            && before.failure.is_none()
+            && after.failure.is_none();
+        assert!(
+            survived && untouched,
+            "old boundary revoked the ready successor: survived={survived} before={before:?} after={after:?}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The undelivered termination: an uncommitted attempt times out while
+    /// a foreign holder keeps its connection mutex busy. The removal itself
+    /// is bounded and wedges past the budget — but the claimed launch's
+    /// process must still die, because the terminal boundary requests
+    /// termination through the launch's monitor, which needs no connection
+    /// lock. Without that pass, the claimed receipt is skipped by the
+    /// cancel pass and the process outlives the whole teardown.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn busy_connection_mutex_cannot_keep_an_uncommitted_process_alive() {
+        let (store, dir) = store_with_hard_budget("claimed-lock", 1);
+        let path = dir.join("pid");
+        let id = store_instance_id("dashibusy");
+        store
+            .add_service("dashibusy", execution_stdio_config_with_pid(&path, &[]))
+            .await
+            .unwrap();
+        // Stall the span inside the Tools phase: the child is launched and
+        // its receipt claimed, the handshake is done, nothing is committed.
+        let _hold = crate::service::connection::budget_holds::hold(
+            crate::service::connection::budget_holds::Lane::Tools,
+            injection_scope(&store),
+            id,
+            8_000,
+        );
+        let started = std::time::Instant::now();
+        let task = {
+            let store = store.clone();
+            tokio::spawn(async move { store.connect_service(id).await })
+        };
+        wait_for_tools_syncing(&store, id).await;
+        let pid = fixture_pid(&path);
+        let pool = &store.kernel.execution.pool;
+        // A foreign holder takes the connection mutex and keeps it busy
+        // past the whole cleanup budget.
+        let handle = pool.connection_mutex_for_test(id).await.unwrap();
+        let lock = handle.lock().await;
+        let result = task.await.unwrap();
+        // The sharp face, read while the lock is STILL held: the boundary
+        // returned, and the claimed-but-undelivered process must already be
+        // terminated (its receipt completed inside the settlement, so the
+        // monitor has reaped it). Only after this read may the handles
+        // drop — dropping them closes the connection's stdin and would let
+        // the child exit naturally, masking the bug.
+        let live_after = unsafe { libc::kill(pid as i32, 0) } == 0;
+        assert!(
+            !live_after,
+            "uncommitted process survived its entire teardown budget behind a connection lock: pid {pid} result={result:?} elapsed={:?}",
+            started.elapsed()
+        );
+        drop(lock);
+        drop(handle);
+        assert!(
+            pid_gone(pid).await,
+            "the terminated launch must be reaped: pid {pid}"
         );
         std::fs::remove_dir_all(dir).ok();
     }

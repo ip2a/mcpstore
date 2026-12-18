@@ -308,10 +308,19 @@ impl MCPStore {
                 || !self.kernel.execution.pool.contains(instance_id).await
             {
                 self.kernel.execution.pool.remove(instance_id).await.ok();
+                // The reload-installed entry is owned by whichever attempt
+                // number currently owns the instance's state (0 = none yet
+                // claimed): a hard-timeout boundary of a stale attempt can
+                // then never prove this entry is its own.
                 self.kernel
                     .execution
                     .pool
-                    .add(instance_id, &instance.service_name, transport_config)
+                    .add(
+                        instance_id,
+                        &instance.service_name,
+                        transport_config,
+                        self.kernel.execution.pool.connect_attempt(instance_id),
+                    )
                     .await;
             }
             instance_list.push(instance);

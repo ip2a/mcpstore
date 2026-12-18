@@ -118,13 +118,13 @@ fn monitor_fault_armed(scope: u64, instance_id: &crate::identity::InstanceId) ->
 /// for one armed leader pid. The armed pid belongs to an unreaped leader —
 /// a zombie holds it for the whole monitor run — so it cannot be recycled
 /// into another launch while the fault is armed.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 static GROUP_KILL_FAULTS: std::sync::Mutex<Vec<libc::pid_t>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 struct GroupKillFaultGuard(libc::pid_t);
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl Drop for GroupKillFaultGuard {
     fn drop(&mut self) {
         GROUP_KILL_FAULTS
@@ -134,7 +134,7 @@ impl Drop for GroupKillFaultGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn arm_group_kill_fault(pid: u32) -> GroupKillFaultGuard {
     let pid = pid as libc::pid_t;
     GROUP_KILL_FAULTS
@@ -144,7 +144,7 @@ pub(crate) fn arm_group_kill_fault(pid: u32) -> GroupKillFaultGuard {
     GroupKillFaultGuard(pid)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn group_kill_fault_armed(pid: libc::pid_t) -> bool {
     GROUP_KILL_FAULTS
         .lock()
@@ -152,7 +152,7 @@ fn group_kill_fault_armed(pid: libc::pid_t) -> bool {
         .contains(&pid)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn inject_group_kill_eperm() {
     // Set the thread-local errno the way the failing syscall would, so the
     // caller's last_os_error() read observes EPERM.
@@ -427,6 +427,25 @@ impl LaunchReceipts {
             if !receipt.claimed.load(Ordering::Acquire) {
                 request_termination(&receipt.terminate, Termination::Cancel);
             }
+        }
+    }
+
+    /// Request cancellation of every launch registered, CLAIMED ONES
+    /// INCLUDED. Only a terminal adjudication may call this: the attempt
+    /// has lost the instance, so its claimed launch is the undelivered
+    /// connection of a dead attempt, not a live winner. The termination
+    /// flows through the launch's monitor — the child's single owner — and
+    /// needs no connection lock, so a foreign holder of the connection
+    /// mutex can no longer keep an undelivered process alive past the
+    /// budget.
+    pub(crate) fn request_termination_all(&self) {
+        for receipt in self
+            .launches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+        {
+            request_termination(&receipt.terminate, Termination::Cancel);
         }
     }
 

@@ -662,12 +662,35 @@ impl MCPStore {
                 .await;
             return;
         }
+        // Terminal failure. Teardown FIRST: every launch this attempt still
+        // owns — claimed ones INCLUDED — is requested terminated. A claimed
+        // launch is normally a delivered winner, but here the attempt has
+        // lost the instance: not committed, transport not live. Its claimed
+        // process is the undelivered connection of a dead attempt, and the
+        // plain cancel pass above skips claimed receipts by definition —
+        // so without this pass a foreign holder of the connection mutex
+        // could keep the process alive past the budget. The termination
+        // flows through the launch's monitor (the child's single owner)
+        // and needs no connection lock. Idempotent against the earlier
+        // cancel pass: both write the same slot value.
+        attempt.launch_receipts().request_termination_all();
+        #[cfg(test)]
+        if instance_id
+            == crate::identity::ServiceInstanceKey::new("dashiepoch", crate::ScopeRef::Store)
+                .instance_id()
+            && claimed == 1
+        {
+            DASHI_ENTER.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(5), DASHI_RESUME.notified())
+                .await
+                .unwrap();
+        }
         // The generation this teardown may remove: adjudication read these
         // facts moments ago, and a successor can claim and connect before
         // the removal runs — a removal by instance would kill the
-        // successor's just-built connection. The removal re-verifies the
-        // generation inside the pool's write guard and withdraws if the
-        // entry now belongs to a newer connection.
+        // successor's just-built connection. The removal re-verifies
+        // generation AND owning attempt inside the pool's write guard and
+        // withdraws if the entry now belongs to a newer connection.
         let entry_epoch = self.kernel.execution.pool.current_connection_epoch(instance_id);
         // Terminal failure. Teardown FIRST: every launch this attempt still
         // owns is cancelled (requested above, before the adjudication
@@ -686,12 +709,12 @@ impl MCPStore {
                             .kernel
                             .execution
                             .pool
-                            .remove_if_current_epoch_is(instance_id, epoch)
+                            .remove_if_current_generation_is(instance_id, epoch, claimed)
                             .await
                         {
                             tracing::info!(
                                 %instance_id,
-                                "[CONNECT] hard-timeout teardown left the entry alone: it now belongs to a newer connection"
+                                "[CONNECT] hard-timeout teardown left the entry alone: it now belongs to a newer connection or attempt"
                             );
                         }
                     }
@@ -1460,7 +1483,12 @@ impl MCPStore {
         self.kernel
             .execution
             .pool
-            .add(instance_id, &instance.service_name, transport_config)
+            .add(
+                instance_id,
+                &instance.service_name,
+                transport_config,
+                attempt.claimed(),
+            )
             .await;
         attempt.set_phase(FailurePhase::Transport);
         let connect_result: Result<()> = match tokio::time::timeout(
@@ -1780,3 +1808,12 @@ impl MCPStore {
         Ok(())
     }
 }
+
+/// Boundary-park seams for the adopted epoch-window regression: the
+/// terminal boundary notifies on arrival and parks until the test has
+/// installed a Ready successor behind it. Test-only; never compiled into
+/// release builds.
+#[cfg(test)]
+pub(crate) static DASHI_ENTER: tokio::sync::Notify = tokio::sync::Notify::const_new();
+#[cfg(test)]
+pub(crate) static DASHI_RESUME: tokio::sync::Notify = tokio::sync::Notify::const_new();

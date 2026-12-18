@@ -104,6 +104,13 @@ pub struct ConnectionPool {
     /// a late exit observation from a replaced connection is dropped by
     /// generation comparison instead of tearing down its successor.
     connection_epochs: Arc<std::sync::Mutex<HashMap<InstanceId, u64>>>,
+    /// The attempt that installed each instance's current pool entry,
+    /// stamped by `add`. A hard-timeout boundary removes an entry only when
+    /// BOTH the generation and this owner-attempt name its own install:
+    /// the boundary reads the epoch after its liveness probe, so the epoch
+    /// it carries can already be a successor's brand-new generation, and
+    /// only the attempt stamp separates the boundary's own entry from it.
+    entry_attempts: Arc<std::sync::Mutex<HashMap<InstanceId, u64>>>,
     connection_seq: Arc<std::sync::atomic::AtomicU64>,
     /// The connection generation whose connect span committed (registry,
     /// projections, local ownership all written). A committed generation is
@@ -141,6 +148,7 @@ impl Clone for ConnectionPool {
             connect_guards: Arc::clone(&self.connect_guards),
             connect_attempts: Arc::clone(&self.connect_attempts),
             connection_epochs: Arc::clone(&self.connection_epochs),
+            entry_attempts: Arc::clone(&self.entry_attempts),
             connection_seq: Arc::clone(&self.connection_seq),
             committed_epochs: Arc::clone(&self.committed_epochs),
             connect_window: Arc::clone(&self.connect_window),
@@ -173,6 +181,7 @@ impl ConnectionPool {
             connect_guards: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connect_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connection_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            entry_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connection_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             committed_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             connect_window: Arc::new(tokio::sync::Semaphore::const_new(CONNECT_MAX_PARALLEL)),
@@ -262,6 +271,19 @@ impl ConnectionPool {
             .copied()
     }
 
+    /// The attempt that installed the instance's current pool entry, `None`
+    /// when the instance has no entry. A hard-timeout removal proves the
+    /// entry is ITS OWN by epoch AND attempt: an epoch alone can name a
+    /// successor's brand-new generation that replaced this attempt's entry
+    /// while the boundary was still probing liveness.
+    pub(crate) fn current_entry_attempt(&self, instance_id: InstanceId) -> Option<u64> {
+        self.entry_attempts
+            .lock()
+            .unwrap()
+            .get(&instance_id)
+            .copied()
+    }
+
     /// Stamp the instance's current connection generation as fully
     /// committed. Called by the connect span after every commit step is
     /// durably written and before the success is published to the state
@@ -299,12 +321,25 @@ impl ConnectionPool {
 
     /// `service_name` labels the connection in logs, errors, events, and
     /// frame telemetry, where an instance id means nothing to a reader.
-    pub async fn add(&self, instance_id: InstanceId, service_name: &str, config: ServerConfig) {
+    /// `owning_attempt` stamps the entry with the connect span (or config
+    /// reload) that installed it — the second fact a hard-timeout boundary
+    /// needs to prove a removal targets its own entry, not a successor's.
+    pub async fn add(
+        &self,
+        instance_id: InstanceId,
+        service_name: &str,
+        config: ServerConfig,
+        owning_attempt: u64,
+    ) {
         let epoch = self.next_connection_epoch();
         self.connection_epochs
             .lock()
             .unwrap()
             .insert(instance_id, epoch);
+        self.entry_attempts
+            .lock()
+            .unwrap()
+            .insert(instance_id, owning_attempt);
         let conn = McpConnection::new(
             instance_id,
             service_name.to_string(),
@@ -452,6 +487,7 @@ impl ConnectionPool {
     pub async fn remove(&self, instance_id: InstanceId) -> Result<()> {
         let conn = self.connections.write().await.remove(&instance_id);
         self.connection_epochs.lock().unwrap().remove(&instance_id);
+        self.entry_attempts.lock().unwrap().remove(&instance_id);
         self.committed_epochs.lock().unwrap().remove(&instance_id);
         if let Some(conn) = conn {
             conn.lock().await.disconnect().await.ok();
@@ -461,21 +497,32 @@ impl ConnectionPool {
     }
 
     /// Remove the instance's entry only while it is still the connection
-    /// generation `expected_epoch`. A hard-timeout boundary adjudicates on
-    /// facts it read moments earlier; a successor may claim and connect in
-    /// the window between that adjudication and the teardown, and a removal
-    /// by instance would kill the successor's just-built connection and
-    /// revoke its commit stamp. The generation check inside the write guard
-    /// makes the removal atomic with `add`'s stamp-then-insert sequence:
-    /// once a successor's stamp is visible, this removal withdraws and the
-    /// entry — old or new — is left to its real owner. Returns whether this
-    /// call removed an entry.
-    pub(crate) async fn remove_if_current_epoch_is(
+    /// generation `expected_epoch`, installed by `expected_attempt` or an
+    /// OLDER, already-finished attempt. A hard-timeout boundary
+    /// adjudicates on facts it read moments earlier; a successor may claim
+    /// and connect in the window between that adjudication and the
+    /// teardown, and a removal by instance would kill the successor's
+    /// just-built connection and revoke its commit stamp. The generation
+    /// check alone is not enough: the boundary reads the epoch AFTER its
+    /// liveness probe, so the epoch it carries can already be the
+    /// successor's brand-new generation — matching it would kill a Ready
+    /// successor. The attempt stamp closes that window: the removal
+    /// withdraws whenever the entry's stamp names a NEWER attempt than the
+    /// boundary's own claim (a successor's install is never reapable),
+    /// and proceeds for the boundary's own install or an older attempt's
+    /// dead residue — same-instance spans serialize under the connect
+    /// gate, so an older stamp's installer has already finished. The
+    /// checks run inside the write guard, atomic with `add`'s
+    /// stamp-then-insert sequence: once a successor's stamp is visible,
+    /// this removal withdraws and the entry is left to its real owner.
+    /// Returns whether this call removed an entry.
+    pub(crate) async fn remove_if_current_generation_is(
         &self,
         instance_id: InstanceId,
         expected_epoch: u64,
+        expected_attempt: u64,
     ) -> bool {
-        let conn = {
+        let removed = {
             let mut entries = self.connections.write().await;
             let current = self
                 .connection_epochs
@@ -483,39 +530,63 @@ impl ConnectionPool {
                 .unwrap()
                 .get(&instance_id)
                 .copied();
-            if current != Some(expected_epoch) {
-                None
+            let owner = self
+                .entry_attempts
+                .lock()
+                .unwrap()
+                .get(&instance_id)
+                .copied();
+            // Removable = the current generation AND an owner this
+            // boundary may reap (its own install or an older finished
+            // attempt's). A missing stamp withdraws: every real install
+            // stamps, so an unstamped entry is not provably reapable.
+            let removable = match (current, owner) {
+                (Some(epoch), Some(stamp)) => {
+                    epoch == expected_epoch && stamp <= expected_attempt
+                }
+                _ => false,
+            };
+            if removable {
+                entries
+                    .remove(&instance_id)
+                    .map(|conn| (conn, owner.expect("a removable entry always carries its stamp")))
             } else {
-                entries.remove(&instance_id)
+                None
             }
         };
-        // Clear only the generation facts this removal owns: a successor's
-        // stamp (or commit mark) written while we awaited the write guard
-        // must survive untouched.
-        {
-            let mut epochs = self.connection_epochs.lock().unwrap();
-            if epochs.get(&instance_id).copied() == Some(expected_epoch) {
-                epochs.remove(&instance_id);
+        // Clear the generation facts ONLY when this call actually removed
+        // the entry — a withdrawn removal owns nothing, and its expected
+        // epoch can already name the successor's facts (the epoch matches,
+        // the attempt does not). Even on a successful removal the clears
+        // stay keyed by the removed entry's own values: a successor that
+        // stamped a newer generation while we awaited the guard must
+        // survive.
+        let removed_any = removed.is_some();
+        if let Some((conn, owner)) = removed {
+            {
+                let mut epochs = self.connection_epochs.lock().unwrap();
+                if epochs.get(&instance_id).copied() == Some(expected_epoch) {
+                    epochs.remove(&instance_id);
+                }
+                let mut attempts = self.entry_attempts.lock().unwrap();
+                if attempts.get(&instance_id).copied() == Some(owner) {
+                    attempts.remove(&instance_id);
+                }
+                let mut committed = self.committed_epochs.lock().unwrap();
+                if committed.get(&instance_id).copied() == Some(expected_epoch) {
+                    committed.remove(&instance_id);
+                }
             }
-        }
-        {
-            let mut committed = self.committed_epochs.lock().unwrap();
-            if committed.get(&instance_id).copied() == Some(expected_epoch) {
-                committed.remove(&instance_id);
-            }
-        }
-        let removed = conn.is_some();
-        if let Some(conn) = conn {
             conn.lock().await.disconnect().await.ok();
         }
-        if removed {
+        if removed_any {
             // The entry is already gone; task-map marks are advisory at
             // this point and cannot fail the removal itself.
             self.mark_tasks_disconnected(instance_id, "connection removed")
                 .await
                 .ok();
         }
-        removed
+        removed_any
     }
 
     pub async fn clear(&self) {
