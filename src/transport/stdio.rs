@@ -114,6 +114,58 @@ fn monitor_fault_armed(scope: u64, instance_id: &crate::identity::InstanceId) ->
         .any(|(_, armed_scope, armed_id, _)| *armed_scope == scope && armed_id == instance_id)
 }
 
+/// Test-only: makes the group half of `kill_process_tree` fail with EPERM
+/// for one armed leader pid. The armed pid belongs to an unreaped leader —
+/// a zombie holds it for the whole monitor run — so it cannot be recycled
+/// into another launch while the fault is armed.
+#[cfg(test)]
+static GROUP_KILL_FAULTS: std::sync::Mutex<Vec<libc::pid_t>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+struct GroupKillFaultGuard(libc::pid_t);
+
+#[cfg(test)]
+impl Drop for GroupKillFaultGuard {
+    fn drop(&mut self) {
+        GROUP_KILL_FAULTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|pid| pid != &self.0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn arm_group_kill_fault(pid: u32) -> GroupKillFaultGuard {
+    let pid = pid as libc::pid_t;
+    GROUP_KILL_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(pid);
+    GroupKillFaultGuard(pid)
+}
+
+#[cfg(test)]
+fn group_kill_fault_armed(pid: libc::pid_t) -> bool {
+    GROUP_KILL_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&pid)
+}
+
+#[cfg(test)]
+fn inject_group_kill_eperm() {
+    // Set the thread-local errno the way the failing syscall would, so the
+    // caller's last_os_error() read observes EPERM.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::__error() = libc::EPERM;
+    }
+    #[cfg(not(target_os = "macos"))]
+    unsafe {
+        *libc::__errno_location() = libc::EPERM;
+    }
+}
+
 /// Transparent stdout reader that timestamps the first byte of each JSON-RPC line.
 struct ObservedStdout<R> {
     inner: R,
@@ -520,26 +572,54 @@ impl Drop for StdioProcess {
 /// leader's pid. Called while the leader is still unreaped — its zombie
 /// keeps the pid, and therefore the group id, reserved for this launch — so
 /// the signal cannot land in a group the number was recycled into. The probe
-/// additionally spares an already-empty group the kill. A signal that
-/// actually failed is an error, not a success: descendants may survive and
-/// the caller must not report the disposal as settled.
+/// spares an already-empty group the kill (ESRCH) and attempts the kill on
+/// EPERM (the group exists, signalability is unknown); any other probe
+/// failure is an error — the group's state is unknown, so claiming success
+/// would hide survivors. A signal that actually failed is an error, not a
+/// success: descendants may survive and the caller must not report the
+/// disposal as settled.
 #[cfg(unix)]
 fn kill_leftover_process_group(pid: u32) -> Result<(), String> {
     let pgid = pid as libc::pid_t;
     let probe = unsafe { libc::kill(-pgid, 0) };
-    if probe == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
-        let killed = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-        if killed != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                // The group emptied between the probe and the kill: nothing
-                // left to terminate.
-                return Ok(());
+    if probe != 0 {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ESRCH) => return Ok(()),
+            Some(libc::EPERM) => {}
+            Some(other) => {
+                return Err(format!(
+                    "process group -{pgid} probe failed unexpectedly (errno {other}): {error}"
+                ))
             }
-            return Err(format!("process group -{pgid} survived SIGKILL: {error}"));
+            None => return Err(format!("process group -{pgid} probe failed: {error}")),
         }
     }
+    let killed = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    if killed != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            // The group emptied between the probe and the kill: nothing
+            // left to terminate.
+            return Ok(());
+        }
+        return Err(format!("process group -{pgid} survived SIGKILL: {error}"));
+    }
     Ok(())
+}
+
+/// The group half of a process-tree kill. Test-only faults make this call
+/// fail with EPERM for one armed leader pid; the leader stays unreaped — a
+/// zombie holding its pid — for the whole monitor run, so the pid cannot be
+/// recycled into another launch while a fault is armed.
+#[cfg(unix)]
+fn group_kill_signal(pid: libc::pid_t) -> i32 {
+    #[cfg(test)]
+    if group_kill_fault_armed(pid) {
+        inject_group_kill_eperm();
+        return -1;
+    }
+    unsafe { libc::kill(-pid, libc::SIGKILL) }
 }
 
 /// Terminate the whole process tree of a child whose leader is still
@@ -547,20 +627,54 @@ fn kill_leftover_process_group(pid: u32) -> Result<(), String> {
 /// descendant the launch created; the direct pid is signaled too in case the
 /// group kill failed or the child already left its group. Only the monitor
 /// thread — which holds the unreaped child and is therefore the pid's
-/// authoritative owner — calls this. A `Group gone` answer means both
-/// signals found nothing (the tree already exited); any other double
-/// failure means something of the tree may survive and is an error.
+/// authoritative owner — calls this. Both signal results and their errnos
+/// are kept separately: a group signal that failed while the direct one
+/// landed must NOT read as success — the descendants sit in the group, and
+/// the direct pid signal cannot reach them. `ESRCH` is accepted only when
+/// it comes from the operation that reported it: a group answer of ESRCH
+/// means the group already emptied; a direct answer of ESRCH means the
+/// leader died between the two signals and the group signal got it.
 #[cfg(unix)]
 fn kill_process_tree(pid: u32) -> Result<(), String> {
     let pid = pid as libc::pid_t;
-    let group = unsafe { libc::kill(-pid, libc::SIGKILL) };
+    let group = group_kill_signal(pid);
+    let group_error = (group != 0).then(|| std::io::Error::last_os_error());
     let direct = unsafe { libc::kill(pid, libc::SIGKILL) };
-    if group != 0 && direct != 0 {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
+    let direct_error = (direct != 0).then(|| std::io::Error::last_os_error());
+    if let Some(group_failure) = &group_error {
+        if group_failure.raw_os_error() != Some(libc::ESRCH) {
+            let direct_note = match direct_error
+                .as_ref()
+                .map(|error| error.raw_os_error())
+            {
+                None => format!(
+                    "while the direct signal landed; descendants of group -{pid} may live"
+                ),
+                Some(Some(libc::ESRCH)) => {
+                    "and the direct signal found the leader already gone".to_string()
+                }
+                Some(Some(_)) => format!(
+                    "alongside a failing direct signal ({})",
+                    direct_error.as_ref().unwrap()
+                ),
+                Some(None) => format!(
+                    "alongside a direct signal failure without an errno; descendants of group -{pid} may live"
+                ),
+            };
+            return Err(format!(
+                "process group -{pid} survived its SIGKILL ({group_failure}) {direct_note}"
+            ));
+        }
+    }
+    if let Some(direct_failure) = &direct_error {
+        if direct_failure.raw_os_error() == Some(libc::ESRCH) {
+            // The leader died between the two signals: the group signal got
+            // it, and with it the whole tree.
             return Ok(());
         }
-        return Err(format!("process tree -{pid} survived SIGKILL: {error}"));
+        return Err(format!(
+            "process {pid} survived its direct SIGKILL: {direct_failure}"
+        ));
     }
     Ok(())
 }
@@ -2322,5 +2436,95 @@ Node.js v24.13.0
             ],
             "the claimed winner completes through its own owner; recorded results persist"
         );
+    }
+
+    /// A group signal that fails while the direct signal lands must never
+    /// read as Settled: the descendants sit in the group and the direct pid
+    /// signal cannot reach them. A short-lived group leader and a background
+    /// descendant pre-verify their PGID pair, the group kill alone is
+    /// faulted with EPERM, and the real monitor/reap/receipt paths run —
+    /// the descendant stays demonstrably alive and the receipt must report
+    /// the unproven group termination as Failed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_group_signal_is_never_reported_as_settled() {
+        let dir = std::env::temp_dir().join(format!("stdio-signal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ready = dir.join("ready");
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "sleep 10 & echo $! > ready; exec sleep 10"])
+            .current_dir(&dir)
+            .process_group(0)
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("spawn the fixture tree");
+        let leader = child.id().expect("leader pid");
+        let descendant: libc::pid_t = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&ready)
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok())
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the fixture wrote its descendant pid");
+        assert_eq!(
+            unsafe { libc::getpgid(descendant) },
+            leader as libc::pid_t,
+            "the descendant must sit in the leader's group for this fault to be real"
+        );
+        let instance = ServiceInstanceKey::new("stdio-signal", ScopeRef::Store).instance_id();
+        // The termination is requested from the start: the monitor goes
+        // straight to the group+direct kill, whose group half is faulted.
+        let slot: Arc<AtomicU8> = Arc::new(AtomicU8::new(
+            Termination::Cancel.slot_value(),
+        ));
+        let receipts = LaunchReceipts::new();
+        let receipt = receipts.register(Arc::clone(&slot), instance.clone(), 73);
+        let fault = super::arm_group_kill_fault(leader);
+        let monitor = std::thread::spawn(move || {
+            super::run_stdio_monitor(
+                Some(leader),
+                child,
+                slot,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                receipt,
+                instance,
+                73,
+                None,
+                None,
+            )
+        });
+        let results = receipts
+            .settle_all(Instant::now() + Duration::from_secs(2))
+            .await;
+        assert_eq!(results.len(), 1, "one launch, one receipt");
+        assert!(
+            unsafe { libc::kill(descendant, 0) == 0 },
+            "the witness descendant must be alive: the faulted group kill cannot reach it"
+        );
+        assert!(
+            matches!(results[0].2, LaunchOutcome::Failed(_)),
+            "a group signal that failed while the direct one landed was reported settled: {results:?}"
+        );
+        // The faulted group kill cannot reach the witness: retire the fault
+        // and take the whole group down through the now-honest signal.
+        drop(fault);
+        unsafe { libc::kill(-(leader as libc::pid_t), libc::SIGKILL) };
+        monitor.join().expect("the monitor thread settles");
+        for _ in 0..100 {
+            if unsafe { libc::kill(descendant, 0) != 0 } {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            unsafe { libc::kill(descendant, 0) != 0 },
+            "the witness descendant must be cleaned up"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }
