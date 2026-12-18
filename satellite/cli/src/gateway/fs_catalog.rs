@@ -92,15 +92,17 @@ pub(crate) struct FsCatalog {
     /// BLAKE3 of the canonical JSON of `binding`, `services` and `items`.
     pub(crate) digest: String,
     /// Public name of every service this mount shows, with or without
-    /// entries; sorted. Services listed under `degraded` are absent.
+    /// entries; sorted.
     pub(crate) services: Vec<String>,
     /// Sorted by kind, then key.
     pub(crate) items: Vec<FsItem>,
-    /// Services of the scope that could not be listed right now, sorted and
-    /// deduplicated. Their entries are absent from this catalog; a refresh
-    /// after they recover brings them back. Empty on a complete surface.
+    /// `(service, category)` pairs that could not be listed right now, sorted
+    /// and deduplicated. Only the failed category's entries are absent from
+    /// this catalog; the service keeps its directory and its other entries, a
+    /// refresh after it recovers brings them back. Empty on a complete
+    /// surface.
     #[serde(default)]
-    pub(crate) degraded: Vec<String>,
+    pub(crate) degraded: Vec<(String, String)>,
 }
 
 /// Why a mount cannot describe its surface at all. A service that fails to
@@ -406,8 +408,9 @@ impl GatewayServer {
     /// The whole public surface of this mount, read through the projections
     /// its list handlers serve. Reading publishes nothing: a search helper is
     /// in the catalog exactly when `tools/list` serves it now. A service that
-    /// fails to list does not fail the catalog — it is named in `degraded`
-    /// and its entries are absent; refresh brings them back once it recovers.
+    /// fails to list does not fail the catalog — the failed category is named
+    /// in `degraded` and its entries of that category are absent; refresh
+    /// brings them back once it recovers.
     pub(crate) async fn fs_catalog(&self) -> Result<FsCatalog, FsCatalogError> {
         let binding = self.fs_binding().ok_or(FsCatalogError::Narrowed)?;
         let routes = service_route_map(&self.store)
@@ -421,7 +424,12 @@ impl GatewayServer {
                 .read(self)
                 .await
                 .map_err(|error| FsCatalogError::read(discovery.label(), error))?;
-            degraded.extend(page.skipped_services.iter().cloned());
+            degraded.extend(
+                page.skipped_services
+                    .iter()
+                    .cloned()
+                    .map(|service| (service, discovery.label().to_owned())),
+            );
             for item in discovery
                 .fs_items(page)
                 .map_err(|error| FsCatalogError::read(discovery.label(), error))?
@@ -453,7 +461,8 @@ impl GatewayServer {
 
         // Every service of the scope is a directory, with or without entries.
         // The same routes decide its public name and whether it is shown; a
-        // degraded service loses its directory until it lists completely again.
+        // degraded category does not remove the service — only the entries of
+        // that category are absent until it lists completely again.
         let identities: Vec<Value> = self
             .store
             .list_scope_instances(&self.scope)
@@ -481,15 +490,8 @@ impl GatewayServer {
             );
         }
 
-        let degraded: Vec<String> = degraded
-            .intersection(&services)
-            .cloned()
-            .collect();
-        let degraded_set: BTreeSet<_> = degraded.iter().cloned().collect();
-        let services: Vec<String> = services
-            .difference(&degraded_set)
-            .cloned()
-            .collect();
+        let degraded: Vec<(String, String)> = degraded.into_iter().collect();
+        let services: Vec<String> = services.into_iter().collect();
         let items = one_entry_per_key(items);
         let digest = catalog_digest(&binding, &services, &items)
             .map_err(|error| FsCatalogError::read("catalog", error))?;
