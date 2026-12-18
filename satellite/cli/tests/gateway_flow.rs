@@ -687,6 +687,12 @@ async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inne
     let health_failures: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let probes = Arc::new(AtomicU64::new(0));
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    // Second receiver for the CLI probe below; the HTTP watchdog moves this one.
+    let mut cli_stop = stop_rx.clone();
+    // The hot-add window opens here, before any probe task exists, so the
+    // CLI probe's first call is always at-or-after the window's opening edge.
+    let window_t0 = std::time::Instant::now();
+    let window_open_ms = window_t0.elapsed().as_millis();
     let watchdog_failures = Arc::clone(&health_failures);
     let watchdog_probes = Arc::clone(&probes);
     let watchdog = tokio::spawn(async move {
@@ -710,6 +716,88 @@ async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inne
                     .lock()
                     .expect("watchdog lock")
                     .push(format!("health probe failed: {error}")),
+            }
+        }
+    });
+
+    // CLI process-level probe: every beat spawns the real `mcpstore` binary
+    // and drives a read-only `list` through the daemon's kernel socket — the
+    // entry face that socket-based tooling shares with the hot-adds. A daemon
+    // wedged by a hot-add must show up here as a recorded per-step timeout
+    // (the probe owns its deadline and kills the hung child), never as a
+    // test-side hang. The first probe fires immediately so a CLI call is
+    // always in flight while the hot-add window below is open.
+    let cli_events: Arc<std::sync::Mutex<Vec<(u128, u128, bool, String)>>> = Default::default();
+    let cli_env = daemon.cli_kernel_env();
+    let cli_home = daemon.data_dir.join("home");
+    let cli_bin = cli_bin();
+    let cli_events_task = Arc::clone(&cli_events);
+    let cli_watchdog = tokio::spawn(async move {
+        loop {
+            let started_at = window_t0.elapsed().as_millis();
+            let attempt = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio::process::Command::new(&cli_bin)
+                    .args(["list", "--output", "json"])
+                    .current_dir(repo_root())
+                    .envs(
+                        cli_env
+                            .iter()
+                            .map(|(key, value)| (key.as_str(), value.as_os_str())),
+                    )
+                    .env("HOME", &cli_home)
+                    .env_remove("DYLD_FALLBACK_LIBRARY_PATH")
+                    .kill_on_drop(true)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("failed to spawn mcpstore cli probe")
+                    .wait_with_output(),
+            )
+            .await;
+            let finished_at = window_t0.elapsed().as_millis();
+            let (ok, detail) = match attempt {
+                Ok(Ok(output)) => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let snippet: String = stdout.chars().take(160).collect();
+                    let served = serde_json::from_str::<serde_json::Value>(&stdout)
+                        .ok()
+                        .map(|value| {
+                            value["services"]
+                                .as_array()
+                                .map(|services| {
+                                    services
+                                        .iter()
+                                        .any(|service| service["service_name"] == "store-svc")
+                                })
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    if output.status.success() && served {
+                        (true, "list answered, store-svc served".to_string())
+                    } else {
+                        (
+                            false,
+                            format!(
+                                "status={} served_store_svc={served} stdout={snippet}",
+                                output.status
+                            ),
+                        )
+                    }
+                }
+                Ok(Err(error)) => (false, format!("cli spawn/wait failed: {error}")),
+                Err(_) => (
+                    false,
+                    "no answer within 15s; probe child killed".to_string(),
+                ),
+            };
+            cli_events_task
+                .lock()
+                .expect("cli probe lock")
+                .push((started_at, finished_at - started_at, ok, detail));
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = cli_stop.changed() => break,
             }
         }
     });
@@ -772,6 +860,10 @@ async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inne
         Some(4),
         "projection must cover generic + wired seed + both hot scopes: {served}"
     );
+    // The hot-add window stays open until the ensures have answered, both hot
+    // mounts route, and the projection confirms every mount: that whole span
+    // is the daemon-side hot-add activity the CLI probes must survive.
+    let window_close_ms = window_t0.elapsed().as_millis();
 
     // Sustained live traffic spanning more than one reconciliation interval:
     // the ledger diff must not prune runtime-owned hot scopes.
@@ -796,6 +888,42 @@ async fn gateway_hot_add_serves_agent_scopes_without_disturbing_live_mounts_inne
     assert!(
         failures.is_empty(),
         "daemon face stalled during hot-add ({probe_count} probes): {failures:?}"
+    );
+
+    // The CLI face must have kept answering real process-level calls across
+    // the same span: at least one call overlapped the hot-add window, every
+    // call answered with the store scope served, and none hit the probe's
+    // own deadline.
+    cli_watchdog.await.ok();
+    let cli_probe_log = cli_events.lock().expect("cli probe lock").clone();
+    for (started_at, duration_ms, ok, detail) in &cli_probe_log {
+        println!("cli-probe start_ms={started_at} dur_ms={duration_ms} ok={ok} {detail}");
+    }
+    let cli_overlaps = cli_probe_log
+        .iter()
+        .filter(|(started_at, duration_ms, _, _)| {
+            *started_at <= window_close_ms && started_at + duration_ms >= window_open_ms
+        })
+        .count();
+    let cli_failures: Vec<&String> = cli_probe_log
+        .iter()
+        .filter(|(_, _, ok, _)| !ok)
+        .map(|(_, _, _, detail)| detail)
+        .collect();
+    println!(
+        "cli-probe summary: total={} window_overlap={cli_overlaps} window_ms=[{window_open_ms},{window_close_ms}]",
+        cli_probe_log.len()
+    );
+    assert!(
+        cli_overlaps >= 1,
+        "no CLI call overlapped the hot-add window \
+         (window_ms=[{window_open_ms},{window_close_ms}], {} CLI calls)",
+        cli_probe_log.len()
+    );
+    assert!(
+        cli_probe_log.len() >= 3 && cli_failures.is_empty(),
+        "CLI face stalled during hot-add ({} CLI calls, {cli_overlaps} overlapped the window): {cli_failures:?}",
+        cli_probe_log.len()
     );
 
     // Proxy cold start on the same port (production restarts keep the
@@ -3397,6 +3525,15 @@ impl TestDaemon {
 
     fn pid(&self) -> u32 {
         self.child.id().expect("daemon pid")
+    }
+
+    /// Kernel-face discovery env for sibling CLI processes: the Unix socket
+    /// on unix; on Windows the PID file the endpoint-file discovery rides on.
+    fn cli_kernel_env(&self) -> Vec<(String, PathBuf)> {
+        let mut env = vec![("MCPSTORE_PID".to_string(), self.data_dir.join("kernel.pid"))];
+        #[cfg(unix)]
+        env.push(("MCPSTORE_SOCKET".to_string(), self.socket.clone()));
+        env
     }
 
     async fn connect_service(&self, service_name: &str, scope_query: &str) -> TestResult {
