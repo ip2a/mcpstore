@@ -2851,6 +2851,7 @@ fn consume_claim_file(
 }
 
 /// The outcome of a no-replace install.
+#[derive(Debug)]
 enum PutBack {
     /// The content is live at the target; the source name was consumed.
     Returned,
@@ -2869,11 +2870,16 @@ enum PutBack {
 /// window — and the source name is consumed only after the link landed AND
 /// the installed bytes were verified against `expected` (the source's
 /// identity was proven moments before the link; the re-read closes the gap
-/// an external swap in between would open). A directory source — and a file
-/// source on a filesystem that refuses hard links — falls back to an
-/// absence-verified rename: the verification closes the occupant cell, and
-/// the residual window between check and rename remains only for those
-/// degraded sources.
+/// an external swap in between would open). A directory source falls back
+/// to an absence-verified rename (its check-then-act window is documented
+/// residual). A file source on a filesystem that refuses hard links
+/// degrades — but ONLY for capability refusals; any other hard-link error
+/// fails loud — to a claim-then-rename install: an exclusive empty claim
+/// file occupies the target name first (an occupant surfaces as
+/// [`PutBack::Occupied`] from the claim, never as a replaced file), then
+/// the source renames onto that claim. POSIX has no no-replace rename, so
+/// the claim→rename gap stays a residual window; what the claim removes is
+/// the old check-then-act gap where ANY absent target admitted a rename.
 fn install_no_replace(
     source: &std::path::Path,
     target: &std::path::Path,
@@ -2888,7 +2894,24 @@ fn install_no_replace(
         // an external actor between the link and the cleanup is never
         // unlinked on their behalf.
         let source_handle = std::fs::File::open(source).ok();
-        match std::fs::hard_link(source, target) {
+        let link_result = {
+            #[cfg(test)]
+            {
+                // Test seam: an injected errno forces the degradation branch
+                // deterministically (consumed on read, one shot).
+                match SIMULATE_HARDLINK_FAILURE
+                    .lock()
+                    .expect("simulate-hardlink lock")
+                    .take()
+                {
+                    Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+                    None => std::fs::hard_link(source, target),
+                }
+            }
+            #[cfg(not(test))]
+            std::fs::hard_link(source, target)
+        };
+        match link_result {
             Ok(()) => {
                 if let Some(expected) = expected {
                     if std::fs::read(target)
@@ -2919,31 +2942,109 @@ fn install_no_replace(
                         )));
                     }
                 }
-                return match source_handle.as_ref() {
-                    Some(handle) => {
-                        match remove_claimed_file(handle, source, "installed source", None) {
-                            disposition if removed_cleanly(&disposition) => PutBack::Returned,
-                            disposition => PutBack::ReturnedWithStray(
-                                source.to_path_buf(),
-                                std::io::Error::other(disposition),
-                            ),
-                        }
-                    }
-                    None => match std::fs::remove_file(source) {
-                        Ok(()) => PutBack::Returned,
-                        Err(error) => PutBack::ReturnedWithStray(source.to_path_buf(), error),
-                    },
-                };
+                return consume_installed_source(source_handle.as_ref(), source);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 return PutBack::Occupied;
             }
-            Err(_) => {} // no hard links here; the absence-verified rename still applies
+            Err(error) if hard_links_unsupported(&error) => {
+                // A filesystem that refuses hard links cannot install with
+                // the atomic no-replace link. Claim the target name with an
+                // exclusive empty file first — an occupant surfaces as
+                // [`PutBack::Occupied`] from the claim itself, never as a
+                // replaced file — then rename the source onto that claim.
+                // The claim's handle identifies what the rename may
+                // replace; a failed rename consumes the claim again.
+                let claim = {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(target)
+                    }
+                    #[cfg(not(unix))]
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(target)
+                };
+                let claim = match claim {
+                    Ok(claim) => claim,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return PutBack::Occupied;
+                    }
+                    Err(error) => return PutBack::Failed(error),
+                };
+                #[cfg(test)]
+                park_degraded_rename(target);
+                return match std::fs::rename(source, target) {
+                    Ok(()) => {
+                        drop(claim);
+                        if let Some(expected) = expected {
+                            if std::fs::read(target)
+                                .map(|bytes| bytes != expected)
+                                .unwrap_or(true)
+                            {
+                                // The source was swapped between this
+                                // call's identity hold and the rename: the
+                                // rename installed foreign bytes at a
+                                // target THIS call created (through the
+                                // claim), so the installed content is
+                                // removed through its own handle and the
+                                // failure says where things stand.
+                                let disposition = std::fs::File::open(target)
+                                    .map(|handle| {
+                                        remove_claimed_file(&handle, target, "installed copy", None)
+                                    })
+                                    .unwrap_or_else(|error| {
+                                        format!(
+                                            "the installed copy at {} could not be opened for removal ({error}) and is still on disk",
+                                            target.display()
+                                        )
+                                    });
+                                return PutBack::Failed(std::io::Error::other(format!(
+                                    "the content installed at {} does not match the bytes this caller meant to install — the source {} changed between its identity check and the rename; {disposition}; inspect both paths",
+                                    target.display(),
+                                    source.display()
+                                )));
+                            }
+                        }
+                        // The rename consumed the source name by moving it:
+                        // nothing is left to clean up at the source path.
+                        PutBack::Returned
+                    }
+                    Err(error) => {
+                        let disposition = remove_claimed_file(
+                            &claim,
+                            target,
+                            "degraded-install claim",
+                            None,
+                        );
+                        PutBack::Failed(std::io::Error::other(format!(
+                            "{error}; {disposition}"
+                        )))
+                    }
+                };
+            }
+            Err(error) => {
+                // Not a capability refusal (EIO, ENOENT, ...): failing loud
+                // beats silently taking the weaker install path.
+                return PutBack::Failed(error);
+            }
         }
     }
+    // Directory sources cannot hard-link at all: the absence-verified
+    // rename is their install path, and its check-then-act window is
+    // documented residual (a directory at the registry path is already an
+    // out-of-protocol obstruction).
     match std::fs::symlink_metadata(target) {
         Ok(_) => PutBack::Occupied,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(test)]
+            park_degraded_rename(target);
             match std::fs::rename(source, target) {
                 Ok(()) => PutBack::Returned,
                 Err(error) => PutBack::Failed(error),
@@ -2951,6 +3052,55 @@ fn install_no_replace(
         }
         Err(error) => PutBack::Failed(error),
     }
+}
+
+/// Consume the install's source name after its content landed at the
+/// target, identity-verified through the held handle (or plain path removal
+/// when no handle could be opened).
+fn consume_installed_source(
+    source_handle: Option<&std::fs::File>,
+    source: &std::path::Path,
+) -> PutBack {
+    match source_handle {
+        Some(handle) => match remove_claimed_file(handle, source, "installed source", None) {
+            disposition if removed_cleanly(&disposition) => PutBack::Returned,
+            disposition => PutBack::ReturnedWithStray(
+                source.to_path_buf(),
+                std::io::Error::other(disposition),
+            ),
+        },
+        None => match std::fs::remove_file(source) {
+            Ok(()) => PutBack::Returned,
+            Err(error) => PutBack::ReturnedWithStray(source.to_path_buf(), error),
+        },
+    }
+}
+
+/// Whether a hard-link failure is a filesystem CAPABILITY refusal (no hard
+/// links here) rather than a transient or occupant condition — only these
+/// may degrade to the claim-then-rename install; anything else fails loud
+/// instead of silently taking a weaker path. ENOTSUP aliases EOPNOTSUPP on
+/// targets where both exist; the lookup tolerates the duplicate.
+#[cfg(unix)]
+fn hard_links_unsupported(error: &std::io::Error) -> bool {
+    const CAPABILITY_ERRNOS: [i32; 5] = [
+        libc::EOPNOTSUPP,
+        libc::EPERM,
+        libc::EXDEV,
+        libc::EMLINK,
+        libc::ENOSYS,
+    ];
+    error
+        .raw_os_error()
+        .is_some_and(|errno| CAPABILITY_ERRNOS.contains(&errno))
+}
+
+#[cfg(not(unix))]
+fn hard_links_unsupported(_error: &std::io::Error) -> bool {
+    // No capability signal exists on this target; every hard-link failure
+    // degrades to the claim-then-rename install (whose claim itself fails
+    // loud when the real cause is not the filesystem).
+    true
 }
 
 /// Re-create the pre-commit backup at a fresh exclusive name from the bytes
@@ -3090,6 +3240,50 @@ fn park_compensation(bindings: &std::path::Path) {
     // Self-cleaning: a stale parked flag would let the NEXT test's wait
     // return before its worker even reached the park.
     COMPENSATION_PARKED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+static HOLD_DEGRADED_RENAME: std::sync::Mutex<Option<std::path::PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+static DEGRADED_RENAME_PARKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test seam: an errno injected here (consumed on read, one shot) forces
+/// `install_no_replace`'s hard-link step to fail with exactly that errno,
+/// deterministically exercising the capability gate and the degraded
+/// claim-then-rename path that real hard-link-less filesystems take.
+#[cfg(test)]
+static SIMULATE_HARDLINK_FAILURE: std::sync::Mutex<Option<i32>> = std::sync::Mutex::new(None);
+
+/// Test seam: park a degraded rename (the claim-then-rename install and the
+/// directory source's absence-verified rename) between its claim/check and
+/// its rename, keyed to ONE fixture path like the compensation seam — a
+/// test that fails mid-window never strands an unrelated install whose
+/// path simply does not match.
+#[cfg(test)]
+fn park_degraded_rename(target: &std::path::Path) {
+    use std::sync::atomic::Ordering;
+    let held_for_us = |target: &std::path::Path| {
+        HOLD_DEGRADED_RENAME
+            .lock()
+            .expect("hold mutex")
+            .as_deref()
+            == Some(target)
+    };
+    if !held_for_us(target) {
+        return;
+    }
+    DEGRADED_RENAME_PARKED.store(true, Ordering::SeqCst);
+    if !held_for_us(target) {
+        DEGRADED_RENAME_PARKED.store(false, Ordering::SeqCst);
+        return;
+    }
+    while held_for_us(target) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    DEGRADED_RENAME_PARKED.store(false, Ordering::SeqCst);
 }
 
 pub(crate) async fn disable_client(state: &ApiState, id: &str) -> mcpstore::Result<()> {
@@ -5220,6 +5414,126 @@ mod tests {
         assert!(
             text.contains("rewritten in place"),
             "the removal reports the rewrite: {error}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, R17-4: a filesystem that refuses hard links (EOPNOTSUPP
+    /// injected through the seam) degrades the install to claim-then-rename
+    /// — the exclusive claim occupies the target name first, the source
+    /// renames onto it, and the content lands verified with the source
+    /// consumed. The retired shape fell through to an absence-verified
+    /// rename on ANY hard-link failure, ungated.
+    #[test]
+    #[cfg(unix)]
+    fn a_degraded_install_claims_then_renames_without_replacing_anything() {
+        let _seam = super::SEAM_WINDOW.lock().expect("seam lock");
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-degraded-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let source = dir.join("pre-commit-registry");
+        let target = dir.join("client-agents.json");
+        const OURS: &[u8] = b"{\"ours\":4}";
+        std::fs::write(&source, OURS).expect("the source copy");
+        *super::SIMULATE_HARDLINK_FAILURE.lock().expect("seam mutex") =
+            Some(libc::EOPNOTSUPP);
+        let outcome = super::install_no_replace(&source, &target, Some(OURS));
+        assert!(
+            matches!(outcome, super::PutBack::Returned),
+            "the degraded install returns: {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("installed bytes").as_slice(),
+            OURS,
+            "the content landed at the target through the claim-then-rename"
+        );
+        assert!(
+            !source.exists(),
+            "the source name is consumed after the install"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, R17-4: a hard-link failure that is NOT a capability
+    /// refusal (EIO — a real fault) fails loud instead of silently taking
+    /// the weaker install path.
+    #[test]
+    #[cfg(unix)]
+    fn an_unexpected_hardlink_failure_fails_loud_instead_of_degrading() {
+        let _seam = super::SEAM_WINDOW.lock().expect("seam lock");
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-degraded-loud-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let source = dir.join("pre-commit-registry");
+        let target = dir.join("client-agents.json");
+        const OURS: &[u8] = b"{\"ours\":4}";
+        std::fs::write(&source, OURS).expect("the source copy");
+        *super::SIMULATE_HARDLINK_FAILURE.lock().expect("seam mutex") = Some(libc::EIO);
+        let outcome = super::install_no_replace(&source, &target, Some(OURS));
+        assert!(
+            matches!(outcome, super::PutBack::Failed(_)),
+            "a non-capability hard-link failure fails loud: {outcome:?}"
+        );
+        assert!(!target.exists(), "nothing was installed");
+        assert!(source.exists(), "the source stays at its path");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Round-17, R17-4: an occupant at the target refuses the degraded
+    /// install through the exclusive claim itself — the claim surfaces
+    /// AlreadyExists, the occupant stays live, the source stays unconsumed,
+    /// and no claim file is left behind. A plain rename (the retired
+    /// degraded shape) overwrote the occupant.
+    #[test]
+    #[cfg(unix)]
+    fn a_degraded_install_refuses_an_occupant_through_the_exclusive_claim() {
+        let _seam = super::SEAM_WINDOW.lock().expect("seam lock");
+        let dir = std::env::temp_dir().join(format!(
+            "rr17-degraded-occupant-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let source = dir.join("pre-commit-registry");
+        let target = dir.join("client-agents.json");
+        const OURS: &[u8] = b"{\"ours\":4}";
+        const OCCUPANT: &[u8] = b"{\"live-writer\":9}";
+        std::fs::write(&source, OURS).expect("the source copy");
+        std::fs::write(&target, OCCUPANT).expect("the live occupant");
+        *super::SIMULATE_HARDLINK_FAILURE.lock().expect("seam mutex") =
+            Some(libc::EOPNOTSUPP);
+        let outcome = super::install_no_replace(&source, &target, Some(OURS));
+        assert!(
+            matches!(outcome, super::PutBack::Occupied),
+            "the exclusive claim refuses the occupant: {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("occupant bytes").as_slice(),
+            OCCUPANT,
+            "the occupant stays live at the target"
+        );
+        assert!(source.exists(), "the source stays unconsumed");
+        let leftovers: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .expect("list the fixture dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            2,
+            "no claim file is left behind: {leftovers:?}"
         );
         std::fs::remove_dir_all(dir).ok();
     }
