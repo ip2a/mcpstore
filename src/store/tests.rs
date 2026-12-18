@@ -166,12 +166,22 @@ fn hanging_stdio_config(fixture_dir: &std::path::Path) -> ServerConfig {
     }
 }
 
-/// One `ps` observation of a pid: `Some(stat)` = live, `None` = gone (a
-/// zombie — the kill landed, the reap is pending — or no such process). A
-/// broken query PANICS: a failed lookup must never read as "gone", or
-/// every liveness assertion in the suite becomes fakeable.
+/// One `ps` observation of a pid, in a shape callers must inspect: `Live`
+/// (a non-zombie stat line), `Zombie` (terminated, reap pending — the kill
+/// landed but the pid slot still exists) and `Gone` (ps exited 1 with no
+/// output while an identical self-probe proved the query form works). Any
+/// other shape PANICS: a failed lookup must never read as "gone", or every
+/// liveness assertion in the suite becomes fakeable.
 #[cfg(unix)]
-async fn ps_stat(pid: u32) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProcState {
+    Live(String),
+    Zombie,
+    Gone,
+}
+
+#[cfg(unix)]
+async fn ps_state(pid: u32) -> ProcState {
     let output = tokio::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
@@ -184,17 +194,18 @@ async fn ps_stat(pid: u32) -> Option<String> {
             "ps -p {pid} succeeded but reported no stat line"
         );
         if stat.starts_with('Z') {
-            None
+            ProcState::Zombie
         } else {
-            Some(stat)
+            ProcState::Live(stat)
         }
     } else {
-        // Exit 1 with empty stdout is what an unknown pid looks like — but
-        // also what a syntactically broken query looks like. Discriminate
-        // by re-running the IDENTICAL invocation against this process
-        // (known live): if the probe fails too, the query form is broken —
-        // panic, because a broken query reading as "gone" would fake every
-        // liveness assertion in the suite.
+        // Only exit 1 with empty stdout is what an unknown pid looks like —
+        // and even that must be corroborated by re-running the IDENTICAL
+        // invocation against this process (known live): if the self-probe
+        // fails too, the query form is broken — panic, because a broken
+        // query reading as "gone" would fake every liveness assertion in
+        // the suite. Any other exit code is the observer misbehaving, never
+        // an exit.
         let probe = tokio::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &std::process::id().to_string()])
             .output()
@@ -209,13 +220,28 @@ async fn ps_stat(pid: u32) -> Option<String> {
             probe.status.code(),
             String::from_utf8_lossy(&probe.stderr),
         );
+        let code = output.status.code().unwrap_or(-1);
         assert!(
-            stat.is_empty(),
-            "ps -p {pid} failed but still produced output {stat:?}: {}",
+            code == 1 && stat.is_empty(),
+            "ps -p {pid} misbehaved (exit {code}, output {stat:?}): {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        None
+        ProcState::Gone
     }
+}
+
+/// Exit without a live process: a zombie counts (the kill landed; the reap
+/// is the watcher's business), and anything the observer cannot interpret
+/// has already panicked inside [`ps_state`].
+#[cfg(unix)]
+async fn pid_gone(pid: u32) -> bool {
+    for _ in 0..100 {
+        if !matches!(ps_state(pid).await, ProcState::Live(_)) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
 }
 
 /// The process group a pid currently belongs to (panics on a broken query).
@@ -244,7 +270,7 @@ async fn pid_group(pid: u32) -> u32 {
 #[cfg(unix)]
 async fn wait_for_child_exit(pid: u32) -> bool {
     for _ in 0..100 {
-        if ps_stat(pid).await.is_none() {
+        if !matches!(ps_state(pid).await, ProcState::Live(_)) {
             return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -6953,17 +6979,6 @@ fn fixture_pid(pid_path: &std::path::Path) -> u32 {
         .expect("pid file holds a pid")
 }
 
-#[cfg(unix)]
-async fn pid_gone(pid: u32) -> bool {
-    for _ in 0..100 {
-        if ps_stat(pid).await.is_none() {
-            return true;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    false
-}
-
 /// Hard-timeout terminal shape shared by the budget regressions: stopped and
 /// unhealthy, the single no-policy attempt exhausted, failure in `phase`,
 /// nothing left in the pool or the commit stamp.
@@ -8870,20 +8885,24 @@ async fn monitor_handover_failure_disposes_the_whole_process_group() {
         "the original spawn error must surface: {err}"
     );
 
-    let leader = pid_from(&fixture_dir, "leader.pid").await;
-    let descendant = pid_from(&fixture_dir, "descendant.pid").await;
-    if let Some(pid) = leader {
-        assert!(
-            pid_gone(pid).await,
-            "the detached reaper must kill the leader {pid}"
-        );
-    }
-    if let Some(pid) = descendant {
-        assert!(
-            pid_gone(pid).await,
-            "the group kill must reach the background descendant {pid}; a direct-child kill would strand it"
-        );
-    }
+    // Both identity files are preconditions of this scenario: the fault's
+    // own trigger waits for descendant.pid before firing, and leader.pid is
+    // the fixture's first line. A missing file is a broken harness, not a
+    // disposal success — assert on the pids unconditionally.
+    let leader = pid_from(&fixture_dir, "leader.pid")
+        .await
+        .expect("tree.sh wrote leader.pid before the fault could fire");
+    let descendant = pid_from(&fixture_dir, "descendant.pid")
+        .await
+        .expect("the fault trigger waits for descendant.pid, so it must exist");
+    assert!(
+        pid_gone(leader).await,
+        "the detached reaper must kill the leader {leader}"
+    );
+    assert!(
+        pid_gone(descendant).await,
+        "the group kill must reach the background descendant {descendant}; a direct-child kill would strand it"
+    );
     assert!(
         !store.kernel.execution.pool.contains(instance_id).await,
         "a failed launch must not leave a pool entry"
@@ -8898,6 +8917,35 @@ async fn monitor_handover_failure_disposes_the_whole_process_group() {
         .unwrap();
     let failure = state.failure.as_ref().expect("failure recorded");
     assert_eq!(failure.phase, crate::state::FailurePhase::Transport, "{state:?}");
+    std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// A monitor-handover fault whose identity file never appears must stay
+/// silent: the launch shape is not what the injection meant to hit, and a
+/// fault that fires anyway proves nothing. The connect must succeed as if
+/// no fault were armed.
+#[tokio::test]
+#[cfg(unix)]
+async fn monitor_fault_with_a_missing_identity_file_stays_silent() {
+    let fixture_dir =
+        std::env::temp_dir().join(format!("mcpstore-mon-silent-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+    let pid_path = fixture_dir.join("server.pid");
+    let store = budget_cleanup_store("test-monitor-silent");
+    let config = execution_stdio_config_with_pid(&pid_path, &[]);
+    store.add_service("monsilent", config).await.unwrap();
+    let instance_id = store_instance_id("monsilent");
+    let monitor_fault = crate::transport::arm_monitor_fault(
+        injection_scope(&store),
+        instance_id,
+        Some(fixture_dir.join("never.pid")),
+    );
+    store
+        .connect_service(instance_id)
+        .await
+        .expect("the withheld fault must not fire: the connect must succeed");
+    drop(monitor_fault);
+    store.disconnect_service(instance_id).await.ok();
     std::fs::remove_dir_all(fixture_dir).ok();
 }
 

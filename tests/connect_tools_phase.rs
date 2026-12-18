@@ -143,11 +143,20 @@ fn logged_pids(pid_log: &Path) -> Vec<u32> {
         .collect()
 }
 
-fn pid_alive(pid: u32) -> bool {
-    // Three-way observation, never a swallowed failure: a live stat reads
-    // alive, a zombie (kill landed, reap pending) or an unknown pid reads
-    // gone — and any other ps failure PANICS, because a broken query
-    // reading as "gone" would fake every liveness assertion in the suite.
+/// One `ps` observation of a pid, in a shape callers must inspect: `Live`,
+/// `Zombie` (terminated, reap pending — the kill landed but the pid slot
+/// still exists) and `Gone` (ps exited 1 with no output while an identical
+/// self-probe proved the query form works). Any other shape PANICS: a
+/// broken query reading as "gone" would fake every liveness assertion in
+/// the suite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProcState {
+    Live(String),
+    Zombie,
+    Gone,
+}
+
+fn pid_state(pid: u32) -> ProcState {
     let output = std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
@@ -158,17 +167,84 @@ fn pid_alive(pid: u32) -> bool {
             !stat.is_empty(),
             "ps -p {pid} succeeded but reported no stat line"
         );
-        !stat.starts_with('Z')
+        if stat.starts_with('Z') {
+            ProcState::Zombie
+        } else {
+            ProcState::Live(stat)
+        }
     } else {
-        // ps exits 1 with no output for an unknown pid; any other failure
-        // is a broken query, not an exit.
+        // Only exit 1 with empty stdout is what an unknown pid looks like —
+        // and even that must be corroborated by re-running the IDENTICAL
+        // invocation against this process (known live): if the self-probe
+        // fails too, the query form is broken — panic. Any other exit code
+        // is the observer misbehaving, never an exit.
+        let probe = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &std::process::id().to_string()])
+            .output()
+            .expect("the ps query itself must work for liveness to be observable");
+        let probe_stat = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+        assert!(
+            probe.status.success() && !probe_stat.is_empty(),
+            "ps -p {pid} failed (exit {:?}, stderr {:?}) and the self-probe failed too (exit {:?}, stderr {:?}): the query form itself is broken",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr),
+            probe.status.code(),
+            String::from_utf8_lossy(&probe.stderr),
+        );
         let code = output.status.code().unwrap_or(-1);
         assert!(
             code == 1 && stat.is_empty(),
-            "ps -p {pid} failed (exit {code}): {}",
+            "ps -p {pid} misbehaved (exit {code}, output {stat:?}): {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        false
+        ProcState::Gone
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    !matches!(pid_state(pid), ProcState::Zombie | ProcState::Gone)
+}
+
+/// Count of open descriptors in THIS process (procfs where present, /dev/fd
+/// elsewhere): the lifecycle loop's fd leak bar. Self-consistent — the
+/// baseline and the final count pay the same read_dir overhead.
+fn open_fd_count() -> usize {
+    let dir = if std::path::Path::new("/proc/self/fd").is_dir() {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    std::fs::read_dir(dir)
+        .map(|entries| entries.filter_map(|entry| entry.ok()).count())
+        .unwrap_or(0)
+}
+
+/// OS thread count of THIS process: /proc on Linux, `ps -M` elsewhere
+/// (one line per thread behind the header). The lifecycle loop's thread
+/// leak bar — every iteration spawns monitor threads that must retire.
+fn thread_count() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find(|line| line.starts_with("Threads:"))
+                    .and_then(|line| line["Threads:".len()..].trim().parse().ok())
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-M", "-p", &std::process::id().to_string()])
+            .output()
+            .expect("ps -M must work for the thread baseline");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .count()
+            .saturating_sub(1)
     }
 }
 
@@ -469,6 +545,47 @@ async fn hard_timeout_host_exits_immediately_with_no_orphans() {
         };
         store.add_service("hosttree", config).await.expect("add service");
         let instance_id = ServiceInstanceKey::new("hosttree", ScopeRef::Store).instance_id();
+        // Same-host identity evidence: a watcher on the host's own runtime
+        // records the tree alive — leader AND inner grandchild — plus their
+        // shared group pair, while the connect is still parked. Identity
+        // observed only by the outer observer would prove nothing about
+        // what the host itself launched.
+        let observed: std::sync::Arc<std::sync::Mutex<Option<(u32, u32, u32)>>> =
+            std::sync::Arc::default();
+        let watcher = {
+            let observed = observed.clone();
+            let fixture_dir = fixture_dir.clone();
+            tokio::spawn(async move {
+                let read = |name: &str| -> Option<u32> {
+                    std::fs::read_to_string(fixture_dir.join(name))
+                        .ok()
+                        .and_then(|text| text.trim().parse().ok())
+                };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let (leader, grandchild) = loop {
+                    match (read("child.pid"), read("grandchild.pid")) {
+                        (Some(leader), Some(grandchild)) => break (leader, grandchild),
+                        _ if std::time::Instant::now() >= deadline => {
+                            // The observation stays None and the
+                            // post-connect assert below fails loud.
+                            return;
+                        }
+                        _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                    }
+                };
+                let group = pid_group(leader);
+                assert_eq!(
+                    group,
+                    pid_group(grandchild),
+                    "the fixture tree must be one process group"
+                );
+                assert!(
+                    pid_alive(leader) && pid_alive(grandchild),
+                    "the tree must be alive when the host first observes it"
+                );
+                *observed.lock().unwrap() = Some((leader, grandchild, group));
+            })
+        };
         let error = store
             .connect_service(instance_id)
             .await
@@ -478,7 +595,12 @@ async fn hard_timeout_host_exits_immediately_with_no_orphans() {
                 && error.to_string().contains("hard timeout"),
             "the host must see the budget timeout: {error}"
         );
-        println!("HOST-BUDGET-RETURNED");
+        watcher.abort();
+        let (leader, grandchild, group) = observed
+            .lock()
+            .unwrap()
+            .expect("the host must have observed its own tree alive and one-group before the budget return");
+        println!("HOST-BUDGET-RETURNED leader={leader} grandchild={grandchild} group={group}");
         return;
     }
 
@@ -574,19 +696,60 @@ async fn hard_timeout_host_exits_immediately_with_no_orphans() {
         .trim()
         .parse()
         .expect("grandchild pid file holds a pid");
-    // Same-group identity for this fixture is asserted in the live-tree
-    // tests; here the tree is already reaped (the boundary settles before
-    // the budget return), so only identity parseability and reap are checkable.
-    // The host is gone; whatever it did not kill in the boundary is now an
-    // orphan nobody will ever reap.
-    assert!(
-        wait_pid_gone(leader, std::time::Duration::from_secs(5)).await,
-        "the host exited and its tree outlived it: leader {leader} is an orphan"
+    // Cross-check the identity the host observed against the files the
+    // parent reads: a mismatch means one side is looking at a different
+    // tree, and every conclusion drawn from these pids is void. The test
+    // harness interleaves the marker after its progress dots, so the
+    // payload is sliced from the marker itself, not matched as a line.
+    let marker = stdout
+        .lines()
+        .find_map(|line| line.split("HOST-BUDGET-RETURNED").nth(1))
+        .unwrap_or_else(|| panic!("the host printed its identity marker: {stdout:?}"))
+        .trim()
+        .to_string();
+    let marker_pid = |key: &str| -> u32 {
+        marker
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("marker missing {key}: {marker}"))
+            .parse()
+            .expect("marker pid is a number")
+    };
+    assert_eq!(marker_pid("leader"), leader, "host and parent must agree on the leader");
+    assert_eq!(
+        marker_pid("grandchild"),
+        grandchild,
+        "host and parent must agree on the inner grandchild"
     );
-    assert!(
-        wait_pid_gone(grandchild, std::time::Duration::from_secs(5)).await,
-        "the host exited and its tree outlived it: grandchild {grandchild} is an orphan"
-    );
+    // First sample promptly after the host is gone: neither pid may still
+    // be live — the boundary settles disposals before the budget return,
+    // so by host exit the kill has already landed.
+    let first_sample = std::time::Instant::now();
+    loop {
+        if !pid_alive(leader) && !pid_alive(grandchild) {
+            break;
+        }
+        assert!(
+            first_sample.elapsed() < std::time::Duration::from_secs(1),
+            "the tree must not survive its host: leader {leader}, grandchild {grandchild}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The host is gone — nothing it left behind will ever be reaped by it:
+    // both pids must reach the fully-reaped state, not linger as zombies.
+    let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if pid_state(leader) == ProcState::Gone && pid_state(grandchild) == ProcState::Gone {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < reap_deadline,
+            "leader {leader} / grandchild {grandchild} never reached the fully-reaped state (leader {:?}, grandchild {:?})",
+            pid_state(leader),
+            pid_state(grandchild)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     std::fs::remove_dir_all(fixture_dir).ok();
 }
 
@@ -606,6 +769,11 @@ async fn mixed_lifecycle_repeats_leave_no_process_behind() {
     )
     .expect("write app config");
     let store = fallback_store("test-mixed-lifecycle", &fixture_dir.join("mcp.json"));
+
+    // Resource baselines for the leak bar: each iteration spawns monitor
+    // threads and pipes that must be fully released before the next round.
+    let fd_baseline = open_fd_count();
+    let thread_baseline = thread_count();
 
     let mut spawn_offset = 0usize;
 
@@ -712,5 +880,147 @@ async fn mixed_lifecycle_repeats_leave_no_process_behind() {
         wait_pid_gone(successor, std::time::Duration::from_secs(3)).await,
         "the disconnect must retire the clean connection's process {successor}"
     );
+    // Per-launch receipt: every spawn the iterations made is accounted
+    // exactly once — a repeated pid means double-spawn bookkeeping or a
+    // recycled slot nobody tracked.
+    let all_pids = logged_pids(&pid_log);
+    let mut seen = std::collections::HashSet::new();
+    for pid in &all_pids {
+        assert!(
+            seen.insert(*pid),
+            "pid {pid} was logged more than once: {all_pids:?}"
+        );
+    }
+    // The iterations released their descriptors and threads: no upward
+    // creep across the seven rounds (2 reject + 2 timeout + success...).
+    let fds_now = open_fd_count();
+    assert!(
+        fds_now <= fd_baseline + 4,
+        "open descriptors crept up across the lifecycle loop: baseline {fd_baseline}, now {fds_now}"
+    );
+    let threads_now = thread_count();
+    assert!(
+        threads_now <= thread_baseline + 2,
+        "threads crept up across the lifecycle loop: baseline {thread_baseline}, now {threads_now}"
+    );
     std::fs::remove_dir_all(fixture_dir).ok();
+}
+
+/// The observer must name a zombie as a zombie: between the kill landing
+/// and the reap the pid slot still exists, and an observer that folds that
+/// state into "gone" (or into "alive") hides which side of the termination
+/// a reading comes from.
+#[test]
+#[cfg(unix)]
+fn ps_observer_names_a_zombie_distinctly() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn the sleeper");
+    let pid = child.id();
+    child.kill().expect("kill the sleeper");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if pid_state(pid) == ProcState::Zombie {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the killed sleeper never showed as a zombie (state {:?})",
+            pid_state(pid)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let status = child.wait().expect("reap the sleeper");
+    assert!(!status.success(), "the sleeper died by the kill");
+    assert_eq!(
+        pid_state(pid),
+        ProcState::Gone,
+        "after the reap the pid must read Gone, distinctly not a zombie"
+    );
+}
+
+/// A misbehaving ps must never read as an exit: with a shim earlier in PATH
+/// answering the target's query with exit 42 (empty stdout) while staying
+/// real for the observer's own self-probe, pid_state must panic — never
+/// return Gone. The inner role lets the panic happen: its failure (and the
+/// message naming the misbehaving exit) IS the assertion, read back by the
+/// outer role like the hard-timeout host above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(unix)]
+async fn ps_observer_refuses_a_misbehaving_ps() {
+    const ROLE_ENV: &str = "MCPSTORE_PS_SHIM_ROLE";
+    if std::env::var(ROLE_ENV).is_ok() {
+        let target: u32 = std::env::var("MCPSTORE_PS_SHIM_TARGET")
+            .expect("shim target pid")
+            .parse()
+            .expect("target pid is a number");
+        let _ = pid_state(target);
+        panic!("the misbehaving ps was accepted as an observation");
+    }
+    let shim_dir = unique_temp_dir("ps-shim");
+    let shim = shim_dir.join("ps");
+    std::fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-o\" ] && [ \"$2\" = \"stat=\" ] && [ \"$3\" = \"-p\" ] && [ \"$4\" = \"$MCPSTORE_PS_SHIM_TARGET\" ]; then\n  exit 42\nfi\nexec /bin/ps \"$@\"\n"
+        ),
+    )
+    .expect("write the ps shim");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
+        .expect("make the shim executable");
+    let path = {
+        let current = std::env::var("PATH").unwrap_or_default();
+        format!("{}:{}", shim_dir.display(), current)
+    };
+    let exe = std::env::current_exe().expect("test binary path");
+    let mut inner = tokio::process::Command::new(exe)
+        .args([
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+            "ps_observer_refuses_a_misbehaving_ps",
+        ])
+        .env(ROLE_ENV, "inner")
+        .env("MCPSTORE_PS_SHIM_TARGET", std::process::id().to_string())
+        .env("PATH", &path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the inner role");
+    let mut stderr_pipe = inner.stderr.take().expect("inner stderr piped");
+    use tokio::io::AsyncReadExt;
+    // Drain WHILE waiting: draining after wait() races the pipe teardown
+    // and can lose the very message the assertions below need.
+    let (status, stderr_bytes) = tokio::join!(
+        async {
+            tokio::time::timeout(std::time::Duration::from_secs(20), inner.wait())
+                .await
+                .expect("the inner role must exit quickly")
+                .expect("inner wait")
+        },
+        async {
+            let mut bytes = Vec::new();
+            stderr_pipe
+                .read_to_end(&mut bytes)
+                .await
+                .expect("stderr drain");
+            bytes
+        }
+    );
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+    assert!(
+        !status.success(),
+        "the inner role must fail (its panic is the assertion), stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("misbehaved (exit 42"),
+        "the observer must name the misbehaving exit as such, never read it as gone: {stderr}"
+    );
+    assert!(
+        !stderr.contains("accepted as an observation"),
+        "a non-1 ps failure leaked through as an observation: {stderr}"
+    );
+    std::fs::remove_dir_all(shim_dir).ok();
 }

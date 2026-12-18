@@ -91,9 +91,20 @@ fn monitor_fault_armed(scope: u64, instance_id: &crate::identity::InstanceId) ->
         .find(|(_, armed_scope, armed_id, _)| *armed_scope == scope && armed_id == instance_id)
         .and_then(|(_, _, _, file)| file.clone());
     if let Some(file) = wait_file {
+        // The identity file is the precondition: firing before it exists
+        // would strand nothing and prove nothing. If it never appears the
+        // launch shape is not what the test meant to inject — the fault
+        // stays silent and the scenario fails loud elsewhere.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !file.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !file.exists() {
+            tracing::warn!(
+                "monitor handover fault withheld: identity file {} never appeared",
+                file.display()
+            );
+            return false;
         }
     }
     MONITOR_FAULTS
