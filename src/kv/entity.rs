@@ -35,6 +35,11 @@ pub(crate) mod event_faults {
     /// The closer-side debt derivation is parked between its descriptor proof
     /// and its counter read (rr4-r6-casloss-trace- namespaces only).
     pub static DERIVATION_PARKED: AtomicUsize = AtomicUsize::new(0);
+    /// The legacy (premise-less) debt derivation is parked between its first
+    /// descriptor read and its counter read (rr4-r6-legacy- namespaces only).
+    pub static LEGACY_DERIVATION_PARKED: AtomicUsize = AtomicUsize::new(0);
+    /// 1 = park the legacy derivation in that window; 0 releases it.
+    pub static HOLD_LEGACY: AtomicUsize = AtomicUsize::new(0);
     /// 1 once B is holding its stale read (the two-consumer barrier).
     pub static HELD: AtomicUsize = AtomicUsize::new(0);
     /// 1 = park an unbind holder between its definition CAS commit and its
@@ -70,6 +75,8 @@ pub(crate) mod event_faults {
             &BOOK_GATE,
             &OLD_WRITES,
             &DERIVATION_PARKED,
+            &LEGACY_DERIVATION_PARKED,
+            &HOLD_LEGACY,
         ] {
             counter.store(0, SeqCst);
         }
@@ -119,6 +126,19 @@ pub(crate) mod event_faults {
         }
         UNBIND_PARKED.store(1, SeqCst);
         while HOLD_UNBIND.load(SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Legacy-derivation barrier: the closer parks after its first
+    /// descriptor read and before its counter read, so the regression can
+    /// stand a successor up inside the window and prove the guard spares it.
+    pub(crate) async fn park_legacy_derivation() {
+        if HOLD_LEGACY.load(SeqCst) == 0 {
+            return;
+        }
+        LEGACY_DERIVATION_PARKED.store(1, SeqCst);
+        while HOLD_LEGACY.load(SeqCst) != 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }

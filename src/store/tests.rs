@@ -12480,6 +12480,181 @@ mod scoped_contract {
             "the rebound binding (generation >= 2) must survive the reseed and the debt be consumed, got (file={file:?}, kv={alive:?}, residual={residual:?})"
         );
     }
+
+    /// A legacy-format claim (pre R11: no premise fingerprint) whose removal
+    /// already committed must still leave a durable debt. The closer derives
+    /// the deleted generation under the successor guard; the reseed must
+    /// strip the stale file echo instead of resurrecting the binding.
+    #[tokio::test]
+    async fn dashi_gamma_legacy_committed_close_writes_the_debt() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("legacy-close").await;
+        let deleted = a
+            .kernel
+            .control
+            .commit_remove_service_scope(&a, "svc", &store_scope(), None)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(r6_kv(&a).await, None);
+        assert_eq!(r6_file(&a), Some(1));
+
+        let start = chrono::Utc::now().timestamp_millis();
+        a.kv()
+            .put_entity(
+                "service_events",
+                "legacy-committed",
+                json!({
+                    "op": "remove_scope",
+                    "service_name": "svc",
+                    "scope": serde_json::to_value(store_scope()).unwrap(),
+                    "enqueued_unix_ms": start,
+                    "claim_unix_ms": start - 10_000,
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&a, 8).await;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let debts = loop {
+            let debts = a
+                .kv()
+                .get_all_entities_async("service_sync_debts")
+                .await
+                .unwrap();
+            if let Some(debt) = debts.get("svc:store:1:sync-debt") {
+                assert_eq!(
+                    debt["committed_sync"]["deleted_generation"],
+                    json!(1),
+                    "the legacy closer must name the counter's deleted generation, got {debt:?}"
+                );
+                break debts;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the legacy committed close never derived its sync debt, got {debts:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(debts.len(), 1, "one committed removal owes one debt");
+
+        a.load_from_config().await.unwrap();
+        let alive = r6_kv(&a).await;
+        let file = r6_file(&a);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (file, alive),
+            (None, None),
+            "a committed legacy removal must not resurrect through the reseed, got (file={file:?}, kv={alive:?})"
+        );
+    }
+
+    /// A successor that stands up INSIDE the legacy derivation window (after
+    /// the first descriptor read, before the counter read) must not be
+    /// stripped by the debt: the guard re-reads the descriptor and skips
+    /// once the successor exists, because its declare overwrote the removed
+    /// binding's file echo and the seed heals the file from KV identity.
+    #[tokio::test]
+    async fn dashi_gamma_legacy_close_spares_a_successor_in_the_derivation_window() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, ns) = r6_setup("legacy-guard").await;
+        let original = r6_freeze(&path);
+        let deleted = a
+            .kernel
+            .control
+            .commit_remove_service_scope(&a, "svc", &store_scope(), None)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(r6_file(&a), Some(1));
+
+        // Park the closer's legacy derivation after its first descriptor
+        // read and before its counter read.
+        faults6::HOLD_LEGACY.store(1, Seq6);
+        let start = chrono::Utc::now().timestamp_millis();
+        a.kv()
+            .put_entity(
+                "service_events",
+                "legacy-guard-claim",
+                json!({
+                    "op": "remove_scope",
+                    "service_name": "svc",
+                    "scope": serde_json::to_value(store_scope()).unwrap(),
+                    "enqueued_unix_ms": start,
+                    "claim_unix_ms": start - 10_000,
+                }),
+            )
+            .await
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while faults6::LEGACY_DERIVATION_PARKED.load(Seq6) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the closer's legacy derivation never reached its park"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // A second store instance (its own lock domain) stands the successor
+        // up inside the window: the seed materializes the echo's identity at
+        // a fresh generation 2 and the counter moves past the read the
+        // closer is about to make.
+        std::fs::set_permissions(&path, original).unwrap();
+        let b = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+        // The successor stands up through the same reseed an upgrade would
+        // run: the echo's identity is materialized at a fresh generation 2
+        // and the counter moves past the read the closer is about to make.
+        b.load_from_config().await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if r6_kv(&b).await.is_some_and(|generation| generation >= 2) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the successor never materialized on the second instance"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(r6_file(&b), Some(2));
+
+        faults6::HOLD_LEGACY.store(0, Seq6);
+        // The resumed closer must skip the debt: the descriptor is present.
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        loop {
+            let debts = a
+                .kv()
+                .get_all_entities_async("service_sync_debts")
+                .await
+                .unwrap();
+            assert!(
+                debts.is_empty(),
+                "a successor inside the derivation window must not be stripped by a debt, got {debts:?}"
+            );
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        wait_queue_drained(&b, 8).await;
+        // The successor survives a reseed on all surfaces.
+        b.load_from_config().await.unwrap();
+        let alive = r6_kv(&b).await;
+        let file = r6_file(&b);
+        let residual = a
+            .kv()
+            .get_all_entities_async("service_sync_debts")
+            .await
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            file.is_some_and(|generation| generation >= 2)
+                && alive.is_some_and(|generation| generation >= 2)
+                && residual.is_empty(),
+            "the successor must survive the reseed with the file intact, got (file={file:?}, kv={alive:?}, residual={residual:?})"
+        );
+    }
 }
 
 async fn first_oauth_connection_returns_auth_required_without_network_retry() {

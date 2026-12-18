@@ -643,26 +643,34 @@ impl MCPStore {
         scope_json: Value,
         claim_premise: Option<&Value>,
     ) {
-        let Some(premise) = claim_premise else {
-            tracing::warn!(
-                "[STORE] sync debt for {service_name} {scope:?} skipped, the closed claim carries no premise"
-            );
-            return;
+        // Modern claims freeze their binding generation in the premise, so
+        // the debt names exactly what the commit deleted and is immune to
+        // any successor timing. Legacy-format claims carry no premise (and a
+        // premise that names no generation witnesses nothing either), so the
+        // generation is derived under the successor guard below.
+        let deleted_generation = match claim_premise
+            .and_then(|premise| premise_generation(premise, service_name, scope))
+        {
+            Some(generation) => generation,
+            None => {
+                let Some(generation) = self
+                    .legacy_removal_debt_generation(service_name, scope)
+                    .await
+                else {
+                    tracing::warn!(
+                        "[STORE] sync debt for {service_name} {scope:?} skipped, no witness names the deleted generation"
+                    );
+                    return;
+                };
+                generation
+            }
         };
-        let Some(deleted_generation) =
-            premise_generation(premise, service_name, scope)
-        else {
-            tracing::warn!(
-                "[STORE] sync debt for {service_name} {scope:?} skipped, the claim premise names no binding generation"
-            );
-            return;
-        };
-        // No liveness skip here: a premise change implies the binding's
-        // scope entry moved (base changes bump every generation), so a
-        // descriptor still at the claimed generation can only be a transient
-        // cross-process view lag — and skipping the debt there could miss a
-        // real one. Over-debt is harmless: the seed strips only generations
-        // <= the debt and consumes debts it cannot act on.
+        // No liveness skip on the premise path: a premise change implies the
+        // binding's scope entry moved (base changes bump every generation),
+        // so a descriptor still at the claimed generation can only be a
+        // transient cross-process view lag — and skipping the debt there
+        // could miss a real one. Over-debt is harmless: the seed strips only
+        // generations <= the debt and consumes debts it cannot act on.
         #[cfg(test)]
         if self.namespace().starts_with("rr4-r6-casloss-trace-") {
             use std::sync::atomic::Ordering::SeqCst;
@@ -692,6 +700,57 @@ impl MCPStore {
                 "[STORE] service sync debt {debt_key} could not be recorded: {error}"
             );
         }
+    }
+
+    /// Legacy-format claims predate the premise fingerprint, so the deleted
+    /// generation is derived here under a successor guard: the counter read
+    /// is only trusted while the definition shows no descriptor both before
+    /// and after it. No descriptor means no successor has re-declared, so
+    /// the counter's last allocation is exactly the generation the commit
+    /// deleted, and a successor standing up later takes a fresh generation
+    /// above it and survives the seed. If a successor DOES appear, its
+    /// declare overwrote the removed binding's file echo — or the seed heals
+    /// the file from the KV identity — so nothing is owed and skipping is
+    /// safe. This guard is what keeps a cross-process successor from being
+    /// stripped by a debt that names its generation.
+    async fn legacy_removal_debt_generation(
+        &self,
+        service_name: &str,
+        scope: &crate::identity::ScopeRef,
+    ) -> Option<u64> {
+        let descriptor_present = |definition: &Option<crate::registry::ServiceDefinition>| {
+            definition
+                .as_ref()
+                .and_then(|definition| definition.scopes.descriptor(scope))
+                .is_some()
+        };
+        let before = self.definition_from_kv(service_name).await.ok()?;
+        if descriptor_present(&before) {
+            return None;
+        }
+        #[cfg(test)]
+        if self.namespace().starts_with("rr4-r6-legacy-") {
+            use std::sync::atomic::Ordering::SeqCst;
+            crate::kv::entity::event_faults::LEGACY_DERIVATION_PARKED.store(1, SeqCst);
+            crate::kv::entity::event_faults::park_legacy_derivation().await;
+            crate::kv::entity::event_faults::LEGACY_DERIVATION_PARKED.store(0, SeqCst);
+        }
+        let scope_tag = match scope {
+            crate::identity::ScopeRef::Store => "store".to_string(),
+            crate::identity::ScopeRef::Agent { agent_id } => format!("agent:{agent_id}"),
+        };
+        let counter_key = format!("{service_name}:{scope_tag}");
+        let generation = self
+            .kv()
+            .get_entity(crate::kv::collections::BINDING_GENERATIONS, &counter_key)
+            .await
+            .ok()?
+            .and_then(|value| value.get("generation").and_then(Value::as_u64))?;
+        let after = self.definition_from_kv(service_name).await.ok()?;
+        if descriptor_present(&after) {
+            return None;
+        }
+        Some(generation)
     }
 
     /// Win the exclusive execution right for one scan of `key`: a CAS that
