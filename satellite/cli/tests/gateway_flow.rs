@@ -3421,13 +3421,31 @@ async fn fs_executions_obey_the_mount_across_lifecycle_changes_inner() -> TestRe
         unbind.text().await.unwrap_or_default()
     );
     let store_calls_after_unbind = asked(&store_log).len();
-    let unbound = run(&entry, &["--name=Ann"]);
+    // The mount must drop the name itself (unknown-tool answer), not launder
+    // the unbind into a store-level failure: poll past the event race.
+    let mut unbound_error = String::new();
+    for _ in 0..50 {
+        let unbound = run(&entry, &["--name=Ann"]);
+        unbound_error = format!(
+            "{}{}",
+            text_of(&unbound.stdout),
+            text_of(&unbound.stderr)
+        );
+        if unbound_error.contains("Unknown tool: greet") {
+            break;
+        }
+        assert!(
+            !unbound.status.success(),
+            "an unbound tool must refuse, got: {}",
+            text_of(&unbound.stdout)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     assert!(
-        !unbound.status.success(),
-        "an unbound tool must refuse, got: {}",
-        text_of(&unbound.stdout)
+        unbound_error.contains("Unknown tool: greet"),
+        "after unbind the mount itself must not know the name (unknown-tool answer), got: \
+         {unbound_error}"
     );
-    let unbound_error = text_of(&unbound.stderr);
     eprintln!("[probe] invoke after unbind: {unbound_error}");
     assert_eq!(
         asked(&store_log).len(),
