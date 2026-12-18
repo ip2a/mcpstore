@@ -214,9 +214,11 @@ fn open_fd_count() -> usize {
     } else {
         "/dev/fd"
     };
+    // An observation that silently reads as zero turns the leak bar into
+    // "no growth" for free — the probe must fail loudly instead.
     std::fs::read_dir(dir)
         .map(|entries| entries.filter_map(|entry| entry.ok()).count())
-        .unwrap_or(0)
+        .unwrap_or_else(|error| panic!("open-fd observation failed: {error}"))
 }
 
 /// OS thread count of THIS process: /proc on Linux, `ps -M` elsewhere
@@ -225,15 +227,15 @@ fn open_fd_count() -> usize {
 fn thread_count() -> usize {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| {
-                status
-                    .lines()
-                    .find(|line| line.starts_with("Threads:"))
-                    .and_then(|line| line["Threads:".len()..].trim().parse().ok())
+        let status = std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_else(|error| panic!("thread observation failed to read /proc: {error}"));
+        status
+            .lines()
+            .find(|line| line.starts_with("Threads:"))
+            .and_then(|line| line["Threads:".len()..].trim().parse().ok())
+            .unwrap_or_else(|| {
+                panic!("thread observation failed: no parsable Threads: line in /proc/self/status")
             })
-            .unwrap_or(0)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -241,10 +243,21 @@ fn thread_count() -> usize {
             .args(["-M", "-p", &std::process::id().to_string()])
             .output()
             .expect("ps -M must work for the thread baseline");
-        String::from_utf8_lossy(&output.stdout)
+        assert!(
+            output.status.success(),
+            "ps -M failed for the thread observation (exit {:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let threads = String::from_utf8_lossy(&output.stdout)
             .lines()
             .count()
-            .saturating_sub(1)
+            .saturating_sub(1);
+        assert!(
+            threads > 0,
+            "ps -M reported no threads for a live process — the observation is blind, not leak-free"
+        );
+        threads
     }
 }
 
@@ -1023,4 +1036,41 @@ async fn ps_observer_refuses_a_misbehaving_ps() {
         "a non-1 ps failure leaked through as an observation: {stderr}"
     );
     std::fs::remove_dir_all(shim_dir).ok();
+}
+
+/// The resource observations must actually see this process: an
+/// observation that folds its failures to zero reads as "no threads, no
+/// descriptors" and turns the leak bars into a free pass. Three live
+/// threads and this process's own descriptors must show up in the
+/// counts, every time.
+#[test]
+fn resource_observations_must_see_the_process() {
+    let handles: Vec<_> = (0..3)
+        .map(|_| {
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            })
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut observed = false;
+    while std::time::Instant::now() < deadline {
+        if thread_count() >= 4 {
+            observed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let fds = open_fd_count();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert!(
+        observed,
+        "the thread observation never counted the 3 live threads it was shown"
+    );
+    assert!(
+        fds > 3,
+        "the open-fd observation returned {fds} for a live process with stdio and runtime descriptors"
+    );
 }
