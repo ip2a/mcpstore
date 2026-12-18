@@ -1734,18 +1734,22 @@ async fn gateway_call_raw(
 }
 
 /// A UUID-shaped instance id anywhere in a failure answer is a leak: the
-/// caller never sent one and the vocabulary never needs one.
+/// caller never sent one and the vocabulary never needs one. Shape is the
+/// canonical 8-4-4-4-12 hex grouping: hyphens at offsets 8/13/18/23, hex
+/// everywhere else, and the window must not sit inside a longer hex token.
 fn contains_instance_uuid(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut index = 0;
     while index + 36 <= bytes.len() {
-        if bytes[index] == b'-'
-            && (index == 0 || !bytes[index - 1].is_ascii_hexdigit())
-            && bytes[index + 1..index + 36]
+        let window = &bytes[index..index + 36];
+        let embedded = (index > 0 && bytes[index - 1].is_ascii_hexdigit())
+            || (index + 36 < bytes.len() && bytes[index + 36].is_ascii_hexdigit());
+        if !embedded
+            && window
                 .iter()
                 .enumerate()
                 .all(|(position, byte)| match position {
-                    7 | 11 | 15 | 19 => *byte == b'-',
+                    8 | 13 | 18 | 23 => *byte == b'-',
                     _ => byte.is_ascii_hexdigit(),
                 })
         {
@@ -1754,6 +1758,55 @@ fn contains_instance_uuid(text: &str) -> bool {
         index += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod uuid_guard_tests {
+    use super::contains_instance_uuid;
+
+    /// The exact instance id the M1 mutation face leaked (real daemon UUID
+    /// shape) must be caught — this is the regression the first matcher
+    /// missed with its wrong 7-3-3-3-15 window.
+    #[test]
+    fn catches_the_real_leaked_instance_uuid() {
+        assert!(contains_instance_uuid(
+            "Tool 'greet' not found on this service (a3d58e34-2600-584b-a298-b718e2200a6a)"
+        ));
+    }
+
+    #[test]
+    fn catches_bare_and_dressed_uuids() {
+        assert!(contains_instance_uuid("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(contains_instance_uuid(
+            "prefix 550E8400-E29B-41D4-A716-446655440000 suffix"
+        ));
+    }
+
+    #[test]
+    fn passes_normal_hints_and_names() {
+        assert!(!contains_instance_uuid(
+            "Tool 'greet' not found on this service"
+        ));
+        assert!(!contains_instance_uuid(
+            "run `mcpstore tools demo` to list this service's tools"
+        ));
+        assert!(!contains_instance_uuid(""));
+    }
+
+    #[test]
+    fn rejects_non_uuid_hex_runs_and_near_misses() {
+        // 36 hex chars, no hyphens: not the canonical shape.
+        assert!(!contains_instance_uuid(&"a".repeat(36)));
+        // Hyphens at the wrong offsets (the old matcher's broken window).
+        assert!(!contains_instance_uuid(
+            "1234567-890-123-456-7890123456789012345"
+        ));
+        // A UUID embedded in a longer hex token must not match mid-token.
+        assert!(!contains_instance_uuid("x550e8400e29b41d4a716446655440000xyz"));
+        assert!(!contains_instance_uuid(
+            "0550e8400-e29b-41d4-a716-446655440000"
+        ));
+    }
 }
 
 fn assert_unknown_leak_free(
