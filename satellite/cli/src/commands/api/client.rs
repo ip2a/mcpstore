@@ -2823,7 +2823,7 @@ fn finish_restore(
         return error;
     }
     let code = error.code();
-    let mut text = error.to_string();
+    let mut text = error.message().to_string();
     if let Some(note) = note {
         text.push_str(&format!("; {note}"));
     }
