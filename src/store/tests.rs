@@ -12178,7 +12178,7 @@ mod scoped_contract {
     #[tokio::test]
     async fn dashi_gamma_debt_survives_an_abandoned_claim() {
         let _guard = super::shared_store_test_guard().lock().await;
-        let (a, path, ns) = r6_setup("casloss-taker").await;
+        let (a, path, _ns) = r6_setup("casloss-taker").await;
         let original = r6_freeze(&path);
         faults6::HOLD_UNBIND.store(1, Seq6);
         let actor = a.clone();
