@@ -1162,7 +1162,9 @@ mod tests {
     /// test-local app config speeds the supervisor's liveness ticker so the
     /// real worker loop fires the scheduled recovery in this probe's window;
     /// shipped defaults stay untouched.
-    async fn rr06_store_over_switchable_upstream() -> (
+    async fn rr06_store_over_switchable_upstream(
+        policy: mcpstore::config::RestartPolicyKind,
+    ) -> (
         Arc<MCPStore>,
         ServiceInstanceKey,
         Arc<AtomicBool>,
@@ -1208,7 +1210,7 @@ mod tests {
             lifecycle: Some(mcpstore::config::ServiceLifecycleConfig {
                 startup_policy: None,
                 restart_policy: Some(mcpstore::config::RestartPolicy {
-                    kind: mcpstore::config::RestartPolicyKind::OnFailure,
+                    kind: policy,
                     max_retries: None,
                 }),
                 keep_alive: None,
@@ -1258,7 +1260,9 @@ mod tests {
     /// then the worker loop restores the transport without any manual connect.
     #[tokio::test]
     async fn http_upstream_outage_recovers_when_it_returns() {
-        let (store, id, down, initializes, dir) = rr06_store_over_switchable_upstream().await;
+        let (store, id, down, initializes, dir) =
+            rr06_store_over_switchable_upstream(mcpstore::config::RestartPolicyKind::OnFailure)
+                .await;
         let instance = id.instance_id();
         store.connect_service(instance).await.unwrap();
 
@@ -1307,6 +1311,149 @@ mod tests {
         assert_eq!(recovered.failure, None);
         let tools = store.list_tools(instance).await.unwrap();
         assert!(tools.iter().any(|tool| tool.name == "noop"));
+        let call = store
+            .call_tool(instance, "noop", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(!call.is_error);
+
+        let _ = std::fs::remove_file(dir);
+    }
+
+    /// HTTP × No: the first committed failure must land the terminal state
+    /// (one exhausted attempt, phase stopped, non-retryable cause), the
+    /// worker must never resurrect the instance once the upstream returns,
+    /// and only a user-initiated start may recover the transport.
+    #[tokio::test]
+    async fn http_no_policy_lands_terminal_and_never_reschedules() {
+        let (store, id, down, initializes, dir) =
+            rr06_store_over_switchable_upstream(mcpstore::config::RestartPolicyKind::No).await;
+        let instance = id.instance_id();
+        store.connect_service(instance).await.unwrap();
+        assert_eq!(initializes.load(Ordering::SeqCst), 1);
+
+        // The upstream stops responding; the explicit check drives the first
+        // observation and the worker ticker commits the threshold.
+        down.store(true, Ordering::SeqCst);
+        store.health_check(instance).await.unwrap();
+        let mut waited = 0.0f64;
+        loop {
+            let state = store.service_state_entry(instance).await.unwrap();
+            if matches!(
+                state.recovery,
+                mcpstore::state::RecoveryState::Exhausted { attempts: 1 }
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            waited += 0.1;
+            assert!(waited < 8.0, "the No policy never landed the terminal state");
+        }
+        let exhausted = store.service_state_entry(instance).await.unwrap();
+        assert_eq!(exhausted.phase, mcpstore::state::RuntimePhase::Stopped);
+        let failure = exhausted
+            .failure
+            .expect("the terminal cause must be queryable");
+        assert_eq!(failure.code, mcpstore::error::FailureCode::HealthCheckFailed);
+        assert!(!failure.retryable, "a No-policy failure is not retryable");
+
+        // The upstream returns; no worker path may resurrect the instance.
+        down.store(false, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let still = store.service_state_entry(instance).await.unwrap();
+        assert_eq!(
+            still.recovery,
+            mcpstore::state::RecoveryState::Exhausted { attempts: 1 }
+        );
+        assert_eq!(
+            initializes.load(Ordering::SeqCst),
+            1,
+            "no automatic reconnect may re-handshake under the No policy"
+        );
+
+        // A user-initiated start owns the recovery and re-handshakes.
+        store.connect_service(instance).await.unwrap();
+        wait_until_running(&store, instance).await;
+        assert_eq!(initializes.load(Ordering::SeqCst), 2);
+        let call = store
+            .call_tool(instance, "noop", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(!call.is_error);
+
+        let _ = std::fs::remove_file(dir);
+    }
+
+    /// HTTP × Always: the outage schedules a retryable wait with a live
+    /// budget, the worker keeps re-approaching the dead upstream (fresh
+    /// handshakes land, no terminal state appears), and once the upstream
+    /// answers again the transport recovers without any user action.
+    #[tokio::test]
+    async fn http_always_policy_keeps_scheduling_and_recovers_on_its_own() {
+        let (store, id, down, initializes, dir) =
+            rr06_store_over_switchable_upstream(mcpstore::config::RestartPolicyKind::Always)
+                .await;
+        let instance = id.instance_id();
+        store.connect_service(instance).await.unwrap();
+
+        // The upstream stops responding; the outage schedules a retryable wait.
+        down.store(true, Ordering::SeqCst);
+        store.health_check(instance).await.unwrap();
+        let mut waited = 0.0f64;
+        loop {
+            let state = store.service_state_entry(instance).await.unwrap();
+            if matches!(
+                state.recovery,
+                mcpstore::state::RecoveryState::Waiting { attempt: 1, .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            waited += 0.1;
+            assert!(waited < 8.0, "the outage never scheduled a recovery");
+        }
+        let waiting = store.service_state_entry(instance).await.unwrap();
+        match waiting.recovery {
+            mcpstore::state::RecoveryState::Waiting { attempt: 1, retry_at, hard_deadline } => {
+                assert!(retry_at > rr06_now_f64());
+                assert!(hard_deadline > retry_at, "the budget must outlive the retry");
+            }
+            other => panic!("expected a waiting recovery, got {other:?}"),
+        }
+        let failure = waiting.failure.expect("the outage cause must be queryable");
+        assert_eq!(failure.code, mcpstore::error::FailureCode::HealthCheckFailed);
+        assert!(failure.retryable);
+
+        // The upstream stays down; the Always policy keeps re-approaching it:
+        // fresh handshakes land on the upstream and no terminal state may
+        // appear while the budget is alive.
+        let mut handshakes = initializes.load(Ordering::SeqCst);
+        let mut waited = 0.0f64;
+        loop {
+            let state = store.service_state_entry(instance).await.unwrap();
+            if matches!(
+                state.recovery,
+                mcpstore::state::RecoveryState::Exhausted { .. }
+            ) {
+                panic!("the Always policy landed a terminal state while the upstream was down");
+            }
+            handshakes = handshakes.max(initializes.load(Ordering::SeqCst));
+            if handshakes >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            waited += 0.15;
+            assert!(
+                waited < 15.0,
+                "the Always policy stopped re-approaching the dead upstream"
+            );
+        }
+
+        // The upstream answers again; the worker alone restores the transport.
+        down.store(false, Ordering::SeqCst);
+        wait_until_running(&store, instance).await;
+        let recovered = store.service_state_entry(instance).await.unwrap();
+        assert_eq!(recovered.failure, None);
         let call = store
             .call_tool(instance, "noop", serde_json::json!({}))
             .await
