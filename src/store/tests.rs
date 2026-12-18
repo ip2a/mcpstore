@@ -7984,18 +7984,18 @@ mod scoped_contract {
         std::fs::remove_file(path).ok();
     }
 
-    /// RR-03 · round 6 (P2-δ): the decision stamp is the first durable step,
-    /// claim-fenced. When it fails, the holder exits without ever touching
-    /// the dead-letter store (the old both-writes-fail combination is
-    /// structurally gone — a dead-letter write is only attempted after a
-    /// successful stamp, and its failure alone is covered by the barrier and
-    /// starve regressions). The claimed value — durable processing state
-    /// whose premise fingerprint pins the bindings observed at execution
-    /// time — stays queued undecided. After the caller re-establishes a
-    /// different binding, recovery must close the event stale instead of
-    /// replaying the undecided remove against the new binding.
+    /// RR-03 · round 6 (P2-δ) + round 8 (F4): the decision stamp is the
+    /// first durable step, claim-fenced. When its write fails transiently,
+    /// the feed moves on and a detached task re-submits the SAME decided
+    /// value against the SAME claim revision until it lands — the business
+    /// op is never re-run, and the scan leaves the in-flight event alone.
+    /// After the caller re-establishes a different binding and the fault
+    /// clears, the holder's OWN verdict reaches durability: the event
+    /// closes with the real rejection (original finish time), the rebind
+    /// survives untouched, and the dead-letter record carries the business
+    /// reason instead of an "outcome unknown" stale close.
     #[tokio::test]
-    async fn decision_stamp_failure_closes_stale_instead_of_replaying() {
+    async fn decision_stamp_outage_lands_the_holders_verdict_without_replay() {
         use crate::kv::entity::event_faults as faults;
         use std::sync::atomic::Ordering::SeqCst;
 
@@ -8116,7 +8116,10 @@ mod scoped_contract {
             .await
             .unwrap();
         assert_eq!(failures.len(), 1);
-        assert_eq!(failures[&key]["outcome"], "stale");
+        assert_eq!(
+            failures[&key]["outcome"], "rejected",
+            "the holder's own verdict must reach durability, not an outcome-unknown stale close"
+        );
         std::fs::remove_file(path).ok();
     }
 
@@ -11822,6 +11825,74 @@ mod scoped_contract {
             (faults6::CALLS.load(Seq6), last),
             (2, first),
             "the same live consumer must preserve its rejection"
+        );
+    }
+
+    /// The live holder's re-submission has no retry budget: an outage that
+    /// outlasts any bounded window must not drop the decision, because the
+    /// lease-expiry recovery would re-run the business op (a second unbind
+    /// for an already-rejected event) and drift the completion time. The
+    /// fault stays armed well past 10x100ms (the rejected bounded budget);
+    /// once it clears inside the caller's 2s wait, the SAME holder lands
+    /// the SAME decision and the caller receives the original rejection.
+    #[tokio::test]
+    async fn dashi_de_epsilon_extended_outage() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("epsilon").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        faults6::MODE.store(faults6::FAIL_STAMP, Seq6);
+        let actor = a.clone();
+        let client = tokio::spawn(async move {
+            actor
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        let (key, claim) = r6_pending(&a, |v| {
+            v.get("claim_unix_ms").is_some() && faults6::STAMP.load(Seq6) > 0
+        })
+        .await;
+        let first = faults6::FIRST_FINISHED.load(Seq6);
+        assert!(first > 0);
+        assert_eq!(faults6::CALLS.load(Seq6), 2);
+        assert_eq!(faults6::DL.load(Seq6), 0);
+        eprintln!(
+            "[dashi] extended outage key={key} claim={claim} first_finished={first}"
+        );
+        // Review-probe shape: hold the fault 1500ms past the first
+        // observation - far beyond any bounded retry budget, still inside
+        // the caller's 2s wait.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        faults6::MODE.store(0, Seq6);
+        let reply = client.await.unwrap();
+        let rejection = format!(
+            "{}",
+            reply.as_ref().err().expect("the caller must receive the rejection verdict")
+        );
+        assert!(
+            rejection.contains("not declared") && rejection.contains("config_conflict"),
+            "the live holder's own rejection must reach the caller, got: {rejection}"
+        );
+        wait_queue_drained(&a, 10).await;
+        let (dl_key, dl) = a
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the rejection must be durably readable");
+        let last = dl["finished_unix_ms"].as_i64().unwrap();
+        eprintln!(
+            "[dashi] extended final calls={} first_finished={first} last_finished={last} diff={}ms key={dl_key}",
+            faults6::CALLS.load(Seq6),
+            last - first
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (faults6::CALLS.load(Seq6), last),
+            (2, first),
+            "an outage beyond any bounded budget must not re-run the business or drift the decision"
         );
     }
 

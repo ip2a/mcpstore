@@ -25,8 +25,31 @@ const SERVICE_EVENT_FAILURES: &str = "service_event_failures";
 const EVENT_MAX_ATTEMPTS: u64 = 5;
 /// Bounded re-submit budget for a decision stamp that keeps failing as a
 /// store error (see the retry loop in record_event_outcome).
-const DECISION_STAMP_RETRIES: usize = 10;
 const DECISION_STAMP_RETRY_DELAY_MS: u64 = 100;
+
+/// Event keys whose decided outcome is being re-submitted by a detached
+/// task because the in-feed stamp write kept failing transiently. The
+/// scan leaves these events alone: the re-submission owns the event
+/// until its stamp lands or the takeover is confirmed — taking the
+/// execution right meanwhile would re-run the business op behind a
+/// decision that is still trying to reach durability. In-memory on
+/// purpose: if the process dies, the claim-lease premise recovery is
+/// exactly the crash path this registry must not shadow.
+static DECISION_RESUBMITS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+fn decision_resubmits(
+) -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    DECISION_RESUBMITS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn decision_resubmit_in_flight(key: &str) -> bool {
+    decision_resubmits().contains(key)
+}
 
 /// How long an execution claim on a queued event is honored before another
 /// consumer may take it over. Only covers the in-memory execution window
@@ -478,6 +501,12 @@ impl MCPStore {
             if chrono::Utc::now().timestamp_millis() < next_attempt {
                 return;
             }
+        }
+        // A decided outcome being re-submitted by a detached task owns the
+        // event until it lands or the takeover is confirmed; claiming it
+        // here would re-run the business op behind that decision.
+        if decision_resubmit_in_flight(key) {
+            return;
         }
         // A claim past its lease is either a live slow execution or an
         // abandoned one. Only the premise decides which: if the bindings this
@@ -957,59 +986,59 @@ impl MCPStore {
                     // The stamp write failed as a STORE error (not a CAS
                     // loss): this holder still owns the claim and its
                     // in-memory decision. Dropping the decision here lets
-                    // the lease expire, the SAME holder re-claim and
-                    // re-execute the business op — a second unbind for an
-                    // event that was already rejected. Re-submit the same
-                    // decided value until it lands or the takeover is
-                    // confirmed. Bounded, because the feed is serial: an
-                    // outage that outlasts the budget degrades loudly to
-                    // lease-expiry recovery instead of wedging every event
-                    // behind this one.
-                    let mut stamp_landed = false;
-                    let mut stamp_taken_over = false;
-                    for _ in 0..DECISION_STAMP_RETRIES {
-                        match self
-                            .kv()
-                            .compare_and_put_entity_revision(
-                                SERVICE_EVENTS,
-                                key,
-                                revision,
-                                decided.clone(),
-                            )
-                            .await
-                        {
-                            Ok(Some(_)) => {
-                                stamp_landed = true;
-                                break;
-                            }
-                            Ok(None) => {
-                                stamp_taken_over = true;
-                                break;
-                            }
-                            Err(retry_error) => {
-                                tracing::warn!(
-                                    "[STORE] service event {key} decision stamp failed, retrying: {retry_error}"
-                                );
-                                tokio::time::sleep(Duration::from_millis(
-                                    DECISION_STAMP_RETRY_DELAY_MS,
-                                ))
-                                .await;
+                    // the lease expire and the business op re-execute — a
+                    // second unbind for an event that was already decided.
+                    // A detached task re-submits the SAME decided value
+                    // against the SAME claim revision until it lands or the
+                    // takeover is confirmed (the six-round contract for the
+                    // live holder); the registry keeps the scan from
+                    // claiming the event meanwhile, and the feed itself
+                    // moves on so one stuck stamp cannot wedge the events
+                    // behind it.
+                    decision_resubmits().insert(key.to_string());
+                    let kv = std::sync::Arc::clone(&self.kernel.persistence.kv);
+                    let key = key.to_string();
+                    let revision = *revision;
+                    tokio::spawn(async move {
+                        let mut attempts = 0usize;
+                        loop {
+                            match kv
+                                .compare_and_put_entity_revision(
+                                    SERVICE_EVENTS,
+                                    &key,
+                                    &revision,
+                                    decided.clone(),
+                                )
+                                .await
+                            {
+                                Ok(Some(_)) => {
+                                    tracing::warn!(
+                                        "[STORE] service event {key} decision stamp landed on re-submit {attempts} after {stamp_error}"
+                                    );
+                                    break;
+                                }
+                                Ok(None) => {
+                                    tracing::warn!(
+                                        "[STORE] service event {key} lost its claim before its decision; the new holder owns the outcome"
+                                    );
+                                    break;
+                                }
+                                Err(retry_error) => {
+                                    attempts += 1;
+                                    if attempts % 10 == 1 {
+                                        tracing::warn!(
+                                            "[STORE] service event {key} decision stamp keeps failing (attempt {attempts}), re-submitting until it lands or the takeover is confirmed: {retry_error}"
+                                        );
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(
+                                        DECISION_STAMP_RETRY_DELAY_MS,
+                                    ))
+                                    .await;
+                                }
                             }
                         }
-                    }
-                    if stamp_landed {
-                        tracing::warn!(
-                            "[STORE] service event {key} decision stamp landed on retry after {stamp_error}"
-                        );
-                    } else if stamp_taken_over {
-                        tracing::warn!(
-                            "[STORE] service event {key} lost its claim before its decision; the new holder owns the outcome"
-                        );
-                    } else {
-                        tracing::warn!(
-                            "[STORE] service event {key} decision stamp kept failing, the claim premise drives recovery: {stamp_error}"
-                        );
-                    }
+                        decision_resubmits().remove(&key);
+                    });
                     return;
                 }
             }
