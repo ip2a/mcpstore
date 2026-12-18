@@ -104,6 +104,7 @@ pub enum KernelOperation {
     AddService,
     DeclareServiceScope,
     RemoveServiceScope,
+    RemoveService,
     ListAgents,
     ShowConfig,
     ResetConfig,

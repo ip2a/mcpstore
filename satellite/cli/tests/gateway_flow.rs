@@ -1729,6 +1729,25 @@ impl TestDaemon {
         format!("http://{}", self.core)
     }
 
+    /// The daemon's kernel socket, named as `start` wrote it (test-process
+    /// pid + core port, matching the daemon's own convention).
+    fn socket_path(&self) -> String {
+        format!(
+            "/tmp/mcpstore-gw-{}-{}.sock",
+            std::process::id(),
+            self.core.port()
+        )
+    }
+
+    /// The pid file `start` pointed the daemon at. It lives beside the test's
+    /// config file, so it stays valid as long as the daemon does.
+    fn pid_path(&self, config_path: &Path) -> PathBuf {
+        config_path
+            .parent()
+            .expect("config path has a parent")
+            .join("kernel.pid")
+    }
+
     async fn start(
         store_args: &[String],
     ) -> Result<std::sync::Arc<Self>, Box<dyn std::error::Error>> {
@@ -3805,5 +3824,154 @@ async fn fs_entries_run_through_their_mount_inner() -> TestResult {
         text_of(&output.stderr)
     );
     assert_eq!(calls(), *asked.borrow());
+    Ok(())
+}
+
+// ---- RR-11: stop, unbind and delete are separate, explicit operations ----
+
+/// Run the CLI against a running test daemon (kernel socket + pid file).
+fn run_cli_on_daemon(daemon: &TestDaemon, config_path: &Path, args: &[String]) -> Output {
+    Command::new(cli_bin())
+        .args(args)
+        .current_dir(repo_root())
+        .env("MCPSTORE_SOCKET", daemon.socket_path())
+        .env("MCPSTORE_PID", daemon.pid_path(config_path))
+        .output()
+        .expect("failed to run mcpstore cli against the daemon")
+}
+
+#[tokio::test]
+async fn definition_delete_is_explicit_and_keeps_scoped_bindings() -> TestResult {
+    run_test_with_timeout(
+        "definition_delete_is_explicit_and_keeps_scoped_bindings",
+        definition_delete_is_explicit_and_keeps_scoped_bindings_inner(),
+    )
+    .await
+}
+
+/// A definition, a scope binding and a running instance are three objects:
+/// stopping an instance does not unbind it; unbinding one scope leaves the
+/// other scope's binding and the definition alone; an explicit delete refuses
+/// while bindings remain, naming them; after the last unbind the definition is
+/// still queryable and only then deletable without editing config files or
+/// calling the HTTP API; the deletion persists across a daemon restart and
+/// leaves every other service untouched.
+async fn definition_delete_is_explicit_and_keeps_scoped_bindings_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    assert_success(
+        &run_cli(&fixture_add_args(&config_path, "demo", &[])),
+        "add store demo",
+    );
+    assert_success(
+        &run_cli(&fixture_add_agent_args(&config_path, "demo", "claude", &[])),
+        "add agent demo",
+    );
+    assert_success(
+        &run_cli(&fixture_add_args(&config_path, "keeper", &[])),
+        "add store keeper",
+    );
+    let daemon = TestDaemon::start(&[
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ])
+    .await?;
+    let text_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let cli = |args: &[&str]| -> Output {
+        let owned: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        run_cli_on_daemon(&daemon, &config_path, &owned)
+    };
+    let refused = |output: &Output, step: &str, expected: &str| {
+        assert!(
+            !output.status.success() && text_of(&output.stderr).contains(expected),
+            "{step}: status={}\nstdout=\n{}\nstderr=\n{}",
+            output.status,
+            text_of(&output.stdout),
+            text_of(&output.stderr)
+        );
+    };
+
+    daemon.connect_service("demo", "scope=store").await?;
+
+    // ---- stopping an instance does not unbind it ----
+    assert_success(&cli(&["disconnect", "demo"]), "stop the demo instance");
+    let stopped = cli(&["get", "demo"]);
+    assert_success(&stopped, "get still answers after the stop");
+    assert!(
+        text_of(&stopped.stdout).contains("demo"),
+        "the stopped instance stays queryable: {}",
+        text_of(&stopped.stdout)
+    );
+
+    // ---- unbinding one scope leaves the other scope and the definition ----
+    assert_success(&cli(&["remove", "demo"]), "unbind the store scope");
+    let agent_side = cli(&["get", "demo", "--scope", "agent", "--agent", "claude"]);
+    assert_success(&agent_side, "the agent binding survives the store unbind");
+
+    // ---- the explicit delete refuses while a binding remains ----
+    refused(
+        &cli(&["delete", "demo"]),
+        "delete with a binding left",
+        "still bound",
+    );
+    refused(
+        &cli(&["delete", "demo"]),
+        "delete explains which binding blocks it",
+        "agent(claude)",
+    );
+
+    // ---- after the last unbind the definition stays queryable ----
+    assert_success(
+        &cli(&["remove", "demo", "--scope", "agent", "--agent", "claude"]),
+        "unbind the agent scope",
+    );
+    let bare = cli(&["get", "demo"]);
+    assert_success(&bare, "the definition answers after the last unbind");
+    assert!(
+        text_of(&bare.stdout).contains("demo"),
+        "the bare definition is queryable without any binding: {}",
+        text_of(&bare.stdout)
+    );
+
+    // ---- the explicit delete then succeeds, once ----
+    let deleted = cli(&["delete", "demo"]);
+    assert_success(&deleted, "delete the bare definition");
+    assert!(
+        text_of(&deleted.stdout).contains("demo"),
+        "the delete success message names the definition: {}",
+        text_of(&deleted.stdout)
+    );
+    refused(
+        &cli(&["delete", "demo"]),
+        "delete again",
+        "service_not_found",
+    );
+
+    // ---- nothing else moved ----
+    assert_success(&cli(&["get", "keeper"]), "keeper is untouched");
+
+    // ---- the deletion survives a daemon restart, nothing replays ----
+    drop(daemon);
+    let restarted = TestDaemon::start(&[
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ])
+    .await?;
+    let cli = |args: &[&str]| -> Output {
+        let owned: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        run_cli_on_daemon(&restarted, &config_path, &owned)
+    };
+    let listing = cli(&["list", "--output", "json"]);
+    assert_success(&listing, "list after the restart");
+    let listed = text_of(&listing.stdout);
+    assert!(
+        !listed.contains("\"demo\""),
+        "the deleted definition must not come back after a restart: {listed}"
+    );
+    assert!(
+        listed.contains("keeper"),
+        "the untouched service must survive the restart: {listed}"
+    );
+    let _ = restarted.socket_path();
     Ok(())
 }

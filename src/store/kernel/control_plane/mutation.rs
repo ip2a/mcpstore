@@ -13,6 +13,35 @@ impl ControlPlane {
                 service_name.to_string(),
             ));
         }
+        // A definition delete refuses while scope bindings remain: unbind
+        // each scope first, so removing one consumer never breaks another.
+        let scopes = store
+            .kernel
+            .control
+            .registry
+            .find_definition(service_name)
+            .await
+            .map(|definition| definition.scopes)
+            .unwrap_or_default();
+        let mut bound = Vec::new();
+        if scopes.store.is_some() {
+            bound.push("store".to_string());
+        }
+        let mut agent_ids: Vec<&String> = scopes.agents.keys().collect();
+        agent_ids.sort();
+        for agent_id in agent_ids {
+            bound.push(format!("agent({agent_id})"));
+        }
+        if !bound.is_empty() {
+            return Err(Error::new(
+                FailureCode::ServiceStillBound,
+                format!(
+                    "definition {service_name} is still bound to: {}; unbind each scope \
+                     before deleting it",
+                    bound.join(", ")
+                ),
+            ));
+        }
         store
             .enqueue_service_event("remove", service_name, None)
             .await
