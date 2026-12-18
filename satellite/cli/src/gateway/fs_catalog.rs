@@ -5,9 +5,11 @@
 //! The catalog is derived through the projections the mount's own list
 //! handlers serve — never from raw store state — so it equals what
 //! `tools/list`, `resources/list`, `resources/templates/list` and
-//! `prompts/list` return on this mount. A service that fails to list degrades
-//! the catalog around it: its entries are absent and its name is in
-//! `degraded`, not an error.
+//! `prompts/list` return on this mount. A service that fails to list one
+//! category degrades that category only: `degraded` carries (service,
+//! category) pairs and the absent entries are that pair's entries alone —
+//! not an error, and the service keeps its directory and every category it
+//! does serve.
 
 use std::collections::{hash_map, BTreeSet, HashMap};
 use std::fmt;
