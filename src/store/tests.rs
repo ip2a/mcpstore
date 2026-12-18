@@ -12957,3 +12957,135 @@ mod swap_and_cache_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod connect_boundary_adoptions {
+    use super::*;
+
+    /// A store whose hard connect budget is `connect_hard_timeout_secs`:
+    /// config.toml sits beside the (absent) store config, so the app config
+    /// discovery picks it up. Returns the fixture dir for cleanup.
+    fn store_with_hard_budget(
+        namespace: &str,
+        connect_hard_timeout_secs: u64,
+    ) -> (std::sync::Arc<MCPStore>, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("mcpstore-{namespace}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!("[health_check]\nconnect_hard_timeout = {connect_hard_timeout_secs}\n"),
+        )
+        .unwrap();
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(dir.join("mcp.json").display().to_string()),
+            store: Some(JsonStoreConfig::memory()),
+            namespace: Some(namespace.to_string()),
+            diagnostics: None,
+            panel: PanelRole::ControlPanel,
+        })
+        .unwrap();
+        (store, dir)
+    }
+
+    /// The hard-timeout exemption must not wait a full cleanup budget for
+    /// the spared winner's receipt: the claimed live connection settles at
+    /// its owner's own shutdown, so the boundary only owes the unclaimed
+    /// launches. The winner keeps its stamp, stays connected, and the call
+    /// returns near the budget itself.
+    #[tokio::test]
+    async fn exempt_winner_returns_without_waiting_out_the_cleanup_budget() {
+        let (store, dir) = store_with_hard_budget("exempt-winner", 1);
+        let id = store_instance_id("exemptwinner");
+        store
+            .add_service(
+                "exemptwinner",
+                execution_stdio_config_with_pid(&dir.join("pid"), &[]),
+            )
+            .await
+            .unwrap();
+        // Stall exactly the Ready publication (tools.status ready) — the one
+        // state write that lands AFTER the commit stamp, so the boundary
+        // adjudicates an exempt winner.
+        let _fault = crate::kv::test_hooks::arm(crate::kv::test_hooks::WriteFault {
+            store_scope: injection_scope(&store),
+            kind: "state",
+            write_type: "service_state",
+            key_contains: id.to_string(),
+            value_contains: "\"status\":\"ready\"".to_string(),
+            action: crate::kv::test_hooks::FaultAction::Delay(6000),
+        });
+        let started = std::time::Instant::now();
+        let error = store.connect_service(id).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(error.code(), crate::error::FailureCode::ConnectionTimedOut)
+                && error.to_string().contains("hard timeout"),
+            "the budget must be the failure: {error}"
+        );
+        assert!(
+            store.kernel.execution.pool.connection_committed(id),
+            "the spared winner must keep its commit stamp"
+        );
+        assert!(
+            store.kernel.execution.pool.is_connected(id).await,
+            "the spared winner must stay connected"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(1700),
+            "the exempt winner still awaited another whole cleanup budget: {elapsed:?}"
+        );
+        store.disconnect_service(id).await.ok();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A subscription refresh that fails right after a successful handshake
+    /// must take the half-connected generation down: the public one-arg
+    /// connect returns an error with NO live process and NO connected entry,
+    /// and the retry redoes every step (it fails again at the same place
+    /// instead of riding the half-connected fast path).
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn public_connect_takes_down_a_generation_that_never_became_usable() {
+        let (store, dir) = store_with_hard_budget("public-cleanup", 10);
+        let pool = &store.kernel.execution.pool;
+        let id = store_instance_id("publiccleanup");
+        let mut config = execution_stdio_config_with_pid(&dir.join("pid"), &[]);
+        config.env.insert(
+            "MCPSTORE_FIXTURE_REFUSE_SUBSCRIPTIONS".to_string(),
+            "1".to_string(),
+        );
+        config
+            .mcpstore
+            .get_or_insert_with(Default::default)
+            .handshake_mode = Some(crate::config::HandshakeMode::Discover);
+        pool.add(id, "publiccleanup", config).await;
+        let result = pool.connect(id).await;
+        let pid = fixture_pid(&dir.join("pid"));
+        let live = unsafe { libc::kill(pid as i32, 0) } == 0;
+        let connected = pool.is_connected(id).await;
+        assert!(
+            result.is_err(),
+            "the refused subscription must fail the connect: {result:?}"
+        );
+        assert!(
+            !live,
+            "the half-connected generation survived the public entry: pid {pid}"
+        );
+        assert!(
+            !connected,
+            "the unusable generation must not stay connected in the pool"
+        );
+        let retried = pool.connect(id).await;
+        assert!(
+            retried.is_err(),
+            "the retry must redo the failed step, not reuse the half-connected entry: {retried:?}"
+        );
+        pool.remove(id).await.unwrap();
+        assert!(
+            pid_gone(pid).await,
+            "the retired generation must be reaped"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

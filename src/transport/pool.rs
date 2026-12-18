@@ -416,7 +416,16 @@ impl ConnectionPool {
                 true
             } else {
                 conn.connect(supervisor, launches, self.injection_scope).await?;
-                conn.refresh_subscription(&subscriptions).await?;
+                if let Err(error) = conn.refresh_subscription(&subscriptions).await {
+                    // The handshake landed but the entry never became usable:
+                    // a half-connected generation must not survive as a
+                    // reusable fast path — the next caller would skip the
+                    // step that just failed. Take the generation down so
+                    // the caller's retry redoes every step, including this
+                    // one.
+                    conn.disconnect().await.ok();
+                    return Err(error);
+                }
                 false
             }
         };

@@ -651,7 +651,14 @@ impl MCPStore {
                 %instance_id,
                 "[CONNECT] hard timeout was the waiter's budget; a coalesced attempt completed this instance — leaving it running"
             );
-            self.settle_attempt_launches(instance_id, &attempt, cleanup_deadline)
+            // Only launches this attempt still OWNS settle here: a fallback
+            // or displaced launch nobody took over must not outlive the
+            // attempt. The claimed live connection is spared by definition
+            // and its receipt settles at its owner's own shutdown — making
+            // the exemption wait a full cleanup budget for a receipt that
+            // will only complete at disconnect once misreported a legal
+            // winner as a disposal failure.
+            self.settle_unclaimed_attempt_launches(instance_id, &attempt, cleanup_deadline)
                 .await;
             return;
         }
@@ -897,6 +904,31 @@ impl MCPStore {
     ) {
         attempt.launch_receipts().request_cancel_all();
         let outcomes = attempt.launch_receipts().settle_all(deadline).await;
+        for (launch, epoch, outcome) in outcomes {
+            if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
+                tracing::error!(
+                    %instance_id,
+                    attempt = attempt.claimed(),
+                    launch,
+                    epoch,
+                    %detail,
+                    "[CONNECT] launch disposal failed at the hard-timeout boundary"
+                );
+            }
+        }
+    }
+
+    /// Settle only the launches nobody claimed, under one absolute deadline:
+    /// the exempt-winner shape. The claimed live connection keeps its
+    /// receipt — it is the winner being spared, and its disposal completes
+    /// at its owner's own shutdown, not inside this boundary's budget.
+    async fn settle_unclaimed_attempt_launches(
+        &self,
+        instance_id: InstanceId,
+        attempt: &ConnectAttemptSlot,
+        deadline: std::time::Instant,
+    ) {
+        let outcomes = attempt.launch_receipts().settle_unclaimed(deadline).await;
         for (launch, epoch, outcome) in outcomes {
             if let crate::transport::LaunchOutcome::Failed(detail) = outcome {
                 tracing::error!(

@@ -13,6 +13,13 @@ next_elicitation_id = 1
 PROTOCOL_VERSION = "2026-07-28"
 
 
+def refuse_subscriptions():
+    """Advertise tools.listChanged so the client subscribes, then refuse the
+    subscription request itself. Off by default: a normal fixture connection
+    never mentions subscriptions."""
+    return os.getenv("MCPSTORE_FIXTURE_REFUSE_SUBSCRIPTIONS") == "1"
+
+
 def mark(message):
     if not marker_path:
         return
@@ -224,7 +231,7 @@ def handle(message):
             {
                 "protocolVersion": params.get("protocolVersion"),
                 "capabilities": {
-                    "tools": {"listChanged": False},
+                    "tools": {"listChanged": refuse_subscriptions()},
                     "extensions": {"io.modelcontextprotocol/tasks": {}},
                 },
                 "serverInfo": {"name": "execution-cli-fixture", "version": "1.0.0"},
@@ -239,7 +246,7 @@ def handle(message):
             {
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": {
-                    "tools": {"listChanged": False},
+                    "tools": {"listChanged": refuse_subscriptions()},
                     "extensions": {"io.modelcontextprotocol/tasks": {}},
                 },
                 "ttlMs": 0,
@@ -251,6 +258,18 @@ def handle(message):
                     }
                 },
             },
+        )
+    elif method == "subscriptions/listen":
+        # Opt-in refusal (MCPSTORE_FIXTURE_REFUSE_SUBSCRIPTIONS=1, which also
+        # advertises tools.listChanged so the client actually subscribes):
+        # a subscription refresh that fails right after a successful
+        # handshake — the half-connected-generation scenario.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": "fixture subscription refused"},
+            }
         )
     elif method == "ping":
         respond(request_id, {})
