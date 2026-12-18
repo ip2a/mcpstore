@@ -628,6 +628,9 @@ fn execution_failure_impairs_connection(error: &Error) -> bool {
         FailureCode::CapabilityUnsupported
             | FailureCode::CallCancelled
             | FailureCode::CallTimedOut
+            // The call window's busy rejection never touched the transport —
+            // the connection is healthy, the instance is merely at capacity.
+            | FailureCode::RateLimited
             | FailureCode::TaskNotFound
             | FailureCode::TaskStateFailed
     )
@@ -647,6 +650,13 @@ mod tests {
             FailureCode::CallTimedOut,
             "MCP request timed out after 30s",
         )));
+        assert!(
+            !execution_failure_impairs_connection(&Error::new(
+                FailureCode::RateLimited,
+                "instance is at capacity: 1 calls in flight and 1 already waiting",
+            )),
+            "a busy rejection must not tear down the connection"
+        );
         assert!(!execution_failure_impairs_connection(&Error::new(
             FailureCode::CapabilityUnsupported,
             "capability tasks",

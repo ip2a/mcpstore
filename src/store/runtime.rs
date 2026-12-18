@@ -16,6 +16,7 @@ pub(crate) struct StoreRuntimeConfig {
     pub(crate) supervisor_policy: SupervisorPolicy,
     pub(crate) service_lifecycle_defaults: ServiceLifecycleDefaults,
     pub(crate) diagnostics: CoreDiagnosticsOptions,
+    pub(crate) tool_execution: crate::store::CoreToolExecutionOptions,
 }
 
 impl StoreRuntimeConfig {
@@ -71,6 +72,10 @@ impl StoreRuntimeConfig {
             service_lifecycle_defaults: config.service_defaults.lifecycle.clone(),
             diagnostics: diagnostics_override
                 .unwrap_or_else(|| CoreDiagnosticsOptions::from(&config.diagnostics)),
+            tool_execution: crate::store::CoreToolExecutionOptions {
+                max_in_flight: config.tool_execution.max_in_flight.max(1),
+                max_waiting_calls: config.tool_execution.max_waiting_calls,
+            },
         }
     }
 }

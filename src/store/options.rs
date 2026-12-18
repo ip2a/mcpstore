@@ -35,6 +35,24 @@ pub struct CoreStdioStderrOptions {
     pub include_in_error: bool,
 }
 
+/// Per-instance tool-call window sizing, applied to every connection the pool
+/// opens. The window bounds parked futures on a saturated instance and gives
+/// overload an explicit busy result instead of an unbounded queue.
+#[derive(Clone, Debug)]
+pub struct CoreToolExecutionOptions {
+    pub max_in_flight: usize,
+    pub max_waiting_calls: usize,
+}
+
+impl Default for CoreToolExecutionOptions {
+    fn default() -> Self {
+        Self {
+            max_in_flight: 8,
+            max_waiting_calls: 24,
+        }
+    }
+}
+
 impl Default for CoreDiagnosticsOptions {
     fn default() -> Self {
         Self::from(&DiagnosticsConfig::default())

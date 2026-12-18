@@ -110,6 +110,12 @@ pub struct McpToolExecutionHandle {
     progress_token: serde_json::Value,
     updates: mpsc::Receiver<McpExecutionUpdate>,
     cancellation: Option<oneshot::Sender<Option<String>>>,
+    /// The pool's call-window permit for this dispatch. Set by the pool after
+    /// admission, released when the handle drops — `wait()` consumes the
+    /// handle right after the drive task reports `Finished`, and a cancelled
+    /// or dropped handle releases its slot at drop. Dropping it frees the
+    /// slot for the next caller under every exit path.
+    window_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl std::fmt::Debug for McpToolExecutionHandle {
@@ -126,6 +132,16 @@ impl std::fmt::Debug for McpToolExecutionHandle {
 impl McpToolExecutionHandle {
     pub fn instance_id(&self) -> InstanceId {
         self.instance_id
+    }
+
+    /// Attach the call-window permit acquired by the pool for this dispatch
+    /// (see `ConnectionPool::start_tool_execution`). Held until the handle
+    /// drops.
+    pub(in crate::transport) fn hold_window_permit(
+        &mut self,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        self.window_permit = Some(permit);
     }
 
     pub fn request_id(&self) -> &serde_json::Value {
@@ -168,6 +184,7 @@ impl Drop for McpToolExecutionHandle {
         if let Some(sender) = self.cancellation.take() {
             let _ = sender.send(Some("execution handle dropped".to_string()));
         }
+        // `window_permit` drops with self, releasing the call-window slot.
     }
 }
 
@@ -259,6 +276,7 @@ impl McpConnection {
             progress_token: progress_token_value,
             updates,
             cancellation: Some(cancellation),
+            window_permit: None,
         })
     }
 }
