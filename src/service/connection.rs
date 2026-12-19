@@ -425,6 +425,17 @@ impl MCPStore {
             .pool
             .add(instance_id, &instance.service_name, transport_config)
             .await;
+        // This attempt's connection generation. The startup probe below
+        // holds the connect gate for its whole loop; carrying the
+        // generation lets it detect that a newer attempt (or a cleanup)
+        // replaced or disconnected the entry, and bail out instead of
+        // keeping the gate hostage.
+        let startup_generation = self
+            .kernel
+            .execution
+            .pool
+            .connection_opt(instance_id)
+            .await;
         let connect_result: Result<()> = match tokio::time::timeout(
             connect_timeout,
             self.kernel.execution.pool.connect(instance_id),
@@ -466,7 +477,7 @@ impl MCPStore {
         if !self.is_openapi_virtual_instance(instance_id).await? {
             if let Some(supervisor) = self.kernel.execution.supervisor.get() {
                 match supervisor
-                    .run_startup_probe(probe_runner, instance_id)
+                    .run_startup_probe(probe_runner, instance_id, startup_generation)
                     .await
                 {
                     super::super::health::supervisor::StartupOutcome::Healthy => {}
@@ -481,6 +492,22 @@ impl MCPStore {
                         );
                         self.record_failure(instance_id, &error).await?;
                         return Err(error);
+                    }
+                    super::super::health::supervisor::StartupOutcome::Superseded => {
+                        // A newer attempt owns the instance now; it already
+                        // did the cleanup this attempt's failure path would
+                        // duplicate. Fail this attempt without recording a
+                        // service failure — the newer generation is healthy.
+                        tracing::warn!(
+                            %instance_id,
+                            "startup probe superseded by a newer connection attempt"
+                        );
+                        return Err(Error::new(
+                            FailureCode::ConnectionClosed,
+                            format!(
+                                "connect attempt for service instance {instance_id} was superseded by a newer attempt"
+                            ),
+                        ));
                     }
                 }
             }

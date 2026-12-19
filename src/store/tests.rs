@@ -8593,3 +8593,44 @@ mod swap_and_cache_tests {
         }
     }
 }
+
+#[tokio::test]
+async fn impaired_cleanup_disconnect_spares_swapped_generation() {
+    let path = temp_config_path();
+    let store = MCPStore::setup(Some(&path)).unwrap();
+    store.add_service("svc", stdio_config()).await.unwrap();
+    let instance_id = store_instance_id("svc");
+    let pool = &store.kernel.execution.pool;
+
+    // The connect critical section installs a generation before handshaking.
+    pool.add(instance_id, "svc", stdio_config()).await;
+    let first = pool
+        .connection_opt(instance_id)
+        .await
+        .expect("connect installs a pool entry");
+
+    // A reconnect swaps the entry (`remove` + `add`): the pool now maps the
+    // instance to a NEW generation while a dispatch's failure cleanup may
+    // still be holding the old Arc.
+    pool.add(instance_id, "svc", stdio_config()).await;
+    let second = pool
+        .connection_opt(instance_id)
+        .await
+        .expect("swapped entry");
+    assert!(!std::sync::Arc::ptr_eq(&first, &second));
+
+    // Stale cleanup (defect A): must be a no-op — the swapped-in entry
+    // stays exactly where the pool put it.
+    pool.disconnect_if_current(instance_id, &first).await.unwrap();
+    let after_stale = pool
+        .connection_opt(instance_id)
+        .await
+        .expect("entry survives stale cleanup");
+    assert!(std::sync::Arc::ptr_eq(&after_stale, &second));
+
+    // Current cleanup: disconnects the live generation and reports it.
+    pool.disconnect_if_current(instance_id, &second).await.unwrap();
+    assert!(!second.lock().await.is_connected());
+
+    std::fs::remove_file(&path).ok();
+}

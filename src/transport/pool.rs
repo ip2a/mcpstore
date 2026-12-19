@@ -34,6 +34,16 @@ pub(crate) const CONNECT_MAX_PARALLEL: usize = 4;
 /// recorded as a terminal failure — no eternal `starting`, panel-visible.
 pub(crate) const CONNECT_HARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
+/// A dispatch that failed before producing an execution handle, carrying the
+/// connection generation it was bound to. Failure cleanup must act on this
+/// generation, never on whatever the pool currently maps the instance to —
+/// a concurrent reconnect may already have swapped in a newer attempt's
+/// connection. `connection` is `None` only when no pool entry existed at all.
+pub(crate) struct DispatchFailure {
+    pub error: Error,
+    pub connection: Option<Arc<tokio::sync::Mutex<McpConnection>>>,
+}
+
 /// Per-instance tool-call window: `max_in_flight` permits bound the calls
 /// actually dispatched upstream, and at most `max_waiting_calls` callers may
 /// park waiting for a permit. A call arriving when both are full is rejected
@@ -320,7 +330,7 @@ impl ConnectionPool {
         })
     }
 
-    async fn connection_opt(
+    pub(crate) async fn connection_opt(
         &self,
         instance_id: InstanceId,
     ) -> Option<Arc<tokio::sync::Mutex<McpConnection>>> {
@@ -361,6 +371,32 @@ impl ConnectionPool {
             .await
     }
 
+    /// Disconnect only the connection generation the caller was bound to.
+    /// Failure cleanup resolves the pool entry by instance id; between the
+    /// dispatch and its failure a reconnect may already have swapped in a
+    /// newer generation (`remove` + `add`), and disconnecting by instance
+    /// would tear down that healthy replacement (the filesystem 45s
+    /// recovery stall). The caller's `Arc` clone is its generation
+    /// credential: when the pool no longer maps the instance to it, the old
+    /// generation was already torn down by `remove` — a no-op is correct.
+    pub async fn disconnect_if_current(
+        &self,
+        instance_id: InstanceId,
+        generation: &Arc<tokio::sync::Mutex<McpConnection>>,
+    ) -> Result<()> {
+        let current = self.connection_opt(instance_id).await;
+        if current
+            .as_ref()
+            .is_some_and(|conn| Arc::ptr_eq(conn, generation))
+        {
+            generation.lock().await.disconnect().await?;
+            self.mark_tasks_disconnected(instance_id, "connection closed")
+                .await
+        } else {
+            Ok(())
+        }
+    }
+
     pub async fn remove(&self, instance_id: InstanceId) -> Result<()> {
         self.call_windows.lock().unwrap().remove(&instance_id);
         let conn = self.connections.write().await.remove(&instance_id);
@@ -387,17 +423,40 @@ impl ConnectionPool {
         self.connections.read().await.contains_key(&instance_id)
     }
 
-    pub async fn start_task_tool_execution(
+    pub(crate) async fn start_task_tool_execution(
         &self,
         instance_id: InstanceId,
         tool_name: &str,
         args: serde_json::Value,
         meta: Option<rmcp::model::RequestMetaObject>,
         options: McpExecutionOptions,
-    ) -> Result<McpToolExecutionHandle> {
-        let conn = self.connection(instance_id).await?;
-        let conn = conn.lock().await;
-        conn.start_tool_task(tool_name, args, meta, options).await
+    ) -> std::result::Result<McpToolExecutionHandle, DispatchFailure> {
+        let conn = match self.connection_opt(instance_id).await {
+            Some(conn) => conn,
+            None => {
+                return Err(DispatchFailure {
+                    error: Error::new(
+                        FailureCode::NotConnected,
+                        format!("Service instance not found: {instance_id}"),
+                    ),
+                    connection: None,
+                })
+            }
+        };
+        let dispatch = {
+            let conn = conn.lock().await;
+            conn.start_tool_task(tool_name, args, meta, options).await
+        };
+        match dispatch {
+            Ok(mut handle) => {
+                handle.hold_dispatched_connection(Arc::clone(&conn));
+                Ok(handle)
+            }
+            Err(error) => Err(DispatchFailure {
+                error,
+                connection: Some(conn),
+            }),
+        }
     }
 
     pub async fn call_tool_task(
@@ -414,7 +473,8 @@ impl ConnectionPool {
                 None,
                 McpExecutionOptions::default(),
             )
-            .await?
+            .await
+            .map_err(|failure| failure.error)?
             .wait()
             .await?;
         if let McpToolExecution::Task { task } = &execution {
@@ -507,22 +567,41 @@ impl ConnectionPool {
         conn.open_elicitation_session(options).map(Some)
     }
 
-    pub async fn start_tool_execution(
+    pub(crate) async fn start_tool_execution(
         &self,
         instance_id: InstanceId,
         tool_name: &str,
         args: serde_json::Value,
         meta: Option<rmcp::model::RequestMetaObject>,
         options: McpExecutionOptions,
-    ) -> Result<McpToolExecutionHandle> {
-        let conn = self.connection(instance_id).await?;
+    ) -> std::result::Result<McpToolExecutionHandle, DispatchFailure> {
+        let conn = match self.connection_opt(instance_id).await {
+            Some(conn) => conn,
+            None => {
+                return Err(DispatchFailure {
+                    error: Error::new(
+                        FailureCode::NotConnected,
+                        format!("Service instance not found: {instance_id}"),
+                    ),
+                    connection: None,
+                })
+            }
+        };
         // Admit BEFORE taking the connection mutex (R05-A): a parked waiter
         // must never hold that mutex, or every later caller would queue on it
         // without ever reaching the window — the busy rejection would never
         // be observed. The permit travels on the returned handle and is
         // released when the handle drops (wait() returns, cancellation,
         // drop), covering the whole upstream lifetime of the dispatch.
-        let permit = self.call_window(instance_id).admit(instance_id).await?;
+        let permit = match self.call_window(instance_id).admit(instance_id).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                return Err(DispatchFailure {
+                    error,
+                    connection: Some(conn),
+                })
+            }
+        };
         let dispatch = {
             let conn = conn.lock().await;
             conn.start_tool_call(tool_name, args, meta, options).await
@@ -530,10 +609,14 @@ impl ConnectionPool {
         match dispatch {
             Ok(mut handle) => {
                 handle.hold_window_permit(permit);
+                handle.hold_dispatched_connection(Arc::clone(&conn));
                 Ok(handle)
             }
             // The dispatch never went upstream; release the slot immediately.
-            Err(error) => Err(error),
+            Err(error) => Err(DispatchFailure {
+                error,
+                connection: Some(conn),
+            }),
         }
     }
 
@@ -551,7 +634,8 @@ impl ConnectionPool {
                 None,
                 McpExecutionOptions::default(),
             )
-            .await?
+            .await
+            .map_err(|failure| failure.error)?
             .wait()
             .await?
         {

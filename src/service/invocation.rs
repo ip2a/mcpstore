@@ -1,8 +1,10 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::error::{Error, ErrorContext, FailureCode};
 use crate::store::prelude::*;
 use crate::store::ExecutionEngine;
+use crate::transport::client::McpConnection;
 use crate::transport::{
     McpExecutionOptions, McpExecutionProgress, McpExecutionUpdate, McpToolExecution,
     McpToolExecutionHandle, ToolCallResult,
@@ -137,16 +139,18 @@ impl<'a> McpStoreToolExecutionHandle<'a> {
                     .context
                     .take()
                     .expect("transport execution context must exist until completion");
+                let dispatched = self.dispatched_connection();
                 Some(McpStoreExecutionUpdate::Finished(
                     self.store
                         .kernel
                         .execution
-                        .finish_tool_execution(self.store, context, result)
+                        .finish_tool_execution(self.store, context, result, dispatched.as_ref())
                         .await,
                 ))
             }
             None => {
                 let context = self.context.take()?;
+                let dispatched = self.dispatched_connection();
                 let error = Error::new(
                     FailureCode::ToolFailed,
                     "tool execution ended without a result",
@@ -155,10 +159,25 @@ impl<'a> McpStoreToolExecutionHandle<'a> {
                     self.store
                         .kernel
                         .execution
-                        .finish_tool_execution(self.store, context, Err(error))
+                        .finish_tool_execution(
+                            self.store,
+                            context,
+                            Err(error),
+                            dispatched.as_ref(),
+                        )
                         .await,
                 ))
             }
+        }
+    }
+
+    /// The connection generation this dispatch was bound to, when the
+    /// execution runs on the local transport. Failure cleanup may only tear
+    /// down that generation — see `ConnectionPool::disconnect_if_current`.
+    fn dispatched_connection(&self) -> Option<Arc<tokio::sync::Mutex<McpConnection>>> {
+        match &self.inner {
+            McpStoreExecutionInner::Transport(handle) => handle.dispatched_connection().cloned(),
+            McpStoreExecutionInner::Ready(_) => None,
         }
     }
 
@@ -357,7 +376,9 @@ impl ExecutionEngine {
                 .call_openapi_virtual_tool(store, instance_id, &tool_name, args)
                 .await
                 .map(|result| McpToolExecution::Immediate { result });
-            let result = self.finish_tool_execution(store, context, result).await;
+            let result = self
+                .finish_tool_execution(store, context, result, None)
+                .await;
             return Ok(McpStoreToolExecutionHandle::ready(
                 store,
                 instance_id,
@@ -381,8 +402,15 @@ impl ExecutionEngine {
             Ok(handle) => Ok(McpStoreToolExecutionHandle::transport(
                 store, handle, context,
             )),
-            Err(error) => {
-                let result = self.finish_tool_execution(store, context, Err(error)).await;
+            Err(failure) => {
+                let result = self
+                    .finish_tool_execution(
+                        store,
+                        context,
+                        Err(failure.error),
+                        failure.connection.as_ref(),
+                    )
+                    .await;
                 Ok(McpStoreToolExecutionHandle::ready(
                     store,
                     instance_id,
@@ -425,6 +453,7 @@ impl ExecutionEngine {
         store: &MCPStore,
         context: ToolExecutionContext,
         result: Result<McpToolExecution>,
+        dispatched: Option<&Arc<tokio::sync::Mutex<McpConnection>>>,
     ) -> Result<McpToolExecution> {
         let latency_ms = context.started_at.elapsed().as_secs_f64() * 1000.0;
         match result {
@@ -511,7 +540,19 @@ impl ExecutionEngine {
                     "error"
                 } else {
                     if execution_failure_impairs_connection(&error) {
-                        self.pool.disconnect(context.instance_id).await.ok();
+                        // Tear down only the generation this dispatch ran
+                        // on. A reconnect may already have swapped the pool
+                        // entry (kill-then-reconnect race): disconnecting by
+                        // instance id here would kill the healthy new
+                        // connection and stall recovery behind the connect
+                        // gate. No dispatched generation (delegated/ready
+                        // paths) means no local connection to impair.
+                        if let Some(connection) = dispatched {
+                            self.pool
+                                .disconnect_if_current(context.instance_id, connection)
+                                .await
+                                .ok();
+                        }
                         store.record_failure(context.instance_id, &error).await?;
                     }
                     error.code().as_str()

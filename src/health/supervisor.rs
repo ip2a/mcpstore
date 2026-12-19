@@ -9,6 +9,7 @@ use crate::state::{
     ServiceStateManager,
 };
 use crate::store::MCPStore;
+use crate::transport::client::McpConnection;
 
 use super::probes::{ProbeKind, ProbeRunner};
 use super::state_machine::{
@@ -18,6 +19,13 @@ use super::state_machine::{
 pub(crate) enum StartupOutcome {
     Healthy,
     TimedOut,
+    /// The pool entry this connect attempt installed was swapped to a newer
+    /// attempt's connection — or torn down/disconnected — while probing.
+    /// The attempt holds the per-instance connect gate for the whole loop;
+    /// continuing would fire probes at a connection it no longer owns while
+    /// fresher reconnects queue behind the gate. Bail out without
+    /// committing any observation.
+    Superseded,
 }
 
 pub(crate) struct InstanceSupervisor {
@@ -47,6 +55,7 @@ impl InstanceSupervisor {
         self: &Arc<Self>,
         runner: Arc<dyn ProbeRunner>,
         instance_id: InstanceId,
+        generation: Option<Arc<tokio::sync::Mutex<McpConnection>>>,
     ) -> StartupOutcome {
         self.register(instance_id).await;
         let started_at = now_f64();
@@ -70,6 +79,43 @@ impl InstanceSupervisor {
         loop {
             if now_f64() >= hard_deadline {
                 return StartupOutcome::TimedOut;
+            }
+            // Supersession guard: this attempt holds the per-instance
+            // connect gate across the whole loop. When the pool no longer
+            // maps the instance to the connection generation this attempt
+            // installed — or maps it to a disconnected one — every further
+            // probe would fire at a connection this attempt no longer owns
+            // while fresher reconnects queue behind the gate (observed as a
+            // 39s zero-attempt recovery stall under storm load). Bail out
+            // immediately and let the next attempt proceed.
+            if let Some(generation) = &generation {
+                let superseded = match self.store.get().and_then(Weak::upgrade) {
+                    Some(store) => {
+                        let current = store
+                            .kernel
+                            .execution
+                            .pool
+                            .connection_opt(instance_id)
+                            .await;
+                        match current {
+                            Some(conn) if Arc::ptr_eq(&conn, generation) => {
+                                !conn.lock().await.is_connected()
+                            }
+                            _ => true,
+                        }
+                    }
+                    // No attached store means no pool to consult: this
+                    // attempt can never know whether it still owns the
+                    // instance, so it must not keep the gate hostage.
+                    None => true,
+                };
+                if superseded {
+                    tracing::warn!(
+                        %instance_id,
+                        "startup probe superseded: pool entry replaced or disconnected while probing"
+                    );
+                    return StartupOutcome::Superseded;
+                }
             }
             let outcome = runner
                 .run_probe(instance_id, ProbeKind::Startup, timeout)
@@ -370,12 +416,46 @@ mod tests {
         }
     }
 
+    fn fixture_generation(name: &str) -> Arc<tokio::sync::Mutex<McpConnection>> {
+        let instance_id = ServiceInstanceKey::new(name, ScopeRef::Store).instance_id();
+        Arc::new(tokio::sync::Mutex::new(McpConnection::new(
+            instance_id,
+            name.to_string(),
+            crate::config::ServerConfig::default(),
+            crate::auth::AuthCoordinator::for_tests(
+                crate::auth::SystemKeyring::new().expect("test keyring"),
+                crate::auth::test_state_manager(),
+            )
+            .expect("test auth coordinator"),
+            crate::registry::ServiceRegistry::new(),
+            EventBus::new(),
+            Arc::new(std::sync::OnceLock::new()),
+            crate::store::CoreDiagnosticsOptions::default().upstream_frames,
+            crate::store::CoreDiagnosticsOptions::default().stdio_stderr,
+        )))
+    }
+
+    #[tokio::test]
+    async fn startup_probe_bails_out_without_generation_proof() {
+        // No store attached: the probe can never verify it still owns the
+        // pool entry, so it must refuse to keep the connect gate hostage
+        // (the 39s zero-attempt recovery stall under storm load).
+        let (supervisor, id) = supervisor("startup-superseded").await;
+        let generation = fixture_generation("startup-superseded");
+        assert!(matches!(
+            supervisor
+                .run_startup_probe(Arc::new(SuccessfulProbe), id, Some(generation))
+                .await,
+            StartupOutcome::Superseded
+        ));
+    }
+
     #[tokio::test]
     async fn startup_probe_records_healthy_state() {
         let (supervisor, id) = supervisor("startup-success").await;
         assert!(matches!(
             supervisor
-                .run_startup_probe(Arc::new(SuccessfulProbe), id)
+                .run_startup_probe(Arc::new(SuccessfulProbe), id, None)
                 .await,
             StartupOutcome::Healthy
         ));
