@@ -682,19 +682,22 @@ impl ServerHandler for GatewayServer {
         // routinely run the same id — so the registry is scoped by the
         // client's session marker (injected by the cancellation interceptor
         // from the same `Mcp-Session-Id` header the cancel POST carries).
-        let session_marker = gateway_http_parts(&context)
+        // A headless POST declares no scope: no notification can ever be
+        // attributed to it, so it gets no key and is not cancellable.
+        let session_scope = gateway_http_parts(&context)
             .and_then(|parts| {
                 parts
                     .extensions
                     .get::<super::transport::GatewayClientSessionMarker>()
             })
-            .map(|marker| marker.0.clone())
-            .unwrap_or_default();
-        let request_id_key = format!(
-            "{}\u{1}{}",
-            session_marker,
-            gateway_request_id_key(&context.id)
-        );
+            .and_then(|marker| marker.0.clone());
+        let request_id_key = session_scope.map(|session_scope| {
+            format!(
+                "{}\u{1}{}",
+                session_scope,
+                gateway_request_id_key(&context.id)
+            )
+        });
         let tool_name = request.name.as_ref().to_string();
         let is_session_state_tool = self
             .management
@@ -838,37 +841,42 @@ impl ServerHandler for GatewayServer {
             let remaining_budget = move || {
                 deadline.saturating_duration_since(tokio::time::Instant::now())
             };
-            // Register the call so a cancelled notification can reach it.
-            // First in-flight wins: a JSON-RPC id carries no disambiguation
-            // across concurrent requests (stateless posts share one session
-            // marker), so a concurrent duplicate must not take over the key
-            // — it would let this call's cancel abandon the wrong request
-            // (the misroute the round-4 probes reproduced). The duplicate
-            // runs to natural completion and is not cancellable. The guard
-            // unregisters on every exit, but only while the entry still
-            // belongs to this generation.
+            // Register the call so a cancelled notification can reach it —
+            // only ever under a session scope. First in-flight wins per
+            // key: a JSON-RPC id carries no disambiguation across
+            // concurrent requests, so a concurrent duplicate must not take
+            // over the key — it would let this call's cancel abandon the
+            // wrong request. The duplicate runs to natural completion and
+            // is not cancellable. A headless call (no key at all) is not
+            // cancellable either: a notification without a session header
+            // names no attributable sender. The guard unregisters on every
+            // exit, but only while the entry still belongs to this
+            // generation.
             let (cancellation_tx, client_cancelled_rx) = tokio::sync::watch::channel(false);
             let generation = self
                 .cancellation_generation
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let registered = {
-                let mut registry = self
-                    .in_flight
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if registry.contains_key(&request_id_key) {
-                    None
-                } else {
-                    registry.insert(request_id_key.clone(), (cancellation_tx, generation));
-                    Some(generation)
+            let registered = match request_id_key.as_ref() {
+                None => None,
+                Some(key) => {
+                    let mut registry = self
+                        .in_flight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if registry.contains_key(key) {
+                        None
+                    } else {
+                        registry.insert(key.clone(), (cancellation_tx, generation));
+                        Some(generation)
+                    }
                 }
             };
             let client_cancelled_rx = registered.map(|_| client_cancelled_rx);
-            let _in_flight_guard = ClientCancellationGuard {
+            let _in_flight_guard = request_id_key.map(|key| ClientCancellationGuard {
                 registry: Arc::clone(&self.in_flight),
-                key: request_id_key,
+                key,
                 generation: registered,
-            };
+            });
             // A call naming its own business session key sees a different tool
             // surface than the mount snapshot: resolve live. Otherwise resolve
             // against the mount snapshot; a miss refreshes the snapshot once
@@ -1007,9 +1015,9 @@ impl ServerHandler for GatewayServer {
                     },
                     _cancelled = async {
                         let Some(rx) = client_cancelled_rx.as_mut() else {
-                            // Unregistered duplicate: no cancellation can
-                            // ever be attributed to this request, so the
-                            // arm parks forever.
+                            // Unregistered duplicate or headless call: no
+                            // cancellation can ever be attributed to this
+                            // request, so the arm parks forever.
                             loop {
                                 std::future::pending::<()>().await;
                             }

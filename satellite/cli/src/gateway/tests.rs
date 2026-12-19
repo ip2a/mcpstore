@@ -1500,12 +1500,16 @@ mod tests {
     async fn client_cancel_abandons_the_dispatch_without_claiming_revocation() {
         // A 10s budget keeps the timeout arm out of the way; the 5s tool
         // stays in flight until the client cancels it.
-        let (mut session, _server, _call_log, started, completed, abandoned) =
+        let (session, _server, _call_log, started, completed, abandoned) =
             gateway_over_counting_upstream(
                 std::time::Duration::from_secs(10),
                 std::time::Duration::ZERO,
             )
             .await;
+        // Cancellation is a session-scoped capability: present the header
+        // the registry keys by.
+        let url = session.url.clone();
+        let mut session = GatewaySession::open_with_session(&url, "rr04-cancel-main").await;
 
         let id = session.next_id;
         session.next_id += 1;
@@ -1671,9 +1675,13 @@ mod tests {
     /// the owner, not the latecomer.
     #[tokio::test]
     async fn concurrent_duplicate_never_takes_the_key_or_the_cancellation() {
-        let (mut session, _server, _call_log, started, completed, abandoned) =
+        let (session, _server, _call_log, started, completed, abandoned) =
             gateway_over_counting_upstream(std::time::Duration::from_secs(10), std::time::Duration::ZERO)
                 .await;
+        // One session reusing its own id concurrently — the first-wins
+        // contract is scoped by the session header, so present it.
+        let url = session.url.clone();
+        let mut session = GatewaySession::open_with_session(&url, "rr04-dup-owner").await;
 
         // Two concurrent calls on one session carrying the SAME request id.
         let slow_id = session.next_id;
@@ -1732,20 +1740,23 @@ mod tests {
         assert_eq!(completed.load(Ordering::SeqCst), 1);
     }
 
-    /// The round-4 misroute probe: two HEADLESS (stateless) sessions share
-    /// one mount-level marker, so the same numeric id collides in the
-    /// registry. Cancelling that id must abandon its OWNER — the first
-    /// registrant — and the duplicate must complete untouched.
+    /// The round-5 reverse-misroute probe: a headless (stateless)
+    /// cancellation names no attributable sender — any concurrent headless
+    /// client can present the same id, so honoring it could only ever
+    /// abandon somebody else's call. Headless calls are therefore never
+    /// registered: the cancel is answered 202 and signals nothing, and
+    /// every same-id call runs to natural completion.
     #[tokio::test]
-    async fn stateless_same_id_cancel_stays_with_its_owner() {
-        let (session_a, _server, _call_log, started, _completed, abandoned) =
+    async fn stateless_cancel_abandons_nothing() {
+        let (session_a, _server, _call_log, started, completed, abandoned) =
             gateway_over_counting_upstream(std::time::Duration::from_secs(10), std::time::Duration::ZERO)
                 .await;
         let url = session_a.url.clone();
         let session_a = GatewaySession::open(&url).await;
         let session_b = GatewaySession::open(&url).await;
+        let session_c = GatewaySession::open(&url).await;
 
-        // A registers first; B's identical headless id is refused the key.
+        // A and B: two headless calls sharing one id, both in flight.
         let id = session_a.next_id;
         let post_a = session_a.post(serde_json::json!({
             "jsonrpc": "2.0",
@@ -1782,36 +1793,46 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
-        // A cancels its id: the signal must land on the owner only.
-        session_a.cancel(id).await;
+        // C cancels the shared id. With both calls in flight it is
+        // indistinguishable from A cancelling its own — which is exactly
+        // why no headless cancel is honored at all.
+        session_c.cancel(id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !abandoned.load(Ordering::SeqCst),
+            "a headless cancel must not abandon any dispatch"
+        );
+        assert!(
+            !reply_a.is_finished(),
+            "A's call must be untouched by the unattributable cancel"
+        );
+        assert!(
+            !reply_b.is_finished(),
+            "B's call must be untouched by the unattributable cancel"
+        );
+
+        // Both run to natural completion.
         let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_a)
             .await
-            .expect("no response within 8s of the cancel");
-        let (code, message) = envelope_code_and_message(&reply.unwrap()["result"].clone());
-        assert_eq!(code, "call_cancelled", "message: {message}");
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !abandoned.load(Ordering::SeqCst) {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the owner's dispatch was never abandoned upstream"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-
-        // B ran to natural completion: the cancel never reached it.
-        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_b)
-            .await
-            .expect("the duplicate must complete naturally");
+            .expect("A must complete naturally");
         assert_eq!(
             reply.unwrap()["result"]["isError"],
             serde_json::Value::Bool(false),
-            "the headless duplicate must not be hijacked by A's cancel"
         );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_b)
+            .await
+            .expect("B must complete naturally");
+        assert_eq!(
+            reply.unwrap()["result"]["isError"],
+            serde_json::Value::Bool(false),
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
     }
 
-    /// The round-4 lost-cancel probe: after the owner exits, a same-id
-    /// duplicate's cancel reaches nothing and abandons nothing — the
-    /// duplicate was never cancellable under the first-wins contract.
+    /// Exit-order probe: after the owner exits, a same-id duplicate's
+    /// cancel reaches nothing and abandons nothing. A headless notification
+    /// is never honored in any order, and the duplicate was never
+    /// registered under any scope.
     #[tokio::test]
     async fn stateless_duplicate_cancel_abandons_nothing() {
         let (session_a, _server, _call_log, started, completed, abandoned) =
@@ -1851,8 +1872,9 @@ mod tests {
             serde_json::Value::Bool(false),
         );
 
-        // B's late cancel of the shared id finds no entry (the owner's guard
-        // removed its own; B never held the key) and abandons nothing.
+        // B's late cancel of the shared id is never honored: a headless
+        // notification names no attributable sender, and nothing is in the
+        // registry under a headless scope anyway.
         session_b.cancel(id).await;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(
@@ -1871,6 +1893,99 @@ mod tests {
             "the duplicate's own cancel must not abandon it: {result}"
         );
         assert_eq!(completed.load(Ordering::SeqCst), 2);
+    }
+
+    /// Scope-collision probe: a client explicitly declaring
+    /// `Mcp-Session-Id: stateless` forms its OWN correlation scope — the
+    /// literal header value is kept verbatim and never merges with headless
+    /// requests that carry no header at all. A headless cancel cannot touch
+    /// the explicit-header call, and the explicit-header cancel correlates
+    /// with it through its declared scope alone.
+    #[tokio::test]
+    async fn stateless_session_header_is_its_own_scope() {
+        let (session_h, _server, _call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(std::time::Duration::from_secs(10), std::time::Duration::ZERO)
+                .await;
+        let url = session_h.url.clone();
+        let session_e = GatewaySession::open_with_session(&url, "stateless").await;
+        let session_h = GatewaySession::open(&url).await;
+
+        // Two concurrent same-id calls: E scoped by the explicit literal
+        // header, H carrying no header at all.
+        let id = session_e.next_id;
+        let post_e = session_e.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_e = tokio::spawn(async move {
+            post_e.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session E's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let post_h = session_h.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_h = tokio::spawn(async move {
+            post_h.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session H's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // H's headless cancel of the shared id signals nothing: no header,
+        // no attributable sender.
+        session_h.cancel(id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !abandoned.load(Ordering::SeqCst),
+            "a headless cancel must not abandon the explicit-header call"
+        );
+        assert!(!reply_e.is_finished());
+        assert!(!reply_h.is_finished());
+
+        // E's cancel carries the same literal header value E declared: the
+        // notification correlates through that scope and abandons E's own
+        // dispatch only.
+        session_e.cancel(id).await;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_e)
+            .await
+            .expect("no response within 8s of the scoped cancel");
+        let (code, message) = envelope_code_and_message(&reply.unwrap()["result"].clone());
+        assert_eq!(code, "call_cancelled", "message: {message}");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !abandoned.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the explicit-header call's dispatch was never abandoned upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // H ran to natural completion: the scoped cancel never reached it.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_h)
+            .await
+            .expect("the headless call must complete naturally");
+        assert_eq!(
+            reply.unwrap()["result"]["isError"],
+            serde_json::Value::Bool(false),
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
     }
 
     /// Milliseconds of routing spend the envelope claims, parsed from the
@@ -2066,12 +2181,16 @@ mod tests {
     /// had already spent when the cancel was noticed.
     #[tokio::test]
     async fn cancel_while_queued_dispatches_zero_times() {
-        let (mut session, _server, call_log, started, completed, abandoned) =
+        let (session, _server, call_log, started, completed, abandoned) =
             gateway_over_counting_upstream(
                 std::time::Duration::from_secs(10),
                 std::time::Duration::from_millis(2000),
             )
             .await;
+        // Queued cancellation is a session-scoped capability: present the
+        // header the registry keys by.
+        let url = session.url.clone();
+        let mut session = GatewaySession::open_with_session(&url, "rr04-queued-cancel").await;
 
         let id = session.next_id;
         session.next_id += 1;

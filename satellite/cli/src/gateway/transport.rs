@@ -361,14 +361,18 @@ pub(crate) fn streamable_http_router(server: GatewayServer, path: &str) -> axum:
         }))
 }
 
-/// Client cancellations for the stateless serving: rmcp drops
-/// `notifications/cancelled` POSTs before any handler sees them (each POST
-/// is served statelessly, so there is no cross-request state to correlate
-/// through), and a cancelled call that keeps running is exactly the bug
-/// class RR-04 exists for. This layer intercepts the notification, signals
-/// the matching in-flight call's watch channel (keyed by JSON-RPC request
-/// id, serialized identically on both sides), and answers 202. Everything
-/// else passes through untouched.
+/// Client cancellations for session-scoped serving: rmcp drops
+/// `notifications/cancelled` POSTs before any handler sees them, and a
+/// cancelled call that keeps running is exactly the bug class RR-04 exists
+/// for. This layer intercepts the notification and signals the matching
+/// in-flight call's watch channel — but only when the client scopes both
+/// the call and the cancel with a `Mcp-Session-Id` header. A session header
+/// is the protocol's only correlation scope: it makes the notification
+/// uniquely attributable to the request that declared the same session.
+/// A headless cancel carries no sender identity at all, so honoring it
+/// could only ever abandon somebody else's call (any concurrent headless
+/// client can present the same id); headless notifications are answered
+/// 202 and signal nothing. Everything else passes through untouched.
 async fn intercept_client_cancellations(
     in_flight: std::sync::Arc<
         std::sync::Mutex<HashMap<String, (tokio::sync::watch::Sender<bool>, u64)>>,
@@ -415,21 +419,26 @@ async fn intercept_client_cancellations(
         .and_then(|value| value.get("params"))
         .and_then(|params| params.get("requestId"))
     {
-        // The handler side keys the registry with this same session-scoped
+        // Only a session-scoped notification is attributable: without the
+        // header there is no way to tell whose call this cancel names, so
+        // it signals nothing (and headless calls never register). The
+        // handler side keys the registry with this same session-scoped
         // serialization, and the FIRST in-flight registration per key owns
         // it: a notification can only ever signal the request it belongs
         // to, never a concurrent same-id duplicate.
-        let key = format!(
-            "{}\u{1}{}",
-            gateway_session_marker(&parts.headers),
-            serde_json::to_string(request_id).unwrap_or_default()
-        );
-        if let Some((sender, _)) = in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&key)
-        {
-            sender.send_replace(true);
+        if let Some(session_scope) = gateway_session_marker(&parts.headers) {
+            let key = format!(
+                "{}\u{1}{}",
+                session_scope,
+                serde_json::to_string(request_id).unwrap_or_default()
+            );
+            if let Some((sender, _)) = in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&key)
+            {
+                sender.send_replace(true);
+            }
         }
     }
     // Notifications take no reply beyond the acceptance status.
@@ -632,18 +641,23 @@ pub(crate) struct GatewayFrameCallId(pub String);
 /// The client session scope a POST belongs to, injected by the cancellation
 /// interceptor so the tool-call handler keys its in-flight registry with the
 /// same session the client's `notifications/cancelled` POST will carry.
+/// `None` marks a headless POST — a scope no cancel can ever be attributed
+/// to, so such calls are not registered and not cancellable.
 #[derive(Clone)]
-pub(crate) struct GatewayClientSessionMarker(pub String);
+pub(crate) struct GatewayClientSessionMarker(pub Option<String>);
 
-/// Session scope of a gateway POST: the client's `Mcp-Session-Id` header, or
-/// a stateless marker when absent. A cancel notification arrives on the same
-/// session as the call it cancels, so both sides derive the same string.
-fn gateway_session_marker(headers: &axum::http::HeaderMap) -> String {
+/// Session scope of a gateway POST: `Some` when the client declares an
+/// `Mcp-Session-Id` header, `None` when it does not. The literal value is
+/// kept verbatim — a client explicitly declaring `stateless` forms its own
+/// scope, disjoint from headless requests. A cancel notification arrives on
+/// the same session as the call it cancels, so both sides derive the same
+/// scope from the same header; a POST without the header correlates with
+/// nothing.
+fn gateway_session_marker(headers: &axum::http::HeaderMap) -> Option<String> {
     headers
         .get("mcp-session-id")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string)
-        .unwrap_or_else(|| "stateless".to_string())
 }
 
 /// Records every JSON-RPC envelope crossing the gateway's HTTP boundary:
