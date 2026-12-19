@@ -70,8 +70,13 @@ struct Sweep {
 /// footprint_bytes` for the semantics and platform table).
 #[cfg(target_os = "macos")]
 fn process_footprint(pid: u32) -> u64 {
+    // Full rusage_info_v1 mirror of the macOS SDK layout
+    // (sys/resource.h): the kernel writes the whole struct for the
+    // requested flavor, so a partial definition would leave the tail of
+    // our buffer overwritten past its end. phys_footprint is at offset
+    // 72 in every flavor that carries it.
     #[repr(C)]
-    struct RusageInfoV2 {
+    struct RusageInfoV1 {
         uuid: [u8; 16],
         user_time: u64,
         system_time: u64,
@@ -81,13 +86,22 @@ fn process_footprint(pid: u32) -> u64 {
         wired_size: u64,
         resident_size: u64,
         phys_footprint: u64,
+        proc_start_abstime: u64,
+        proc_exit_abstime: u64,
+        child_user_time: u64,
+        child_system_time: u64,
+        child_pkg_idle_wkups: u64,
+        child_interrupt_wkups: u64,
+        child_pageins: u64,
+        child_elapsed_abstime: u64,
     }
+    const _: () = assert!(std::mem::size_of::<RusageInfoV1>() == 144);
+    const RUSAGE_INFO_V1: i32 = 1;
     extern "C" {
-        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV2) -> i32;
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV1) -> i32;
     }
-    let mut info: RusageInfoV2 = unsafe { std::mem::zeroed() };
-    // Flavor 1 = RUSAGE_INFO_V2, the first flavor carrying phys_footprint.
-    if unsafe { proc_pid_rusage(pid as i32, 1, &mut info) } == 0 {
+    let mut info: RusageInfoV1 = unsafe { std::mem::zeroed() };
+    if unsafe { proc_pid_rusage(pid as i32, RUSAGE_INFO_V1, &mut info) } == 0 {
         info.phys_footprint
     } else {
         0
