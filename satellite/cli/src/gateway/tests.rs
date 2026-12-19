@@ -1214,6 +1214,9 @@ mod tests {
         url: String,
         session_id: Option<String>,
         next_id: u64,
+        /// A client-supplied `Mcp-Session-Id` header, overriding whatever the
+        /// gateway issued — lets a test name two distinct sessions.
+        override_session: Option<String>,
     }
 
     impl GatewaySession {
@@ -1249,16 +1252,53 @@ mod tests {
                 url: url.to_string(),
                 session_id,
                 next_id: 2,
+                override_session: None,
+            }
+        }
+
+        /// A session that presents its own `Mcp-Session-Id` header on every
+        /// request — the identity the cancellation registry scopes by.
+        async fn open_with_session(url: &str, session: &str) -> Self {
+            let client = reqwest::Client::new();
+            let initialize = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": { "name": "rr04-test", "version": "0" },
+                    "capabilities": {}
+                }
+            });
+            let response = client
+                .post(url)
+                .header("Accept", "*/*")
+                .header("mcp-session-id", session)
+                .json(&initialize)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            Self {
+                client,
+                url: url.to_string(),
+                session_id: None,
+                next_id: 2,
+                override_session: Some(session.to_string()),
             }
         }
 
         fn post(&self, body: serde_json::Value) -> reqwest::RequestBuilder {
             let post = self.client.post(&self.url);
-            match &self.session_id {
+            let post = match self
+                .override_session
+                .as_deref()
+                .or(self.session_id.as_deref())
+            {
                 Some(session_id) => post.header("mcp-session-id", session_id),
                 None => post,
-            }
-            .json(&body)
+            };
+            post.json(&body)
         }
 
         async fn call(
@@ -1508,6 +1548,148 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(completed.load(Ordering::SeqCst), 0);
+    }
+
+    /// Two sessions share one JSON-RPC id space — ids collide constantly
+    /// across concurrent sessions. A cancel from one session must never
+    /// abandon the other session's in-flight call, and the same-session
+    /// correlation must keep working.
+    #[tokio::test]
+    async fn client_cancel_is_scoped_to_its_own_session() {
+        let (session_a, started, completed, _abandoned) =
+            gateway_over_counting_upstream(std::time::Duration::from_secs(10)).await;
+        let url = session_a.url.clone();
+        let session_b = GatewaySession::open_with_session(&url, "rr04-session-b").await;
+        // Re-present session A with its own explicit marker too.
+        let session_a = GatewaySession::open_with_session(&url, "rr04-session-a").await;
+
+        // Session A: a slow call carrying request id 2 (its first call id).
+        let id_a = session_a.next_id;
+        let post_a = session_a.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id_a,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_a = tokio::spawn(async move {
+            post_a.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session A's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Session B sends the cancel for the SAME numeric id — a different
+        // session, so the notification must not touch session A's call.
+        session_b.cancel(id_a).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !reply_a.is_finished(),
+            "session B's cancel must not abandon session A's in-flight call"
+        );
+
+        // Session A's call runs to natural completion.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(6), reply_a)
+            .await
+            .expect("session A's call must complete despite the foreign cancel");
+        let result = reply.unwrap()["result"].clone();
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(false),
+            "session A's call must complete: {result}"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+
+        // The same-session correlation still works: session B's own slow
+        // call with the same id is cancellable by session B.
+        let id_b = session_b.next_id;
+        let post_b = session_b.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id_b,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 5000 } }
+        }));
+        let reply_b = tokio::spawn(async move {
+            post_b.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session B's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        session_b.cancel(id_b).await;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_b)
+            .await
+            .expect("no response within 8s of the same-session cancel");
+        let result = reply.unwrap()["result"].clone();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_cancelled", "message: {message}");
+    }
+
+    /// The registry is keyed per call; a second call reusing the same
+    /// session-scoped key replaces the entry and closes the first call's
+    /// watch channel. A closed channel carries no cancellation — the
+    /// displaced call must run to natural completion, not die as
+    /// call_cancelled (the 52%-of-soak failure signature).
+    #[tokio::test]
+    async fn registry_key_replacement_is_not_a_cancellation() {
+        let (mut session, started, completed, _abandoned) =
+            gateway_over_counting_upstream(std::time::Duration::from_secs(10)).await;
+
+        // Two concurrent calls on one session carrying the SAME request id.
+        let slow_id = session.next_id;
+        session.next_id += 1;
+        let post_slow = session.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": slow_id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_slow = tokio::spawn(async move {
+            post_slow.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the slow dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // The fast call reuses the id: its registry insert replaces the slow
+        // call's entry and drops the slow call's watch sender.
+        let post_fast = session.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": slow_id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 10 } }
+        }));
+        let reply_fast = post_fast.send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+        assert_eq!(
+            reply_fast["result"]["isError"],
+            serde_json::Value::Bool(false),
+            "the fast call must complete: {reply_fast}"
+        );
+
+        // The displaced slow call was NOT murdered: it completes naturally.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_slow)
+            .await
+            .expect("the displaced call must still answer");
+        let result = reply.unwrap()["result"].clone();
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(false),
+            "a replaced registry entry is not a client cancel: {result}"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
     }
 
 

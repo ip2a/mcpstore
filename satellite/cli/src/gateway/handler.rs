@@ -20,12 +20,18 @@ use super::transport::build_tool_bindings;
 use super::*;
 use serde_json::json;
 
+/// The HTTP request parts rmcp clones into the message extensions: axum
+/// middleware inject context there, not on the message extensions directly.
+fn gateway_http_parts(
+    context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+) -> Option<&axum::http::request::Parts> {
+    context.extensions.get::<axum::http::request::Parts>()
+}
+
 fn gateway_frame_call_id(
     context: &rmcp::service::RequestContext<rmcp::RoleServer>,
 ) -> Option<String> {
-    context
-        .extensions
-        .get::<axum::http::request::Parts>()?
+    gateway_http_parts(context)?
         .extensions
         .get::<super::transport::GatewayFrameCallId>()
         .map(|id| id.0.clone())
@@ -661,8 +667,24 @@ impl ServerHandler for GatewayServer {
         let frame_call_id = gateway_frame_call_id(&context);
         // Correlation key for a client cancelled notification. rmcp's
         // stateless serving drops those POSTs before any handler runs, so the
-        // router intercepts them and signals this id's watch channel.
-        let request_id_key = gateway_request_id_key(&context.id);
+        // router intercepts them and signals this id's watch channel. The
+        // bare JSON-RPC id is NOT globally unique — two concurrent sessions
+        // routinely run the same id — so the registry is scoped by the
+        // client's session marker (injected by the cancellation interceptor
+        // from the same `Mcp-Session-Id` header the cancel POST carries).
+        let session_marker = gateway_http_parts(&context)
+            .and_then(|parts| {
+                parts
+                    .extensions
+                    .get::<super::transport::GatewayClientSessionMarker>()
+            })
+            .map(|marker| marker.0.clone())
+            .unwrap_or_default();
+        let request_id_key = format!(
+            "{}\u{1}{}",
+            session_marker,
+            gateway_request_id_key(&context.id)
+        );
         let tool_name = request.name.as_ref().to_string();
         let is_session_state_tool = self
             .management
@@ -984,8 +1006,13 @@ impl ServerHandler for GatewayServer {
                             return;
                         }
                         loop {
+                            // A closed channel carries no cancellation: the
+                            // sender lives in the in-flight registry, so
+                            // closure means this entry was replaced or torn
+                            // down. Treating that as a client cancel would
+                            // abandon an in-flight call nobody cancelled.
                             if client_cancelled_rx.changed().await.is_err() {
-                                return;
+                                std::future::pending::<()>().await;
                             }
                             if *client_cancelled_rx.borrow_and_update() {
                                 return;

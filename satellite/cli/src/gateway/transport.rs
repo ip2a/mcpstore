@@ -395,6 +395,13 @@ async fn intercept_client_cancellations(
             && value.get("id").is_none()
     });
     if !is_cancellation {
+        // Scope marker for the handler's cancellation registry: bare
+        // JSON-RPC ids collide across concurrent sessions, so both sides
+        // of the correlation carry the session.
+        let mut parts = parts;
+        parts.extensions.insert(GatewayClientSessionMarker(
+            gateway_session_marker(&parts.headers),
+        ));
         return next
             .run(axum::extract::Request::from_parts(
                 parts,
@@ -408,8 +415,13 @@ async fn intercept_client_cancellations(
         .and_then(|value| value.get("params"))
         .and_then(|params| params.get("requestId"))
     {
-        // The handler side keys the registry with this same serialization.
-        let key = serde_json::to_string(request_id).unwrap_or_default();
+        // The handler side keys the registry with this same session-scoped
+        // serialization.
+        let key = format!(
+            "{}\u{1}{}",
+            gateway_session_marker(&parts.headers),
+            serde_json::to_string(request_id).unwrap_or_default()
+        );
         if let Some(sender) = in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -614,6 +626,23 @@ const MAX_FRAME_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Internal per-HTTP-request correlation passed through rmcp request extensions.
 #[derive(Clone)]
 pub(crate) struct GatewayFrameCallId(pub String);
+
+/// The client session scope a POST belongs to, injected by the cancellation
+/// interceptor so the tool-call handler keys its in-flight registry with the
+/// same session the client's `notifications/cancelled` POST will carry.
+#[derive(Clone)]
+pub(crate) struct GatewayClientSessionMarker(pub String);
+
+/// Session scope of a gateway POST: the client's `Mcp-Session-Id` header, or
+/// a stateless marker when absent. A cancel notification arrives on the same
+/// session as the call it cancels, so both sides derive the same string.
+fn gateway_session_marker(headers: &axum::http::HeaderMap) -> String {
+    headers
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| "stateless".to_string())
+}
 
 /// Records every JSON-RPC envelope crossing the gateway's HTTP boundary:
 /// request body in = ↑, response body out = ↓, grouped by the client's
