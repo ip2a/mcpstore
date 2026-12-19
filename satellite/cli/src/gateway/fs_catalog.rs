@@ -579,6 +579,9 @@ mod tests {
             call_log: GatewayCallLog::new(),
             tool_call_budget: super::tools::GATEWAY_TOOL_CALL_BUDGET,
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancellation_generation: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
         }
     }
 

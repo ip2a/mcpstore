@@ -55,6 +55,9 @@ mod tests {
             call_log: GatewayCallLog::new(),
             tool_call_budget: super::super::tools::GATEWAY_TOOL_CALL_BUDGET,
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancellation_generation: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
         };
         let catalog = server.catalog_handle();
         Arc::make_mut(&mut catalog.snapshot.write().unwrap()).tools.push(Tool::new(
@@ -427,6 +430,9 @@ mod tests {
             call_log: GatewayCallLog::new(),
             tool_call_budget: super::super::tools::GATEWAY_TOOL_CALL_BUDGET,
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancellation_generation: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1633,14 +1639,14 @@ mod tests {
         assert_eq!(code, "call_cancelled", "message: {message}");
     }
 
-    /// The registry is keyed per call; a second call reusing the same
-    /// session-scoped key replaces the entry and closes the first call's
-    /// watch channel. A closed channel carries no cancellation — the
-    /// displaced call must run to natural completion, not die as
-    /// call_cancelled (the 52%-of-soak failure signature).
+    /// First-wins registration: a concurrent duplicate reusing the same
+    /// session-scoped key never takes ownership, so the duplicate cannot
+    /// displace the first call's entry, and the FIRST call keeps its
+    /// cancellation — cancelling the id while both are in flight abandons
+    /// the owner, not the latecomer.
     #[tokio::test]
-    async fn registry_key_replacement_is_not_a_cancellation() {
-        let (mut session, started, completed, _abandoned) =
+    async fn concurrent_duplicate_never_takes_the_key_or_the_cancellation() {
+        let (mut session, started, completed, abandoned) =
             gateway_over_counting_upstream(std::time::Duration::from_secs(10)).await;
 
         // Two concurrent calls on one session carrying the SAME request id.
@@ -1664,8 +1670,8 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
 
-        // The fast call reuses the id: its registry insert replaces the slow
-        // call's entry and drops the slow call's watch sender.
+        // The duplicate reuses the id: under the first-wins contract its
+        // registration is refused, so the slow call keeps the key.
         let post_fast = session.post(serde_json::json!({
             "jsonrpc": "2.0",
             "id": slow_id,
@@ -1676,18 +1682,165 @@ mod tests {
         assert_eq!(
             reply_fast["result"]["isError"],
             serde_json::Value::Bool(false),
-            "the fast call must complete: {reply_fast}"
+            "the unregistered duplicate must complete: {reply_fast}"
         );
 
-        // The displaced slow call was NOT murdered: it completes naturally.
+        // Cancelling the id still reaches the owner, not nobody: the slow
+        // call gets the call_cancelled envelope and the upstream sees the
+        // abandonment.
+        session.cancel(slow_id).await;
         let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_slow)
             .await
-            .expect("the displaced call must still answer");
+            .expect("no response within 8s of the cancel");
+        let result = reply.unwrap()["result"].clone();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_cancelled", "message: {message}");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !abandoned.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the abandoned dispatch never reached the upstream as a cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+    }
+
+    /// The round-4 misroute probe: two HEADLESS (stateless) sessions share
+    /// one mount-level marker, so the same numeric id collides in the
+    /// registry. Cancelling that id must abandon its OWNER — the first
+    /// registrant — and the duplicate must complete untouched.
+    #[tokio::test]
+    async fn stateless_same_id_cancel_stays_with_its_owner() {
+        let (session_a, started, _completed, abandoned) =
+            gateway_over_counting_upstream(std::time::Duration::from_secs(10)).await;
+        let url = session_a.url.clone();
+        let session_a = GatewaySession::open(&url).await;
+        let session_b = GatewaySession::open(&url).await;
+
+        // A registers first; B's identical headless id is refused the key.
+        let id = session_a.next_id;
+        let post_a = session_a.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_a = tokio::spawn(async move {
+            post_a.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session A's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let post_b = session_b.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_b = tokio::spawn(async move {
+            post_b.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session B's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // A cancels its id: the signal must land on the owner only.
+        session_a.cancel(id).await;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_a)
+            .await
+            .expect("no response within 8s of the cancel");
+        let (code, message) = envelope_code_and_message(&reply.unwrap()["result"].clone());
+        assert_eq!(code, "call_cancelled", "message: {message}");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !abandoned.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the owner's dispatch was never abandoned upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // B ran to natural completion: the cancel never reached it.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_b)
+            .await
+            .expect("the duplicate must complete naturally");
+        assert_eq!(
+            reply.unwrap()["result"]["isError"],
+            serde_json::Value::Bool(false),
+            "the headless duplicate must not be hijacked by A's cancel"
+        );
+    }
+
+    /// The round-4 lost-cancel probe: after the owner exits, a same-id
+    /// duplicate's cancel reaches nothing and abandons nothing — the
+    /// duplicate was never cancellable under the first-wins contract.
+    #[tokio::test]
+    async fn stateless_duplicate_cancel_abandons_nothing() {
+        let (session_a, _started, completed, abandoned) =
+            gateway_over_counting_upstream(std::time::Duration::from_secs(10)).await;
+        let url = session_a.url.clone();
+        let session_a = GatewaySession::open(&url).await;
+        let session_b = GatewaySession::open(&url).await;
+
+        let id = session_a.next_id;
+        // A: 1s owner; B: 5s duplicate sharing the headless id.
+        let post_a = session_a.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 1000 } }
+        }));
+        let reply_a = tokio::spawn(async move {
+            post_a.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let post_b = session_b.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 5000 } }
+        }));
+        let reply_b = tokio::spawn(async move {
+            post_b.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+
+        // The owner completes naturally and its entry leaves the registry.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(6), reply_a)
+            .await
+            .expect("the owner must complete");
+        assert_eq!(
+            reply.unwrap()["result"]["isError"],
+            serde_json::Value::Bool(false),
+        );
+
+        // B's late cancel of the shared id finds no entry (the owner's guard
+        // removed its own; B never held the key) and abandons nothing.
+        session_b.cancel(id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !abandoned.load(Ordering::SeqCst),
+            "a duplicate's cancel must not abandon any dispatch"
+        );
+
+        // B runs to natural completion.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_b)
+            .await
+            .expect("the duplicate must complete naturally");
         let result = reply.unwrap()["result"].clone();
         assert_eq!(
             result["isError"],
             serde_json::Value::Bool(false),
-            "a replaced registry entry is not a client cancel: {result}"
+            "the duplicate's own cancel must not abandon it: {result}"
         );
         assert_eq!(completed.load(Ordering::SeqCst), 2);
     }

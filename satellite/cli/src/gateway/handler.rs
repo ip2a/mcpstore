@@ -44,22 +44,36 @@ fn gateway_request_id_key(id: &rmcp::model::RequestId) -> String {
 }
 
 /// Unregister one in-flight call on every exit — including a dropped
-/// future — so cancelled notifications never hit stale ids.
+/// future — but only while the entry still belongs to this call's
+/// registration generation. A concurrent duplicate shares the key without
+/// owning it, so a finishing first call must not strip a later call's
+/// cancellation (and under the first-wins contract the duplicate never
+/// holds the key at all).
 struct ClientCancellationGuard {
     registry: Arc<
         std::sync::Mutex<
-            HashMap<String, tokio::sync::watch::Sender<bool>>,
+            HashMap<String, (tokio::sync::watch::Sender<bool>, u64)>,
         >,
     >,
     key: String,
+    generation: Option<u64>,
 }
 
 impl Drop for ClientCancellationGuard {
     fn drop(&mut self) {
-        self.registry
+        let Some(generation) = self.generation else {
+            return;
+        };
+        let mut registry = self
+            .registry
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.key);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if registry
+            .get(&self.key)
+            .is_some_and(|(_, owner)| *owner == generation)
+        {
+            registry.remove(&self.key);
+        }
     }
 }
 
@@ -211,6 +225,9 @@ impl GatewayServer {
             call_log,
             tool_call_budget: super::tools::GATEWAY_TOOL_CALL_BUDGET,
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancellation_generation: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
         })
     }
 
@@ -829,16 +846,35 @@ impl ServerHandler for GatewayServer {
                 deadline.saturating_duration_since(tokio::time::Instant::now())
             };
             // Register the call so a cancelled notification can reach it.
-            // The guard unregisters on every exit, including a dropped
-            // future, so stale ids never accumulate.
+            // First in-flight wins: a JSON-RPC id carries no disambiguation
+            // across concurrent requests (stateless posts share one session
+            // marker), so a concurrent duplicate must not take over the key
+            // — it would let this call's cancel abandon the wrong request
+            // (the misroute the round-4 probes reproduced). The duplicate
+            // runs to natural completion and is not cancellable. The guard
+            // unregisters on every exit, but only while the entry still
+            // belongs to this generation.
             let (cancellation_tx, client_cancelled_rx) = tokio::sync::watch::channel(false);
-            self.in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(request_id_key.clone(), cancellation_tx);
+            let generation = self
+                .cancellation_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let registered = {
+                let mut registry = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if registry.contains_key(&request_id_key) {
+                    None
+                } else {
+                    registry.insert(request_id_key.clone(), (cancellation_tx, generation));
+                    Some(generation)
+                }
+            };
+            let client_cancelled_rx = registered.map(|_| client_cancelled_rx);
             let _in_flight_guard = ClientCancellationGuard {
                 registry: Arc::clone(&self.in_flight),
                 key: request_id_key,
+                generation: registered,
             };
             // A call naming its own business session key sees a different tool
             // surface than the mount snapshot: resolve live. Otherwise resolve
@@ -924,8 +960,13 @@ impl ServerHandler for GatewayServer {
                 // dispatch the dropped execution handle cancels the in-flight
                 // upstream request, so the background work ends bounded and
                 // the outcome stays unknown — never reported as revoked.
+                // An unregistered duplicate (first-wins contract) has no
+                // watch: it can never observe a cancellation and simply
+                // runs to natural completion.
                 let mut client_cancelled_rx = client_cancelled_rx.clone();
-                let already_cancelled = *client_cancelled_rx.borrow();
+                let already_cancelled = client_cancelled_rx
+                    .as_ref()
+                    .is_some_and(|rx| *rx.borrow());
                 if already_cancelled {
                     let error = mcpstore::Error::new(
                         mcpstore::error::FailureCode::CallCancelled,
@@ -1002,19 +1043,27 @@ impl ServerHandler for GatewayServer {
                         }
                     },
                     _cancelled = async {
-                        if *client_cancelled_rx.borrow_and_update() {
+                        let Some(rx) = client_cancelled_rx.as_mut() else {
+                            // Unregistered duplicate: no cancellation can
+                            // ever be attributed to this request, so the
+                            // arm parks forever.
+                            loop {
+                                std::future::pending::<()>().await;
+                            }
+                        };
+                        if *rx.borrow_and_update() {
                             return;
                         }
                         loop {
                             // A closed channel carries no cancellation: the
                             // sender lives in the in-flight registry, so
-                            // closure means this entry was replaced or torn
+                            // closure means the owning call tore its entry
                             // down. Treating that as a client cancel would
                             // abandon an in-flight call nobody cancelled.
-                            if client_cancelled_rx.changed().await.is_err() {
+                            if rx.changed().await.is_err() {
                                 std::future::pending::<()>().await;
                             }
-                            if *client_cancelled_rx.borrow_and_update() {
+                            if *rx.borrow_and_update() {
                                 return;
                             }
                         }

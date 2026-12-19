@@ -371,7 +371,7 @@ pub(crate) fn streamable_http_router(server: GatewayServer, path: &str) -> axum:
 /// else passes through untouched.
 async fn intercept_client_cancellations(
     in_flight: std::sync::Arc<
-        std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+        std::sync::Mutex<HashMap<String, (tokio::sync::watch::Sender<bool>, u64)>>,
     >,
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -416,13 +416,15 @@ async fn intercept_client_cancellations(
         .and_then(|params| params.get("requestId"))
     {
         // The handler side keys the registry with this same session-scoped
-        // serialization.
+        // serialization, and the FIRST in-flight registration per key owns
+        // it: a notification can only ever signal the request it belongs
+        // to, never a concurrent same-id duplicate.
         let key = format!(
             "{}\u{1}{}",
             gateway_session_marker(&parts.headers),
             serde_json::to_string(request_id).unwrap_or_default()
         );
-        if let Some(sender) = in_flight
+        if let Some((sender, _)) = in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&key)
@@ -998,6 +1000,9 @@ mod frame_tests {
             call_log: GatewayCallLog::new(),
             tool_call_budget: super::tools::GATEWAY_TOOL_CALL_BUDGET,
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancellation_generation: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
         };
 
         assert!(gateway_frame_sink(&server).is_none());
