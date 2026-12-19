@@ -925,6 +925,12 @@ pub(crate) struct GatewayServer {
     /// One shared budget for a logical tool call: catalog refresh, routing
     /// and execution spend it together, no phase resets it.
     tool_call_budget: std::time::Duration,
+    /// Probe seam for the routing segment: the routing resolution sleeps this
+    /// many milliseconds before touching the catalog, standing in for catalog
+    /// work whose cost would otherwise be unmeasurable in-process. Production
+    /// never sets it; zero leaves routing unmodified. Shared atomically so a
+    /// mutation through one clone reaches every serving clone.
+    routing_probe_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Client-cancellation registry for the stateless HTTP serving. rmcp
     /// drops cancelled-notification POSTs before any handler runs, so the
     /// router intercepts them and signals the matching call's watch channel,
