@@ -1806,4 +1806,122 @@ mod tests {
             "routing ran to completion before the queued cancel was checked, ledger must show it: {routing_ms}ms"
         );
     }
+
+    /// The discriminating probe: routing and execution each fit inside the
+    /// budget alone (1200ms < 2000ms, 1300ms < 2000ms) but the two segments
+    /// stacked need 2500ms > 2000ms. A shared deadline must therefore expire
+    /// in the execution phase at ~2000ms with the tool never completing,
+    /// while an implementation that re-grants the execution phase its own
+    /// full budget lets the tool succeed at ~2500ms. The earlier
+    /// 700/300/5000 parameterization could not separate the two — both
+    /// implementations time out under it and both satisfy every assertion.
+    /// Here the two readings are mutually exclusive, so a red mutation run
+    /// actually discriminates.
+    #[tokio::test]
+    async fn execution_window_discriminates_shared_deadline_from_regranted_execution_budget() {
+        let (mut session, _server, call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_millis(2000),
+                std::time::Duration::from_millis(1200),
+            )
+            .await;
+
+        let began = std::time::Instant::now();
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 1300 }))
+            .await;
+        let elapsed = began.elapsed();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_timed_out", "message: {message}");
+        assert!(
+            message.contains("execution phase"),
+            "the expiry must be attributable to the execution segment, not routing: {message}"
+        );
+        // The routing segment ran its full injected 1200ms and handed the
+        // leftover budget to the dispatch — proof the expiry fired downstream
+        // of routing, not in the routing phase (which dispatches nothing).
+        let reported = envelope_routing_ms(&message);
+        assert!(
+            reported >= 1000,
+            "the routing segment must complete its injected 1200ms before the handoff: {message}"
+        );
+        assert!(
+            reported <= 1900,
+            "the routing segment must still finish inside the shared budget: {message}"
+        );
+        // The shared deadline bounds the call near 2000ms — strictly below
+        // the 2500ms two-phase sum at which a re-granted execution budget
+        // would return the tool's success instead.
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1800),
+            "the expiry must fire after the 1200ms routing segment, at the shared deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(2500),
+            "the shared deadline must bound the call below the 2500ms two-phase sum: {elapsed:?}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "the call dispatched exactly once before the shared deadline expired"
+        );
+
+        // The abandoned dispatch ends bounded at the upstream, and the tool —
+        // whose 1300ms outruns the ~800ms routing left — never completes.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !abandoned.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the abandoned dispatch never reached the upstream as a cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            0,
+            "the tool must not complete under the shared deadline; a re-granted execution budget completes it at 2500ms"
+        );
+
+        let routing_ms = latest_routed_call(&call_log, "counted_write")
+            .routing_ms
+            .unwrap();
+        assert!(
+            routing_ms >= 1000 && routing_ms <= 1900,
+            "the ledger must agree with the envelope on the routing spend: {routing_ms}ms vs {message}"
+        );
+    }
+
+    /// Control for the discriminating probe: the same 2000ms budget and the
+    /// same 1300ms tool with no routing overlay. One segment alone fits with
+    /// 700ms to spare under either deadline discipline, so the call must
+    /// complete — a red here would mean the parameters are too harsh, not
+    /// that the two-phase overlap discriminates.
+    #[tokio::test]
+    async fn execution_window_control_completes_without_the_two_phase_overlap() {
+        let (mut session, _server, _call_log, started, completed, _abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_millis(2000),
+                std::time::Duration::ZERO,
+            )
+            .await;
+
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 1300 }))
+            .await;
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(false),
+            "one 1300ms segment under a 2000ms budget must complete: {result}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "the control call dispatches exactly once"
+        );
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            1,
+            "the control call completes under either deadline discipline"
+        );
+    }
 }
