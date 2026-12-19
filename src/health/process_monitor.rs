@@ -43,6 +43,17 @@ pub struct ProcessResourceSample {
     pub cpu_percent: Option<f64>,
     /// Tree RSS in bytes.
     pub rss_bytes: u64,
+    /// Tree physical footprint in bytes: the pages the process tree actually
+    /// charges (dirty + swapped + compressed). Resident RSS double-counts
+    /// MADV_FREE pages the allocator already released to the kernel, so
+    /// under allocation churn resident climbs without any real pressure —
+    /// footprint is the honest number. macOS: `phys_footprint`
+    /// (proc_pid_rusage, rusage_info_v2 — what vmmap/Activity Monitor
+    /// report). Linux: Pss from /proc/<pid>/smaps_rollup. Windows: not
+    /// measured yet, reported as 0. Read failures also report 0 (the
+    /// process may have raced to exit between the sweep and this read);
+    /// samples are advisory.
+    pub footprint_bytes: u64,
     /// Uptime of the tree root in seconds.
     pub uptime_secs: u64,
     /// Direct children included in the aggregation.
@@ -53,6 +64,56 @@ pub struct ProcessResourceSample {
 struct Sweep {
     at: Option<Instant>,
     by_pid: HashMap<u32, ProcessResourceSample>,
+}
+
+/// Physical footprint of one process (see `ProcessResourceSample::
+/// footprint_bytes` for the semantics and platform table).
+#[cfg(target_os = "macos")]
+fn process_footprint(pid: u32) -> u64 {
+    #[repr(C)]
+    struct RusageInfoV2 {
+        uuid: [u8; 16],
+        user_time: u64,
+        system_time: u64,
+        pkg_idle_wkups: u64,
+        interrupt_wkups: u64,
+        pageins: u64,
+        wired_size: u64,
+        resident_size: u64,
+        phys_footprint: u64,
+    }
+    extern "C" {
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV2) -> i32;
+    }
+    let mut info: RusageInfoV2 = unsafe { std::mem::zeroed() };
+    // Flavor 1 = RUSAGE_INFO_V2, the first flavor carrying phys_footprint.
+    if unsafe { proc_pid_rusage(pid as i32, 1, &mut info) } == 0 {
+        info.phys_footprint
+    } else {
+        0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_footprint(pid: u32) -> u64 {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap_or_default();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            let kb: u64 = rest
+                .trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            return kb * 1024;
+        }
+    }
+    0
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_footprint(_pid: u32) -> u64 {
+    0
 }
 
 #[derive(Debug)]
@@ -147,6 +208,7 @@ impl ProcessResourceMonitor {
                 pid: *root_u32,
                 cpu_percent: Some(0.0),
                 rss_bytes: 0,
+                footprint_bytes: 0,
                 uptime_secs: root_process.run_time(),
                 child_pids: Vec::new(),
             };
@@ -165,6 +227,7 @@ impl ProcessResourceMonitor {
                     .cpu_percent
                     .map(|sum| sum + f64::from(process.cpu_usage()));
                 tree.rss_bytes += process.memory();
+                tree.footprint_bytes += process_footprint(pid.as_u32());
                 let mut children = children_of.get(&pid).cloned().unwrap_or_default();
                 children.sort_unstable();
                 children.dedup();
@@ -201,6 +264,11 @@ mod tests {
         assert_eq!(first.pid, pid);
         assert_eq!(first.cpu_percent, None, "first observation has no window");
         assert!(first.rss_bytes > 0, "RSS must be non-zero");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(
+            first.footprint_bytes > 0,
+            "footprint must be measured on this platform"
+        );
         assert!(first.uptime_secs < 30);
 
         // Second sample (cache bypassed): the delta window exists, CPU
