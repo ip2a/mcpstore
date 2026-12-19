@@ -580,6 +580,9 @@ mod tests {
             tool_call_budget: super::tools::GATEWAY_TOOL_CALL_BUDGET,
             routing_probe_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancellation_generation: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
         }
     }
 

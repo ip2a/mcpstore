@@ -919,10 +919,22 @@ pub(crate) struct GatewayServer {
     /// Client-cancellation registry for the stateless HTTP serving. rmcp
     /// drops cancelled-notification POSTs before any handler runs, so the
     /// router intercepts them and signals the matching call's watch channel,
-    /// keyed by JSON-RPC request id. Server clones share this one Arc.
+    /// keyed by session marker + JSON-RPC request id. The FIRST in-flight
+    /// registration per key owns it: a JSON-RPC id carries no disambiguation
+    /// across concurrent requests (stateless posts share one session
+    /// marker), so a later duplicate must not take over the key — it runs
+    /// to natural completion and is not cancellable, which keeps the
+    /// notification attributable to exactly one request. The u64 is the
+    /// owning generation; the unregistering guard removes the entry only
+    /// while it still belongs to its registrant. Server clones share this
+    /// one Arc.
     in_flight: Arc<
-        std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+        std::sync::Mutex<HashMap<String, (tokio::sync::watch::Sender<bool>, u64)>>,
     >,
+    /// Monotonic generation handed to each successful registration; the
+    /// guard compares it against the registry entry on exit so a stale
+    /// guard can never evict a newer request's entry.
+    cancellation_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Management tool families a mount can expose. Immutable per mount; one Arc
