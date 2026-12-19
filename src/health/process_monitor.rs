@@ -58,6 +58,16 @@ pub struct ProcessResourceSample {
     pub uptime_secs: u64,
     /// Direct children included in the aggregation.
     pub child_pids: Vec<u32>,
+    /// Every tree member the walk enumerated: the root, its direct children
+    /// and all further descendants. The aggregate byte counts above cover
+    /// exactly these processes.
+    pub member_pids: Vec<u32>,
+    /// Enumerated members whose per-process footprint read produced no
+    /// value — a process that raced to exit between the sweep and the read,
+    /// or a read the platform refused. Empty means the aggregate above
+    /// covered every enumerated member; a non-empty list means the sample
+    /// is partial and the tree totals undercount by the unread members.
+    pub unread_member_pids: Vec<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -67,9 +77,11 @@ struct Sweep {
 }
 
 /// Physical footprint of one process (see `ProcessResourceSample::
-/// footprint_bytes` for the semantics and platform table).
+/// footprint_bytes` for the semantics and platform table). `None` = the
+/// read produced no value (process raced to exit, or the platform refused
+/// the read) — callers must not fold that into the tree total.
 #[cfg(target_os = "macos")]
-fn process_footprint(pid: u32) -> u64 {
+fn process_footprint(pid: u32) -> Option<u64> {
     // Full rusage_info_v1 mirror of the macOS SDK layout
     // (sys/resource.h): the kernel writes the whole struct for the
     // requested flavor, so a partial definition would leave the tail of
@@ -102,15 +114,15 @@ fn process_footprint(pid: u32) -> u64 {
     }
     let mut info: RusageInfoV1 = unsafe { std::mem::zeroed() };
     if unsafe { proc_pid_rusage(pid as i32, RUSAGE_INFO_V1, &mut info) } == 0 {
-        info.phys_footprint
+        Some(info.phys_footprint)
     } else {
-        0
+        None
     }
 }
 
 #[cfg(target_os = "linux")]
-fn process_footprint(pid: u32) -> u64 {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap_or_default();
+fn process_footprint(pid: u32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Pss:") {
             let kb: u64 = rest
@@ -118,16 +130,19 @@ fn process_footprint(pid: u32) -> u64 {
                 .trim_end_matches("kB")
                 .trim()
                 .parse()
-                .unwrap_or(0);
-            return kb * 1024;
+                .ok()?;
+            return Some(kb * 1024);
         }
     }
-    0
+    None
 }
 
+/// Windows has no measured footprint yet (see the field's platform table):
+/// the stub reports a defined zero rather than an unread member, so the
+/// missing-reading gate stays macOS/Linux semantics.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn process_footprint(_pid: u32) -> u64 {
-    0
+fn process_footprint(_pid: u32) -> Option<u64> {
+    Some(0)
 }
 
 #[derive(Debug)]
@@ -225,6 +240,8 @@ impl ProcessResourceMonitor {
                 footprint_bytes: 0,
                 uptime_secs: root_process.run_time(),
                 child_pids: Vec::new(),
+                member_pids: Vec::new(),
+                unread_member_pids: Vec::new(),
             };
             let mut newly_seen = false;
             let mut stack = vec![root];
@@ -234,6 +251,9 @@ impl ProcessResourceMonitor {
                     continue;
                 }
                 let Some(process) = system.process(pid) else {
+                    // Enumerated through the parent map but gone before its
+                    // own read: the totals miss this member, so say so.
+                    tree.unread_member_pids.push(pid.as_u32());
                     continue;
                 };
                 newly_seen |= seen.insert(pid);
@@ -241,7 +261,10 @@ impl ProcessResourceMonitor {
                     .cpu_percent
                     .map(|sum| sum + f64::from(process.cpu_usage()));
                 tree.rss_bytes += process.memory();
-                tree.footprint_bytes += process_footprint(pid.as_u32());
+                match process_footprint(pid.as_u32()) {
+                    Some(bytes) => tree.footprint_bytes += bytes,
+                    None => tree.unread_member_pids.push(pid.as_u32()),
+                }
                 let mut children = children_of.get(&pid).cloned().unwrap_or_default();
                 children.sort_unstable();
                 children.dedup();
@@ -250,6 +273,9 @@ impl ProcessResourceMonitor {
                 }
                 stack.extend(children);
             }
+            tree.member_pids = walked.iter().map(|pid| pid.as_u32()).collect();
+            tree.member_pids.sort_unstable();
+            tree.unread_member_pids.sort_unstable();
             if newly_seen {
                 tree.cpu_percent = None;
             }
@@ -284,6 +310,14 @@ mod tests {
             "footprint must be measured on this platform"
         );
         assert!(first.uptime_secs < 30);
+        // The walk must account for every member it aggregated: the live
+        // root is enumerated and read, nobody is missing from the totals.
+        assert_eq!(first.member_pids, vec![pid], "the root is the only member");
+        assert!(
+            first.unread_member_pids.is_empty(),
+            "a live tree must have no unread members: {:?}",
+            first.unread_member_pids
+        );
 
         // Second sample (cache bypassed): the delta window exists, CPU
         // becomes a real value.
