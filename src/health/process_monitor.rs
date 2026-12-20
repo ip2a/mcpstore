@@ -48,11 +48,13 @@ pub struct ProcessResourceSample {
     /// MADV_FREE pages the allocator already released to the kernel, so
     /// under allocation churn resident climbs without any real pressure —
     /// footprint is the honest number. macOS: `phys_footprint`
-    /// (proc_pid_rusage, rusage_info_v2 — what vmmap/Activity Monitor
-    /// report). Linux: Pss from /proc/<pid>/smaps_rollup. Windows: not
-    /// measured yet, reported as 0. Read failures also report 0 (the
-    /// process may have raced to exit between the sweep and this read);
-    /// samples are advisory.
+    /// (proc_pid_rusage, rusage_info_v1 flavor — what vmmap/Activity
+    /// Monitor report). Linux: Pss from /proc/<pid>/smaps_rollup. Windows:
+    /// not measured yet; the stub reports a defined zero (not an unread
+    /// member) so the missing-reading gate stays macOS/Linux semantics. On
+    /// macOS/Linux a read that produces no value never folds a 0 into the
+    /// tree totals: the member is recorded in `unread_member_pids`
+    /// instead, and the caller decides how to treat the partial sample.
     pub footprint_bytes: u64,
     /// Uptime of the tree root in seconds.
     pub uptime_secs: u64,

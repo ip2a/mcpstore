@@ -8594,6 +8594,31 @@ mod swap_and_cache_tests {
     }
 }
 
+fn http_handshake_config(url: String) -> ServerConfig {
+    ServerConfig {
+        url: Some(url),
+        transport: Some("http".to_string()),
+        mcpstore: Some(McpStoreExtension {
+            handshake_mode: Some(crate::config::HandshakeMode::Discover),
+            ..Default::default()
+        }),
+        ..ServerConfig::default()
+    }
+}
+
+fn fixture_task(task_id: &str, status: crate::transport::McpTaskStatus) -> crate::transport::McpTask {
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    crate::transport::McpTask {
+        task_id: task_id.to_string(),
+        status,
+        status_message: None,
+        created_at: timestamp.clone(),
+        last_updated_at: timestamp,
+        ttl_ms: Some(60_000),
+        poll_interval_ms: None,
+    }
+}
+
 #[tokio::test]
 async fn impaired_cleanup_disconnect_spares_swapped_generation() {
     let path = temp_config_path();
@@ -8602,35 +8627,83 @@ async fn impaired_cleanup_disconnect_spares_swapped_generation() {
     let instance_id = store_instance_id("svc");
     let pool = &store.kernel.execution.pool;
 
+    // Real HTTP fixture: both generations are genuinely connected, so
+    // `is_connected` carries signal. An entry that never connected is
+    // trivially disconnected, which would let the current-generation
+    // assertion below pass even with `disconnect_if_current` mutated into
+    // a constant no-op.
+    let server = crate::transport::test_support::RawHandshakeServer {
+        discover_reply: crate::transport::test_support::DiscoverReply::RpcError(-32601),
+        reject_initialize: false,
+        discover_count: Arc::new(AtomicUsize::new(0)),
+        initialize_count: Arc::new(AtomicUsize::new(0)),
+    };
+    let config = http_handshake_config(server.spawn().await);
+
+    // A non-terminal task record in the pool's own task state: cleanup
+    // marking is instance-keyed, so the record shows whether a stale
+    // generation's cleanup mislabels the current generation's work.
+    let tasks = pool.task_state();
+    tasks
+        .observe(
+            instance_id,
+            fixture_task("inflight", crate::transport::McpTaskStatus::Working),
+            Some("tool"),
+        )
+        .await
+        .unwrap();
+
     // The connect critical section installs a generation before handshaking.
-    pool.add(instance_id, "svc", stdio_config()).await;
+    pool.add(instance_id, "svc", config.clone()).await;
     let first = pool
         .connection_opt(instance_id)
         .await
         .expect("connect installs a pool entry");
+    pool.connect(instance_id).await.expect("first generation connects");
+    assert!(first.lock().await.is_connected());
 
     // A reconnect swaps the entry (`remove` + `add`): the pool now maps the
     // instance to a NEW generation while a dispatch's failure cleanup may
     // still be holding the old Arc.
-    pool.add(instance_id, "svc", stdio_config()).await;
+    pool.add(instance_id, "svc", config.clone()).await;
     let second = pool
         .connection_opt(instance_id)
         .await
         .expect("swapped entry");
     assert!(!std::sync::Arc::ptr_eq(&first, &second));
+    pool.connect(instance_id).await.expect("second generation connects");
+    assert!(second.lock().await.is_connected());
 
-    // Stale cleanup (defect A): must be a no-op — the swapped-in entry
-    // stays exactly where the pool put it.
+    // Stale cleanup (defect A): no-op on the connection AND on task
+    // marking — the swapped-in entry stays connected and the in-flight
+    // record is untouched (the post-disconnect re-check must fire).
     pool.disconnect_if_current(instance_id, &first).await.unwrap();
     let after_stale = pool
         .connection_opt(instance_id)
         .await
         .expect("entry survives stale cleanup");
     assert!(std::sync::Arc::ptr_eq(&after_stale, &second));
+    assert!(
+        second.lock().await.is_connected(),
+        "stale cleanup must not disconnect the current generation"
+    );
+    let record = tasks.get(instance_id, "inflight").await.unwrap().expect("record");
+    assert_ne!(
+        record.task.status,
+        crate::transport::McpTaskStatus::Disconnected,
+        "stale cleanup must not mark the current generation's tasks"
+    );
 
-    // Current cleanup: disconnects the live generation and reports it.
+    // Current cleanup: really disconnects the live generation and marks
+    // its non-terminal tasks.
     pool.disconnect_if_current(instance_id, &second).await.unwrap();
-    assert!(!second.lock().await.is_connected());
+    assert!(
+        !second.lock().await.is_connected(),
+        "current cleanup must disconnect the live generation"
+    );
+    let record = tasks.get(instance_id, "inflight").await.unwrap().expect("record");
+    assert_eq!(record.task.status, crate::transport::McpTaskStatus::Disconnected);
+    assert_eq!(record.last_error.as_deref(), Some("connection closed"));
 
     std::fs::remove_file(&path).ok();
 }

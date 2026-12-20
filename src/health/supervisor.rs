@@ -19,12 +19,14 @@ use super::state_machine::{
 pub(crate) enum StartupOutcome {
     Healthy,
     TimedOut,
-    /// The pool entry this connect attempt installed was swapped to a newer
-    /// attempt's connection — or torn down/disconnected — while probing.
-    /// The attempt holds the per-instance connect gate for the whole loop;
-    /// continuing would fire probes at a connection it no longer owns while
-    /// fresher reconnects queue behind the gate. Bail out without
-    /// committing any observation.
+    /// The pool no longer maps this attempt's connection generation to the
+    /// instance — the entry was removed, or swapped to a newer attempt's
+    /// generation. The attempt holds the per-instance connect gate for the
+    /// whole loop; continuing would fire probes at a connection it no
+    /// longer owns while fresher reconnects queue behind the gate. Bail
+    /// out without committing any observation. A same-generation
+    /// disconnect is NOT supersession: a dead current generation is this
+    /// attempt's own failure to observe and commit.
     Superseded,
 }
 
@@ -49,6 +51,29 @@ impl InstanceSupervisor {
 
     pub(crate) fn attach_store(&self, store: Weak<MCPStore>) {
         let _ = self.store.set(store);
+    }
+
+    /// True when the pool still maps `instance_id` to exactly this
+    /// connection generation — i.e. this attempt still owns the instance.
+    /// No attached store means no pool to consult, so ownership can never
+    /// be proven and the attempt must not keep the gate hostage.
+    async fn generation_is_current(
+        &self,
+        instance_id: InstanceId,
+        generation: &Arc<tokio::sync::Mutex<McpConnection>>,
+    ) -> bool {
+        match self.store.get().and_then(Weak::upgrade) {
+            Some(store) => {
+                let current = store
+                    .kernel
+                    .execution
+                    .pool
+                    .connection_opt(instance_id)
+                    .await;
+                current.is_some_and(|conn| Arc::ptr_eq(&conn, generation))
+            }
+            None => false,
+        }
     }
 
     pub(crate) async fn run_startup_probe(
@@ -83,36 +108,18 @@ impl InstanceSupervisor {
             // Supersession guard: this attempt holds the per-instance
             // connect gate across the whole loop. When the pool no longer
             // maps the instance to the connection generation this attempt
-            // installed — or maps it to a disconnected one — every further
-            // probe would fire at a connection this attempt no longer owns
-            // while fresher reconnects queue behind the gate (observed as a
-            // 39s zero-attempt recovery stall under storm load). Bail out
-            // immediately and let the next attempt proceed.
+            // installed, every further probe would fire at a connection
+            // this attempt no longer owns while fresher reconnects queue
+            // behind the gate (observed as a 39s zero-attempt recovery
+            // stall under storm load). Bail out immediately and let the
+            // next attempt proceed. A same-generation disconnect is not
+            // ownership loss — the probe observes that death and commits
+            // it, which is what schedules recovery.
             if let Some(generation) = &generation {
-                let superseded = match self.store.get().and_then(Weak::upgrade) {
-                    Some(store) => {
-                        let current = store
-                            .kernel
-                            .execution
-                            .pool
-                            .connection_opt(instance_id)
-                            .await;
-                        match current {
-                            Some(conn) if Arc::ptr_eq(&conn, generation) => {
-                                !conn.lock().await.is_connected()
-                            }
-                            _ => true,
-                        }
-                    }
-                    // No attached store means no pool to consult: this
-                    // attempt can never know whether it still owns the
-                    // instance, so it must not keep the gate hostage.
-                    None => true,
-                };
-                if superseded {
+                if !self.generation_is_current(instance_id, generation).await {
                     tracing::warn!(
                         %instance_id,
-                        "startup probe superseded: pool entry replaced or disconnected while probing"
+                        "startup probe superseded: pool entry replaced while probing"
                     );
                     return StartupOutcome::Superseded;
                 }
@@ -120,6 +127,21 @@ impl InstanceSupervisor {
             let outcome = runner
                 .run_probe(instance_id, ProbeKind::Startup, timeout)
                 .await;
+            // The gate does not cover out-of-band swaps (config refresh
+            // removes + re-adds without it), so ownership can change while
+            // the probe is in flight. The observation this probe produced
+            // belongs to the generation it probed; committing it under a
+            // swapped pool would attribute a dead generation's result to
+            // the new one. Re-verify before any commit.
+            if let Some(generation) = &generation {
+                if !self.generation_is_current(instance_id, generation).await {
+                    tracing::warn!(
+                        %instance_id,
+                        "startup probe superseded mid-probe; discarding stale observation"
+                    );
+                    return StartupOutcome::Superseded;
+                }
+            }
             let committed = self
                 .observe_and_commit(
                     instance_id,
@@ -448,6 +470,137 @@ mod tests {
                 .await,
             StartupOutcome::Superseded
         ));
+    }
+
+    fn temp_store_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "rr-supervisor-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    struct SwapThenSucceed {
+        store: Arc<MCPStore>,
+        instance_id: InstanceId,
+    }
+
+    #[async_trait]
+    impl ProbeRunner for SwapThenSucceed {
+        async fn run_probe(
+            &self,
+            _instance_id: InstanceId,
+            _kind: ProbeKind,
+            _timeout: std::time::Duration,
+        ) -> crate::health::probes::ProbeOutcome {
+            // Out-of-band swap, the way config refresh rebuilds a pool
+            // entry without taking the connect gate.
+            self.store
+                .kernel
+                .execution
+                .pool
+                .remove(self.instance_id)
+                .await
+                .ok();
+            self.store
+                .kernel
+                .execution
+                .pool
+                .add(
+                    self.instance_id,
+                    "swap-svc",
+                    crate::config::ServerConfig::default(),
+                )
+                .await;
+            crate::health::probes::ProbeOutcome {
+                succeeded: true,
+                latency: std::time::Duration::from_millis(1),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_probe_ignores_same_generation_death() {
+        // A dead transport on the SAME Arc is not ownership loss: the
+        // attempt owns the instance, so the probe must run and its result
+        // must commit (that commit is what schedules recovery). Bailing
+        // out as Superseded here would swallow a genuine connect failure
+        // and leave the instance with no failure accounting.
+        let (supervisor, id) = supervisor("startup-same-gen-death").await;
+        let path = temp_store_path("same-gen-death");
+        let store = Arc::new(MCPStore::setup(Some(path.to_str().expect("utf8 temp path"))).unwrap());
+        supervisor.attach_store(Arc::downgrade(&store));
+        store
+            .kernel
+            .execution
+            .pool
+            .add(id, "same-gen-death", crate::config::ServerConfig::default())
+            .await;
+        let generation = store
+            .kernel
+            .execution
+            .pool
+            .connection_opt(id)
+            .await
+            .expect("pool entry");
+        // Never connected: is_connected() is false on the very Arc the
+        // attempt installed.
+        assert!(!generation.lock().await.is_connected());
+        assert!(matches!(
+            supervisor
+                .run_startup_probe(Arc::new(SuccessfulProbe), id, Some(generation))
+                .await,
+            StartupOutcome::Healthy
+        ));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn startup_probe_discards_observation_after_mid_probe_swap() {
+        // The connect gate does not cover out-of-band swaps: refresh
+        // removes + re-adds while the probe is in flight. The observation
+        // belongs to the generation it probed — committing it under the
+        // swapped pool would attribute the dead generation's result to the
+        // new one.
+        let (supervisor, id) = supervisor("startup-midprobe-swap").await;
+        let path = temp_store_path("midprobe-swap");
+        let store = Arc::new(MCPStore::setup(Some(path.to_str().expect("utf8 temp path"))).unwrap());
+        supervisor.attach_store(Arc::downgrade(&store));
+        store
+            .kernel
+            .execution
+            .pool
+            .add(id, "swap-svc", crate::config::ServerConfig::default())
+            .await;
+        let generation = store
+            .kernel
+            .execution
+            .pool
+            .connection_opt(id)
+            .await
+            .expect("pool entry");
+        let runner = Arc::new(SwapThenSucceed {
+            store: Arc::clone(&store),
+            instance_id: id,
+        });
+        assert!(matches!(
+            supervisor.run_startup_probe(runner, id, Some(generation)).await,
+            StartupOutcome::Superseded
+        ));
+        let state = supervisor
+            .state_manager
+            .get(id)
+            .await
+            .unwrap()
+            .expect("state");
+        assert_ne!(
+            state.health,
+            HealthState::Healthy,
+            "a superseded probe must not commit its observation"
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     #[tokio::test]

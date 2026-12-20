@@ -24,6 +24,8 @@ mod resources;
 mod stdio;
 mod task_state;
 mod tasks;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod telemetry_transport;
 mod tools;
 

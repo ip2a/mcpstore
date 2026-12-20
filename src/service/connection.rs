@@ -1,5 +1,7 @@
 use crate::state::{HealthMetrics, HealthState, RecoveryState, RuntimePhase, ServiceStateEvent};
 use crate::store::prelude::*;
+use crate::transport::client::McpConnection;
+use std::sync::Arc;
 
 impl MCPStore {
     pub(crate) async fn connect_service_internal(
@@ -168,6 +170,17 @@ impl MCPStore {
         // paths below park forever when a quit streamable-http worker swallows
         // the disconnect ack (live wedge: linear stayed `starting` for hours
         // because `record_failure` never ran after `connect failed`).
+        // Where the dropped attempt records what it installed. The timeout
+        // drops the future, so the cleanup outside cannot ask it — but the
+        // slot survives the drop, and the attempt writes its generation
+        // right after `pool.add`, before anything can connect through it.
+        // The timeout cleanup then tears down exactly that generation via
+        // `disconnect_if_current` instead of disconnecting by instance id,
+        // which could kill a newer attempt's already-installed generation.
+        let installed_generation =
+            std::sync::Arc::new(std::sync::OnceLock::<
+                Arc<tokio::sync::Mutex<McpConnection>>,
+            >::new());
         let result = tokio::time::timeout(
             crate::transport::client::ConnectionPool::connect_hard_timeout(),
             async {
@@ -185,8 +198,13 @@ impl MCPStore {
                         Error::new(FailureCode::Internal, "connection pool is shut down")
                     })?;
                 tracing::info!(%instance_id, "[CONNECT] window permit acquired");
-                self.connect_wired_instance(instance_id, instance, automatic_retry)
-                    .await
+                self.connect_wired_instance(
+                    instance_id,
+                    instance,
+                    automatic_retry,
+                    &installed_generation,
+                )
+                .await
             },
         )
         .await;
@@ -207,12 +225,14 @@ impl MCPStore {
                     ),
                 );
                 let cleanup = tokio::time::timeout(budget, async {
-                    self.kernel
-                        .execution
-                        .pool
-                        .disconnect(instance_id)
-                        .await
-                        .ok();
+                    if let Some(generation) = installed_generation.get() {
+                        self.kernel
+                            .execution
+                            .pool
+                            .disconnect_if_current(instance_id, generation)
+                            .await
+                            .ok();
+                    }
                     if let Err(record_error) = self.record_failure(instance_id, &error).await {
                         // A rejected transition (e.g. desired stopped) must not
                         // mask the real cause: the caller still gets the timeout.
@@ -242,6 +262,7 @@ impl MCPStore {
         instance_id: InstanceId,
         instance: crate::registry::ServiceInstance,
         automatic_retry: bool,
+        installed_generation: &std::sync::OnceLock<Arc<tokio::sync::Mutex<McpConnection>>>,
     ) -> Result<()> {
         let connect_gate = self.kernel.execution.pool.connect_guard(instance_id).await;
         let _connect_gate = connect_gate.lock().await;
@@ -393,12 +414,10 @@ impl MCPStore {
                         "Effective config for instance {instance_id} cannot be decoded: {error}"
                     ),
                 );
-                self.kernel
-                    .execution
-                    .pool
-                    .disconnect(instance_id)
-                    .await
-                    .ok();
+                // This attempt holds the connect gate but has installed no
+                // generation yet: whatever sits in the pool belongs to
+                // another owner, and disconnecting it by instance id would
+                // tear down that generation. Recovery rebuilds on retry.
                 self.record_failure(instance_id, &error).await?;
                 return Err(error);
             }
@@ -436,6 +455,13 @@ impl MCPStore {
             .pool
             .connection_opt(instance_id)
             .await;
+        // Publish the generation for the hard-timeout cleanup (see the slot
+        // comment in the caller). Written before the first connect await so
+        // a dropped attempt can never leave an installed generation
+        // unreferenced.
+        if let Some(generation) = startup_generation.as_ref() {
+            let _ = installed_generation.set(Arc::clone(generation));
+        }
         let connect_result: Result<()> = match tokio::time::timeout(
             connect_timeout,
             self.kernel.execution.pool.connect(instance_id),
@@ -453,12 +479,18 @@ impl MCPStore {
             )),
         };
         if let Err(error) = connect_result {
-            self.kernel
-                .execution
-                .pool
-                .disconnect(instance_id)
-                .await
-                .ok();
+            // Failure cleanup carries this attempt's generation credential:
+            // an out-of-band swap (config refresh) may have replaced the
+            // entry while the connect ran, and disconnecting by instance id
+            // would tear down the replacement.
+            if let Some(generation) = startup_generation.as_ref() {
+                self.kernel
+                    .execution
+                    .pool
+                    .disconnect_if_current(instance_id, generation)
+                    .await
+                    .ok();
+            }
             self.record_failure(instance_id, &error).await?;
             return Err(error);
         }
@@ -477,7 +509,7 @@ impl MCPStore {
         if !self.is_openapi_virtual_instance(instance_id).await? {
             if let Some(supervisor) = self.kernel.execution.supervisor.get() {
                 match supervisor
-                    .run_startup_probe(probe_runner, instance_id, startup_generation)
+                    .run_startup_probe(probe_runner, instance_id, startup_generation.clone())
                     .await
                 {
                     super::super::health::supervisor::StartupOutcome::Healthy => {}
@@ -494,10 +526,13 @@ impl MCPStore {
                         return Err(error);
                     }
                     super::super::health::supervisor::StartupOutcome::Superseded => {
-                        // A newer attempt owns the instance now; it already
-                        // did the cleanup this attempt's failure path would
-                        // duplicate. Fail this attempt without recording a
-                        // service failure — the newer generation is healthy.
+                        // The pool no longer maps this attempt's generation:
+                        // the entry was removed or swapped to a newer
+                        // attempt's generation, and that owner now holds
+                        // failure accounting for the instance. Fail this
+                        // attempt without recording a service failure —
+                        // recording one here would mislabel another
+                        // generation's state.
                         tracing::warn!(
                             %instance_id,
                             "startup probe superseded by a newer connection attempt"
@@ -556,12 +591,16 @@ impl MCPStore {
         let tools = match tool_discovery {
             Ok(tools) => tools,
             Err(error) => {
-                self.kernel
-                    .execution
-                    .pool
-                    .disconnect(instance_id)
-                    .await
-                    .ok();
+                // Same generation credential as the connect-failure path
+                // above: tear down only the generation this attempt owns.
+                if let Some(generation) = startup_generation.as_ref() {
+                    self.kernel
+                        .execution
+                        .pool
+                        .disconnect_if_current(instance_id, generation)
+                        .await
+                        .ok();
+                }
                 self.record_failure(instance_id, &error).await?;
                 return Err(error);
             }

@@ -337,6 +337,14 @@ impl ConnectionPool {
         self.connections.read().await.get(&instance_id).cloned()
     }
 
+    /// The task-state store this pool marks disconnects into. Failure
+    /// cleanup tests observe it directly: task marking is instance-keyed,
+    /// and a stale generation's cleanup must not mislabel the current
+    /// generation's records.
+    pub(crate) fn task_state(&self) -> &TaskStateStore {
+        &self.task_state
+    }
+
     pub async fn connect(&self, instance_id: InstanceId) -> Result<()> {
         let supervisor = self.supervisor.lock().unwrap().clone();
         let subscriptions = self
@@ -385,11 +393,23 @@ impl ConnectionPool {
         generation: &Arc<tokio::sync::Mutex<McpConnection>>,
     ) -> Result<()> {
         let current = self.connection_opt(instance_id).await;
-        if current
+        if !current
             .as_ref()
             .is_some_and(|conn| Arc::ptr_eq(conn, generation))
         {
-            generation.lock().await.disconnect().await?;
+            return Ok(());
+        }
+        generation.lock().await.disconnect().await?;
+        // Task marking is instance-keyed, so it must only fire while this
+        // generation still IS the pool's entry: the disconnect await above
+        // is a window in which `remove` + `add` can swap in a newer
+        // generation, and marking then would mislabel the new generation's
+        // in-flight tasks as disconnected.
+        let after = self.connection_opt(instance_id).await;
+        if after
+            .as_ref()
+            .is_some_and(|conn| Arc::ptr_eq(conn, generation))
+        {
             self.mark_tasks_disconnected(instance_id, "connection closed")
                 .await
         } else {
