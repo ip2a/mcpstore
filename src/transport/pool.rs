@@ -297,8 +297,18 @@ impl ConnectionPool {
 
     /// `service_name` labels the connection in logs, errors, events, and
     /// frame telemetry, where an instance id means nothing to a reader.
-    pub async fn add(&self, instance_id: InstanceId, service_name: &str, config: ServerConfig) {
-        let conn = McpConnection::new(
+    ///
+    /// Returns the installed connection generation. Callers need this Arc
+    /// as their credential; reading the entry back by instance id after
+    /// the insert is a race — a config refresh can swap the entry in
+    /// between and hand the attempt someone else's generation.
+    pub async fn add(
+        &self,
+        instance_id: InstanceId,
+        service_name: &str,
+        config: ServerConfig,
+    ) -> Arc<tokio::sync::Mutex<McpConnection>> {
+        let conn = Arc::new(tokio::sync::Mutex::new(McpConnection::new(
             instance_id,
             service_name.to_string(),
             config,
@@ -308,11 +318,12 @@ impl ConnectionPool {
             Arc::clone(&self.frame_telemetry),
             self.upstream_frames.clone(),
             self.stdio_stderr.clone(),
-        );
+        )));
         self.connections
             .write()
             .await
-            .insert(instance_id, Arc::new(tokio::sync::Mutex::new(conn)));
+            .insert(instance_id, Arc::clone(&conn));
+        conn
     }
 
     /// Clone the connection entry without holding the map lock across any
@@ -341,6 +352,7 @@ impl ConnectionPool {
     /// cleanup tests observe it directly: task marking is instance-keyed,
     /// and a stale generation's cleanup must not mislabel the current
     /// generation's records.
+    #[cfg(test)]
     pub(crate) fn task_state(&self) -> &TaskStateStore {
         &self.task_state
     }
@@ -355,12 +367,14 @@ impl ConnectionPool {
             .cloned()
             .unwrap_or_default();
         let connected = {
-            let conn = self.connection(instance_id).await?;
-            let mut conn = conn.lock().await;
+            let entry = self.connection(instance_id).await?;
+            let mut conn = entry.lock().await;
             if conn.is_connected() {
                 true
             } else {
-                conn.connect(supervisor).await?;
+                // The stdio exit watcher carries this generation so a late
+                // ProcessExit is currency-gated at commit time.
+                conn.connect(supervisor, Arc::downgrade(&entry)).await?;
                 conn.refresh_subscription(&subscriptions).await?;
                 false
             }
@@ -372,59 +386,83 @@ impl ConnectionPool {
     }
 
     pub async fn disconnect(&self, instance_id: InstanceId) -> Result<()> {
+        // Same task snapshot discipline as `disconnect_if_current` and
+        // `remove`: only tasks that existed before the teardown await may
+        // be swept; anything dispatched during it belongs to the next
+        // generation.
+        let in_flight = self
+            .task_state
+            .non_terminal_task_ids(instance_id)
+            .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))?;
         if let Some(conn) = self.connection_opt(instance_id).await {
             conn.lock().await.disconnect().await?;
         }
-        self.mark_tasks_disconnected(instance_id, "connection closed")
+        self.task_state
+            .mark_ids_disconnected(instance_id, &in_flight, "connection closed")
             .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))
     }
 
     /// Disconnect only the connection generation the caller was bound to.
-    /// Failure cleanup resolves the pool entry by instance id; between the
-    /// dispatch and its failure a reconnect may already have swapped in a
-    /// newer generation (`remove` + `add`), and disconnecting by instance
-    /// would tear down that healthy replacement (the filesystem 45s
-    /// recovery stall). The caller's `Arc` clone is its generation
-    /// credential: when the pool no longer maps the instance to it, the old
-    /// generation was already torn down by `remove` — a no-op is correct.
+    /// Returns the ownership proof: `Ok(true)` when the caller's generation
+    /// WAS the pool's current entry and was disconnected (an `Err` also
+    /// means it was current — the disconnect itself failed); `Ok(false)`
+    /// when the entry already moved to a newer generation. In that case the
+    /// old generation was already torn down by `remove` — a no-op is
+    /// correct, and the caller has no ownership proof for further failure
+    /// accounting: a late failure under a swapped-in successor must not
+    /// move the successor's state.
+    ///
+    /// Task marking covers exactly the tasks that existed before the
+    /// disconnect await. The id snapshot taken before teardown is the dying
+    /// generation's proof of what it owned: anything dispatched after the
+    /// snapshot belongs to whichever generation is current then, so a swap
+    /// during the await can neither sweep the successor's tasks nor be
+    /// missed by the marker.
     pub async fn disconnect_if_current(
         &self,
         instance_id: InstanceId,
         generation: &Arc<tokio::sync::Mutex<McpConnection>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let current = self.connection_opt(instance_id).await;
         if !current
             .as_ref()
             .is_some_and(|conn| Arc::ptr_eq(conn, generation))
         {
-            return Ok(());
+            return Ok(false);
         }
+        let in_flight = self
+            .task_state
+            .non_terminal_task_ids(instance_id)
+            .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))?;
         generation.lock().await.disconnect().await?;
-        // Task marking is instance-keyed, so it must only fire while this
-        // generation still IS the pool's entry: the disconnect await above
-        // is a window in which `remove` + `add` can swap in a newer
-        // generation, and marking then would mislabel the new generation's
-        // in-flight tasks as disconnected.
-        let after = self.connection_opt(instance_id).await;
-        if after
-            .as_ref()
-            .is_some_and(|conn| Arc::ptr_eq(conn, generation))
-        {
-            self.mark_tasks_disconnected(instance_id, "connection closed")
-                .await
-        } else {
-            Ok(())
-        }
+        self.task_state
+            .mark_ids_disconnected(instance_id, &in_flight, "connection closed")
+            .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))?;
+        Ok(true)
     }
 
     pub async fn remove(&self, instance_id: InstanceId) -> Result<()> {
         self.call_windows.lock().unwrap().remove(&instance_id);
+        // Snapshot before the removal awaits: tasks dispatched after this
+        // point belong to whichever generation is installed next and must
+        // not be swept by this teardown.
+        let in_flight = self
+            .task_state
+            .non_terminal_task_ids(instance_id)
+            .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))?;
         let conn = self.connections.write().await.remove(&instance_id);
         if let Some(conn) = conn {
             conn.lock().await.disconnect().await.ok();
         }
-        self.mark_tasks_disconnected(instance_id, "connection removed")
+        self.task_state
+            .mark_ids_disconnected(instance_id, &in_flight, "connection removed")
             .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))
     }
 
     pub async fn clear(&self) {
@@ -919,12 +957,6 @@ impl ConnectionPool {
         }
     }
 
-    async fn mark_tasks_disconnected(&self, instance_id: InstanceId, reason: &str) -> Result<()> {
-        self.task_state
-            .mark_disconnected(instance_id, reason)
-            .await
-            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))
-    }
 
     async fn recover_tasks(&self, instance_id: InstanceId) {
         let records = match self.task_state.list(instance_id).await {

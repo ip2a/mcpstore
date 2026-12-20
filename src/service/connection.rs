@@ -3,6 +3,13 @@ use crate::store::prelude::*;
 use crate::transport::client::McpConnection;
 use std::sync::Arc;
 
+/// Bounds the failure-path teardown at every connect span exit. The
+/// ownership proof must survive a wedged transport: the window expiring
+/// mid-disconnect still counts as current (the ptr_eq check passed before
+/// the await), so failure accounting is never swallowed by a stalled
+/// cleanup.
+const FAILURE_CLEANUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl MCPStore {
     pub(crate) async fn connect_service_internal(
         &self,
@@ -225,21 +232,22 @@ impl MCPStore {
                     ),
                 );
                 let cleanup = tokio::time::timeout(budget, async {
-                    if let Some(generation) = installed_generation.get() {
-                        self.kernel
-                            .execution
-                            .pool
-                            .disconnect_if_current(instance_id, generation)
-                            .await
-                            .ok();
-                    }
-                    if let Err(record_error) = self.record_failure(instance_id, &error).await {
-                        // A rejected transition (e.g. desired stopped) must not
-                        // mask the real cause: the caller still gets the timeout.
-                        tracing::warn!(
-                            %instance_id,
-                            "[CONNECT] could not record hard-timeout failure: {record_error}"
-                        );
+                    // Waiter semantics: an empty slot means this attempt
+                    // never got past the window or the gate — its timeout
+                    // only ends its own wait, and whoever currently holds
+                    // the connect lifecycle owns the terminal record.
+                    let was_current = self
+                        .disconnect_with_proof(instance_id, installed_generation.get().cloned())
+                        .await;
+                    if was_current {
+                        if let Err(record_error) = self.record_failure(instance_id, &error).await {
+                            // A rejected transition (e.g. desired stopped) must not
+                            // mask the real cause: the caller still gets the timeout.
+                            tracing::warn!(
+                                %instance_id,
+                                "[CONNECT] could not record hard-timeout failure: {record_error}"
+                            );
+                        }
                     }
                 })
                 .await;
@@ -251,6 +259,34 @@ impl MCPStore {
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Bounded generation-bound teardown returning the ownership proof.
+    /// `true` = the generation was the pool's current entry when the
+    /// disconnect began (it was disconnected, its disconnect errored, or
+    /// the bounded window expired mid-disconnect — all three passed the
+    /// ptr_eq check before any await). `false` = already swapped out,
+    /// nothing was touched, and the caller must not write failure state.
+    async fn disconnect_with_proof(
+        &self,
+        instance_id: InstanceId,
+        generation: Option<Arc<tokio::sync::Mutex<McpConnection>>>,
+    ) -> bool {
+        let Some(generation) = generation else {
+            return false;
+        };
+        match tokio::time::timeout(
+            FAILURE_CLEANUP_WINDOW,
+            self.kernel
+                .execution
+                .pool
+                .disconnect_if_current(instance_id, &generation),
+        )
+        .await
+        {
+            Ok(Ok(true)) | Ok(Err(_)) | Err(_) => true,
+            Ok(Ok(false)) => false,
         }
     }
 
@@ -439,29 +475,23 @@ impl MCPStore {
             }
         }
         self.kernel.execution.pool.remove(instance_id).await.ok();
-        self.kernel
-            .execution
-            .pool
-            .add(instance_id, &instance.service_name, transport_config)
-            .await;
-        // This attempt's connection generation. The startup probe below
-        // holds the connect gate for its whole loop; carrying the
-        // generation lets it detect that a newer attempt (or a cleanup)
-        // replaced or disconnected the entry, and bail out instead of
-        // keeping the gate hostage.
+        // This attempt's connection generation. `add` returns the installed
+        // Arc, so the credential can never be a successor swapped in behind
+        // a readback. The startup probe below holds the connect gate for
+        // its whole loop; carrying the generation lets it detect that a
+        // newer attempt (or a cleanup) replaced the entry, and bail out
+        // instead of keeping the gate hostage.
         let startup_generation = self
             .kernel
             .execution
             .pool
-            .connection_opt(instance_id)
+            .add(instance_id, &instance.service_name, transport_config)
             .await;
         // Publish the generation for the hard-timeout cleanup (see the slot
         // comment in the caller). Written before the first connect await so
         // a dropped attempt can never leave an installed generation
         // unreferenced.
-        if let Some(generation) = startup_generation.as_ref() {
-            let _ = installed_generation.set(Arc::clone(generation));
-        }
+        let _ = installed_generation.set(Arc::clone(&startup_generation));
         let connect_result: Result<()> = match tokio::time::timeout(
             connect_timeout,
             self.kernel.execution.pool.connect(instance_id),
@@ -479,19 +509,17 @@ impl MCPStore {
             )),
         };
         if let Err(error) = connect_result {
-            // Failure cleanup carries this attempt's generation credential:
-            // an out-of-band swap (config refresh) may have replaced the
-            // entry while the connect ran, and disconnecting by instance id
-            // would tear down the replacement.
-            if let Some(generation) = startup_generation.as_ref() {
-                self.kernel
-                    .execution
-                    .pool
-                    .disconnect_if_current(instance_id, generation)
-                    .await
-                    .ok();
+            // Bounded teardown first, ownership proof from its result: the
+            // ptr_eq inside `disconnect_if_current` is the credential check,
+            // so a swap during the await makes this a stale cleanup and the
+            // successor owns failure accounting. A stalled disconnect still
+            // counts as current — the check passed before the await.
+            let was_current = self
+                .disconnect_with_proof(instance_id, Some(Arc::clone(&startup_generation)))
+                .await;
+            if was_current {
+                self.record_failure(instance_id, &error).await?;
             }
-            self.record_failure(instance_id, &error).await?;
             return Err(error);
         }
         self.kernel
@@ -509,7 +537,7 @@ impl MCPStore {
         if !self.is_openapi_virtual_instance(instance_id).await? {
             if let Some(supervisor) = self.kernel.execution.supervisor.get() {
                 match supervisor
-                    .run_startup_probe(probe_runner, instance_id, startup_generation.clone())
+                    .run_startup_probe(probe_runner, instance_id, Some(Arc::clone(&startup_generation)))
                     .await
                 {
                     super::super::health::supervisor::StartupOutcome::Healthy => {}
@@ -592,16 +620,14 @@ impl MCPStore {
             Ok(tools) => tools,
             Err(error) => {
                 // Same generation credential as the connect-failure path
-                // above: tear down only the generation this attempt owns.
-                if let Some(generation) = startup_generation.as_ref() {
-                    self.kernel
-                        .execution
-                        .pool
-                        .disconnect_if_current(instance_id, generation)
-                        .await
-                        .ok();
+                // above: bounded teardown, and failure accounting only
+                // under the ownership proof it returns.
+                let was_current = self
+                    .disconnect_with_proof(instance_id, Some(Arc::clone(&startup_generation)))
+                    .await;
+                if was_current {
+                    self.record_failure(instance_id, &error).await?;
                 }
-                self.record_failure(instance_id, &error).await?;
                 return Err(error);
             }
         };

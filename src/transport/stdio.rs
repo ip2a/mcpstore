@@ -153,6 +153,7 @@ pub(super) async fn connect(
     handler: McpStoreClientHandler,
     instance_id: InstanceId,
     supervisor: Option<Arc<InstanceSupervisor>>,
+    generation: std::sync::Weak<tokio::sync::Mutex<crate::transport::client::McpConnection>>,
     frame_telemetry: Option<Arc<dyn FrameTelemetry>>,
     capture_frame_payload: bool,
     stderr_options: CoreStdioStderrOptions,
@@ -279,9 +280,16 @@ pub(super) async fn connect(
                     succeeded: false,
                     latency_ms: None,
                 };
-                let _ = supervisor
-                    .observe_and_commit(instance_id, observation)
-                    .await;
+                // The exit belongs to THIS connection generation. A config
+                // refresh may already have swapped in a successor while the
+                // process was dying; the commit is currency-gated and drops
+                // the stale exit instead of misattributing it. A dropped
+                // connection object means nothing is left to protect.
+                if let Some(connection) = generation.upgrade() {
+                    let _ = supervisor
+                        .observe_and_commit(instance_id, observation, Some(&connection))
+                        .await;
+                }
                 // Transition persistence and recovery actions are handled by the
                 // supervisor's single observation path.
             }
@@ -491,6 +499,7 @@ mod tests {
                 handler,
                 instance_id,
                 None,
+                std::sync::Weak::new(),
                 None,
                 true,
                 stderr_options,

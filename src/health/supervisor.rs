@@ -53,6 +53,17 @@ impl InstanceSupervisor {
         let _ = self.store.set(store);
     }
 
+    /// The pool's current generation for the instance, if the store (and
+    /// its pool) is reachable. Liveness snapshots this before probing so
+    /// its observation carries an ownership proof.
+    pub(crate) async fn probe_generation(
+        &self,
+        instance_id: InstanceId,
+    ) -> Option<Arc<tokio::sync::Mutex<McpConnection>>> {
+        let store = self.store.get().and_then(Weak::upgrade)?;
+        store.kernel.execution.pool.connection_opt(instance_id).await
+    }
+
     /// True when the pool still maps `instance_id` to exactly this
     /// connection generation — i.e. this attempt still owns the instance.
     /// No attached store means no pool to consult, so ownership can never
@@ -151,6 +162,7 @@ impl InstanceSupervisor {
                         succeeded: outcome.succeeded,
                         latency_ms: Some(outcome.latency_ms()),
                     },
+                    generation.as_ref(),
                 )
                 .await
                 .is_some();
@@ -222,6 +234,10 @@ impl InstanceSupervisor {
                 if state.phase != RuntimePhase::Running {
                     continue;
                 }
+                // Snapshot the generation this tick is about to probe: the
+                // observation it produces may only land while that snapshot
+                // is still the pool's entry.
+                let probed = supervisor.probe_generation(instance_id).await;
                 let outcome = runner
                     .run_probe(instance_id, ProbeKind::Liveness, timeout)
                     .await;
@@ -234,6 +250,7 @@ impl InstanceSupervisor {
                             succeeded: outcome.succeeded,
                             latency_ms: Some(outcome.latency_ms()),
                         },
+                        probed.as_ref(),
                     )
                     .await;
             }
@@ -283,7 +300,22 @@ impl InstanceSupervisor {
         &self,
         instance_id: InstanceId,
         observation: HealthObservation,
+        generation: Option<&Arc<tokio::sync::Mutex<McpConnection>>>,
     ) -> Option<HealthAssessment> {
+        // Ownership proof: an observation may only move the instance's
+        // state while the generation it probed is still the pool's entry.
+        // A config refresh swaps entries without the connect gate; a late
+        // observation (stdio process exit, in-flight probe) from a swapped
+        // out generation must not misattribute the successor's health.
+        if let Some(generation) = generation {
+            if !self.generation_is_current(instance_id, generation).await {
+                tracing::debug!(
+                    %instance_id,
+                    "dropping stale-generation health observation"
+                );
+                return None;
+            }
+        }
         // A probe of a service not yet Running (or already torn down) has no
         // valid transition to record; committing it would spam the log and the
         // connect path owns that lifecycle stage anyway.
@@ -600,6 +632,150 @@ mod tests {
             HealthState::Healthy,
             "a superseded probe must not commit its observation"
         );
+        std::fs::remove_file(&path).ok();
+    }
+
+    struct FailingProbe;
+
+    #[async_trait]
+    impl ProbeRunner for FailingProbe {
+        async fn run_probe(
+            &self,
+            _instance_id: InstanceId,
+            _kind: ProbeKind,
+            _timeout: std::time::Duration,
+        ) -> crate::health::probes::ProbeOutcome {
+            crate::health::probes::ProbeOutcome {
+                succeeded: false,
+                latency: std::time::Duration::from_millis(1),
+            }
+        }
+    }
+
+    fn health_observation(succeeded: bool) -> HealthObservation {
+        HealthObservation {
+            observed_at: now_f64(),
+            kind: ObservationKind::Liveness,
+            succeeded,
+            latency_ms: Some(1.0),
+        }
+    }
+
+    #[tokio::test]
+    async fn same_generation_death_converges_to_unhealthy() {
+        // The positive-failure face of the ownership-only guard: a dead
+        // transport on the SAME Arc with a failing probe must converge
+        // through the failure path — the observation commits Unhealthy and
+        // the startup attempt ends TimedOut. Bailing out as Superseded here
+        // (the pre-review guard did) would swallow the instance's only
+        // failure accounting and leave recovery unscheduled.
+        let (supervisor, id) = supervisor("same-gen-death-unhealthy").await;
+        let path = temp_store_path("same-gen-death-unhealthy");
+        let store = Arc::new(MCPStore::setup(Some(path.to_str().expect("utf8 temp path"))).unwrap());
+        supervisor.attach_store(Arc::downgrade(&store));
+        store
+            .kernel
+            .execution
+            .pool
+            .add(
+                id,
+                "same-gen-death-unhealthy",
+                crate::config::ServerConfig::default(),
+            )
+            .await;
+        let generation = store
+            .kernel
+            .execution
+            .pool
+            .connection_opt(id)
+            .await
+            .expect("pool entry");
+        assert!(!generation.lock().await.is_connected());
+        assert!(matches!(
+            supervisor
+                .run_startup_probe(Arc::new(FailingProbe), id, Some(generation))
+                .await,
+            StartupOutcome::TimedOut
+        ));
+        let state = supervisor
+            .state_manager
+            .get(id)
+            .await
+            .unwrap()
+            .expect("state");
+        // The startup probe's failure classification is Degraded (the
+        // state machine's startup-ladder semantics; only the liveness/
+        // unhealthy branch schedules recovery directly). What the
+        // assertion pins is that the failure was COMMITTED — the
+        // pre-review guard returned Superseded here and left the health
+        // state untouched.
+        assert_eq!(
+            state.health,
+            HealthState::Degraded,
+            "the dead generation's failure must be committed, not swallowed"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn stale_generation_observation_is_dropped_and_current_one_lands() {
+        // The commit-time ownership gate: an observation produced under a
+        // generation the pool already swapped out must not move the
+        // successor's state; the successor's own observation lands.
+        let (supervisor, id) = supervisor("stale-obs-drop").await;
+        let path = temp_store_path("stale-obs-drop");
+        let store = Arc::new(MCPStore::setup(Some(path.to_str().expect("utf8 temp path"))).unwrap());
+        supervisor.attach_store(Arc::downgrade(&store));
+        store
+            .kernel
+            .execution
+            .pool
+            .add(id, "stale-obs-drop", crate::config::ServerConfig::default())
+            .await;
+        let stale = store
+            .kernel
+            .execution
+            .pool
+            .connection_opt(id)
+            .await
+            .expect("stale generation");
+        store
+            .kernel
+            .execution
+            .pool
+            .add(id, "stale-obs-drop", crate::config::ServerConfig::default())
+            .await;
+
+        let dropped = supervisor
+            .observe_and_commit(id, health_observation(true), Some(&stale))
+            .await;
+        assert!(
+            dropped.is_none(),
+            "a swapped-out generation's observation must be dropped"
+        );
+        let state = supervisor
+            .state_manager
+            .get(id)
+            .await
+            .unwrap()
+            .expect("state");
+        assert_ne!(
+            state.health,
+            HealthState::Healthy,
+            "the stale observation must not have moved the successor's health"
+        );
+
+        let current = store
+            .kernel
+            .execution
+            .pool
+            .connection_opt(id)
+            .await
+            .expect("current generation");
+        let landed = supervisor
+            .observe_and_commit(id, health_observation(true), Some(&current))
+            .await;
+        assert!(landed.is_some(), "the current generation's observation lands");
         std::fs::remove_file(&path).ok();
     }
 

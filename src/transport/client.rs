@@ -128,12 +128,16 @@ impl McpConnection {
         }
     }
 
+    /// `generation` is the pool entry this connect runs under: the stdio
+    /// exit watcher carries it so a late ProcessExit observation is
+    /// currency-gated and cannot misattribute a successor generation.
     pub(crate) async fn connect(
         &mut self,
         supervisor: Option<Arc<InstanceSupervisor>>,
+        generation: std::sync::Weak<tokio::sync::Mutex<McpConnection>>,
     ) -> Result<()> {
         let mode = self.config.handshake_mode();
-        let result = self.connect_once(supervisor.clone()).await;
+        let result = self.connect_once(supervisor.clone(), generation.clone()).await;
         let error = match result {
             Err(error) if needs_fallback(&error, mode) => error,
             other => return other,
@@ -164,10 +168,14 @@ impl McpConnection {
             .mcpstore
             .get_or_insert_with(Default::default)
             .handshake_mode = Some(crate::config::HandshakeMode::Initialize);
-        self.connect_once(supervisor).await
+        self.connect_once(supervisor, generation).await
     }
 
-    async fn connect_once(&mut self, supervisor: Option<Arc<InstanceSupervisor>>) -> Result<()> {
+    async fn connect_once(
+        &mut self,
+        supervisor: Option<Arc<InstanceSupervisor>>,
+        generation: std::sync::Weak<tokio::sync::Mutex<McpConnection>>,
+    ) -> Result<()> {
         let transport_type = self.config.infer_transport().to_owned();
         tracing::info!(
             "Connecting to service {} (transport={})",
@@ -176,7 +184,7 @@ impl McpConnection {
         );
 
         let result = match transport_type.as_str() {
-            "stdio" => self.connect_stdio(supervisor).await,
+            "stdio" => self.connect_stdio(supervisor, generation).await,
             "streamable-http" | "http" => self.connect_http().await,
             other => Err(Error::new(
                 FailureCode::ConnectionUnsupported,
@@ -202,13 +210,18 @@ impl McpConnection {
         result
     }
 
-    async fn connect_stdio(&mut self, supervisor: Option<Arc<InstanceSupervisor>>) -> Result<()> {
+    async fn connect_stdio(
+        &mut self,
+        supervisor: Option<Arc<InstanceSupervisor>>,
+        generation: std::sync::Weak<tokio::sync::Mutex<McpConnection>>,
+    ) -> Result<()> {
         let (client, process) = stdio_transport::connect(
             &self.name,
             &self.config,
             self.handler.clone(),
             self.instance_id,
             supervisor,
+            generation,
             self.frame_telemetry(),
             self.upstream_frames.capture_payload,
             self.stdio_stderr.clone(),
@@ -448,7 +461,7 @@ mod tests {
             crate::store::CoreDiagnosticsOptions::default().stdio_stderr,
         );
 
-        let error = connection.connect(None).await.unwrap_err();
+        let error = connection.connect(None, std::sync::Weak::new()).await.unwrap_err();
 
         assert_eq!(error.code(), FailureCode::ConnectionUnsupported);
         assert_eq!(error.message(), "Unsupported transport type: sse");
@@ -500,7 +513,7 @@ mod tests {
         };
         let url = server.spawn().await;
         let mut connection = fallback_test_connection(url, mode);
-        let result = connection.connect(None).await;
+        let result = connection.connect(None, std::sync::Weak::new()).await;
         // Give the fixture a beat to finish counting the last request.
         for _ in 0..50 {
             let served =
@@ -565,7 +578,7 @@ mod tests {
         let url = server.spawn().await;
         let mut connection =
             fallback_test_connection(url, crate::config::HandshakeMode::Initialize);
-        let error = connection.connect(None).await.unwrap_err();
+        let error = connection.connect(None, std::sync::Weak::new()).await.unwrap_err();
         assert_eq!(error.code(), FailureCode::HandshakeIncompatible);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(initialize_count.load(Ordering::SeqCst), 1, "no retry");

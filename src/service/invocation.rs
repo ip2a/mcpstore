@@ -26,18 +26,18 @@ pub(crate) enum ToolExecutionMode {
     Task,
 }
 
-struct ToolExecutionContext {
-    instance_id: InstanceId,
-    service_name: String,
-    scope: ScopeRef,
-    tool_name: String,
-    arguments: serde_json::Value,
-    task_tool_name: Option<String>,
-    is_openapi_virtual: bool,
-    started_at: Instant,
-    caller: Option<String>,
-    session_key: Option<String>,
-    call_trace: Option<std::sync::Arc<crate::telemetry::CallTrace>>,
+pub(crate) struct ToolExecutionContext {
+    pub(crate) instance_id: InstanceId,
+    pub(crate) service_name: String,
+    pub(crate) scope: ScopeRef,
+    pub(crate) tool_name: String,
+    pub(crate) arguments: serde_json::Value,
+    pub(crate) task_tool_name: Option<String>,
+    pub(crate) is_openapi_virtual: bool,
+    pub(crate) started_at: Instant,
+    pub(crate) caller: Option<String>,
+    pub(crate) session_key: Option<String>,
+    pub(crate) call_trace: Option<std::sync::Arc<crate::telemetry::CallTrace>>,
 }
 
 pub struct McpStoreToolExecutionHandle<'a> {
@@ -448,7 +448,7 @@ impl ExecutionEngine {
         }
     }
 
-    async fn finish_tool_execution(
+    pub(crate) async fn finish_tool_execution(
         &self,
         store: &MCPStore,
         context: ToolExecutionContext,
@@ -540,20 +540,27 @@ impl ExecutionEngine {
                     "error"
                 } else {
                     if execution_failure_impairs_connection(&error) {
-                        // Tear down only the generation this dispatch ran
-                        // on. A reconnect may already have swapped the pool
-                        // entry (kill-then-reconnect race): disconnecting by
-                        // instance id here would kill the healthy new
-                        // connection and stall recovery behind the connect
-                        // gate. No dispatched generation (delegated/ready
-                        // paths) means no local connection to impair.
-                        if let Some(connection) = dispatched {
-                            self.pool
-                                .disconnect_if_current(context.instance_id, connection)
-                                .await
-                                .ok();
+                        // Ownership proof gates every final write: only the
+                        // generation this dispatch ran on may impair the
+                        // connection and move the instance's state. A late
+                        // failure under a swapped-in successor still returns
+                        // to this caller and lands in telemetry, but the
+                        // successor owns the instance's failure accounting —
+                        // writing it here would flip a healthy generation to
+                        // failed/stale. No dispatched generation (delegated/
+                        // ready paths) means no local ownership to prove.
+                        let owns = match dispatched {
+                            Some(connection) => matches!(
+                                self.pool
+                                    .disconnect_if_current(context.instance_id, connection)
+                                    .await,
+                                Ok(true) | Err(_)
+                            ),
+                            None => false,
+                        };
+                        if owns {
+                            store.record_failure(context.instance_id, &error).await?;
                         }
-                        store.record_failure(context.instance_id, &error).await?;
                     }
                     error.code().as_str()
                 };

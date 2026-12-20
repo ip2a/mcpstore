@@ -8675,9 +8675,17 @@ async fn impaired_cleanup_disconnect_spares_swapped_generation() {
     assert!(second.lock().await.is_connected());
 
     // Stale cleanup (defect A): no-op on the connection AND on task
-    // marking — the swapped-in entry stays connected and the in-flight
-    // record is untouched (the post-disconnect re-check must fire).
-    pool.disconnect_if_current(instance_id, &first).await.unwrap();
+    // marking — the swapped-in entry stays connected, the in-flight
+    // record is untouched, and the returned proof says this generation
+    // no longer owns the instance.
+    let owns = pool
+        .disconnect_if_current(instance_id, &first)
+        .await
+        .unwrap();
+    assert!(
+        !owns,
+        "a swapped-out generation must not claim ownership"
+    );
     let after_stale = pool
         .connection_opt(instance_id)
         .await
@@ -8695,8 +8703,13 @@ async fn impaired_cleanup_disconnect_spares_swapped_generation() {
     );
 
     // Current cleanup: really disconnects the live generation and marks
-    // its non-terminal tasks.
-    pool.disconnect_if_current(instance_id, &second).await.unwrap();
+    // its non-terminal tasks; the proof says the generation owned the
+    // instance.
+    let owns = pool
+        .disconnect_if_current(instance_id, &second)
+        .await
+        .unwrap();
+    assert!(owns, "the current generation owns the instance");
     assert!(
         !second.lock().await.is_connected(),
         "current cleanup must disconnect the live generation"
@@ -8704,6 +8717,137 @@ async fn impaired_cleanup_disconnect_spares_swapped_generation() {
     let record = tasks.get(instance_id, "inflight").await.unwrap().expect("record");
     assert_eq!(record.task.status, crate::transport::McpTaskStatus::Disconnected);
     assert_eq!(record.last_error.as_deref(), Some("connection closed"));
+
+    std::fs::remove_file(&path).ok();
+}
+
+fn impaired_failure_context(_store: &MCPStore, instance_id: InstanceId) -> crate::service::invocation::ToolExecutionContext {
+    crate::service::invocation::ToolExecutionContext {
+        instance_id,
+        service_name: "svc".to_string(),
+        scope: ScopeRef::Store,
+        tool_name: "tool".to_string(),
+        arguments: serde_json::Map::new().into(),
+        task_tool_name: None,
+        is_openapi_virtual: false,
+        started_at: std::time::Instant::now(),
+        caller: None,
+        session_key: None,
+        call_trace: None,
+    }
+}
+
+fn running_state(store: &MCPStore, instance_id: InstanceId) {
+    // Lift the instance to Running without a transport: the failure
+    // accounting under test only moves a Running instance.
+    let state = store.kernel.control.state.clone();
+    let now = chrono::Utc::now().timestamp_millis();
+    futures::executor::block_on(async {
+        state
+            .dispatch(instance_id, crate::state::ServiceStateEvent::StartRequested, now)
+            .await
+            .unwrap();
+        state
+            .dispatch(
+                instance_id,
+                crate::state::ServiceStateEvent::TransportConnected,
+                now + 1,
+            )
+            .await
+            .unwrap();
+    });
+}
+
+#[tokio::test]
+async fn late_failure_of_swapped_generation_leaves_successor_state_untouched() {
+    // dashi round 6 primary blocker: a late failure of generation A after
+    // the pool already swapped to B must return the error to its caller
+    // but must NOT move B's instance state (Stopped/Unhealthy/Stale) or
+    // its recovery accounting. The generation proof returned by
+    // disconnect_if_current is what denies the state write.
+    let path = temp_config_path();
+    let store = MCPStore::setup(Some(&path)).unwrap();
+    store.add_service("svc", stdio_config()).await.unwrap();
+    let instance_id = store_instance_id("svc");
+    let pool = &store.kernel.execution.pool;
+    running_state(&store, instance_id);
+
+    pool.add(instance_id, "svc", stdio_config()).await;
+    let stale = pool.connection_opt(instance_id).await.expect("stale gen");
+    pool.add(instance_id, "svc", stdio_config()).await;
+    let _successor = pool.connection_opt(instance_id).await.expect("successor gen");
+
+    let error = crate::error::Error::new(
+        crate::error::FailureCode::ConnectionClosed,
+        "dispatch transport died",
+    );
+    let result = store
+        .kernel
+        .execution
+        .finish_tool_execution(
+            &store,
+            impaired_failure_context(&store, instance_id),
+            Err(error),
+            Some(&stale),
+        )
+        .await;
+    assert!(result.is_err(), "the caller still gets its own error");
+
+    let state = store.kernel.control.state.get(instance_id).await.unwrap().unwrap();
+    assert_eq!(
+        state.phase,
+        crate::state::RuntimePhase::Running,
+        "the successor must stay Running"
+    );
+    assert!(
+        matches!(state.recovery, crate::state::RecoveryState::Idle),
+        "the successor must not inherit the stale generation's recovery schedule"
+    );
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[tokio::test]
+async fn own_generation_failure_still_records_and_schedules_recovery() {
+    // The positive face of the same gate: a failure on the CURRENT
+    // generation proves ownership and must still record the failure and
+    // schedule recovery — the gate may not silently swallow real faults.
+    let path = temp_config_path();
+    let store = MCPStore::setup(Some(&path)).unwrap();
+    store.add_service("svc", stdio_config()).await.unwrap();
+    let instance_id = store_instance_id("svc");
+    let pool = &store.kernel.execution.pool;
+    running_state(&store, instance_id);
+
+    pool.add(instance_id, "svc", stdio_config()).await;
+    let current = pool.connection_opt(instance_id).await.expect("current gen");
+
+    let error = crate::error::Error::new(
+        crate::error::FailureCode::ConnectionClosed,
+        "dispatch transport died",
+    );
+    let result = store
+        .kernel
+        .execution
+        .finish_tool_execution(
+            &store,
+            impaired_failure_context(&store, instance_id),
+            Err(error),
+            Some(&current),
+        )
+        .await;
+    assert!(result.is_err());
+
+    let state = store.kernel.control.state.get(instance_id).await.unwrap().unwrap();
+    // The retry ladder may land on Waiting or (attempts exhausted) Exhausted;
+    // either proves record_failure ran. Idle would mean the owned failure was
+    // swallowed.
+    assert_ne!(
+        state.recovery,
+        crate::state::RecoveryState::Idle,
+        "an owned failure must move recovery accounting: {:?}",
+        state.recovery
+    );
 
     std::fs::remove_file(&path).ok();
 }

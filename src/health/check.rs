@@ -172,6 +172,10 @@ impl MCPStore {
         }
 
         if let Some(supervisor) = self.kernel.execution.supervisor.get() {
+            // Ownership proof: the observation may only land while the
+            // generation snapshotted before the probe is still the pool's
+            // entry.
+            let probed = supervisor.probe_generation(instance_id).await;
             supervisor
                 .observe_and_commit(
                     instance_id,
@@ -181,6 +185,7 @@ impl MCPStore {
                         succeeded: ok,
                         latency_ms,
                     },
+                    probed.as_ref(),
                 )
                 .await;
             return self
