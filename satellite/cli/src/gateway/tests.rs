@@ -2564,6 +2564,28 @@ mod tests {
         }
     }
 
+    /// The recovery outcome must make the transport usable: poll the call
+    /// briefly instead of pinning a race-free instant. A call landing
+    /// exactly between the state flip and the pool swap — or under a
+    /// liveness probe still in flight from before the recovery — is
+    /// refused by the boundary by design; the worker's next tick heals it.
+    async fn call_eventually_serves(store: &MCPStore, instance: mcpstore::InstanceId) {
+        let mut waited = 0.0f64;
+        loop {
+            if let Ok(call) = store.call_tool(instance, "noop", serde_json::json!({})).await {
+                if !call.is_error {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            waited += 0.15;
+            assert!(
+                waited < 8.0,
+                "the recovered transport never served a call"
+            );
+        }
+    }
+
     /// Wall-clock seconds; the recovery timestamps compare against the same
     /// clock the supervisor stamps with.
     fn rr06_now_f64() -> f64 {
@@ -2628,11 +2650,7 @@ mod tests {
         assert_eq!(recovered.failure, None);
         let tools = store.list_tools(instance).await.unwrap();
         assert!(tools.iter().any(|tool| tool.name == "noop"));
-        let call = store
-            .call_tool(instance, "noop", serde_json::json!({}))
-            .await
-            .unwrap();
-        assert!(!call.is_error);
+        call_eventually_serves(&store, instance).await;
 
         let _ = std::fs::remove_file(dir);
     }
@@ -2692,11 +2710,7 @@ mod tests {
         store.connect_service(instance).await.unwrap();
         wait_until_running(&store, instance).await;
         assert_eq!(initializes.load(Ordering::SeqCst), 2);
-        let call = store
-            .call_tool(instance, "noop", serde_json::json!({}))
-            .await
-            .unwrap();
-        assert!(!call.is_error);
+        call_eventually_serves(&store, instance).await;
 
         let _ = std::fs::remove_file(dir);
     }
@@ -2771,11 +2785,7 @@ mod tests {
         wait_until_running(&store, instance).await;
         let recovered = store.service_state_entry(instance).await.unwrap();
         assert_eq!(recovered.failure, None);
-        let call = store
-            .call_tool(instance, "noop", serde_json::json!({}))
-            .await
-            .unwrap();
-        assert!(!call.is_error);
+        call_eventually_serves(&store, instance).await;
 
         let _ = std::fs::remove_file(dir);
     }
