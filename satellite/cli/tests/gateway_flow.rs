@@ -7255,3 +7255,403 @@ async fn gateway_publish_reuses_the_proxy_that_just_became_ready_inner() -> Test
     }
     Ok(())
 }
+
+// ===== RR-07 · same-mount tool names keep routing to their instances =====
+
+fn identity_fixture_script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/identity_serial_mcp_server.py")
+        .canonicalize()
+        .expect("failed to resolve identity fixture server path")
+}
+
+/// Add args for the identity fixture: one stdio service whose single tool
+/// (`whoami`, set per instance via `TOOL_NAME`) answers with its
+/// `SCOPE_TAG` + pid, so two instances of the same service name under two
+/// scopes answer with distinguishable identities.
+fn identity_add_args(
+    config_path: &Path,
+    service_name: &str,
+    scope_tag: &str,
+    extra_env: &[(&str, String)],
+) -> Vec<String> {
+    let pythonpath = format!(
+        "{}:{}",
+        repo_root().join("satellite/python").display(),
+        repo_root().join("satellite/cli/tests/fixtures").display()
+    );
+    let mut args = vec![
+        "add".to_string(),
+        service_name.to_string(),
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+        "--transport".to_string(),
+        "stdio".to_string(),
+        "--env".to_string(),
+        format!("PYTHONPATH={pythonpath}"),
+        "--env".to_string(),
+        format!("SCOPE_TAG={scope_tag}"),
+        "--env".to_string(),
+        "TOOL_NAME=whoami".to_string(),
+    ];
+    for (key, value) in extra_env {
+        args.push("--env".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    args.push("--".to_string());
+    args.push("python3".to_string());
+    args.push(identity_fixture_script().display().to_string());
+    args
+}
+
+fn identity_add_agent_args(
+    config_path: &Path,
+    service_name: &str,
+    agent_id: &str,
+    scope_tag: &str,
+) -> Vec<String> {
+    let mut args = identity_add_args(config_path, service_name, scope_tag, &[]);
+    args.splice(
+        2..2,
+        [
+            "--scope".to_string(),
+            "agent".to_string(),
+            "--agent".to_string(),
+            agent_id.to_string(),
+        ],
+    );
+    args
+}
+
+/// Management-plane write through the daemon's existing HTTP API. Returns
+/// (status, body) so assertions can require success explicitly.
+async fn daemon_write_json(
+    core_url: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(reqwest::StatusCode, String), Box<dyn std::error::Error>> {
+    let client = reqwest::Client::new();
+    let url = format!("{core_url}{path}");
+    let request = match (method, body) {
+        ("PUT", Some(body)) => client.put(&url).json(&body),
+        ("POST", Some(body)) => client.post(&url).json(&body),
+        ("POST", None) => client.post(&url),
+        ("DELETE", _) => client.delete(&url),
+        _ => return Err(format!("unsupported management write: {method} {path}").into()),
+    };
+    let response = request.send().await?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    Ok((status, text))
+}
+
+/// Call a tool and read the identity JSON the fixture echoed. `Ok(identity)`
+/// means the call routed somewhere; `Err(message)` carries the gateway's
+/// refusal text (unknown tool etc.) for step assertions.
+async fn call_identity(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    tool: &str,
+) -> Result<(String, i64), String> {
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new(tool.to_string())
+                .with_arguments(call_args(serde_json::json!({"payload": "ident"}))),
+        )
+        .await;
+    match result {
+        Ok(result) => {
+            let text = result
+                .content
+                .first()
+                .and_then(ContentBlock::as_text)
+                .map(|text| text.text.clone())
+                .unwrap_or_default();
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| format!("identity payload was not JSON: {error}: {text}"))?;
+            let scope = value
+                .get("scope")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("identity payload has no scope: {text}"))?
+                .to_string();
+            let pid = value
+                .get("pid")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or_else(|| format!("identity payload has no pid: {text}"))?;
+            Ok((scope, pid))
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn step_stamp(label: &str) {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    eprintln!("[RR07] {nanos}ms {label}");
+}
+
+/// RR-07 T06: one client per mount (generic store `/mcp` + wired agent
+/// `/mcp/claude`), both serving the same-named service `ident` whose
+/// `whoami` tool echoes its instance identity. Walk the lifecycle —
+/// connect, list, call, rename (service and tool level), disable, restore,
+/// unbind — and after each convergence step verify the client's listed
+/// names, the identity a call answers with, and that the sibling scope's
+/// surface stays untouched. Management operations go through the daemon's
+/// existing HTTP API; a management-side projection never stands in for a
+/// client read. Concurrent reads after the final revocation must never
+/// resurrect the revoked binding.
+#[tokio::test]
+async fn gateway_lifecycle_steps_keep_client_names_routed_to_their_instances() -> TestResult {
+    run_test_with_timeout(
+        "gateway_lifecycle_steps_keep_client_names_routed_to_their_instances",
+        gateway_lifecycle_steps_keep_client_names_routed_to_their_instances_inner(),
+    )
+    .await
+}
+
+async fn gateway_lifecycle_steps_keep_client_names_routed_to_their_instances_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+
+    assert_success(
+        &run_cli(&identity_add_args(&config_path, "ident", "store-ident", &[])),
+        "add store ident",
+    );
+    assert_success(
+        &run_cli(&identity_add_agent_args(&config_path, "ident", "claude", "agent-ident")),
+        "add agent ident",
+    );
+
+    let store_args = vec![
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ];
+    let daemon = TestDaemon::start(&store_args).await?;
+
+    let ledger = serde_json::json!({
+        "entries": [{ "client_id": "claude", "applied_at_unix_ms": 0 }]
+    });
+    std::fs::write(
+        temp_dir.join("gateway-wired.json"),
+        serde_json::to_vec_pretty(&ledger)?,
+    )?;
+
+    let gateway_child = spawn_gateway(&daemon, &[]).await?;
+    let core_url = daemon.core_url();
+    let store_url = format!("http://127.0.0.1:{}/mcp", gateway_child.port);
+    let agent_url = format!("http://127.0.0.1:{}/mcp/claude", gateway_child.port);
+    let store_client = match connect_http_client(&store_url).await {
+        Ok(client) => client,
+        Err(error) => {
+            let stderr_output = gateway_child.shutdown().await;
+            return Err(format!(
+                "store mount handshake failed: {error}; stderr:\n{stderr_output}"
+            )
+            .into());
+        }
+    };
+    let agent_client = match connect_http_client(&agent_url).await {
+        Ok(client) => client,
+        Err(error) => {
+            let stderr_output = gateway_child.shutdown().await;
+            return Err(format!(
+                "agent mount handshake failed: {error}; stderr:\n{stderr_output}"
+            )
+            .into());
+        }
+    };
+
+    // ---- connect + list: each mount publishes exactly its own whoami ----
+    step_stamp("connect store ident");
+    daemon.connect_service("ident", "scope=store").await?;
+    let tools = wait_for_mount_tools(&store_client, &["whoami".to_string()], 15).await?;
+    assert_eq!(tools, vec!["whoami".to_string()], "store mount must list whoami");
+    step_stamp("connect agent ident");
+    daemon
+        .connect_service("ident", "scope=agent&agent_id=claude")
+        .await?;
+    let tools = wait_for_mount_tools(&agent_client, &["whoami".to_string()], 15).await?;
+    assert_eq!(tools, vec!["whoami".to_string()], "agent mount must list whoami");
+
+    // ---- call: same exposed name, two distinguishable identities ----
+    let (store_scope, store_pid) = call_identity(&store_client, "whoami")
+        .await
+        .map_err(|message| format!("store whoami call failed: {message}"))?;
+    assert_eq!(store_scope, "store-ident", "store mount call must answer the store instance");
+    let (agent_scope, agent_pid) = call_identity(&agent_client, "whoami")
+        .await
+        .map_err(|message| format!("agent whoami call failed: {message}"))?;
+    assert_eq!(agent_scope, "agent-ident", "agent mount call must answer the agent instance");
+    assert_ne!(store_pid, agent_pid, "the two mounts must serve distinct fixture processes");
+    step_stamp("identity calls routed to distinct instances");
+
+    // ---- service-level rename: the bare single-service mount keeps listing
+    // whoami; the projection replaces the service name for prefixed surfaces
+    // only. Calls must still route to the store instance; the sibling mount
+    // must not move. ----
+    let (status, body) = daemon_write_json(
+        &core_url,
+        "PUT",
+        "/services/ident/service_route?scope=store",
+        Some(serde_json::json!({ "display_name": "ident-renamed" })),
+    )
+    .await?;
+    assert!(
+        status.is_success(),
+        "service route rename rejected: {status} {body}"
+    );
+    step_stamp("service-level rename applied");
+    let tools = wait_for_mount_tools(&store_client, &["whoami".to_string()], 15).await?;
+    assert_eq!(
+        tools,
+        vec!["whoami".to_string()],
+        "a bare-name single-service mount keeps its tool name through a service-level rename"
+    );
+    let (scope, _) = call_identity(&store_client, "whoami")
+        .await
+        .map_err(|message| format!("post-rename whoami call failed: {message}"))?;
+    assert_eq!(scope, "store-ident", "rename must not move the route");
+    let tools = mount_tool_names(&agent_client).await?;
+    assert_eq!(tools, vec!["whoami".to_string()], "sibling mount must be untouched by the rename");
+
+    // ---- tool-level rename: the exposed name changes client-visibly ----
+    let (status, body) = daemon_write_json(
+        &core_url,
+        "PUT",
+        "/services/ident/tool_routes/whoami?scope=store",
+        Some(serde_json::json!({ "display_name": "whoami-renamed" })),
+    )
+    .await?;
+    assert!(
+        status.is_success(),
+        "tool route rename rejected: {status} {body}"
+    );
+    step_stamp("tool-level rename applied");
+    let tools = wait_for_mount_tools(&store_client, &["whoami-renamed".to_string()], 15).await?;
+    assert_eq!(
+        tools,
+        vec!["whoami-renamed".to_string()],
+        "tool-level rename must replace the exposed name in the client's list"
+    );
+    let refusal = call_identity(&store_client, "whoami").await;
+    let message = refusal.expect_err("the old name must stop serving calls after the rename");
+    assert!(
+        message.contains("Unknown tool"),
+        "the old name must be refused as unknown after the rename, got: {message}"
+    );
+    let (scope, _) = call_identity(&store_client, "whoami-renamed")
+        .await
+        .map_err(|message| format!("renamed tool call failed: {message}"))?;
+    assert_eq!(scope, "store-ident", "the renamed name must route to the same instance");
+    let tools = mount_tool_names(&agent_client).await?;
+    assert_eq!(tools, vec!["whoami".to_string()], "sibling mount must keep its own name");
+
+    // ---- disable: the service drops out of the mount client-visibly ----
+    let (status, body) = daemon_write_json(
+        &core_url,
+        "PUT",
+        "/services/ident/service_route?scope=store",
+        Some(serde_json::json!({ "enabled": false })),
+    )
+    .await?;
+    assert!(status.is_success(), "disable rejected: {status} {body}");
+    step_stamp("disable applied");
+    let tools = wait_for_mount_tools(&store_client, &[], 15).await?;
+    assert_eq!(tools, Vec::<String>::new(), "disabled service must vanish from the mount");
+    let refusal = call_identity(&store_client, "whoami-renamed").await;
+    let message = refusal.expect_err("a disabled service's tool must not serve calls");
+    assert!(
+        message.contains("Unknown tool"),
+        "the disabled tool must be refused as unknown, got: {message}"
+    );
+    let (scope, _) = call_identity(&agent_client, "whoami")
+        .await
+        .map_err(|message| format!("agent call during store disable failed: {message}"))?;
+    assert_eq!(scope, "agent-ident", "sibling mount must keep serving through the disable");
+
+    // ---- restore: the rename survives the disable/enable round trip ----
+    let (status, body) = daemon_write_json(
+        &core_url,
+        "PUT",
+        "/services/ident/service_route?scope=store",
+        Some(serde_json::json!({ "enabled": true })),
+    )
+    .await?;
+    assert!(status.is_success(), "restore rejected: {status} {body}");
+    step_stamp("restore applied");
+    let tools = wait_for_mount_tools(&store_client, &["whoami-renamed".to_string()], 15).await?;
+    assert_eq!(
+        tools,
+        vec!["whoami-renamed".to_string()],
+        "restore must bring the service back with its tool-level rename intact"
+    );
+    let (scope, _) = call_identity(&store_client, "whoami-renamed")
+        .await
+        .map_err(|message| format!("post-restore call failed: {message}"))?;
+    assert_eq!(scope, "store-ident", "post-restore calls must route to the store instance");
+
+    // ---- unbind: the store binding dies; the agent binding survives ----
+    let (status, body) = daemon_write_json(
+        &core_url,
+        "DELETE",
+        "/services/ident/scopes/store",
+        None,
+    )
+    .await?;
+    assert!(status.is_success(), "unbind rejected: {status} {body}");
+    step_stamp("unbind applied");
+    let tools = wait_for_mount_tools(&store_client, &[], 20).await?;
+    assert_eq!(tools, Vec::<String>::new(), "unbind must empty the store mount");
+
+    // Concurrent reads after revocation: neither the revoked name nor the
+    // revoked binding may come back, whatever the refresh interleaving.
+    // Each hammer asserts its expected outcome internally; a returned Err is
+    // a resurrection (a call got answered, a list came back non-empty, or a
+    // transport error).
+    let mut hammers: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>>>>> =
+        Vec::new();
+    for _ in 0..8 {
+        let client = &store_client;
+        hammers.push(Box::pin(async move {
+            match call_identity(client, "whoami-renamed").await {
+                Err(message) => {
+                    assert!(
+                        message.contains("Unknown tool"),
+                        "post-unbind concurrent calls must stay refused as unknown, got: {message}"
+                    );
+                    Ok("refused".to_string())
+                }
+                Ok(identity) => Err(format!("call answered: {identity:?}")),
+            }
+        }));
+    }
+    for _ in 0..8 {
+        let client = &store_client;
+        hammers.push(Box::pin(async move {
+            match mount_tool_names(client).await {
+                Ok(names) if names.is_empty() => Ok("empty".to_string()),
+                Ok(names) => Err(format!("listed non-empty after unbind: {names:?}")),
+                Err(error) => Err(error.to_string()),
+            }
+        }));
+    }
+    let outcomes = futures_util::future::join_all(hammers).await;
+    for outcome in outcomes {
+        if let Err(message) = outcome {
+            panic!("post-unbind concurrent read resurrected the binding: {message}");
+        }
+    }
+    let (scope, _) = call_identity(&agent_client, "whoami")
+        .await
+        .map_err(|message| format!("agent call after store unbind failed: {message}"))?;
+    assert_eq!(scope, "agent-ident", "the agent binding must survive the store unbind");
+    let tools = mount_tool_names(&agent_client).await?;
+    assert_eq!(tools, vec!["whoami".to_string()], "agent mount keeps its own tool");
+
+    store_client.cancel().await?;
+    agent_client.cancel().await?;
+    let _ = gateway_child.shutdown().await;
+    Ok(())
+}
