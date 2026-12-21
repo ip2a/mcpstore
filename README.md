@@ -33,7 +33,7 @@
 </p>
 
 <p align="center">
-  <img src="./docs/assets/images/app-tools.png" width="100%" alt="mcpstore tools panel">
+  <img src="./docs/assets/images/overview-home.png" width="100%" alt="mcpstore control plane: services, scopes, agents, gateway, and usage insights">
 </p>
 
 ## Why mcpstore
@@ -48,6 +48,27 @@ mcpstore is a Rust control plane that breaks those couplings:
 - **Shell-native pipelines.** `mcpstore fs` publishes a scope as a directory of executable tools: `./search` to find one, `--help` to read its manual, pipes to compose calls.
 
 Under the hood it keeps a Kubernetes-style control plane / data plane split, so a resource-constrained host can attach only the data plane and call already-shared MCP services with zero local maintenance.
+
+## See it in action
+
+**Curate what your agent sees.** This tool arrived from an MCP server as `deleteMethod` with a paragraph-long description (left). Rename it, rewrite the description, or switch it off — from then on it answers to whatever you call it (right):
+
+<p align="center">
+  <img src="docs/assets/images/tool-edit-before.png" width="49%" alt="a tool exactly as the MCP server shipped it">
+  <img src="docs/assets/images/tool-edit-renamed.png" width="49%" alt="the same tool after being renamed and rewritten">
+</p>
+
+Call it by the name you gave it — the gateway maps your name back to the real tool at every entry point, and every call is traced end to end:
+
+<p align="center">
+  <img src="docs/assets/images/gateway-name-mapping.png" width="100%" alt="gateway trace showing an agent calling a renamed tool and the name being mapped back to the real one">
+</p>
+
+**Publish a scope as plain files.** One command turns a scope into a browsable directory of executable tools for scripts and agents:
+
+<p align="center">
+  <img src="docs/assets/images/mcpfs-published-directory.png" width="100%" alt="a scope published as a browsable directory of executable tools">
+</p>
 
 ## Quick Start
 

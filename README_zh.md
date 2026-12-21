@@ -33,7 +33,7 @@
 </p>
 
 <p align="center">
-  <img src="./docs/assets/images/app-tools.png" width="100%" alt="mcpstore 工具面板">
+  <img src="./docs/assets/images/overview-home.png" width="100%" alt="mcpstore 控制面：服务、作用域、agent、网关与用量洞察">
 </p>
 
 ## 为什么使用 mcpstore
@@ -48,6 +48,27 @@ mcpstore 用 Rust 做了一个控制面，把这三层耦合拆开：
 - **脚本原生管线。** `mcpstore fs` 把 scope 发布成可执行工具的目录：`./search` 查找、`--help` 读手册、管道组合调用。
 
 底层保持 Kubernetes 风格的控制面 / 数据面分离，资源受限的机器可以只挂数据面，免维护调用已共享的 MCP。
+
+## 看看实际效果
+
+**策展你的 agent 看到的世界。** 这个工具刚从 MCP 服务器到达时叫 `deleteMethod`，还附一段长篇说明（左图）。在应用里改名、改描述、或者直接关掉——从这以后它只认你给的名字（右图）：
+
+<p align="center">
+  <img src="docs/assets/images/tool-edit-before.png" width="49%" alt="MCP 服务器给的工具原样">
+  <img src="docs/assets/images/tool-edit-renamed.png" width="49%" alt="改名改写后的同一个工具">
+</p>
+
+然后用你起的名字调用它——网关在所有入口把你的名字映射回真实工具，每次调用都有端到端轨迹：
+
+<p align="center">
+  <img src="docs/assets/images/gateway-name-mapping.png" width="100%" alt="网关轨迹：agent 用改名后的工具调用，名字被映射回真实工具">
+</p>
+
+**把 scope 发布成普通文件。** 一条命令把作用域变成可浏览的可执行工具目录，供脚本和 agent 使用：
+
+<p align="center">
+  <img src="docs/assets/images/mcpfs-published-directory.png" width="100%" alt="scope 发布成的可执行工具目录">
+</p>
 
 ## 快速开始
 
