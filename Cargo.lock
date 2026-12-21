@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "mcpstore"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "mcpstore_python"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "mcpstore",
  "pyo3",

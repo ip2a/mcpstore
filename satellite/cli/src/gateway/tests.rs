@@ -2587,7 +2587,11 @@ mod tests {
     }
 
     /// Wall-clock seconds; the recovery timestamps compare against the same
-    /// clock the supervisor stamps with.
+    /// clock the supervisor stamps with. Use it to freeze a timestamp BEFORE
+    /// the action under test, never to check "is the schedule still in the
+    /// future" — a loaded CI runner can observe the state long after the
+    /// first backoff has already elapsed, and then the wall-clock comparison
+    /// fails even though the supervisor scheduled correctly.
     fn rr06_now_f64() -> f64 {
         std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -2608,6 +2612,7 @@ mod tests {
         // The upstream stops responding; accelerate the first observation
         // through the real check path (the worker ticker would also record
         // it, the explicit check only makes the probe deterministic).
+        let outage_began_at = rr06_now_f64();
         down.store(true, Ordering::SeqCst);
         store.health_check(instance).await.unwrap();
         let mut waited = 0.0f64;
@@ -2632,7 +2637,9 @@ mod tests {
             } => (retry_at, hard_deadline),
             other => panic!("expected waiting recovery, got {other:?}"),
         };
-        assert!(retry_at > rr06_now_f64());
+        // retry_at is stamped after the outage began (with a non-negative
+        // delay), so this holds no matter how long the poll took to observe.
+        assert!(retry_at > outage_began_at);
         assert!(hard_deadline > retry_at);
         let failure = failed.failure.expect("the outage cause must be queryable");
         assert_eq!(
@@ -2728,6 +2735,7 @@ mod tests {
         store.connect_service(instance).await.unwrap();
 
         // The upstream stops responding; the outage schedules a retryable wait.
+        let outage_began_at = rr06_now_f64();
         down.store(true, Ordering::SeqCst);
         store.health_check(instance).await.unwrap();
         let mut waited = 0.0f64;
@@ -2746,7 +2754,9 @@ mod tests {
         let waiting = store.service_state_entry(instance).await.unwrap();
         match waiting.recovery {
             mcpstore::state::RecoveryState::Waiting { attempt: 1, retry_at, hard_deadline } => {
-                assert!(retry_at > rr06_now_f64());
+                // Same freeze-before-trigger comparison as the outage test:
+                // the observation may land long after the first backoff.
+                assert!(retry_at > outage_began_at);
                 assert!(hard_deadline > retry_at, "the budget must outlive the retry");
             }
             other => panic!("expected a waiting recovery, got {other:?}"),

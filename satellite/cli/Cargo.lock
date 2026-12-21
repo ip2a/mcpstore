@@ -1919,7 +1919,7 @@ dependencies = [
 
 [[package]]
 name = "mcpstore"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1960,7 +1960,7 @@ dependencies = [
 
 [[package]]
 name = "mcpstore-cli"
-version = "2.3.4"
+version = "2.3.7"
 dependencies = [
  "async-trait",
  "axum",
