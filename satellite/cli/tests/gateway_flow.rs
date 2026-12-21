@@ -6268,8 +6268,8 @@ async fn gateway_fs_catalog_degrades_around_a_dead_scope_member_and_narrowed_mou
 }
 
 /// A scope with an instance that cannot be listed still serves a catalog: the
-/// dead member is named in `degraded`, absent from `services` and its entries
-/// are gone. A mount narrowed to one instance describes nothing, and runs
+/// dead member is named in `degraded` per category (service, kind), absent
+/// from `services` and its entries are gone. A mount narrowed to one instance describes nothing, and runs
 /// nothing of a scope's directory either.
 async fn gateway_fs_catalog_degrades_around_a_dead_scope_member_and_narrowed_mounts_inner()
 -> TestResult {
@@ -6304,13 +6304,29 @@ async fn gateway_fs_catalog_degrades_around_a_dead_scope_member_and_narrowed_mou
     let (status, catalog) =
         fs_catalog(&format!("http://127.0.0.1:{}/mcp", scope_child.port), None).await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(catalog["degraded"], serde_json::json!(["dead"]));
-    let services = catalog["services"]
-        .as_array()
-        .expect("services array");
+    // Degraded entries are (service, category) pairs: the dead member
+    // degrades each catalog category it would have contributed to.
+    assert_eq!(
+        catalog["degraded"],
+        serde_json::json!([
+            ["dead", "prompt"],
+            ["dead", "resource"],
+            ["dead", "resource template"],
+        ])
+    );
+    // The degraded member stays in `services` (degradation only strips its
+    // entries), but it contributes nothing to the directory itself.
     assert!(
-        !services.iter().any(|service| service == "dead"),
-        "a degraded service keeps no directory: {catalog}"
+        catalog["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .all(|item| !item["display_services"]
+                .as_array()
+                .expect("display_services")
+                .iter()
+                .any(|service| service == "dead")),
+        "a degraded service contributes no entries: {catalog}"
     );
     assert!(
         !catalog.to_string().contains("definitely-not-a-real-binary"),

@@ -8436,7 +8436,7 @@ async fn commit_rollback_abandons_once_a_newer_attempt_owns_the_instance() {
         .collect();
     assert_eq!(
         successor_names.len(),
-        10,
+        13,
         "the successor must own the full fixture surface: {successor_names:?}"
     );
     assert!(
@@ -13583,6 +13583,11 @@ mod scoped_contract {
         // reset-recovery sequence from the round-5 fault log), then attack
         // it with a stale unbind whose premise still names the pre-identity
         // generation 0.
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
         store.remove_service("svc").await.unwrap();
         wait_queue_drained(&store, 8).await;
         store
@@ -16377,6 +16382,17 @@ mod scoped_contract {
     async fn dashi_ab_beta_native_seed() {
         let _guard = super::shared_store_test_guard().lock().await;
         let (a, path, _) = r6_setup("seed").await;
+        a.remove_service_scope("svc", &ScopeRef::Store)
+            .await
+            .unwrap();
+        a.remove_service_scope(
+            "svc",
+            &ScopeRef::Agent {
+                agent_id: "agent-1".to_string(),
+            },
+        )
+        .await
+        .unwrap();
         a.remove_service("svc").await.unwrap();
         a.add_service("svc", native_config(ScopeDeclarations::store_only()))
             .await
@@ -19414,6 +19430,10 @@ mod connect_boundary_adoptions {
                 "deletedinst",
                 execution_stdio_config_with_pid(&dir.join("pid"), &[]),
             )
+            .await
+            .unwrap();
+        store
+            .remove_service_scope("deletedinst", &ScopeRef::Store)
             .await
             .unwrap();
         store.remove_service("deletedinst").await.unwrap();
