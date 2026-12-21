@@ -20,15 +20,61 @@ use super::transport::build_tool_bindings;
 use super::*;
 use serde_json::json;
 
+/// The HTTP request parts rmcp clones into the message extensions: axum
+/// middleware inject context there, not on the message extensions directly.
+fn gateway_http_parts(
+    context: &rmcp::service::RequestContext<rmcp::RoleServer>,
+) -> Option<&axum::http::request::Parts> {
+    context.extensions.get::<axum::http::request::Parts>()
+}
+
 fn gateway_frame_call_id(
     context: &rmcp::service::RequestContext<rmcp::RoleServer>,
 ) -> Option<String> {
-    context
-        .extensions
-        .get::<axum::http::request::Parts>()?
+    gateway_http_parts(context)?
         .extensions
         .get::<super::transport::GatewayFrameCallId>()
         .map(|id| id.0.clone())
+}
+
+/// String form of a JSON-RPC request id, matching how the router's
+/// cancellation interceptor serializes the id from a raw notification body.
+fn gateway_request_id_key(id: &rmcp::model::RequestId) -> String {
+    serde_json::to_string(&id.clone().into_json_value()).unwrap_or_default()
+}
+
+/// Unregister one in-flight call on every exit — including a dropped
+/// future — but only while the entry still belongs to this call's
+/// registration generation. A concurrent duplicate shares the key without
+/// owning it, so a finishing first call must not strip a later call's
+/// cancellation (and under the first-wins contract the duplicate never
+/// holds the key at all).
+struct ClientCancellationGuard {
+    registry: Arc<
+        std::sync::Mutex<
+            HashMap<String, (tokio::sync::watch::Sender<bool>, u64)>,
+        >,
+    >,
+    key: String,
+    generation: Option<u64>,
+}
+
+impl Drop for ClientCancellationGuard {
+    fn drop(&mut self) {
+        let Some(generation) = self.generation else {
+            return;
+        };
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if registry
+            .get(&self.key)
+            .is_some_and(|(_, owner)| *owner == generation)
+        {
+            registry.remove(&self.key);
+        }
+    }
 }
 
 impl GatewayServer {
@@ -177,6 +223,12 @@ impl GatewayServer {
             management,
             caller,
             call_log,
+            tool_call_budget: super::tools::GATEWAY_TOOL_CALL_BUDGET,
+            routing_probe_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancellation_generation: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
         })
     }
 
@@ -618,6 +670,29 @@ impl ServerHandler for GatewayServer {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> impl std::future::Future<Output = Result<CallToolResponse, ErrorData>> + '_ {
         let frame_call_id = gateway_frame_call_id(&context);
+        // Correlation key for a client cancelled notification. rmcp's
+        // stateless serving drops those POSTs before any handler runs, so the
+        // router intercepts them and signals this id's watch channel. The
+        // bare JSON-RPC id is NOT globally unique — two concurrent sessions
+        // routinely run the same id — so the registry is scoped by the
+        // client's session marker (injected by the cancellation interceptor
+        // from the same `Mcp-Session-Id` header the cancel POST carries).
+        // A headless POST declares no scope: no notification can ever be
+        // attributed to it, so it gets no key and is not cancellable.
+        let session_scope = gateway_http_parts(&context)
+            .and_then(|parts| {
+                parts
+                    .extensions
+                    .get::<super::transport::GatewayClientSessionMarker>()
+            })
+            .and_then(|marker| marker.0.clone());
+        let request_id_key = session_scope.map(|session_scope| {
+            format!(
+                "{}\u{1}{}",
+                session_scope,
+                gateway_request_id_key(&context.id)
+            )
+        });
         let tool_name = request.name.as_ref().to_string();
         let is_session_state_tool = self
             .management
@@ -754,95 +829,219 @@ impl ServerHandler for GatewayServer {
                 arguments,
                 default_session_key.as_deref(),
             );
+            // ONE deadline for the whole logical call: catalog refresh,
+            // routing and the dispatched execution all spend the same budget —
+            // each phase gets what the phases before it left, none resets it.
+            let deadline = tokio::time::Instant::now() + self.tool_call_budget;
+            let remaining_budget = move || {
+                deadline.saturating_duration_since(tokio::time::Instant::now())
+            };
+            // Register the call so a cancelled notification can reach it —
+            // only ever under a session scope. First in-flight wins per
+            // key: a JSON-RPC id carries no disambiguation across
+            // concurrent requests, so a concurrent duplicate must not take
+            // over the key — it would let this call's cancel abandon the
+            // wrong request. The duplicate runs to natural completion and
+            // is not cancellable. A headless call (no key at all) is not
+            // cancellable either: a notification without a session header
+            // names no attributable sender. The guard unregisters on every
+            // exit, but only while the entry still belongs to this
+            // generation.
+            let (cancellation_tx, client_cancelled_rx) = tokio::sync::watch::channel(false);
+            let generation = self
+                .cancellation_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let registered = match request_id_key.as_ref() {
+                None => None,
+                Some(key) => {
+                    let mut registry = self
+                        .in_flight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if registry.contains_key(key) {
+                        None
+                    } else {
+                        registry.insert(key.clone(), (cancellation_tx, generation));
+                        Some(generation)
+                    }
+                }
+            };
+            let client_cancelled_rx = registered.map(|_| client_cancelled_rx);
+            let _in_flight_guard = request_id_key.map(|key| ClientCancellationGuard {
+                registry: Arc::clone(&self.in_flight),
+                key,
+                generation: registered,
+            });
             // A call naming its own business session key sees a different tool
             // surface than the mount snapshot: resolve live. Otherwise resolve
             // against the mount snapshot; a miss refreshes the snapshot once
             // (override renames and new tools apply on the next call without
             // waiting for an event).
-            let binding = if session_key.as_deref() != self.session_key.as_deref() {
-                match self.catalog.fresh_bindings(session_key.as_deref()).await {
-                    Ok(mut bindings) => bindings.remove(tool_name.as_str()).ok_or_else(|| {
-                        super::tools::unknown_tool_error(&tool_name, self.instance_id.is_some())
-                    })?,
-                    Err(error) => return Err(ErrorData::internal_error(error.to_string(), None)),
+            let resolution = async {
+                // Probe seam: the routing segment's own spend, injected by
+                // tests so budget attribution and the ledger can be observed
+                // dynamically instead of assumed static.
+                let routing_probe_delay = std::time::Duration::from_millis(
+                    self.routing_probe_delay_ms.load(std::sync::atomic::Ordering::SeqCst),
+                );
+                if !routing_probe_delay.is_zero() {
+                    tokio::time::sleep(routing_probe_delay).await;
                 }
-            } else {
-                let snapshot = self.catalog.ensure().await;
-                match snapshot.bindings.get(tool_name.as_str()) {
-                    Some(binding) => binding.clone(),
-                    None => {
-                        self.catalog.invalidate();
-                        let snapshot = self.catalog.ensure().await;
-                        snapshot
-                            .bindings
-                            .get(tool_name.as_str())
-                            .cloned()
-                            .ok_or_else(|| {
-                                super::tools::unknown_tool_error(
-                                    &tool_name,
-                                    self.instance_id.is_some(),
-                                )
-                            })?
+                if session_key.as_deref() != self.session_key.as_deref() {
+                    match self.catalog.fresh_bindings(session_key.as_deref()).await {
+                        Ok(mut bindings) => bindings.remove(tool_name.as_str()).ok_or_else(|| {
+                            super::tools::unknown_tool_error(&tool_name, self.instance_id.is_some())
+                        }),
+                        Err(error) => Err(ErrorData::internal_error(error.to_string(), None)),
+                    }
+                } else {
+                    let snapshot = self.catalog.ensure().await;
+                    match snapshot.bindings.get(tool_name.as_str()) {
+                        Some(binding) => Ok(binding.clone()),
+                        None => {
+                            self.catalog.invalidate();
+                            let snapshot = self.catalog.ensure().await;
+                            snapshot
+                                .bindings
+                                .get(tool_name.as_str())
+                                .cloned()
+                                .ok_or_else(|| {
+                                    super::tools::unknown_tool_error(
+                                        &tool_name,
+                                        self.instance_id.is_some(),
+                                    )
+                                })
+                        }
                     }
                 }
             };
-            let route = binding.pick_route().clone();
-            call.record.instance_id = Some(route.instance_id);
-            call.record.service_name = route.service_name.clone();
-            call.record.upstream_name = Some(route.tool_name.clone());
-            call.record.namespace_applied = route.namespace_applied;
-            call.record.name_mapped = route.name_mapped;
-            call.record.routing_ms = Some(call.started.elapsed().as_millis() as u64);
-            call.publish();
-            call.set_phase(super::GatewayCallPhase::CallingUpstream);
-            let mut execution_options =
-                McpExecutionOptions::default().with_call_trace(Arc::clone(&call.trace));
-            if let Some(caller) = self.caller.clone() {
-                execution_options = execution_options.with_caller(caller);
-            }
-            if let Some(session_key) = session_key.as_deref() {
-                execution_options = execution_options.with_session_key(session_key);
-            }
-            let response: Result<CallToolResponse, ErrorData> =
-                tokio::time::timeout(super::tools::GATEWAY_TOOL_CALL_BUDGET, async {
-                    let execution = match store
-                        .start_tool_execution(
-                            route.instance_id,
-                            &route.tool_name,
-                            args,
-                            meta.clone(),
-                            execution_options,
-                        )
-                        .await
-                    {
-                        Ok(execution) => execution,
-                        Err(error) => return Ok(llm_error_result(&error)),
-                    };
-                    let result = match execution.wait().await {
-                        Ok(McpToolExecution::Immediate { result }) => result,
-                        Ok(McpToolExecution::Task { .. }) => {
-                            return Ok(llm_error_result(&mcpstore::Error::new(
-                                mcpstore::error::FailureCode::ToolFailed,
-                                "gateway tool call unexpectedly returned a task",
-                            )));
-                        }
-                        Err(error) => return Ok(llm_error_result(&error)),
-                    };
+            let response: Result<CallToolResponse, ErrorData> = async {
+                let binding = match tokio::time::timeout(remaining_budget(), resolution).await {
+                    // Elapsed: the routing phase alone consumed the shared
+                    // budget and nothing was dispatched.
+                    Err(_elapsed) => {
+                        call.record.routing_ms = Some(call.started.elapsed().as_millis() as u64);
+                        return Ok(llm_error_result(&mcpstore::Error::new(
+                            mcpstore::error::FailureCode::CallTimedOut,
+                            "gateway tool-call budget expired in the routing phase before the tool was dispatched",
+                        )));
+                    }
+                    Ok(resolved) => resolved?,
+                };
+                let route = binding.pick_route().clone();
+                let routing_ms = call.started.elapsed().as_millis() as u64;
+                call.record.instance_id = Some(route.instance_id);
+                call.record.service_name = route.service_name.clone();
+                call.record.upstream_name = Some(route.tool_name.clone());
+                call.record.namespace_applied = route.namespace_applied;
+                call.record.name_mapped = route.name_mapped;
+                call.record.routing_ms = Some(routing_ms);
+                call.publish();
+                call.set_phase(super::GatewayCallPhase::CallingUpstream);
+                let mut execution_options =
+                    McpExecutionOptions::default().with_call_trace(Arc::clone(&call.trace));
+                if let Some(caller) = self.caller.clone() {
+                    execution_options = execution_options.with_caller(caller);
+                }
+                if let Some(session_key) = session_key.as_deref() {
+                    execution_options = execution_options.with_session_key(session_key);
+                }
+                // The client's cancellation is honored at every point. A
+                // cancel that landed before this line is checked outright:
+                // nothing was dispatched and nothing will be. After the
+                // dispatch the dropped execution handle cancels the in-flight
+                // upstream request, so the background work ends bounded and
+                // the outcome stays unknown — never reported as revoked.
+                // An unregistered duplicate (first-wins contract) has no
+                // watch: it can never observe a cancellation and simply
+                // runs to natural completion.
+                let mut client_cancelled_rx = client_cancelled_rx.clone();
+                let already_cancelled = client_cancelled_rx
+                    .as_ref()
+                    .is_some_and(|rx| *rx.borrow());
+                if already_cancelled {
+                    // The cancel landed while the call was still queued:
+                    // record what routing had already spent, dispatch nothing.
+                    call.record.routing_ms = Some(call.started.elapsed().as_millis() as u64);
+                    return Ok(llm_error_result(&mcpstore::Error::new(
+                        mcpstore::error::FailureCode::CallCancelled,
+                        "client cancelled the request; no upstream call was dispatched",
+                    )));
+                }
+                // The execution phase (dispatch, queue, upstream) spends what
+                // the routing phase left of the shared budget; a client
+                // cancellation outranks both.
+                tokio::select! {
+                    biased;
+                    outcome = tokio::time::timeout(remaining_budget(), async {
+                        let execution = match store
+                            .start_tool_execution(
+                                route.instance_id,
+                                &route.tool_name,
+                                args,
+                                meta.clone(),
+                                execution_options,
+                            )
+                            .await
+                        {
+                            Ok(execution) => execution,
+                            Err(error) => return Ok(llm_error_result(&error)),
+                        };
+                        let result = match execution.wait().await {
+                            Ok(McpToolExecution::Immediate { result }) => result,
+                            Ok(McpToolExecution::Task { .. }) => {
+                                return Ok(llm_error_result(&mcpstore::Error::new(
+                                    mcpstore::error::FailureCode::ToolFailed,
+                                    "gateway tool call unexpectedly returned a task",
+                                )));
+                            }
+                            Err(error) => return Ok(llm_error_result(&error)),
+                        };
 
-                    Ok(project_call_result(result))
-                })
-                .await
-                .unwrap_or_else(|_| {
-                    // the ladder's outer belt: the store deadline should have
-                    // fired already; if the gateway budget expires instead, the
-                    // store layer itself hung — answer with the translated
-                    // timeout rather than letting the agent's client time out
-                    // blind
-                    Ok(llm_error_result(&mcpstore::Error::new(
-                        mcpstore::error::FailureCode::CallTimedOut,
-                        "gateway tool-call budget expired while the upstream call was pending",
-                    )))
-                });
+                        Ok(project_call_result(result))
+                    }) => match outcome {
+                        Ok(response) => response,
+                        Err(_elapsed) => Ok(llm_error_result(&mcpstore::Error::new(
+                            mcpstore::error::FailureCode::CallTimedOut,
+                            format!(
+                                "gateway tool-call budget expired in the execution phase (routing took {routing_ms}ms); the dispatched upstream call was abandoned and its outcome is unknown",
+                            ),
+                        ))),
+                    },
+                    _cancelled = async {
+                        let Some(rx) = client_cancelled_rx.as_mut() else {
+                            // Unregistered duplicate or headless call: no
+                            // cancellation can ever be attributed to this
+                            // request, so the arm parks forever.
+                            loop {
+                                std::future::pending::<()>().await;
+                            }
+                        };
+                        if *rx.borrow_and_update() {
+                            return;
+                        }
+                        loop {
+                            // A closed channel carries no cancellation: the
+                            // sender lives in the in-flight registry, so
+                            // closure means the owning call tore its entry
+                            // down. Treating that as a client cancel would
+                            // abandon an in-flight call nobody cancelled.
+                            if rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                            if *rx.borrow_and_update() {
+                                return;
+                            }
+                        }
+                    } => {
+                        Ok(llm_error_result(&mcpstore::Error::new(
+                            mcpstore::error::FailureCode::CallCancelled,
+                            "client cancelled the request; the dispatched upstream call was abandoned and its outcome is unknown",
+                        )))
+                    }
+                }
+            }
+            .await;
             let success = match &response {
                 Ok(CallToolResponse::Complete(result)) => result.is_error != Some(true),
                 _ => false,

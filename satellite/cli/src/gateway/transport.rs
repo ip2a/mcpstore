@@ -318,6 +318,7 @@ pub(crate) fn streamable_http_router(server: GatewayServer, path: &str) -> axum:
     let caller = server.caller.clone();
     let binding = server.fs_binding();
     let path = normalize_http_path(path);
+    let in_flight = Arc::clone(&server.in_flight);
     let serving = server.clone();
     let service: StreamableHttpService<GatewayServer, LocalSessionManager> =
         StreamableHttpService::new(
@@ -355,6 +356,94 @@ pub(crate) fn streamable_http_router(server: GatewayServer, path: &str) -> axum:
         .layer(axum::middleware::from_fn(move |request, next| {
             fs_binding_guard(binding.clone(), request, next)
         }))
+        .layer(axum::middleware::from_fn(move |request, next| {
+            intercept_client_cancellations(Arc::clone(&in_flight), request, next)
+        }))
+}
+
+/// Client cancellations for session-scoped serving: rmcp drops
+/// `notifications/cancelled` POSTs before any handler sees them, and a
+/// cancelled call that keeps running is exactly the bug class RR-04 exists
+/// for. This layer intercepts the notification and signals the matching
+/// in-flight call's watch channel — but only when the client scopes both
+/// the call and the cancel with a `Mcp-Session-Id` header. A session header
+/// is the protocol's only correlation scope: it makes the notification
+/// uniquely attributable to the request that declared the same session.
+/// A headless cancel carries no sender identity at all, so honoring it
+/// could only ever abandon somebody else's call (any concurrent headless
+/// client can present the same id); headless notifications are answered
+/// 202 and signal nothing. Everything else passes through untouched.
+async fn intercept_client_cancellations(
+    in_flight: std::sync::Arc<
+        std::sync::Mutex<HashMap<String, (tokio::sync::watch::Sender<bool>, u64)>>,
+    >,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let request_bytes = match axum::body::to_bytes(body, RELAX_STATELESS_BODY_LIMIT).await {
+        Ok(bytes) => bytes,
+        // Same rejection rmcp would produce for an oversized body.
+        Err(_) => {
+            use axum::response::IntoResponse;
+            return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+    };
+    let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&request_bytes);
+    let is_cancellation = parsed.as_ref().is_ok_and(|value| {
+        value.get("method").and_then(serde_json::Value::as_str)
+            == Some("notifications/cancelled")
+            && value.get("id").is_none()
+    });
+    if !is_cancellation {
+        // Scope marker for the handler's cancellation registry: bare
+        // JSON-RPC ids collide across concurrent sessions, so both sides
+        // of the correlation carry the session.
+        let mut parts = parts;
+        parts.extensions.insert(GatewayClientSessionMarker(
+            gateway_session_marker(&parts.headers),
+        ));
+        return next
+            .run(axum::extract::Request::from_parts(
+                parts,
+                axum::body::Body::from(request_bytes),
+            ))
+            .await;
+    }
+    if let Some(request_id) = parsed
+        .as_ref()
+        .ok()
+        .and_then(|value| value.get("params"))
+        .and_then(|params| params.get("requestId"))
+    {
+        // Only a session-scoped notification is attributable: without the
+        // header there is no way to tell whose call this cancel names, so
+        // it signals nothing (and headless calls never register). The
+        // handler side keys the registry with this same session-scoped
+        // serialization, and the FIRST in-flight registration per key owns
+        // it: a notification can only ever signal the request it belongs
+        // to, never a concurrent same-id duplicate.
+        if let Some(session_scope) = gateway_session_marker(&parts.headers) {
+            let key = format!(
+                "{}\u{1}{}",
+                session_scope,
+                serde_json::to_string(request_id).unwrap_or_default()
+            );
+            if let Some((sender, _)) = in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&key)
+            {
+                sender.send_replace(true);
+            }
+        }
+    }
+    // Notifications take no reply beyond the acceptance status.
+    use axum::response::IntoResponse;
+    axum::http::StatusCode::ACCEPTED.into_response()
 }
 
 /// Body size cap for the inclusive-gateway shim; requests larger than this
@@ -548,6 +637,28 @@ const MAX_FRAME_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Internal per-HTTP-request correlation passed through rmcp request extensions.
 #[derive(Clone)]
 pub(crate) struct GatewayFrameCallId(pub String);
+
+/// The client session scope a POST belongs to, injected by the cancellation
+/// interceptor so the tool-call handler keys its in-flight registry with the
+/// same session the client's `notifications/cancelled` POST will carry.
+/// `None` marks a headless POST — a scope no cancel can ever be attributed
+/// to, so such calls are not registered and not cancellable.
+#[derive(Clone)]
+pub(crate) struct GatewayClientSessionMarker(pub Option<String>);
+
+/// Session scope of a gateway POST: `Some` when the client declares an
+/// `Mcp-Session-Id` header, `None` when it does not. The literal value is
+/// kept verbatim — a client explicitly declaring `stateless` forms its own
+/// scope, disjoint from headless requests. A cancel notification arrives on
+/// the same session as the call it cancels, so both sides derive the same
+/// scope from the same header; a POST without the header correlates with
+/// nothing.
+fn gateway_session_marker(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
 
 /// Records every JSON-RPC envelope crossing the gateway's HTTP boundary:
 /// request body in = ↑, response body out = ↓, grouped by the client's
@@ -901,6 +1012,12 @@ mod frame_tests {
             management: std::sync::Arc::new(GatewayManagementTools::default()),
             caller: None,
             call_log: GatewayCallLog::new(),
+            tool_call_budget: super::tools::GATEWAY_TOOL_CALL_BUDGET,
+            routing_probe_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancellation_generation: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
         };
 
         assert!(gateway_frame_sink(&server).is_none());
