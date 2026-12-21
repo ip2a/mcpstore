@@ -43,7 +43,8 @@ pub use crate::openapi::{
 pub use openapi::{OpenApiImportInput, OpenApiImportSource};
 pub use options::{
     CoreDiagnosticsOptions, CoreEventHistoryOptions, CoreFrameCaptureOptions,
-    CoreRequestCaptureOptions, CoreStdioStderrOptions, PanelRole, StoreOptions,
+    CoreRequestCaptureOptions, CoreStdioStderrOptions, CoreToolExecutionOptions, PanelRole,
+    StoreOptions,
 };
 #[cfg(unix)]
 pub use store_config::ShmStoreConfig;
@@ -201,6 +202,7 @@ impl MCPStore {
             kv.clone(),
             runtime_config.diagnostics.stdio_stderr.clone(),
             runtime_config.diagnostics.upstream_frames.clone(),
+            runtime_config.tool_execution.clone(),
         );
 
         let store = std::sync::Arc::new(Self {

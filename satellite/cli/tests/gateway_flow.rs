@@ -43,6 +43,15 @@ fn fixture_script() -> PathBuf {
         .expect("failed to resolve fixture server path")
 }
 
+/// The strictly-serial controllable-delay fixture backing the execution-window
+/// probes (witness files, per-call sleep, TOOL_NAME).
+fn slow_fixture_script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/slow_serial_mcp_server.py")
+        .canonicalize()
+        .expect("failed to resolve slow fixture server path")
+}
+
 fn cli_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mcpstore"))
 }
@@ -3358,6 +3367,455 @@ config_dirs = ["~/.{id}"]
     )
 }
 
+// ---- Execution window (R05-A): per-instance capacity, explicit busy result ----
+
+fn window_result_text(result: &rmcp::model::CallToolResult) -> String {
+    result
+        .content
+        .first()
+        .and_then(ContentBlock::as_text)
+        .map(|text| text.text.to_string())
+        .unwrap_or_default()
+}
+
+/// The gateway surfaces a rejected call as an `isError` result whose text is
+/// the failure envelope JSON (`llm_error_result`), not as a JSON-RPC error.
+fn window_busy_envelope(result: &rmcp::model::CallToolResult) -> Option<(String, String)> {
+    if result.is_error != Some(true) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&window_result_text(result)).ok()?;
+    let code = value["code"].as_str()?.to_string();
+    let message = value["message"].as_str()?.to_string();
+    Some((code, message))
+}
+
+fn window_echo_payload(result: &rmcp::model::CallToolResult) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(&window_result_text(result)).ok()?;
+    value["payload"].as_str().map(ToString::to_string)
+}
+
+/// Witness totals across every fixture process that wrote into the dir:
+/// (dispatched tool calls, peak concurrent in-flight).
+fn window_witness_totals(witness_dir: &Path) -> (usize, usize) {
+    let mut total = 0;
+    let mut max_in_flight = 0;
+    for entry in std::fs::read_dir(witness_dir).expect("witness dir") {
+        let path = entry.expect("witness entry").path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let state: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("witness file"),
+        )
+        .expect("witness json");
+        total += state["total_calls"].as_u64().unwrap_or(0) as usize;
+        max_in_flight = max_in_flight.max(state["max_in_flight"].as_u64().unwrap_or(0) as usize);
+    }
+    (total, max_in_flight)
+}
+
+/// Witness states per fixture pid: `{pid: {total_calls, max_in_flight, ...}}`.
+fn window_witness_by_pid(witness_dir: &Path) -> std::collections::HashMap<u64, serde_json::Value> {
+    let mut states = std::collections::HashMap::new();
+    for entry in std::fs::read_dir(witness_dir).expect("witness dir") {
+        let path = entry.expect("witness entry").path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let state: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("witness file"),
+        )
+        .expect("witness json");
+        let pid = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.strip_prefix("witness-"))
+            .and_then(|pid| pid.parse::<u64>().ok())
+            .expect("witness file named witness-<pid>.json");
+        states.insert(pid, state);
+    }
+    states
+}
+
+fn window_fixture_add_args(
+    service_name: &str,
+    config_path: &Path,
+    pythonpath: &str,
+    fixture: &Path,
+    tool_name: &str,
+    slow_ms: u64,
+    scope_tag: &str,
+    witness_dir: &Path,
+) -> Vec<String> {
+    vec![
+        "add".to_string(),
+        service_name.to_string(),
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+        "--transport".to_string(),
+        "stdio".to_string(),
+        "--env".to_string(),
+        format!("PYTHONPATH={pythonpath}"),
+        "--env".to_string(),
+        format!("TOOL_NAME={tool_name}"),
+        "--env".to_string(),
+        format!("SLOW_MS={slow_ms}"),
+        "--env".to_string(),
+        format!("SCOPE_TAG={scope_tag}"),
+        "--env".to_string(),
+        format!("WITNESS_DIR={}", witness_dir.display()),
+        "--".to_string(),
+        "python3".to_string(),
+        fixture.display().to_string(),
+    ]
+}
+
+const WINDOW_APP_CONFIG: &str =
+    "[tool_execution]\nmax_in_flight = 1\nmax_waiting_calls = 1\n";
+
+#[tokio::test]
+async fn execution_window_rejects_beyond_capacity_with_a_busy_result() -> TestResult {
+    run_test_with_timeout(
+        "execution_window_rejects_beyond_capacity_with_a_busy_result",
+        execution_window_rejects_beyond_capacity_with_a_busy_result_inner(),
+    )
+    .await
+}
+
+async fn execution_window_rejects_beyond_capacity_with_a_busy_result_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    let pythonpath = format!(
+        "{}:{}",
+        repo_root().join("satellite/python").display(),
+        repo_root().join("satellite/cli/tests/fixtures").display()
+    );
+    let fixture = slow_fixture_script();
+    let witness_dir = temp_dir.join("witness");
+    std::fs::create_dir_all(&witness_dir)?;
+
+    let add_args = window_fixture_add_args(
+        "win-svc",
+        &config_path,
+        &pythonpath,
+        &fixture,
+        "slow_echo",
+        1000,
+        "win-a",
+        &witness_dir,
+    );
+    assert_success(&run_cli(&add_args), "add win-svc");
+
+    let store_args = vec!["--config-path".to_string(), config_path.display().to_string()];
+    let daemon = TestDaemon::start_with_app_config(&store_args, WINDOW_APP_CONFIG).await?;
+    daemon.connect_service("win-svc", "scope=store").await?;
+    let gateway_child = spawn_gateway(&daemon, &[]).await?;
+    let client =
+        connect_http_client(&format!("http://127.0.0.1:{}/mcp", gateway_child.port)).await?;
+
+    // The mount must expose the fixture tool before any call is attempted.
+    let mounted: Vec<String> = client
+        .list_all_tools()
+        .await?
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert_eq!(
+        mounted,
+        vec!["slow_echo".to_string()],
+        "store mount must expose the fixture tool, got {mounted:?}"
+    );
+
+    // Four callers hit one serial upstream with a (1 in flight, 1 waiting)
+    // window: exactly one rides in flight, one parks, two get the explicit
+    // busy result instead of an invisible queue.
+    let payloads: Vec<String> = (0..4).map(|index| format!("p{index}")).collect();
+    let calls: Vec<_> = payloads
+        .iter()
+        .map(|payload| {
+            client.call_tool(
+                CallToolRequestParams::new("slow_echo").with_arguments(
+                    serde_json::json!({ "payload": payload })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+        })
+        .collect();
+    let results = futures_util::future::join_all(calls).await;
+
+    let mut busy = Vec::new();
+    let mut echoed = Vec::new();
+    for (payload, result) in payloads.iter().zip(results.iter()) {
+        let result = result.as_ref().expect("gateway always answers with a result");
+        match window_busy_envelope(result) {
+            Some((code, message)) => busy.push((code, message)),
+            None => {
+                let echoed_payload = window_echo_payload(result)
+                    .unwrap_or_else(|| panic!("ok result must echo its payload: {result:?}"));
+                assert_eq!(
+                    &echoed_payload, payload,
+                    "the echo must round-trip the caller's own payload"
+                );
+                echoed.push(echoed_payload);
+            }
+        }
+    }
+    assert_eq!(
+        busy.len(),
+        2,
+        "exactly two callers must be rejected busy, got {busy:?} (echoed: {echoed:?})"
+    );
+    for (code, message) in &busy {
+        assert_eq!(code, "rate_limited", "busy envelope code, message: {message}");
+        assert!(
+            message.contains("at capacity"),
+            "busy message must name the capacity, got: {message}"
+        );
+    }
+    assert_eq!(echoed.len(), 2, "the admitted pair must both succeed");
+
+    // Nothing was written twice upstream: the serial fixture saw exactly the
+    // admitted calls, one at a time.
+    let (total_calls, max_in_flight) = window_witness_totals(&witness_dir);
+    assert_eq!(
+        total_calls, 2,
+        "the upstream must have seen exactly the admitted calls"
+    );
+    assert_eq!(max_in_flight, 1, "the fixture upstream is strictly serial");
+
+    drop(gateway_child);
+    Ok(())
+}
+
+#[tokio::test]
+async fn execution_window_isolates_sibling_instances_and_scopes() -> TestResult {
+    run_test_with_timeout(
+        "execution_window_isolates_sibling_instances_and_scopes",
+        execution_window_isolates_sibling_instances_and_scopes_inner(),
+    )
+    .await
+}
+
+async fn execution_window_isolates_sibling_instances_and_scopes_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    let pythonpath = format!(
+        "{}:{}",
+        repo_root().join("satellite/python").display(),
+        repo_root().join("satellite/cli/tests/fixtures").display()
+    );
+    let fixture = slow_fixture_script().display().to_string();
+    let witness_dir = temp_dir.join("witness");
+    std::fs::create_dir_all(&witness_dir)?;
+    let witness = witness_dir.display().to_string();
+
+    // One saturated slow instance, one fast sibling on the store scope, and
+    // a fast agent-scope instance — three separate processes.
+    let mcp_json = serde_json::json!({
+        "mcpServers": {
+            "win-slow": {
+                "command": "python3",
+                "args": [fixture],
+                "env": {
+                    "PYTHONPATH": pythonpath,
+                    "TOOL_NAME": "slow_op",
+                    "SLOW_MS": "1000",
+                    "SCOPE_TAG": "win-slow",
+                    "WITNESS_DIR": witness,
+                },
+                "_mcpstore": { "scopes": { "store": {} } },
+            },
+            "win-fast": {
+                "command": "python3",
+                "args": [fixture],
+                "env": {
+                    "PYTHONPATH": pythonpath,
+                    "TOOL_NAME": "fast_op",
+                    "SLOW_MS": "0",
+                    "SCOPE_TAG": "win-fast",
+                    "WITNESS_DIR": witness,
+                },
+                "_mcpstore": { "scopes": { "store": {} } },
+            },
+            "win-fast-agent": {
+                "command": "python3",
+                "args": [fixture],
+                "env": {
+                    "PYTHONPATH": pythonpath,
+                    "TOOL_NAME": "agent_op",
+                    "SLOW_MS": "0",
+                    "SCOPE_TAG": "win-fast-agent",
+                    "WITNESS_DIR": witness,
+                },
+                "_mcpstore": { "scopes": { "agents": { "agent-d": {} } } },
+            },
+        }
+    });
+    std::fs::write(&config_path, serde_json::to_string_pretty(&mcp_json)?)?;
+
+    let store_args = vec!["--config-path".to_string(), config_path.display().to_string()];
+    let daemon = TestDaemon::start_with_app_config(&store_args, WINDOW_APP_CONFIG).await?;
+    daemon.connect_service("win-slow", "scope=store").await?;
+    daemon.connect_service("win-fast", "scope=store").await?;
+    daemon
+        .connect_service("win-fast-agent", "scope=agent&agent_id=agent-d")
+        .await?;
+    // One proxy serves both faces: the store generic mount at /mcp plus the
+    // dedicated agent-d mount at /mcp/agent-d (a running proxy hot-adds agent
+    // scopes; a second proxy with a different generic scope is refused).
+    let gateway = spawn_gateway(
+        &daemon,
+        &["--agent-scopes".to_string(), "agent-d".to_string()],
+    )
+    .await?;
+    let base = format!("http://127.0.0.1:{}", gateway.port);
+    let client = connect_http_client(&format!("{base}/mcp")).await?;
+    let agent_client = connect_http_client(&format!("{base}/mcp/agent-d")).await?;
+
+    let mounted: Vec<String> = client
+        .list_all_tools()
+        .await?
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert!(
+        mounted.contains(&"slow_op".to_string()) && mounted.contains(&"fast_op".to_string()),
+        "the store mount must expose the two store instances' tools, got {mounted:?}"
+    );
+    let agent_mounted: Vec<String> = agent_client
+        .list_all_tools()
+        .await?
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert_eq!(
+        agent_mounted,
+        vec!["agent_op".to_string()],
+        "the agent-d mount must expose exactly its own instance's tool, got {agent_mounted:?}"
+    );
+
+    let window_args = |payload: String| {
+        serde_json::json!({ "payload": payload })
+            .as_object()
+            .cloned()
+            .unwrap()
+    };
+
+    // Saturate the slow instance while the fast sibling and the agent-scope
+    // instance are called through their own mounts. Their results must come
+    // back clean — no busy envelope from somebody else's full window.
+    let (slow0, slow1, slow2, slow3, fast, agent) = tokio::join!(
+        client.call_tool(
+            CallToolRequestParams::new("slow_op").with_arguments(window_args("slow-0".to_string()))
+        ),
+        client.call_tool(
+            CallToolRequestParams::new("slow_op").with_arguments(window_args("slow-1".to_string()))
+        ),
+        client.call_tool(
+            CallToolRequestParams::new("slow_op").with_arguments(window_args("slow-2".to_string()))
+        ),
+        client.call_tool(
+            CallToolRequestParams::new("slow_op").with_arguments(window_args("slow-3".to_string()))
+        ),
+        client.call_tool(
+            CallToolRequestParams::new("fast_op").with_arguments(window_args("fast-now".to_string()))
+        ),
+        agent_client.call_tool(
+            CallToolRequestParams::new("agent_op")
+                .with_arguments(window_args("agent-now".to_string()))
+        ),
+    );
+    let results = [
+        slow0.expect("gateway always answers"),
+        slow1.expect("gateway always answers"),
+        slow2.expect("gateway always answers"),
+        slow3.expect("gateway always answers"),
+        fast.expect("gateway always answers"),
+        agent.expect("gateway always answers"),
+    ];
+
+    let parse = |result: &rmcp::model::CallToolResult| {
+        let value: serde_json::Value =
+            serde_json::from_str(&window_result_text(result)).expect("fixture result json");
+        value
+    };
+
+    let mut slow_ok = 0;
+    let mut slow_pid = None;
+    for result in results.iter().take(4) {
+        if window_busy_envelope(result).is_none() {
+            slow_ok += 1;
+            let value = parse(result);
+            assert_eq!(value["scope"], "win-slow");
+            slow_pid = Some(value["pid"].as_u64().expect("fixture pid"));
+        }
+    }
+    assert!(
+        slow_ok >= 1,
+        "the saturated instance must still serve within its window, got {slow_ok} ok"
+    );
+    let slow_pid = slow_pid.expect("at least one slow result carries the fixture pid");
+
+    let fast = &results[4];
+    assert!(
+        window_busy_envelope(fast).is_none(),
+        "the fast sibling must not inherit the slow instance's full window: {fast:?}"
+    );
+    let fast_value = parse(fast);
+    assert_eq!(fast_value["scope"], "win-fast");
+    let fast_pid = fast_value["pid"].as_u64().expect("fixture pid");
+
+    let agent = &results[5];
+    assert!(
+        window_busy_envelope(agent).is_none(),
+        "the agent-scope instance must not inherit the store instance's full window: {agent:?}"
+    );
+    let agent_value = parse(agent);
+    assert_eq!(agent_value["scope"], "win-fast-agent");
+    let agent_pid = agent_value["pid"].as_u64().expect("fixture pid");
+
+    assert_ne!(
+        fast_pid, agent_pid,
+        "store and agent scope instances are distinct processes"
+    );
+
+    // Witness faces, attributed per fixture process: the slow fixture
+    // dispatched exactly the calls that succeeded (nothing written twice)
+    // strictly serially; the siblings each saw exactly their one call.
+    let witnesses = window_witness_by_pid(&witness_dir);
+    let slow_witness = witnesses
+        .get(&slow_pid)
+        .expect("the slow fixture process must have written its witness");
+    assert_eq!(
+        slow_witness["total_calls"].as_u64().unwrap_or(0) as usize,
+        slow_ok,
+        "the slow upstream must have seen exactly the successful calls"
+    );
+    assert_eq!(slow_witness["max_in_flight"].as_u64().unwrap_or(0), 1);
+    assert_eq!(
+        witnesses
+            .get(&fast_pid)
+            .expect("fast fixture witness")["total_calls"]
+            .as_u64()
+            .unwrap_or(0),
+        1
+    );
+    assert_eq!(
+        witnesses
+            .get(&agent_pid)
+            .expect("agent fixture witness")["total_calls"]
+            .as_u64()
+            .unwrap_or(0),
+        1
+    );
+
+    drop(gateway);
+    Ok(())
+}
+
 struct TestDaemon {
     child: tokio::process::Child,
     /// Where the daemon's HTTP API listens.
@@ -3427,6 +3885,15 @@ impl TestDaemon {
     async fn start(
         store_args: &[String],
     ) -> Result<std::sync::Arc<Self>, Box<dyn std::error::Error>> {
+        Self::start_with_app_config(store_args, "").await
+    }
+
+    /// Like `start`, but appends extra top-level TOML sections (for example
+    /// `[tool_execution]`) to the app config the daemon reads at startup.
+    async fn start_with_app_config(
+        store_args: &[String],
+        extra_app_config: &str,
+    ) -> Result<std::sync::Arc<Self>, Box<dyn std::error::Error>> {
         let config_path = store_args
             .windows(2)
             .find(|pair| pair[0] == "--config-path")
@@ -3476,7 +3943,7 @@ impl TestDaemon {
         std::fs::write(
             dir.join("config.toml"),
             format!(
-                "[server]\nhost = \"127.0.0.1\"\nport = {}\ncore_enabled = true\nweb_enabled = false\nrpc_port = 0\n\n[gateway]\nhost = \"127.0.0.1\"\nport = {gateway_port}\n",
+                "[server]\nhost = \"127.0.0.1\"\nport = {}\ncore_enabled = true\nweb_enabled = false\nrpc_port = 0\n{extra_app_config}\n[gateway]\nhost = \"127.0.0.1\"\nport = {gateway_port}\n",
                 core.port()
             ),
         )?;

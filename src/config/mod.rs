@@ -35,7 +35,7 @@ pub use app_schema::{
     ApiSettings, AppConfig, DaemonOutputConfig, DiagnosticsConfig, EventHistoryConfig,
     FrameTelemetryConfig, GatewayCallsConfig, GatewayConfig, HostEntry, HostsConfig, PluginsConfig,
     RequestTelemetryConfig, RuntimeLogConfig, ServerSettings, ServiceDefaultsConfig,
-    StdioStderrConfig, WebSettings,
+    StdioStderrConfig, ToolExecutionConfig, WebSettings,
 };
 pub use app_validation::validate_app_config;
 pub use health_schema::HealthCheckConfig;
