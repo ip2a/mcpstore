@@ -577,7 +577,11 @@ impl ServerHandler for GatewayServer {
                     .await,
             };
             let error = result.as_ref().err().map(ToString::to_string);
-            call.finish(result.is_ok(), error);
+            let code = result
+                .as_ref()
+                .err()
+                .map(|error| error.code().as_str().to_string());
+            call.finish(result.is_ok(), error, code);
             deserialize_item::<ReadResourceResult>(
                 result.map_err(map_store_error)?,
                 "read resource result",
@@ -658,7 +662,11 @@ impl ServerHandler for GatewayServer {
                 )
                 .await;
             let error = result.as_ref().err().map(ToString::to_string);
-            call.finish(result.is_ok(), error);
+            let code = result
+                .as_ref()
+                .err()
+                .map(|error| error.code().as_str().to_string());
+            call.finish(result.is_ok(), error, code);
             deserialize_item::<GetPromptResult>(result.map_err(map_store_error)?, "prompt result")
                 .map(Into::into)
         }
@@ -915,16 +923,22 @@ impl ServerHandler for GatewayServer {
                     }
                 }
             };
+            // The record carries the FailureCode vocabulary alongside the
+            // human text, so per-instance readings can tell a timed-out call
+            // from a cancelled one without parsing prose.
+            let mut store_code: Option<String> = None;
             let response: Result<CallToolResponse, ErrorData> = async {
                 let binding = match tokio::time::timeout(remaining_budget(), resolution).await {
                     // Elapsed: the routing phase alone consumed the shared
                     // budget and nothing was dispatched.
                     Err(_elapsed) => {
                         call.record.routing_ms = Some(call.started.elapsed().as_millis() as u64);
-                        return Ok(llm_error_result(&mcpstore::Error::new(
+                        let error = mcpstore::Error::new(
                             mcpstore::error::FailureCode::CallTimedOut,
                             "gateway tool-call budget expired in the routing phase before the tool was dispatched",
-                        )));
+                        );
+                        store_code = Some(error.code().as_str().to_string());
+                        return Ok(llm_error_result(&error));
                     }
                     Ok(resolved) => resolved?,
                 };
@@ -937,7 +951,11 @@ impl ServerHandler for GatewayServer {
                 call.record.name_mapped = route.name_mapped;
                 call.record.routing_ms = Some(routing_ms);
                 call.publish();
-                call.set_phase(super::GatewayCallPhase::CallingUpstream);
+                // The dispatch itself queues: the pool admits through the
+                // per-instance call window, so from here until the returned
+                // handle the call is parked in the window's bounded wait
+                // queue, still attributed to the instance it resolved to.
+                call.set_phase(super::GatewayCallPhase::Queued);
                 let mut execution_options =
                     McpExecutionOptions::default().with_call_trace(Arc::clone(&call.trace));
                 if let Some(caller) = self.caller.clone() {
@@ -946,6 +964,10 @@ impl ServerHandler for GatewayServer {
                 if let Some(session_key) = session_key.as_deref() {
                     execution_options = execution_options.with_session_key(session_key);
                 }
+                // True once the window admitted the call and the dispatch went
+                // upstream; lets the expiry and cancellation envelopes name
+                // the state they actually abandoned (queued vs dispatched).
+                let dispatched = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 // The client's cancellation is honored at every point. A
                 // cancel that landed before this line is checked outright:
                 // nothing was dispatched and nothing will be. After the
@@ -963,12 +985,14 @@ impl ServerHandler for GatewayServer {
                     // The cancel landed while the call was still queued:
                     // record what routing had already spent, dispatch nothing.
                     call.record.routing_ms = Some(call.started.elapsed().as_millis() as u64);
-                    return Ok(llm_error_result(&mcpstore::Error::new(
+                    let error = mcpstore::Error::new(
                         mcpstore::error::FailureCode::CallCancelled,
                         "client cancelled the request; no upstream call was dispatched",
-                    )));
+                    );
+                    store_code = Some(error.code().as_str().to_string());
+                    return Ok(llm_error_result(&error));
                 }
-                // The execution phase (dispatch, queue, upstream) spends what
+                // The execution phase (queue, dispatch, upstream) spends what
                 // the routing phase left of the shared budget; a client
                 // cancellation outranks both.
                 tokio::select! {
@@ -984,29 +1008,56 @@ impl ServerHandler for GatewayServer {
                             )
                             .await
                         {
-                            Ok(execution) => execution,
-                            Err(error) => return Ok(llm_error_result(&error)),
+                            Ok(execution) => {
+                                // Admitted: the window permit is held and the
+                                // dispatch went upstream.
+                                dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+                                call.set_phase(super::GatewayCallPhase::CallingUpstream);
+                                execution
+                            }
+                            Err(error) => {
+                                store_code = Some(error.code().as_str().to_string());
+                                return Ok(llm_error_result(&error));
+                            }
                         };
                         let result = match execution.wait().await {
                             Ok(McpToolExecution::Immediate { result }) => result,
                             Ok(McpToolExecution::Task { .. }) => {
-                                return Ok(llm_error_result(&mcpstore::Error::new(
+                                let error = mcpstore::Error::new(
                                     mcpstore::error::FailureCode::ToolFailed,
                                     "gateway tool call unexpectedly returned a task",
-                                )));
+                                );
+                                store_code = Some(error.code().as_str().to_string());
+                                return Ok(llm_error_result(&error));
                             }
-                            Err(error) => return Ok(llm_error_result(&error)),
+                            Err(error) => {
+                                store_code = Some(error.code().as_str().to_string());
+                                return Ok(llm_error_result(&error));
+                            }
                         };
 
                         Ok(project_call_result(result))
                     }) => match outcome {
                         Ok(response) => response,
-                        Err(_elapsed) => Ok(llm_error_result(&mcpstore::Error::new(
-                            mcpstore::error::FailureCode::CallTimedOut,
-                            format!(
-                                "gateway tool-call budget expired in the execution phase (routing took {routing_ms}ms); the dispatched upstream call was abandoned and its outcome is unknown",
-                            ),
-                        ))),
+                        Err(_elapsed) => {
+                            let error = if dispatched.load(std::sync::atomic::Ordering::SeqCst) {
+                                mcpstore::Error::new(
+                                    mcpstore::error::FailureCode::CallTimedOut,
+                                    format!(
+                                        "gateway tool-call budget expired in the execution phase (routing took {routing_ms}ms); the dispatched upstream call was abandoned and its outcome is unknown",
+                                    ),
+                                )
+                            } else {
+                                mcpstore::Error::new(
+                                    mcpstore::error::FailureCode::CallTimedOut,
+                                    format!(
+                                        "gateway tool-call budget expired while the call was waiting for an instance slot (routing took {routing_ms}ms); no upstream call was dispatched",
+                                    ),
+                                )
+                            };
+                            store_code = Some(error.code().as_str().to_string());
+                            Ok(llm_error_result(&error))
+                        }
                     },
                     _cancelled = async {
                         let Some(rx) = client_cancelled_rx.as_mut() else {
@@ -1034,10 +1085,19 @@ impl ServerHandler for GatewayServer {
                             }
                         }
                     } => {
-                        Ok(llm_error_result(&mcpstore::Error::new(
-                            mcpstore::error::FailureCode::CallCancelled,
-                            "client cancelled the request; the dispatched upstream call was abandoned and its outcome is unknown",
-                        )))
+                        let error = if dispatched.load(std::sync::atomic::Ordering::SeqCst) {
+                            mcpstore::Error::new(
+                                mcpstore::error::FailureCode::CallCancelled,
+                                "client cancelled the request; the dispatched upstream call was abandoned and its outcome is unknown",
+                            )
+                        } else {
+                            mcpstore::Error::new(
+                                mcpstore::error::FailureCode::CallCancelled,
+                                "client cancelled the request; the call was abandoned while waiting for an instance slot and no upstream call was dispatched",
+                            )
+                        };
+                        store_code = Some(error.code().as_str().to_string());
+                        Ok(llm_error_result(&error))
                     }
                 }
             }
@@ -1058,7 +1118,7 @@ impl ServerHandler for GatewayServer {
                     _ => None,
                 }
             };
-            call.finish(success, error);
+            call.finish(success, error, store_code);
             if management_tool {
                 record_management_call(
                     &management_store,

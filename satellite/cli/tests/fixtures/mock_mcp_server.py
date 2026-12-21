@@ -27,11 +27,39 @@ def log_call(entry: str) -> None:
             handle.write(entry + "\n")
 
 
-@mcp.tool()
-def greet(name: str) -> str:
-    """Greet caller."""
-    log_call("tool:greet")
-    return labeled(f"Hello, {name}!")
+# MCPSTORE_FIXTURE_TOOLS is a comma allow-list; when set, only those tools
+# register — probes can pin an instance's surface (e.g. slow-only).
+_ALLOWED_TOOLS = {
+    item.strip()
+    for item in os.getenv("MCPSTORE_FIXTURE_TOOLS", "").split(",")
+    if item.strip()
+}
+
+
+def _allowed(name: str) -> bool:
+    return not _ALLOWED_TOOLS or name in _ALLOWED_TOOLS
+
+
+if _allowed("greet"):
+
+    @mcp.tool()
+    def greet(name: str) -> str:
+        """Greet caller."""
+        log_call("tool:greet")
+        return labeled(f"Hello, {name}!")
+
+
+# A slow tool for diagnostics probes: sleeps long enough that the gateway
+# budget expires first, giving terminal call_timed_out evidence.
+if os.getenv("MCPSTORE_FIXTURE_SLOW_SECS") and _allowed("slow"):
+    import time as _time
+
+    @mcp.tool()
+    def slow(notes: str = "") -> str:
+        """Answer after a deliberate delay."""
+        log_call("tool:slow")
+        _time.sleep(float(os.getenv("MCPSTORE_FIXTURE_SLOW_SECS")))
+        return labeled(f"slow done: {notes}")
 
 
 @mcp.resource("fixture://docs/readme")

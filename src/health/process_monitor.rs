@@ -131,7 +131,7 @@ fn process_footprint(_pid: u32) -> u64 {
 }
 
 #[derive(Debug)]
-pub(crate) struct ProcessResourceMonitor {
+pub struct ProcessResourceMonitor {
     /// Kept across queries so CPU% has a delta window to compare against.
     system: Mutex<System>,
     sweep: Mutex<Sweep>,
@@ -160,7 +160,7 @@ impl ProcessResourceMonitor {
     /// executor, timers included, for the duration of the walk. An empty
     /// result on join failure (runtime shutting down) is fine: samples are
     /// advisory metadata.
-    pub(crate) async fn sample_trees_detached(
+    pub async fn sample_trees_detached(
         monitor: std::sync::Arc<Self>,
         root_pids: Vec<u32>,
     ) -> HashMap<u32, ProcessResourceSample> {
@@ -172,7 +172,7 @@ impl ProcessResourceMonitor {
     /// Snapshot the process trees rooted at `root_pids`. Roots whose process
     /// no longer exists are absent from the result; callers treat that as
     /// "no process info" (disconnected or exited).
-    pub(crate) fn sample_trees(&self, root_pids: &[u32]) -> HashMap<u32, ProcessResourceSample> {
+    pub fn sample_trees(&self, root_pids: &[u32]) -> HashMap<u32, ProcessResourceSample> {
         let wanted: HashSet<u32> = root_pids.iter().copied().collect();
         if wanted.is_empty() {
             return HashMap::new();

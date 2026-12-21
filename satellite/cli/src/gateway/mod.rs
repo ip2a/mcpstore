@@ -208,6 +208,10 @@ pub enum GatewayCallKind {
 #[serde(rename_all = "snake_case")]
 pub enum GatewayCallPhase {
     Routing,
+    /// Resolved to an instance but not yet admitted by the pool's per-instance
+    /// call window: the call is parked in the bounded wait queue, still
+    /// attributed to the instance it resolved to.
+    Queued,
     CallingUpstream,
     Succeeded,
     Failed,
@@ -223,6 +227,11 @@ pub struct GatewayCallRecord {
     pub namespace_applied: bool,
     pub name_mapped: bool,
     pub error: Option<String>,
+    /// FailureCode vocabulary of the failure (`call_timed_out`,
+    /// `call_cancelled`, connection family, …). None = no store-level code:
+    /// protocol errors and restart repairs explain themselves in `error`.
+    #[serde(default)]
+    pub error_code: Option<String>,
     pub routing_ms: Option<u64>,
     pub request_write_ms: Option<u64>,
     pub first_byte_ms: Option<u64>,
@@ -279,7 +288,7 @@ impl GatewayCallLog {
         for record in &mut saved {
             if !matches!(
                 record.phase,
-                GatewayCallPhase::Routing | GatewayCallPhase::CallingUpstream
+                GatewayCallPhase::Routing | GatewayCallPhase::Queued | GatewayCallPhase::CallingUpstream
             ) {
                 continue;
             }
@@ -370,6 +379,7 @@ impl GatewayCallLog {
             namespace_applied: false,
             name_mapped: false,
             error: None,
+            error_code: None,
             routing_ms: None,
             request_write_ms: None,
             first_byte_ms: None,
@@ -506,7 +516,7 @@ impl GatewayCallLog {
         for record in &mut saved {
             if !matches!(
                 record.phase,
-                GatewayCallPhase::Routing | GatewayCallPhase::CallingUpstream
+                GatewayCallPhase::Routing | GatewayCallPhase::Queued | GatewayCallPhase::CallingUpstream
             ) {
                 continue;
             }
@@ -552,11 +562,11 @@ impl PendingGatewayCall {
         self.publish();
     }
 
-    fn finish(mut self, success: bool, error: Option<String>) {
-        self.complete(success, error);
+    fn finish(mut self, success: bool, error: Option<String>, code: Option<String>) {
+        self.complete(success, error, code);
     }
 
-    fn complete(&mut self, success: bool, error: Option<String>) {
+    fn complete(&mut self, success: bool, error: Option<String>, code: Option<String>) {
         if self.finished {
             return;
         }
@@ -572,6 +582,7 @@ impl PendingGatewayCall {
         };
         self.record.success = success;
         self.record.error = error;
+        self.record.error_code = code;
         self.finished = true;
         self.trace.unregister();
         self.log.update(self.record.clone());
@@ -581,9 +592,13 @@ impl PendingGatewayCall {
 impl Drop for PendingGatewayCall {
     fn drop(&mut self) {
         if !self.finished {
+            // The handler future was cancelled before any terminal answer —
+            // from the gateway's side this is a cancelled call, and the
+            // execution layer records the same verdict independently.
             self.complete(
                 false,
                 Some("Call ended before a terminal response was recorded".to_string()),
+                Some(mcpstore::error::FailureCode::CallCancelled.as_str().to_string()),
             );
         }
     }
