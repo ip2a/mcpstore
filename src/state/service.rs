@@ -512,7 +512,23 @@ impl ServiceState {
                         ) => scheduled == attempt,
                         _ => false,
                     };
-                    if replay_of_current_schedule {
+                    // The decision alone cannot catch every replay: a
+                    // backfill re-recording a verdict that was parked BEFORE
+                    // this Probing began derives its decision at dispatch
+                    // time, so it also names the next rung. Its tell is the
+                    // failure identity: it re-delivers the very failure this
+                    // state settled on entering Waiting (Probing keeps it),
+                    // while the probing span's own failure is a new
+                    // adjudication over a cleared failure. Only the identity
+                    // repeat is a duplicate; the new failure must land.
+                    let settled_failure_replayed = self.failure.as_ref().is_some_and(
+                        |settled| {
+                            settled.phase == failure.phase
+                                && settled.code == failure.code
+                                && settled.message == failure.message
+                        },
+                    );
+                    if replay_of_current_schedule || settled_failure_replayed {
                         return Ok(false);
                     }
                 }
