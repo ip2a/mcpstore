@@ -1,8 +1,10 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::error::{Error, ErrorContext, FailureCode};
 use crate::store::prelude::*;
 use crate::store::ExecutionEngine;
+use crate::transport::client::McpConnection;
 use crate::transport::{
     McpExecutionOptions, McpExecutionProgress, McpExecutionUpdate, McpToolExecution,
     McpToolExecutionHandle, ToolCallResult,
@@ -24,18 +26,18 @@ pub(crate) enum ToolExecutionMode {
     Task,
 }
 
-struct ToolExecutionContext {
-    instance_id: InstanceId,
-    service_name: String,
-    scope: ScopeRef,
-    tool_name: String,
-    arguments: serde_json::Value,
-    task_tool_name: Option<String>,
-    is_openapi_virtual: bool,
-    started_at: Instant,
-    caller: Option<String>,
-    session_key: Option<String>,
-    call_trace: Option<std::sync::Arc<crate::telemetry::CallTrace>>,
+pub(crate) struct ToolExecutionContext {
+    pub(crate) instance_id: InstanceId,
+    pub(crate) service_name: String,
+    pub(crate) scope: ScopeRef,
+    pub(crate) tool_name: String,
+    pub(crate) arguments: serde_json::Value,
+    pub(crate) task_tool_name: Option<String>,
+    pub(crate) is_openapi_virtual: bool,
+    pub(crate) started_at: Instant,
+    pub(crate) caller: Option<String>,
+    pub(crate) session_key: Option<String>,
+    pub(crate) call_trace: Option<std::sync::Arc<crate::telemetry::CallTrace>>,
 }
 
 pub struct McpStoreToolExecutionHandle<'a> {
@@ -137,16 +139,18 @@ impl<'a> McpStoreToolExecutionHandle<'a> {
                     .context
                     .take()
                     .expect("transport execution context must exist until completion");
+                let dispatched = self.dispatched_connection();
                 Some(McpStoreExecutionUpdate::Finished(
                     self.store
                         .kernel
                         .execution
-                        .finish_tool_execution(self.store, context, result)
+                        .finish_tool_execution(self.store, context, result, dispatched.as_ref())
                         .await,
                 ))
             }
             None => {
                 let context = self.context.take()?;
+                let dispatched = self.dispatched_connection();
                 let error = Error::new(
                     FailureCode::ToolFailed,
                     "tool execution ended without a result",
@@ -155,10 +159,25 @@ impl<'a> McpStoreToolExecutionHandle<'a> {
                     self.store
                         .kernel
                         .execution
-                        .finish_tool_execution(self.store, context, Err(error))
+                        .finish_tool_execution(
+                            self.store,
+                            context,
+                            Err(error),
+                            dispatched.as_ref(),
+                        )
                         .await,
                 ))
             }
+        }
+    }
+
+    /// The connection generation this dispatch was bound to, when the
+    /// execution runs on the local transport. Failure cleanup may only tear
+    /// down that generation — see `ConnectionPool::disconnect_if_current`.
+    fn dispatched_connection(&self) -> Option<Arc<tokio::sync::Mutex<McpConnection>>> {
+        match &self.inner {
+            McpStoreExecutionInner::Transport(handle) => handle.dispatched_connection().cloned(),
+            McpStoreExecutionInner::Ready(_) => None,
         }
     }
 
@@ -357,7 +376,9 @@ impl ExecutionEngine {
                 .call_openapi_virtual_tool(store, instance_id, &tool_name, args)
                 .await
                 .map(|result| McpToolExecution::Immediate { result });
-            let result = self.finish_tool_execution(store, context, result).await;
+            let result = self
+                .finish_tool_execution(store, context, result, None)
+                .await;
             return Ok(McpStoreToolExecutionHandle::ready(
                 store,
                 instance_id,
@@ -381,8 +402,15 @@ impl ExecutionEngine {
             Ok(handle) => Ok(McpStoreToolExecutionHandle::transport(
                 store, handle, context,
             )),
-            Err(error) => {
-                let result = self.finish_tool_execution(store, context, Err(error)).await;
+            Err(failure) => {
+                let result = self
+                    .finish_tool_execution(
+                        store,
+                        context,
+                        Err(failure.error),
+                        failure.connection.as_ref(),
+                    )
+                    .await;
                 Ok(McpStoreToolExecutionHandle::ready(
                     store,
                     instance_id,
@@ -420,11 +448,12 @@ impl ExecutionEngine {
         }
     }
 
-    async fn finish_tool_execution(
+    pub(crate) async fn finish_tool_execution(
         &self,
         store: &MCPStore,
         context: ToolExecutionContext,
         result: Result<McpToolExecution>,
+        dispatched: Option<&Arc<tokio::sync::Mutex<McpConnection>>>,
     ) -> Result<McpToolExecution> {
         let latency_ms = context.started_at.elapsed().as_secs_f64() * 1000.0;
         match result {
@@ -511,8 +540,27 @@ impl ExecutionEngine {
                     "error"
                 } else {
                     if execution_failure_impairs_connection(&error) {
-                        self.pool.disconnect(context.instance_id).await.ok();
-                        store.record_failure(context.instance_id, &error).await?;
+                        // Ownership proof gates every final write: only the
+                        // generation this dispatch ran on may impair the
+                        // connection and move the instance's state. A late
+                        // failure under a swapped-in successor still returns
+                        // to this caller and lands in telemetry, but the
+                        // successor owns the instance's failure accounting —
+                        // writing it here would flip a healthy generation to
+                        // failed/stale. No dispatched generation (delegated/
+                        // ready paths) means no local ownership to prove.
+                        let owns = match dispatched {
+                            Some(connection) => matches!(
+                                self.pool
+                                    .disconnect_if_current(context.instance_id, connection)
+                                    .await,
+                                Ok(true) | Err(_)
+                            ),
+                            None => false,
+                        };
+                        if owns {
+                            store.record_failure(context.instance_id, &error).await?;
+                        }
                     }
                     error.code().as_str()
                 };

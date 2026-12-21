@@ -2743,24 +2743,29 @@ async fn diagnostic_readings_distinguish_calls_and_stay_redacted_inner() -> Test
 /// call on the same instance is admitted and succeeds.
 const QUEUE_WINDOW_APP_CONFIG: &str = "[tool_execution]\nmax_in_flight = 1\nmax_waiting_calls = 1\n";
 
-/// POST a bare `notifications/cancelled` at the gateway mount; returns the
-/// HTTP status (the interception layer answers 202 itself).
+/// POST a `notifications/cancelled` at the gateway mount within the given
+/// session scope; returns the HTTP status (the interception layer answers
+/// 202 itself). The session header is mandatory for effect: a session-less
+/// cancellation is deliberately zero-signal (RR-04), so a probe that wants
+/// the call actually abandoned must name the session it called with.
 async fn gateway_probe_cancel(
     client: &reqwest::Client,
     base: &str,
+    sid: Option<&str>,
     request_id: u64,
 ) -> Result<u16, String> {
-    let response = client
+    let mut request = client
         .post(format!("{base}/mcp"))
         .header("Accept", "application/json")
         .json(&serde_json::json!({
             "jsonrpc": "2.0",
             "method": "notifications/cancelled",
             "params": {"requestId": request_id}
-        }))
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
+        }));
+    if let Some(sid) = sid {
+        request = request.header("Mcp-Session-Id", sid);
+    }
+    let response = request.send().await.map_err(|error| error.to_string())?;
     Ok(response.status().as_u16())
 }
 
@@ -2812,7 +2817,12 @@ async fn diagnostic_readings_show_queue_cancel_and_recycle_per_instance_inner() 
     daemon.connect_service("demo", "scope=store").await?;
     let gateway = spawn_gateway(&daemon, &["--scope".to_string(), "store".to_string()]).await?;
     let base = format!("http://127.0.0.1:{}", gateway.port);
-    let session = gateway_probe_session(&client, &base).await?;
+    // One explicit session literal scopes every call and cancel below.
+    // A session-less cancellation is deliberately zero-signal (RR-04), so
+    // the probe must name the scope it called under for a cancellation to
+    // land; the mount here answers session-less, which would leave
+    // `gateway_probe_session` at None and every cancel unattributable.
+    let session: Option<String> = Some("rr12-queue-probe".to_string());
 
     // The gateway answers a rejected or cancelled call with an `isError`
     // result whose text is the failure envelope JSON.
@@ -2938,7 +2948,7 @@ async fn diagnostic_readings_show_queue_cancel_and_recycle_per_instance_inner() 
 
     // ---- cancel the queued call: call_cancelled on the right instance,
     //      and the upstream never sees it ----
-    let status = gateway_probe_cancel(&client, &base, 102).await?;
+    let status = gateway_probe_cancel(&client, &base, session.as_deref(), 102).await?;
     assert_eq!(status, 202, "the gateway must acknowledge the cancellation");
     let queued_answer = queued
         .await
@@ -2975,7 +2985,7 @@ async fn diagnostic_readings_show_queue_cancel_and_recycle_per_instance_inner() 
     );
 
     // ---- cancel the in-flight holder: same vocabulary, same instance ----
-    let status = gateway_probe_cancel(&client, &base, 101).await?;
+    let status = gateway_probe_cancel(&client, &base, session.as_deref(), 101).await?;
     assert_eq!(status, 202);
     let holder_answer = holder
         .await

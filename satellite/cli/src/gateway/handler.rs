@@ -985,6 +985,7 @@ impl ServerHandler for GatewayServer {
                     // The cancel landed while the call was still queued:
                     // record what routing had already spent, dispatch nothing.
                     call.record.routing_ms = Some(call.started.elapsed().as_millis() as u64);
+                    call.publish();
                     let error = mcpstore::Error::new(
                         mcpstore::error::FailureCode::CallCancelled,
                         "client cancelled the request; no upstream call was dispatched",

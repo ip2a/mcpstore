@@ -97,20 +97,43 @@ impl TaskStateStore {
         self.put_record(&key, &record).await
     }
 
-    pub(crate) async fn mark_disconnected(
+    /// Ids of the instance's tasks that are still non-terminal. Failure
+    /// cleanup snapshots this list BEFORE its teardown awaits: anything
+    /// dispatched after the snapshot belongs to the next generation and
+    /// must not be swept by the dying one's cleanup.
+    pub(crate) async fn non_terminal_task_ids(
         &self,
         instance_id: InstanceId,
+    ) -> crate::kv::Result<Vec<String>> {
+        let records = self.list(instance_id).await?;
+        Ok(records
+            .into_iter()
+            .filter(|record| !record.task.status.is_terminal())
+            .map(|record| record.task_id)
+            .collect())
+    }
+
+    /// Mark exactly the given task ids disconnected. A list-then-writeback
+    /// over the whole instance would sweep tasks a swapped-in generation
+    /// dispatched meanwhile; the id list is the dying generation's proof of
+    /// what it owned.
+    pub(crate) async fn mark_ids_disconnected(
+        &self,
+        instance_id: InstanceId,
+        task_ids: &[String],
         reason: impl Into<String>,
     ) -> crate::kv::Result<()> {
         let reason = reason.into();
-        let records = self.list(instance_id).await?;
-        for mut record in records {
+        for task_id in task_ids {
+            let key = task_key(instance_id, task_id);
+            let Some(mut record) = self.get_by_key(&key).await? else {
+                continue;
+            };
             if record.task.status.is_terminal() {
                 continue;
             }
             record.task.status = McpTaskStatus::Disconnected;
             record.last_error = Some(reason.clone());
-            let key = task_key(instance_id, &record.task_id);
             self.put_record(&key, &record).await?;
         }
         Ok(())
@@ -241,8 +264,26 @@ mod tests {
             .await
             .unwrap();
 
+        // Snapshot then mark: exactly the dying generation's ids are
+        // swept. A task dispatched after the snapshot (the swapped-in
+        // generation's work) must survive untouched.
+        let in_flight = state
+            .non_terminal_task_ids(instance_id)
+            .await
+            .unwrap();
+        assert_eq!(in_flight, vec!["working".to_string()]);
+
         state
-            .mark_disconnected(instance_id, "transport closed")
+            .observe(
+                instance_id,
+                task("successor-task", McpTaskStatus::Working, None),
+                Some("next"),
+            )
+            .await
+            .unwrap();
+
+        state
+            .mark_ids_disconnected(instance_id, &in_flight, "transport closed")
             .await
             .unwrap();
 
@@ -255,6 +296,12 @@ mod tests {
         assert_eq!(statuses["working"].1.as_deref(), Some("transport closed"));
         assert_eq!(statuses["completed"].0, McpTaskStatus::Completed);
         assert_eq!(statuses["completed"].1, None);
+        assert_eq!(
+            statuses["successor-task"].0,
+            McpTaskStatus::Working,
+            "a task dispatched after the snapshot must not be swept"
+        );
+        assert_eq!(statuses["successor-task"].1, None);
     }
 
     #[tokio::test]

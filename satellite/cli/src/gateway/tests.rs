@@ -1435,9 +1435,9 @@ mod tests {
         server.routing_probe_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(
             routing_probe_delay.as_millis() as u64,
         ));
-        let server_handle = server.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let server_handle = server.clone();
         let router = super::super::transport::streamable_http_router(server, "/mcp");
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let session = GatewaySession::open(&format!("http://{addr}/mcp")).await;
@@ -1590,16 +1590,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(completed.load(Ordering::SeqCst), 0);
-    }
-
-    /// Latest ledger state of the named routed call.
-    fn latest_routed_call(call_log: &GatewayCallLog, name: &str) -> GatewayCallRecord {
-        call_log
-            .snapshot_after(0)
-            .into_iter()
-            .rev()
-            .find(|record| record.name == name)
-            .unwrap_or_else(|| panic!("no routed call recorded for {name}"))
     }
 
     /// Two sessions share one JSON-RPC id space — ids collide constantly
@@ -1853,7 +1843,7 @@ mod tests {
     /// registered under any scope.
     #[tokio::test]
     async fn stateless_duplicate_cancel_abandons_nothing() {
-        let (session_a, _server, _call_log, started, completed, abandoned) =
+        let (session_a, _server, _call_log, _started, completed, abandoned) =
             gateway_over_counting_upstream(std::time::Duration::from_secs(10), std::time::Duration::ZERO)
                 .await;
         let url = session_a.url.clone();
@@ -2004,6 +1994,107 @@ mod tests {
             serde_json::Value::Bool(false),
         );
         assert_eq!(completed.load(Ordering::SeqCst), 1);
+    }
+
+    /// Latest ledger state of the named routed call.
+    fn latest_routed_call(call_log: &GatewayCallLog, name: &str) -> GatewayCallRecord {
+        call_log
+            .snapshot_after(0)
+            .into_iter()
+            .rev()
+            .find(|record| record.name == name)
+            .unwrap_or_else(|| panic!("no routed call recorded for {name}"))
+    }
+
+    /// A cancel that lands while the call is still queued — registered in the
+    /// in-flight registry, routing not yet resolved — dispatches exactly zero
+    /// times: no upstream started, nothing completed, nothing abandoned, and
+    /// the reply is the pre-dispatch cancelled envelope carrying what routing
+    /// had already spent when the cancel was noticed.
+    #[tokio::test]
+    async fn cancel_while_queued_dispatches_zero_times() {
+        let (session, _server, call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(2000),
+            )
+            .await;
+        // Queued cancellation is a session-scoped capability: present the
+        // header the registry keys by.
+        let url = session.url.clone();
+        let mut session = GatewaySession::open_with_session(&url, "rr04-queued-cancel").await;
+
+        let id = session.next_id;
+        session.next_id += 1;
+        let post = session.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 20 } }
+        }));
+        let response = tokio::spawn(async move {
+            post.send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        });
+
+        // The record is published at begin(), before routing resolves: seeing
+        // it means the call is registered and still pre-dispatch. The cancel
+        // then lands inside the 2s routing window with a wide margin.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let queued = call_log
+                .snapshot_after(0)
+                .iter()
+                .any(|record| record.name == "counted_write");
+            if queued {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the queued call never registered in the call log"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        session.cancel(id).await;
+
+        let reply = match tokio::time::timeout(std::time::Duration::from_secs(8), response).await {
+            Ok(reply) => reply.unwrap(),
+            Err(_elapsed) => {
+                panic!(
+                    "no response within 8s of the queued cancel: started={} completed={}",
+                    started.load(Ordering::SeqCst),
+                    completed.load(Ordering::SeqCst),
+                );
+            }
+        };
+        let result = reply["result"].clone();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_cancelled", "message: {message}");
+        assert!(
+            message.contains("no upstream call was dispatched"),
+            "the cancel must land while still queued: {message}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            0,
+            "a queued cancel dispatches exactly zero times"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        assert!(
+            !abandoned.load(Ordering::SeqCst),
+            "nothing was dispatched, so nothing can be abandoned"
+        );
+        let routing_ms = latest_routed_call(&call_log, "counted_write")
+            .routing_ms
+            .unwrap();
+        assert!(
+            routing_ms >= 1000,
+            "routing ran to completion before the queued cancel was checked, ledger must show it: {routing_ms}ms"
+        );
     }
 
     /// Milliseconds of routing spend the envelope claims, parsed from the
@@ -2189,97 +2280,6 @@ mod tests {
         assert!(
             routing_ms >= 350,
             "the ledger must record the routing segment that spent the budget, got {routing_ms}ms"
-        );
-    }
-
-    /// A cancel that lands while the call is still queued — registered in the
-    /// in-flight registry, routing not yet resolved — dispatches exactly zero
-    /// times: no upstream started, nothing completed, nothing abandoned, and
-    /// the reply is the pre-dispatch cancelled envelope carrying what routing
-    /// had already spent when the cancel was noticed.
-    #[tokio::test]
-    async fn cancel_while_queued_dispatches_zero_times() {
-        let (session, _server, call_log, started, completed, abandoned) =
-            gateway_over_counting_upstream(
-                std::time::Duration::from_secs(10),
-                std::time::Duration::from_millis(2000),
-            )
-            .await;
-        // Queued cancellation is a session-scoped capability: present the
-        // header the registry keys by.
-        let url = session.url.clone();
-        let mut session = GatewaySession::open_with_session(&url, "rr04-queued-cancel").await;
-
-        let id = session.next_id;
-        session.next_id += 1;
-        let post = session.post(serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": { "name": "counted_write", "arguments": { "ms": 20 } }
-        }));
-        let response = tokio::spawn(async move {
-            post.send()
-                .await
-                .unwrap()
-                .json::<serde_json::Value>()
-                .await
-                .unwrap()
-        });
-
-        // The record is published at begin(), before routing resolves: seeing
-        // it means the call is registered and still pre-dispatch. The cancel
-        // then lands inside the 2s routing window with a wide margin.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            let queued = call_log
-                .snapshot_after(0)
-                .iter()
-                .any(|record| record.name == "counted_write");
-            if queued {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the queued call never registered in the call log"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        session.cancel(id).await;
-
-        let reply = match tokio::time::timeout(std::time::Duration::from_secs(8), response).await {
-            Ok(reply) => reply.unwrap(),
-            Err(_elapsed) => {
-                panic!(
-                    "no response within 8s of the queued cancel: started={} completed={}",
-                    started.load(Ordering::SeqCst),
-                    completed.load(Ordering::SeqCst),
-                );
-            }
-        };
-        let result = reply["result"].clone();
-        let (code, message) = envelope_code_and_message(&result);
-        assert_eq!(code, "call_cancelled", "message: {message}");
-        assert!(
-            message.contains("no upstream call was dispatched"),
-            "the cancel must land while still queued: {message}"
-        );
-        assert_eq!(
-            started.load(Ordering::SeqCst),
-            0,
-            "a queued cancel dispatches exactly zero times"
-        );
-        assert_eq!(completed.load(Ordering::SeqCst), 0);
-        assert!(
-            !abandoned.load(Ordering::SeqCst),
-            "nothing was dispatched, so nothing can be abandoned"
-        );
-        let routing_ms = latest_routed_call(&call_log, "counted_write")
-            .routing_ms
-            .unwrap();
-        assert!(
-            routing_ms >= 1000,
-            "routing ran to completion before the queued cancel was checked, ledger must show it: {routing_ms}ms"
         );
     }
 

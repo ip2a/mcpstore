@@ -3,8 +3,14 @@ use crate::state::{
     ServiceStateEvent,
 };
 use crate::store::prelude::*;
-
 use std::sync::Arc;
+
+/// Bounds the failure-path teardown at every connect span exit. The
+/// ownership proof must survive a wedged transport: the window expiring
+/// mid-disconnect still counts as current (the ptr_eq check passed before
+/// the await), so failure accounting is never swallowed by a stalled
+/// cleanup.
+
 
 use crate::store::RecordOutcome;
 
@@ -1720,7 +1726,14 @@ impl MCPStore {
             }
         }
         self.kernel.execution.pool.remove(instance_id).await.ok();
-        self.kernel
+        // This attempt's connection generation. `add` returns the installed
+        // Arc, so the credential can never be a successor swapped in behind
+        // a readback. The startup probe below holds the connect gate for
+        // its whole loop; carrying the generation lets it detect that a
+        // newer attempt (or a cleanup) replaced the entry, and bail out
+        // instead of keeping the gate hostage.
+        let startup_generation = self
+            .kernel
             .execution
             .pool
             .add(
@@ -1775,7 +1788,7 @@ impl MCPStore {
             if let Some(supervisor) = self.kernel.execution.supervisor.get() {
                 attempt.set_phase(FailurePhase::Health);
                 match supervisor
-                    .run_startup_probe(probe_runner, instance_id)
+                    .run_startup_probe(probe_runner, instance_id, Some(Arc::clone(&startup_generation)))
                     .await
                 {
                     super::super::health::supervisor::StartupOutcome::Healthy => {}
@@ -1791,6 +1804,25 @@ impl MCPStore {
                         return Err(self
                             .abandon_partial_connection(instance_id, error, FailurePhase::Health, attempt)
                             .await);
+                    }
+                    super::super::health::supervisor::StartupOutcome::Superseded => {
+                        // The pool no longer maps this attempt's generation:
+                        // the entry was removed or swapped to a newer
+                        // attempt's generation, and that owner now holds
+                        // failure accounting for the instance. Fail this
+                        // attempt without recording a service failure —
+                        // recording one here would mislabel another
+                        // generation's state.
+                        tracing::warn!(
+                            %instance_id,
+                            "startup probe superseded by a newer connection attempt"
+                        );
+                        return Err(Error::new(
+                            FailureCode::ConnectionClosed,
+                            format!(
+                                "connect attempt for service instance {instance_id} was superseded by a newer attempt"
+                            ),
+                        ));
                     }
                 }
             }

@@ -837,6 +837,7 @@ fn report_natural_exit(
     runtime: Option<tokio::runtime::Handle>,
     instance_id: InstanceId,
     connection_epoch: u64,
+    generation: std::sync::Weak<tokio::sync::Mutex<crate::transport::client::McpConnection>>,
 ) {
     if let (Some(supervisor), Some(runtime)) = (supervisor, runtime) {
         let observed_at = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
@@ -849,9 +850,14 @@ fn report_natural_exit(
         };
         // The health machinery lives on the spawning runtime; if that runtime
         // is already gone there is nothing left to observe into, and the
-        // spawn fails harmlessly.
+        // spawn fails harmlessly. The generation upgrade inside the task is
+        // the ownership proof: an entry swapped out before the exit lands
+        // drops its proof here and the observation is refused at commit.
         let _ = runtime.spawn(async move {
-            let _ = supervisor.observe_and_commit(instance_id, observation).await;
+            let connection = generation.upgrade();
+            let _ = supervisor
+                .observe_and_commit(instance_id, observation, connection.as_ref())
+                .await;
         });
     }
 }
@@ -875,6 +881,7 @@ fn run_stdio_monitor(
     connection_epoch: u64,
     supervisor: Option<Arc<InstanceSupervisor>>,
     runtime: Option<tokio::runtime::Handle>,
+    generation: std::sync::Weak<tokio::sync::Mutex<crate::transport::client::McpConnection>>,
 ) {
     let mut requested = termination_requested(&terminate);
     // A missing pid means the OS (or tokio) already reaped the launch
@@ -922,7 +929,7 @@ fn run_stdio_monitor(
     receipt.send(outcome);
     exited.store(true, Ordering::Release);
     if !requested && exit_pending && child_pid.is_some() {
-        report_natural_exit(supervisor, runtime, instance_id, connection_epoch);
+        report_natural_exit(supervisor, runtime, instance_id, connection_epoch, generation.clone());
     }
 }
 
@@ -940,6 +947,7 @@ fn run_stdio_monitor(
     connection_epoch: u64,
     supervisor: Option<Arc<InstanceSupervisor>>,
     runtime: Option<tokio::runtime::Handle>,
+    generation: std::sync::Weak<tokio::sync::Mutex<crate::transport::client::McpConnection>>,
 ) {
     let mut requested = termination_requested(&terminate);
     let already_gone = child_pid.is_none();
@@ -970,7 +978,7 @@ fn run_stdio_monitor(
     receipt.send(outcome);
     exited.store(true, Ordering::Release);
     if !requested && !already_gone {
-        report_natural_exit(supervisor, runtime, instance_id, connection_epoch);
+        report_natural_exit(supervisor, runtime, instance_id, connection_epoch, generation.clone());
     }
 }
 
@@ -1077,6 +1085,7 @@ pub(super) async fn connect(
     instance_id: InstanceId,
     connection_epoch: u64,
     supervisor: Option<Arc<InstanceSupervisor>>,
+    generation: std::sync::Weak<tokio::sync::Mutex<crate::transport::client::McpConnection>>,
     frame_telemetry: Option<Arc<dyn FrameTelemetry>>,
     capture_frame_payload: bool,
     stderr_options: CoreStdioStderrOptions,
@@ -1287,6 +1296,7 @@ pub(super) async fn connect(
                 connection_epoch,
                 supervisor,
                 connect_runtime,
+                generation,
             )
         });
     let handover_error = if let Err(spawn_error) = monitor {
@@ -1741,6 +1751,7 @@ mod tests {
                 instance_id,
                 1,
                 None,
+                std::sync::Weak::new(),
                 None,
                 true,
                 CoreDiagnosticsOptions::default().stdio_stderr,
@@ -1903,6 +1914,7 @@ mod tests {
                 instance_id,
                 1,
                 None,
+                std::sync::Weak::new(),
                 None,
                 true,
                 CoreDiagnosticsOptions::default().stdio_stderr,
@@ -1965,6 +1977,7 @@ mod tests {
                 instance_id,
                 1,
                 None,
+                std::sync::Weak::new(),
                 None,
                 true,
                 stderr_options,
@@ -2044,6 +2057,7 @@ mod tests {
                 instance_id,
                 1,
                 None,
+                std::sync::Weak::new(),
                 None,
                 true,
                 CoreDiagnosticsOptions::default().stdio_stderr,
@@ -2115,6 +2129,7 @@ mod tests {
                     instance_id,
                     1,
                     None,
+                    std::sync::Weak::new(),
                     None,
                     true,
                     CoreDiagnosticsOptions::default().stdio_stderr,
@@ -2151,6 +2166,7 @@ mod tests {
                 instance_id,
                 1,
                 None,
+                std::sync::Weak::new(),
                 None,
                 true,
                 CoreDiagnosticsOptions::default().stdio_stderr,
@@ -2515,6 +2531,7 @@ Node.js v24.13.0
                 73,
                 None,
                 None,
+                std::sync::Weak::new(),
             )
         });
         let results = receipts

@@ -116,6 +116,12 @@ pub struct McpToolExecutionHandle {
     /// or dropped handle releases its slot at drop. Dropping it frees the
     /// slot for the next caller under every exit path.
     window_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The connection generation this dispatch was bound to (set by the pool
+    /// after admission). Failure cleanup must act on THIS generation only:
+    /// between dispatch and failure a reconnect may already have swapped the
+    /// pool entry to a newer attempt's connection, and tearing down by
+    /// instance id would kill that healthy replacement.
+    dispatched_connection: Option<std::sync::Arc<tokio::sync::Mutex<McpConnection>>>,
 }
 
 impl std::fmt::Debug for McpToolExecutionHandle {
@@ -142,6 +148,23 @@ impl McpToolExecutionHandle {
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
         self.window_permit = Some(permit);
+    }
+
+    /// Attach the connection generation this dispatch was bound to (see
+    /// `ConnectionPool::start_tool_execution`).
+    pub(in crate::transport) fn hold_dispatched_connection(
+        &mut self,
+        connection: std::sync::Arc<tokio::sync::Mutex<McpConnection>>,
+    ) {
+        self.dispatched_connection = Some(connection);
+    }
+
+    /// The connection generation this dispatch was bound to, when the pool
+    /// resolved one before dispatching.
+    pub fn dispatched_connection(
+        &self,
+    ) -> Option<&std::sync::Arc<tokio::sync::Mutex<McpConnection>>> {
+        self.dispatched_connection.as_ref()
     }
 
     pub fn request_id(&self) -> &serde_json::Value {
@@ -277,6 +300,7 @@ impl McpConnection {
             updates,
             cancellation: Some(cancellation),
             window_permit: None,
+            dispatched_connection: None,
         })
     }
 }

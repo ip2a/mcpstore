@@ -82,6 +82,16 @@ impl ConnectionIdentity {
     }
 }
 
+/// A dispatch that failed before producing an execution handle, carrying the
+/// connection generation it was bound to. Failure cleanup must act on this
+/// generation, never on whatever the pool currently maps the instance to —
+/// a concurrent reconnect may already have swapped in a newer attempt's
+/// connection. `connection` is `None` only when no pool entry existed at all.
+pub(crate) struct DispatchFailure {
+    pub error: Error,
+    pub connection: Option<Arc<tokio::sync::Mutex<McpConnection>>>,
+}
+
 /// Per-instance tool-call window: `max_in_flight` permits bound the calls
 /// actually dispatched upstream, and at most `max_waiting_calls` callers may
 /// park waiting for a permit. A call arriving when both are full is rejected
@@ -452,13 +462,18 @@ impl ConnectionPool {
     /// `owning_attempt` stamps the entry with the connect span (or config
     /// reload) that installed it — the second fact a hard-timeout boundary
     /// needs to prove a removal targets its own entry, not a successor's.
+    ///
+    /// Returns the installed connection generation. Callers need this Arc
+    /// as their credential; reading the entry back by instance id after
+    /// the insert is a race — a config refresh can swap the entry in
+    /// between and hand the attempt someone else's generation.
     pub async fn add(
         &self,
         instance_id: InstanceId,
         service_name: &str,
         config: ServerConfig,
         owning_attempt: u64,
-    ) {
+    ) -> Arc<tokio::sync::Mutex<McpConnection>> {
         let epoch = self.next_connection_epoch();
         self.connection_epochs
             .lock()
@@ -468,7 +483,7 @@ impl ConnectionPool {
             .lock()
             .unwrap()
             .insert(instance_id, owning_attempt);
-        let conn = McpConnection::new(
+        let conn = Arc::new(tokio::sync::Mutex::new(McpConnection::new(
             instance_id,
             service_name.to_string(),
             config,
@@ -483,11 +498,12 @@ impl ConnectionPool {
             Arc::clone(&self.frame_telemetry),
             self.upstream_frames.clone(),
             self.stdio_stderr.clone(),
-        );
+        )));
         self.connections
             .write()
             .await
-            .insert(instance_id, Arc::new(tokio::sync::Mutex::new(conn)));
+            .insert(instance_id, Arc::clone(&conn));
+        conn
     }
 
     /// Clone the connection entry without holding the map lock across any
@@ -505,11 +521,20 @@ impl ConnectionPool {
         })
     }
 
-    async fn connection_opt(
+    pub(crate) async fn connection_opt(
         &self,
         instance_id: InstanceId,
     ) -> Option<Arc<tokio::sync::Mutex<McpConnection>>> {
         self.connections.read().await.get(&instance_id).cloned()
+    }
+
+    /// The task-state store this pool marks disconnects into. Failure
+    /// cleanup tests observe it directly: task marking is instance-keyed,
+    /// and a stale generation's cleanup must not mislabel the current
+    /// generation's records.
+    #[cfg(test)]
+    pub(crate) fn task_state(&self) -> &TaskStateStore {
+        &self.task_state
     }
 
     /// The public connect: connect an instance by identity alone. The pool
@@ -573,12 +598,20 @@ impl ConnectionPool {
             .cloned()
             .unwrap_or_default();
         let connected = {
-            let conn = self.connection(instance_id).await?;
-            let mut conn = conn.lock().await;
+            let entry = self.connection(instance_id).await?;
+            let mut conn = entry.lock().await;
             if conn.is_connected() {
                 true
             } else {
-                conn.connect(supervisor, launches, self.injection_scope).await?;
+                // The stdio exit watcher carries this generation so a late
+                // ProcessExit is currency-gated at commit time.
+                conn.connect(
+                    supervisor,
+                    launches,
+                    self.injection_scope,
+                    Arc::downgrade(&entry),
+                )
+                .await?;
                 if let Err(error) = conn.refresh_subscription(&subscriptions).await {
                     // The handshake landed but the entry never became usable:
                     // a half-connected generation must not survive as a
@@ -605,15 +638,75 @@ impl ConnectionPool {
         // failure and tearing the entry down — the instance was left stuck in
         // Starting behind a commit fact that no longer had a live transport.
         self.committed_epochs.lock().unwrap().remove(&instance_id);
+        // Same task snapshot discipline as `disconnect_if_current` and
+        // `remove`: only tasks that existed before the teardown await may
+        // be swept; anything dispatched during it belongs to the next
+        // generation.
+        let in_flight = self
+            .task_state
+            .non_terminal_task_ids(instance_id)
+            .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))?;
         if let Some(conn) = self.connection_opt(instance_id).await {
             conn.lock().await.disconnect().await?;
         }
-        self.mark_tasks_disconnected(instance_id, "connection closed")
+        self.task_state
+            .mark_ids_disconnected(instance_id, &in_flight, "connection closed")
             .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))
+    }
+
+    /// Disconnect only the connection generation the caller was bound to.
+    /// Returns the ownership proof: `Ok(true)` when the caller's generation
+    /// WAS the pool's current entry and was disconnected (an `Err` also
+    /// means it was current — the disconnect itself failed); `Ok(false)`
+    /// when the entry already moved to a newer generation. In that case the
+    /// old generation was already torn down by `remove` — a no-op is
+    /// correct, and the caller has no ownership proof for further failure
+    /// accounting: a late failure under a swapped-in successor must not
+    /// move the successor's state.
+    ///
+    /// Task marking covers exactly the tasks that existed before the
+    /// disconnect await. The id snapshot taken before teardown is the dying
+    /// generation's proof of what it owned: anything dispatched after the
+    /// snapshot belongs to whichever generation is current then, so a swap
+    /// during the await can neither sweep the successor's tasks nor be
+    /// missed by the marker.
+    pub async fn disconnect_if_current(
+        &self,
+        instance_id: InstanceId,
+        generation: &Arc<tokio::sync::Mutex<McpConnection>>,
+    ) -> Result<bool> {
+        let current = self.connection_opt(instance_id).await;
+        if !current
+            .as_ref()
+            .is_some_and(|conn| Arc::ptr_eq(conn, generation))
+        {
+            return Ok(false);
+        }
+        let in_flight = self
+            .task_state
+            .non_terminal_task_ids(instance_id)
+            .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))?;
+        generation.lock().await.disconnect().await?;
+        self.task_state
+            .mark_ids_disconnected(instance_id, &in_flight, "connection closed")
+            .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))?;
+        Ok(true)
     }
 
     pub async fn remove(&self, instance_id: InstanceId) -> Result<()> {
         self.call_windows.lock().unwrap().remove(&instance_id);
+        // Snapshot before the removal awaits: tasks dispatched after this
+        // point belong to whichever generation is installed next and must
+        // not be swept by this teardown.
+        let in_flight = self
+            .task_state
+            .non_terminal_task_ids(instance_id)
+            .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))?;
         let conn = self.connections.write().await.remove(&instance_id);
         self.connection_epochs.lock().unwrap().remove(&instance_id);
         self.entry_attempts.lock().unwrap().remove(&instance_id);
@@ -621,8 +714,10 @@ impl ConnectionPool {
         if let Some(conn) = conn {
             conn.lock().await.disconnect().await.ok();
         }
-        self.mark_tasks_disconnected(instance_id, "connection removed")
+        self.task_state
+            .mark_ids_disconnected(instance_id, &in_flight, "connection removed")
             .await
+            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))
     }
 
     /// Remove the instance's entry only while it is still the connection
@@ -710,8 +805,16 @@ impl ConnectionPool {
         }
         if removed_any {
             // The entry is already gone; task-map marks are advisory at
-            // this point and cannot fail the removal itself.
-            self.mark_tasks_disconnected(instance_id, "connection removed")
+            // this point and cannot fail the removal itself. Only tasks
+            // that existed before this mark may be swept: anything
+            // dispatched now belongs to the next generation.
+            let in_flight = self
+                .task_state
+                .non_terminal_task_ids(instance_id)
+                .await
+                .unwrap_or_default();
+            self.task_state
+                .mark_ids_disconnected(instance_id, &in_flight, "connection removed")
                 .await
                 .ok();
         }
@@ -734,17 +837,40 @@ impl ConnectionPool {
         self.connections.read().await.contains_key(&instance_id)
     }
 
-    pub async fn start_task_tool_execution(
+    pub(crate) async fn start_task_tool_execution(
         &self,
         instance_id: InstanceId,
         tool_name: &str,
         args: serde_json::Value,
         meta: Option<rmcp::model::RequestMetaObject>,
         options: McpExecutionOptions,
-    ) -> Result<McpToolExecutionHandle> {
-        let conn = self.connection(instance_id).await?;
-        let conn = conn.lock().await;
-        conn.start_tool_task(tool_name, args, meta, options).await
+    ) -> std::result::Result<McpToolExecutionHandle, DispatchFailure> {
+        let conn = match self.connection_opt(instance_id).await {
+            Some(conn) => conn,
+            None => {
+                return Err(DispatchFailure {
+                    error: Error::new(
+                        FailureCode::NotConnected,
+                        format!("Service instance not found: {instance_id}"),
+                    ),
+                    connection: None,
+                })
+            }
+        };
+        let dispatch = {
+            let conn = conn.lock().await;
+            conn.start_tool_task(tool_name, args, meta, options).await
+        };
+        match dispatch {
+            Ok(mut handle) => {
+                handle.hold_dispatched_connection(Arc::clone(&conn));
+                Ok(handle)
+            }
+            Err(error) => Err(DispatchFailure {
+                error,
+                connection: Some(conn),
+            }),
+        }
     }
 
     pub async fn call_tool_task(
@@ -761,7 +887,8 @@ impl ConnectionPool {
                 None,
                 McpExecutionOptions::default(),
             )
-            .await?
+            .await
+            .map_err(|failure| failure.error)?
             .wait()
             .await?;
         if let McpToolExecution::Task { task } = &execution {
@@ -854,22 +981,41 @@ impl ConnectionPool {
         conn.open_elicitation_session(options).map(Some)
     }
 
-    pub async fn start_tool_execution(
+    pub(crate) async fn start_tool_execution(
         &self,
         instance_id: InstanceId,
         tool_name: &str,
         args: serde_json::Value,
         meta: Option<rmcp::model::RequestMetaObject>,
         options: McpExecutionOptions,
-    ) -> Result<McpToolExecutionHandle> {
-        let conn = self.connection(instance_id).await?;
+    ) -> std::result::Result<McpToolExecutionHandle, DispatchFailure> {
+        let conn = match self.connection_opt(instance_id).await {
+            Some(conn) => conn,
+            None => {
+                return Err(DispatchFailure {
+                    error: Error::new(
+                        FailureCode::NotConnected,
+                        format!("Service instance not found: {instance_id}"),
+                    ),
+                    connection: None,
+                })
+            }
+        };
         // Admit BEFORE taking the connection mutex (R05-A): a parked waiter
         // must never hold that mutex, or every later caller would queue on it
         // without ever reaching the window — the busy rejection would never
         // be observed. The permit travels on the returned handle and is
         // released when the handle drops (wait() returns, cancellation,
         // drop), covering the whole upstream lifetime of the dispatch.
-        let permit = self.call_window(instance_id).admit(instance_id).await?;
+        let permit = match self.call_window(instance_id).admit(instance_id).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                return Err(DispatchFailure {
+                    error,
+                    connection: Some(conn),
+                })
+            }
+        };
         let dispatch = {
             let conn = conn.lock().await;
             conn.start_tool_call(tool_name, args, meta, options).await
@@ -877,10 +1023,14 @@ impl ConnectionPool {
         match dispatch {
             Ok(mut handle) => {
                 handle.hold_window_permit(permit);
+                handle.hold_dispatched_connection(Arc::clone(&conn));
                 Ok(handle)
             }
             // The dispatch never went upstream; release the slot immediately.
-            Err(error) => Err(error),
+            Err(error) => Err(DispatchFailure {
+                error,
+                connection: Some(conn),
+            }),
         }
     }
 
@@ -898,7 +1048,8 @@ impl ConnectionPool {
                 None,
                 McpExecutionOptions::default(),
             )
-            .await?
+            .await
+            .map_err(|failure| failure.error)?
             .wait()
             .await?
         {
@@ -1189,12 +1340,6 @@ impl ConnectionPool {
         }
     }
 
-    async fn mark_tasks_disconnected(&self, instance_id: InstanceId, reason: &str) -> Result<()> {
-        self.task_state
-            .mark_disconnected(instance_id, reason)
-            .await
-            .map_err(|error| Error::new(FailureCode::TaskStateFailed, error.to_string()))
-    }
 
     async fn recover_tasks(&self, instance_id: InstanceId) {
         let records = match self.task_state.list(instance_id).await {
