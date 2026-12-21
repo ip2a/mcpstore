@@ -513,7 +513,6 @@ fn literal_ip(url: &Url) -> Option<IpAddr> {
 /// base URL itself names. A disallowed hostname never resolves to anything.
 #[derive(Clone)]
 struct AddressFilteringResolver {
-    base_ip: Option<IpAddr>,
     base_classes: Arc<[AddressClass]>,
 }
 
@@ -553,7 +552,6 @@ struct PolicyHttpClient {
 impl PolicyHttpClient {
     fn new(state: &RelaxedDiscoveryState) -> Result<Self, String> {
         let resolver = AddressFilteringResolver {
-            base_ip: literal_ip(&state.base),
             base_classes: state.base_classes.clone().into(),
         };
         let base_ip = literal_ip(&state.base);

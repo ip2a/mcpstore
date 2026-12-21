@@ -38,6 +38,11 @@ pub struct McpConnection {
     instance_id: InstanceId,
     name: String,
     config: ServerConfig,
+    /// Per-process-start identity: every stdio spawn allocates a fresh epoch
+    /// and re-points the pool entry's generation to it, so an exit report is
+    /// attributed to the exact process that produced it — two spawns of one
+    /// connection (handshake fallback) never share an identity.
+    identity: crate::transport::pool::ConnectionIdentity,
     client: Option<ActiveClient>,
     stdio_process: Option<stdio_transport::StdioProcess>,
     auth_coordinator: AuthCoordinator,
@@ -52,10 +57,11 @@ pub struct McpConnection {
 }
 
 impl McpConnection {
-    pub fn new(
+    pub(crate) fn new(
         instance_id: InstanceId,
         name: String,
         config: ServerConfig,
+        identity: crate::transport::pool::ConnectionIdentity,
         auth_coordinator: AuthCoordinator,
         registry: ServiceRegistry,
         event_bus: EventBus,
@@ -67,6 +73,7 @@ impl McpConnection {
             instance_id,
             name,
             config: config.clone(),
+            identity,
             client: None,
             stdio_process: None,
             auth_coordinator,
@@ -112,6 +119,7 @@ impl McpConnection {
             instance_id,
             name: "protocol-test".to_string(),
             config: ServerConfig::default(),
+            identity: crate::transport::pool::ConnectionIdentity::detached(instance_id, 1),
             client: Some(ActiveClient::Stdio(client)),
             stdio_process: None,
             auth_coordinator: AuthCoordinator::for_tests(
@@ -131,9 +139,11 @@ impl McpConnection {
     pub(crate) async fn connect(
         &mut self,
         supervisor: Option<Arc<InstanceSupervisor>>,
+        launches: &crate::transport::LaunchReceipts,
+        injection_scope: u64,
     ) -> Result<()> {
         let mode = self.config.handshake_mode();
-        let result = self.connect_once(supervisor.clone()).await;
+        let result = self.connect_once(supervisor.clone(), launches, injection_scope).await;
         let error = match result {
             Err(error) if needs_fallback(&error, mode) => error,
             other => return other,
@@ -164,10 +174,15 @@ impl McpConnection {
             .mcpstore
             .get_or_insert_with(Default::default)
             .handshake_mode = Some(crate::config::HandshakeMode::Initialize);
-        self.connect_once(supervisor).await
+        self.connect_once(supervisor, launches, injection_scope).await
     }
 
-    async fn connect_once(&mut self, supervisor: Option<Arc<InstanceSupervisor>>) -> Result<()> {
+    async fn connect_once(
+        &mut self,
+        supervisor: Option<Arc<InstanceSupervisor>>,
+        launches: &crate::transport::LaunchReceipts,
+        injection_scope: u64,
+    ) -> Result<()> {
         let transport_type = self.config.infer_transport().to_owned();
         tracing::info!(
             "Connecting to service {} (transport={})",
@@ -176,7 +191,7 @@ impl McpConnection {
         );
 
         let result = match transport_type.as_str() {
-            "stdio" => self.connect_stdio(supervisor).await,
+            "stdio" => self.connect_stdio(supervisor, launches, injection_scope).await,
             "streamable-http" | "http" => self.connect_http().await,
             other => Err(Error::new(
                 FailureCode::ConnectionUnsupported,
@@ -202,16 +217,28 @@ impl McpConnection {
         result
     }
 
-    async fn connect_stdio(&mut self, supervisor: Option<Arc<InstanceSupervisor>>) -> Result<()> {
+    async fn connect_stdio(
+        &mut self,
+        supervisor: Option<Arc<InstanceSupervisor>>,
+        launches: &crate::transport::LaunchReceipts,
+        injection_scope: u64,
+    ) -> Result<()> {
+        // A fresh identity per real process start: the fallback attempt is a
+        // different process than the failed one, and only the CURRENT
+        // process's exit may ever influence this entry.
+        let connection_epoch = self.identity.begin_process();
         let (client, process) = stdio_transport::connect(
+            injection_scope,
             &self.name,
             &self.config,
             self.handler.clone(),
             self.instance_id,
+            connection_epoch,
             supervisor,
             self.frame_telemetry(),
             self.upstream_frames.capture_payload,
             self.stdio_stderr.clone(),
+            launches,
         )
         .await?;
         tracing::info!("stdio connected: {}", self.name);
@@ -613,6 +640,7 @@ mod tests {
             instance_id,
             "sse-service".to_string(),
             config,
+            crate::transport::pool::ConnectionIdentity::detached(instance_id, 1),
             AuthCoordinator::for_tests(
                 crate::auth::SystemKeyring::new().expect("test keyring"),
                 crate::auth::test_state_manager(),
@@ -625,7 +653,10 @@ mod tests {
             crate::store::CoreDiagnosticsOptions::default().stdio_stderr,
         );
 
-        let error = connection.connect(None).await.unwrap_err();
+        let error = connection
+            .connect(None, &crate::transport::LaunchReceipts::new(), 4242)
+            .await
+            .unwrap_err();
 
         assert_eq!(error.code(), FailureCode::ConnectionUnsupported);
         assert_eq!(error.message(), "Unsupported transport type: sse");
@@ -648,6 +679,7 @@ mod tests {
             instance_id,
             "fallback-service".to_string(),
             config,
+            crate::transport::pool::ConnectionIdentity::detached(instance_id, 1),
             AuthCoordinator::for_tests(
                 crate::auth::SystemKeyring::new().expect("test keyring"),
                 crate::auth::test_state_manager(),
@@ -677,7 +709,7 @@ mod tests {
         };
         let url = server.spawn().await;
         let mut connection = fallback_test_connection(url, mode);
-        let result = connection.connect(None).await;
+        let result = connection.connect(None, &crate::transport::LaunchReceipts::new(), 4242).await;
         // Give the fixture a beat to finish counting the last request.
         for _ in 0..50 {
             let served =
@@ -742,7 +774,10 @@ mod tests {
         let url = server.spawn().await;
         let mut connection =
             fallback_test_connection(url, crate::config::HandshakeMode::Initialize);
-        let error = connection.connect(None).await.unwrap_err();
+        let error = connection
+            .connect(None, &crate::transport::LaunchReceipts::new(), 4242)
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), FailureCode::HandshakeIncompatible);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(initialize_count.load(Ordering::SeqCst), 1, "no retry");

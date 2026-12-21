@@ -13,6 +13,13 @@ next_elicitation_id = 1
 PROTOCOL_VERSION = "2026-07-28"
 
 
+def refuse_subscriptions():
+    """Advertise tools.listChanged so the client subscribes, then refuse the
+    subscription request itself. Off by default: a normal fixture connection
+    never mentions subscriptions."""
+    return os.getenv("MCPSTORE_FIXTURE_REFUSE_SUBSCRIPTIONS") == "1"
+
+
 def mark(message):
     if not marker_path:
         return
@@ -224,7 +231,7 @@ def handle(message):
             {
                 "protocolVersion": params.get("protocolVersion"),
                 "capabilities": {
-                    "tools": {"listChanged": False},
+                    "tools": {"listChanged": refuse_subscriptions()},
                     "extensions": {"io.modelcontextprotocol/tasks": {}},
                 },
                 "serverInfo": {"name": "execution-cli-fixture", "version": "1.0.0"},
@@ -239,7 +246,7 @@ def handle(message):
             {
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": {
-                    "tools": {"listChanged": False},
+                    "tools": {"listChanged": refuse_subscriptions()},
                     "extensions": {"io.modelcontextprotocol/tasks": {}},
                 },
                 "ttlMs": 0,
@@ -252,14 +259,30 @@ def handle(message):
                 },
             },
         )
+    elif method == "subscriptions/listen":
+        # Opt-in refusal (MCPSTORE_FIXTURE_REFUSE_SUBSCRIPTIONS=1, which also
+        # advertises tools.listChanged so the client actually subscribes):
+        # a subscription refresh that fails right after a successful
+        # handshake — the half-connected-generation scenario.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": "fixture subscription refused"},
+            }
+        )
     elif method == "ping":
         respond(request_id, {})
     elif method == "tools/list":
+        # Optional stall AFTER the handshake, so a connect-hard-timeout test
+        # can cancel the connecting span inside the Tools phase specifically.
+        tools_delay = float(os.getenv("MCPSTORE_FIXTURE_TOOLS_LIST_DELAY", "0"))
+        if tools_delay > 0:
+            time.sleep(tools_delay)
         respond(
             request_id,
             {
-                "tools": [
-                    {
+                "tools": [                    {
                         "name": "progress",
                         "description": "Emit progress and complete",
                         "inputSchema": {"type": "object"},
@@ -312,6 +335,13 @@ def handle(message):
                 ]
             },
         )
+        # Optional natural death shortly after the client reaches ready, so
+        # barrier tests can observe a committed connection whose transport
+        # has exited on its own.
+        exit_after_ready = float(os.getenv("MCPSTORE_FIXTURE_EXIT_AFTER_READY_MS", "0"))
+        if exit_after_ready > 0:
+            time.sleep(exit_after_ready / 1000.0)
+            sys.exit(0)
     elif method == "tools/call":
         threading.Thread(target=run_tool, args=(request_id, params), daemon=True).start()
     elif method == "notifications/cancelled":
@@ -319,6 +349,10 @@ def handle(message):
         mark("cancelled:" + (reason or ""))
         cancelled.set()
 
+
+if pid_file := os.getenv("MCPSTORE_FIXTURE_PID_FILE"):
+    with open(pid_file, "w", encoding="utf-8") as pid_out:
+        pid_out.write(str(os.getpid()))
 
 for line in sys.stdin:
     line = line.strip()

@@ -10,6 +10,8 @@ impl KvLayerManager {
         key: &str,
         value: serde_json::Value,
     ) -> Result<()> {
+        #[cfg(test)]
+        super::test_hooks::fault_gate(self, "entity", entity_type, key, &value).await?;
         self.ensure_current_schema().await?;
         if !value.is_object() {
             return Err(KvError::NotAnObject(format!(
@@ -32,6 +34,8 @@ impl KvLayerManager {
         expected_version: Option<u64>,
         value: serde_json::Value,
     ) -> Result<()> {
+        #[cfg(test)]
+        super::test_hooks::fault_gate(self, "entity", entity_type, key, &value).await?;
         self.ensure_current_schema().await?;
         if !value.is_object() {
             return Err(KvError::NotAnObject(format!(
@@ -54,11 +58,34 @@ impl KvLayerManager {
         entity_type: &str,
         key: &str,
     ) -> Result<Option<serde_json::Value>> {
+        #[cfg(test)]
+        super::test_hooks::read_fault_gate(self, entity_type, key).await?;
         self.ensure_current_schema().await?;
         Self::validate_entity_type(entity_type)?;
         let collection = self.entity_collection(entity_type);
         let started_at = Instant::now();
         let result = self.active_store().get(key, &collection).await;
+        let hit = result.as_ref().ok().map(|value| value.is_some());
+        self.record_request(started_at, hit, result.is_ok());
+        result
+    }
+
+    /// Entity read paired with its store revision, observed atomically:
+    /// callers that rewrite an entity only through its current revision
+    /// start from this instead of a value the revision has already
+    /// outlived.
+    pub async fn get_entity_with_revision(
+        &self,
+        entity_type: &str,
+        key: &str,
+    ) -> Result<Option<(serde_json::Value, openkeyv::Revision)>> {
+        #[cfg(test)]
+        super::test_hooks::read_fault_gate(self, entity_type, key).await?;
+        self.ensure_current_schema().await?;
+        Self::validate_entity_type(entity_type)?;
+        let collection = self.entity_collection(entity_type);
+        let started_at = Instant::now();
+        let result = self.active_store().get_with_revision(key, &collection).await;
         let hit = result.as_ref().ok().map(|value| value.is_some());
         self.record_request(started_at, hit, result.is_ok());
         result
@@ -86,6 +113,8 @@ impl KvLayerManager {
     }
 
     pub async fn delete_entity(&self, entity_type: &str, key: &str) -> Result<()> {
+        #[cfg(test)]
+        super::test_hooks::delete_fault_gate(self, "entity", entity_type, key).await?;
         self.ensure_current_schema().await?;
         Self::validate_entity_type(entity_type)?;
         let collection = self.entity_collection(entity_type);
@@ -117,6 +146,8 @@ impl KvLayerManager {
         &self,
         entity_type: &str,
     ) -> Result<HashMap<String, serde_json::Value>> {
+        #[cfg(test)]
+        super::test_hooks::read_fault_gate(self, entity_type, "").await?;
         Self::validate_entity_type(entity_type)?;
         let collection = self.entity_collection(entity_type);
         self.get_all_from_collection(&collection).await

@@ -82,6 +82,7 @@ impl InstanceSupervisor {
                         kind: ObservationKind::Startup,
                         succeeded: outcome.succeeded,
                         latency_ms: Some(outcome.latency_ms()),
+                        connection_epoch: None,
                     },
                 )
                 .await
@@ -165,6 +166,7 @@ impl InstanceSupervisor {
                             kind: ObservationKind::Liveness,
                             succeeded: outcome.succeeded,
                             latency_ms: Some(outcome.latency_ms()),
+                            connection_epoch: None,
                         },
                     )
                     .await;
@@ -216,6 +218,48 @@ impl InstanceSupervisor {
         instance_id: InstanceId,
         observation: HealthObservation,
     ) -> Option<HealthAssessment> {
+        // A process-exit report races the instance's whole connect lifecycle:
+        // hold the same-instance connect gate across the check, the commit
+        // and the teardown below so a concurrent reconnect cannot interleave
+        // ("check Running, then disconnect") — and drop reports outright when
+        // they come from a connection that a reconnect has already replaced.
+        let store = self.store.get().and_then(Weak::upgrade);
+        let exit_mutex = match (observation.kind == ObservationKind::ProcessExit, store.as_ref())
+        {
+            (true, Some(store)) => Some(
+                store
+                    .kernel
+                    .execution
+                    .pool
+                    .connect_guard(instance_id)
+                    .await,
+            ),
+            _ => None,
+        };
+        let _connect_gate = match exit_mutex.as_ref() {
+            Some(mutex) => {
+                let gate = mutex.lock().await;
+                if let Some(epoch) = observation.connection_epoch {
+                    if store.as_ref().is_some_and(|store| {
+                        store
+                            .kernel
+                            .execution
+                            .pool
+                            .current_connection_epoch(instance_id)
+                            != Some(epoch)
+                    }) {
+                        tracing::debug!(
+                            %instance_id,
+                            epoch,
+                            "dropping process-exit observation from a replaced connection"
+                        );
+                        return None;
+                    }
+                }
+                Some(gate)
+            }
+            None => None,
+        };
         // A probe of a service not yet Running (or already torn down) has no
         // valid transition to record; committing it would spam the log and the
         // connect path owns that lifecycle stage anyway.
@@ -261,7 +305,7 @@ impl InstanceSupervisor {
         }
 
         if assessment.health == HealthState::Unhealthy {
-            if let Some(store) = self.store.get().and_then(Weak::upgrade) {
+            if let Some(store) = store {
                 if store
                     .kernel
                     .control
@@ -280,6 +324,8 @@ impl InstanceSupervisor {
                                 failure_code,
                                 format!("health check failed: {failure_reason}"),
                             ),
+                            crate::state::FailurePhase::Health,
+                            0,
                         )
                         .await
                     {

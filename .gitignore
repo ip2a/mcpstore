@@ -13,6 +13,8 @@
 !Cargo.lock
 !src/
 !src/**
+!tests/
+!tests/**
 !satellite/
 !satellite/**
 !plugins/

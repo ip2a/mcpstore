@@ -35,11 +35,33 @@ impl MCPStore {
             .get(instance_id)
             .await?
             .ok_or_else(|| Error::new(FailureCode::ServiceNotFound, instance_id.to_string()))?;
+        // Only a fully-started connection counts as reusable: transport up,
+        // the commit stamp set (registry, projections and local ownership all
+        // written) AND the tools status ready. The stamp is the pool's epoch
+        // fact — a half-built entry (connecting span cancelled before the
+        // commit point) never has it, so callers about to invoke tools are
+        // protected. A committed connection whose tools.status a concurrent
+        // refresh flipped to Syncing deliberately does NOT take this path:
+        // it falls through to the connect span, whose reuse branch re-asserts
+        // the tools (one heal implementation) before returning. The wait-free
+        // connectivity read keeps this gate inside the caller's own budget
+        // instead of stalling before it starts.
         let transport_connected = if self.is_openapi_virtual_instance(instance_id).await? {
             state.phase == RuntimePhase::Running
         } else {
-            self.kernel.execution.pool.is_connected(instance_id).await
-                && state.phase == RuntimePhase::Running
+            state.phase == RuntimePhase::Running
+                && state.tools.status == crate::state::ToolsStatus::Ready
+                && self
+                    .kernel
+                    .execution
+                    .pool
+                    .is_connected_without_waiting(instance_id)
+                    .await
+                && self
+                    .kernel
+                    .execution
+                    .pool
+                    .connection_committed(instance_id)
         };
         if transport_connected {
             return Ok(());

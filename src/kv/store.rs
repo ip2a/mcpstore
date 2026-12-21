@@ -133,6 +133,27 @@ impl KvStore {
         }
     }
 
+    /// Value and revision observed from the same atomic store entry, for
+    /// callers that rewrite only through the revision they read.
+    pub(crate) async fn get_with_revision(
+        &self,
+        key: &str,
+        collection: &str,
+    ) -> Result<Option<(JsonValue, openkeyv::Revision)>> {
+        let cas = self.cas()?;
+        match cas
+            .get_with_revision(key, Some(collection))
+            .await
+            .map_err(map_openkeyv_err)?
+        {
+            Some(revisioned) => Ok(Some((
+                codec::value_to_json(revisioned.value)?,
+                revisioned.revision,
+            ))),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) async fn get(&self, key: &str, collection: &str) -> Result<Option<JsonValue>> {
         let value = self
             .handle

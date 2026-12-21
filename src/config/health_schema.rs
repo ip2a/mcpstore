@@ -40,6 +40,8 @@ pub struct HealthCheckConfig {
     pub half_open_success_rate_threshold: f64,
     #[serde(default = "default_reconnect_hard_timeout")]
     pub reconnect_hard_timeout: f64,
+    #[serde(default = "default_connect_hard_timeout")]
+    pub connect_hard_timeout: f64,
 }
 
 impl Default for HealthCheckConfig {
@@ -63,6 +65,7 @@ impl Default for HealthCheckConfig {
             half_open_max_calls: default_half_open_max_calls(),
             half_open_success_rate_threshold: default_half_open_success_rate_threshold(),
             reconnect_hard_timeout: default_reconnect_hard_timeout(),
+            connect_hard_timeout: default_connect_hard_timeout(),
         }
     }
 }

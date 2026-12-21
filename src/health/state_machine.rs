@@ -16,6 +16,11 @@ pub(crate) struct HealthObservation {
     pub(crate) kind: ObservationKind,
     pub(crate) succeeded: bool,
     pub(crate) latency_ms: Option<f64>,
+    /// Connection generation the reporter owned. Probes leave it `None`;
+    /// a stdio watcher reporting a process exit carries its own, so the
+    /// supervisor can drop a report from a replaced connection instead of
+    /// tearing down its successor.
+    pub(crate) connection_epoch: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,6 +186,7 @@ mod tests {
             kind,
             succeeded,
             latency_ms: Some(10.0),
+            connection_epoch: None,
         }
     }
 
