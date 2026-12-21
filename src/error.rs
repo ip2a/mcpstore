@@ -253,6 +253,9 @@ impl FailureCode {
                 Some("check the tool schema with `mcpstore tools <target> --schema`")
             }
             Self::ServiceNotFound => Some("run `mcpstore list` to see configured services"),
+            Self::RouteNotFound => {
+                Some("run `mcpstore tools <target>` to list this service's tools")
+            }
             Self::ConnectionSpawnFailed
             | Self::ConnectionRefused
             | Self::ConnectionTimedOut

@@ -35,6 +35,19 @@ def send(message):
         sys.stdout.flush()
 
 
+# Presence of this file at process start makes the server exit before the
+# initialize handshake: first connect succeeds while the file is absent, and
+# every later respawn (call-triggered reconnect) fails fast — a stable
+# "temporarily unavailable" upstream for call-failure probes.
+_die_file = os.environ.get("MCP_EXECUTION_DIE_FILE")
+if _die_file and os.path.exists(_die_file):
+    sys.exit(9)
+
+# Optional allow-list for tools/list, so several instances of this fixture
+# can advertise disjoint tool sets and keep mount names collision-free.
+_advertised = os.environ.get("MCP_EXECUTION_TOOLS")
+
+
 def respond(request_id, result):
     result.setdefault("resultType", "complete")
     send({"jsonrpc": "2.0", "id": request_id, "result": result})
@@ -54,6 +67,37 @@ def run_tool(request_id, params):
             request_id,
             {
                 "content": [{"type": "text", "text": "fixture-noop"}],
+                "isError": False,
+            },
+        )
+        return
+
+    if name == "slow":
+        time.sleep(float(os.environ.get("MCP_EXECUTION_SLOW_SECS", "50")))
+        respond(
+            request_id,
+            {
+                "content": [{"type": "text", "text": "fixture-slow-done"}],
+                "isError": False,
+            },
+        )
+        return
+
+    if name == "fixture_ping":
+        respond(
+            request_id,
+            {
+                "content": [{"type": "text", "text": "fixture-ping"}],
+                "isError": False,
+            },
+        )
+        return
+
+    if name == "fixture_agent":
+        respond(
+            request_id,
+            {
+                "content": [{"type": "text", "text": "fixture-agent"}],
                 "isError": False,
             },
         )
@@ -279,62 +323,78 @@ def handle(message):
         tools_delay = float(os.getenv("MCPSTORE_FIXTURE_TOOLS_LIST_DELAY", "0"))
         if tools_delay > 0:
             time.sleep(tools_delay)
-        respond(
-            request_id,
+        advertised = [
             {
-                "tools": [                    {
-                        "name": "progress",
-                        "description": "Emit progress and complete",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "noop",
-                        "description": "Return immediately",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "hang",
-                        "description": "Wait until cancelled",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "tool_error",
-                        "description": "Return an MCP tool error result",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "keep_progress",
-                        "description": "Emit progress until cancelled",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "elicit_form",
-                        "description": "Request form elicitation",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "elicit_url",
-                        "description": "Request URL elicitation",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "elicit_url_unsafe_scheme",
-                        "description": "Request an unsafe URL elicitation",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "elicit_url_credentials",
-                        "description": "Request a credential-bearing URL elicitation",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "elicit_task_form",
-                        "description": "Request form elicitation in a task call",
-                        "inputSchema": {"type": "object"},
-                    },
-                ]
+                "name": "progress",
+                "description": "Emit progress and complete",
+                "inputSchema": {"type": "object"},
             },
-        )
+            {
+                "name": "noop",
+                "description": "Return immediately",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "slow",
+                "description": "Sleep MCP_EXECUTION_SLOW_SECS then complete",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "fixture_ping",
+                "description": "Answer fixture-ping immediately",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "fixture_agent",
+                "description": "Answer fixture-agent immediately",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "hang",
+                "description": "Wait until cancelled",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "tool_error",
+                "description": "Return an MCP tool error result",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "keep_progress",
+                "description": "Emit progress until cancelled",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "elicit_form",
+                "description": "Request form elicitation",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "elicit_url",
+                "description": "Request URL elicitation",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "elicit_url_unsafe_scheme",
+                "description": "Request an unsafe URL elicitation",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "elicit_url_credentials",
+                "description": "Request a credential-bearing URL elicitation",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "elicit_task_form",
+                "description": "Request form elicitation in a task call",
+                "inputSchema": {"type": "object"},
+            },
+        ]
+        if _advertised is not None:
+            allowed = {name.strip() for name in _advertised.split(",") if name.strip()}
+            advertised = [tool for tool in advertised if tool["name"] in allowed]
+        respond(request_id, {"tools": advertised})
+
         # Optional natural death shortly after the client reaches ready, so
         # barrier tests can observe a committed connection whose transport
         # has exited on its own.

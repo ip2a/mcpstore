@@ -24,6 +24,8 @@ pub(super) struct ApiErrorDetail {
     message: String,
     field: Option<String>,
     details: Option<Value>,
+    retryable: bool,
+    hint: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -43,6 +45,11 @@ pub(super) struct ApiError {
     pub(super) message: String,
     field: Option<String>,
     details: Option<Value>,
+    /// Same retry verdict the gateway protocol and CLI render carry, so a
+    /// caller reads the same answer on every surface.
+    retryable: bool,
+    /// The actionable next step from the shared failure-code vocabulary.
+    hint: Option<&'static str>,
 }
 
 impl ApiError {
@@ -63,6 +70,8 @@ impl ApiError {
             message: message.into(),
             field: field.map(ToString::to_string),
             details,
+            retryable: code.policy().is_retry(),
+            hint: code.hint(),
         }
     }
 
@@ -194,6 +203,8 @@ impl IntoResponse for ApiError {
                 message: self.message,
                 field: self.field,
                 details: self.details,
+                retryable: self.retryable,
+                hint: self.hint,
             }]),
             meta: api_meta(),
             pagination: None,

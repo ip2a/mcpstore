@@ -3314,6 +3314,609 @@ async fn gateway_client_mount_scope_isolation_and_live_lifecycle_inner() -> Test
     Ok(())
 }
 
+/// One JSON-RPC wire response, for asserting the exact protocol shape the
+/// gateway serves to agents.
+async fn gateway_call_raw(
+    base_url: &str,
+    tool_name: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let response = reqwest::Client::new()
+        .post(base_url)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": {}},
+        }))
+        .send()
+        .await?;
+    Ok(response.json().await?)
+}
+
+/// A UUID-shaped instance id anywhere in a failure answer is a leak: the
+/// caller never sent one and the vocabulary never needs one. Shape is the
+/// canonical 8-4-4-4-12 hex grouping: hyphens at offsets 8/13/18/23, hex
+/// everywhere else, and the window must not sit inside a longer hex token.
+fn contains_instance_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index + 36 <= bytes.len() {
+        let window = &bytes[index..index + 36];
+        let embedded = (index > 0 && bytes[index - 1].is_ascii_hexdigit())
+            || (index + 36 < bytes.len() && bytes[index + 36].is_ascii_hexdigit());
+        if !embedded
+            && window
+                .iter()
+                .enumerate()
+                .all(|(position, byte)| match position {
+                    8 | 13 | 18 | 23 => *byte == b'-',
+                    _ => byte.is_ascii_hexdigit(),
+                })
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod uuid_guard_tests {
+    use super::contains_instance_uuid;
+
+    /// The exact instance id the M1 mutation face leaked (real daemon UUID
+    /// shape) must be caught — this is the regression the first matcher
+    /// missed with its wrong 7-3-3-3-15 window.
+    #[test]
+    fn catches_the_real_leaked_instance_uuid() {
+        assert!(contains_instance_uuid(
+            "Tool 'greet' not found on this service (a3d58e34-2600-584b-a298-b718e2200a6a)"
+        ));
+    }
+
+    #[test]
+    fn catches_bare_and_dressed_uuids() {
+        assert!(contains_instance_uuid("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(contains_instance_uuid(
+            "prefix 550E8400-E29B-41D4-A716-446655440000 suffix"
+        ));
+    }
+
+    #[test]
+    fn passes_normal_hints_and_names() {
+        assert!(!contains_instance_uuid(
+            "Tool 'greet' not found on this service"
+        ));
+        assert!(!contains_instance_uuid(
+            "run `mcpstore tools demo` to list this service's tools"
+        ));
+        assert!(!contains_instance_uuid(""));
+    }
+
+    #[test]
+    fn rejects_non_uuid_hex_runs_and_near_misses() {
+        // 36 hex chars, no hyphens: not the canonical shape.
+        assert!(!contains_instance_uuid(&"a".repeat(36)));
+        // Hyphens at the wrong offsets (the old matcher's broken window).
+        assert!(!contains_instance_uuid(
+            "1234567-890-123-456-7890123456789012345"
+        ));
+        // A UUID embedded in a longer hex token must not match mid-token.
+        assert!(!contains_instance_uuid("x550e8400e29b41d4a716446655440000xyz"));
+        assert!(!contains_instance_uuid(
+            "0550e8400-e29b-41d4-a716-446655440000"
+        ));
+    }
+}
+
+fn assert_unknown_leak_free(
+    response: &serde_json::Value,
+    sent_name: &str,
+    forbidden: &[&str],
+    step: &str,
+) {
+    let error = &response["error"];
+    assert_eq!(
+        error["code"].as_i64(),
+        Some(-32602),
+        "{step}: an unknown name must be a protocol invalid_params error, got {response}"
+    );
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.starts_with(&format!("Unknown tool: {sent_name}")),
+        "{step}: unknown-name answer must name only what the caller sent, got: {message}"
+    );
+    let wire = serde_json::to_string(response).expect("serialize unknown-tool response");
+    for token in forbidden {
+        assert!(
+            !wire.contains(token),
+            "{step}: unknown-name answer leaked hidden-surface token {token}: {wire}"
+        );
+    }
+    assert!(
+        !contains_instance_uuid(&wire),
+        "{step}: unknown-name answer leaked an instance id: {wire}"
+    );
+}
+
+#[tokio::test]
+async fn call_failure_reasons_are_distinguishable_and_consistent_across_entries() -> TestResult {
+    run_test_with_timeout(
+        "call_failure_reasons_are_distinguishable_and_consistent_across_entries",
+        call_failure_reasons_inner(),
+    )
+    .await
+}
+
+async fn call_failure_reasons_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    let pythonpath = format!(
+        "{}:{}",
+        repo_root().join("satellite/python").display(),
+        repo_root().join("satellite/cli/tests/fixtures").display()
+    );
+    let mock = fixture_script();
+    let exe_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/execution_mcp_server.py")
+        .canonicalize()
+        .expect("execution fixture path");
+    let die_flag = temp_dir.join("dead-die-flag");
+
+    let add = |name: &str, scope_args: &[String], extra_env: &[(&str, String)]| {
+        let mut args = vec![
+            "add".to_string(),
+            name.to_string(),
+            "--config-path".to_string(),
+            config_path.display().to_string(),
+            "--transport".to_string(),
+            "stdio".to_string(),
+            "--env".to_string(),
+            format!("PYTHONPATH={pythonpath}"),
+        ];
+        for (key, value) in extra_env {
+            args.push("--env".to_string());
+            args.push(format!("{key}={value}"));
+        }
+        args.extend_from_slice(scope_args);
+        args.push("--".to_string());
+        args.push("python3".to_string());
+        args.push(
+            if name == "demo" {
+                mock.display().to_string()
+            } else {
+                exe_fixture.display().to_string()
+            },
+        );
+        assert_success(&run_cli(&args), &format!("add {name}"));
+    };
+    let store_scope: [String; 0] = [];
+    add("demo", &store_scope, &[]);
+    add(
+        "slowpoke",
+        &store_scope,
+        &[(
+            "MCP_EXECUTION_TOOLS",
+            "slow,noop".to_string(),
+        )],
+    );
+    add(
+        "deadsvc",
+        &store_scope,
+        &[("MCP_EXECUTION_TOOLS", "fixture_ping".to_string()), ("MCP_EXECUTION_DIE_FILE", die_flag.display().to_string())],
+    );
+    add(
+        "agentsvc",
+        &[
+            "--scope".to_string(),
+            "agent".to_string(),
+            "--agent".to_string(),
+            "claude".to_string(),
+        ],
+        &[("MCP_EXECUTION_TOOLS", "fixture_agent".to_string())],
+    );
+
+    let daemon = TestDaemon::start(&[
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ])
+    .await?;
+    for service in ["demo", "slowpoke", "deadsvc"] {
+        daemon
+            .connect_service(service, "scope=store")
+            .await
+            .map_err(|error| format!("connect {service} failed: {error}"))?;
+    }
+    daemon
+        .connect_service("agentsvc", "scope=agent&agent_id=claude")
+        .await
+        .map_err(|error| format!("connect agentsvc failed: {error}"))?;
+
+    let gateway_child = spawn_gateway(&daemon, &[]).await?;
+    let base_url = format!("http://127.0.0.1:{}/mcp", gateway_child.port);
+    let client = match connect_http_client(&base_url).await {
+        Ok(client) => client,
+        Err(error) => {
+            let stderr_output = gateway_child.shutdown().await;
+            return Err(format!(
+                "gateway handshake failed: {error}; stderr:\n{stderr_output}"
+            )
+            .into());
+        }
+    };
+
+    // The mount serves every connected store service's tools under bare,
+    // collision-free names — the visible surface this ticket reasons about.
+    let mut tool_names = client
+        .list_all_tools()
+        .await?
+        .into_iter()
+        .map(|tool| tool.name.to_string())
+        .collect::<Vec<_>>();
+    tool_names.sort();
+    assert_eq!(
+        tool_names,
+        vec![
+            "fixture_ping".to_string(),
+            "greet".to_string(),
+            "noop".to_string(),
+            "slow".to_string()
+        ],
+        "store mount must expose exactly the store-bound tools; agent-only fixture_agent stays hidden"
+    );
+
+    // ===== Healthy positive controls =====
+    let hello = client
+        .call_tool(
+            CallToolRequestParams::new("greet")
+                .with_arguments(call_args(serde_json::json!({"name": "RR08"}))),
+        )
+        .await?;
+    assert_eq!(
+        hello.content.first().and_then(ContentBlock::as_text).map(|text| text.text.as_str()),
+        Some("Hello, RR08!")
+    );
+    let ping = client.call_tool(CallToolRequestParams::new("fixture_ping")).await?;
+    assert_eq!(
+        ping.content.first().and_then(ContentBlock::as_text).map(|text| text.text.as_str()),
+        Some("fixture-ping")
+    );
+
+    // ===== CLI entry (daemon mode = the kernel/SDK surface): healthy =====
+    let run_daemon_cli = |args: &[&str]| {
+        Command::new(cli_bin())
+            .args(args)
+            .current_dir(repo_root())
+            .env(
+                "MCPSTORE_SOCKET",
+                format!(
+                    "/tmp/mcpstore-gw-{}-{}.sock",
+                    std::process::id(),
+                    daemon.core.port()
+                ),
+            )
+            .env(
+                "MCPSTORE_PID",
+                temp_dir.join("kernel.pid"),
+            )
+            .env("HOME", temp_dir.join("home"))
+            .output()
+            .expect("failed to run mcpstore cli on daemon")
+    };
+    let healthy = run_daemon_cli(&["call", "demo", "greet", "name:CLI"]);
+    let healthy_stdout = assert_success(&healthy, "cli call demo greet");
+    assert!(
+        healthy_stdout.contains("Hello, CLI!"),
+        "cli healthy call must reach the fixture: {healthy_stdout}"
+    );
+
+    // ===== Panel entry: healthy =====
+    let panel_call = |core: String, url_tail: String, body: serde_json::Value| async move {
+        reqwest::Client::new()
+            .post(format!("{core}{url_tail}"))
+            .json(&body)
+            .send()
+            .await
+    };
+    let panel_healthy = panel_call(
+        daemon.core_url(),
+        "/services/demo/tools/call".to_string(),
+        serde_json::json!({"tool_name": "greet", "args": {"name": "Panel"}}),
+    )
+    .await
+    .map_err(|error| format!("panel healthy call request failed: {error}"))?;
+    assert!(
+        panel_healthy.status().is_success(),
+        "panel healthy call failed: {}",
+        panel_healthy.text().await.unwrap_or_default()
+    );
+
+    // ===== Unknown tool on a known, healthy service =====
+    // CLI: the store answers with its failure-code vocabulary; the human
+    // render must carry the code AND the actionable hint.
+    let cli_unknown_tool = run_daemon_cli(&["call", "demo", "never_existed"]);
+    assert!(
+        !cli_unknown_tool.status.success(),
+        "cli unknown tool must fail, got success"
+    );
+    let cli_unknown_stderr = String::from_utf8_lossy(&cli_unknown_tool.stderr).to_string();
+    eprintln!("[probe] cli unknown tool: {cli_unknown_stderr}");
+    assert!(
+        cli_unknown_stderr.contains("hint:"),
+        "cli unknown-tool failure must print the actionable hint: {cli_unknown_stderr}"
+    );
+    assert!(
+        cli_unknown_stderr.contains("route_not_found") || cli_unknown_stderr.contains("tool_not_available"),
+        "cli unknown tool must answer with a name-vocabulary code, got: {cli_unknown_stderr}"
+    );
+    // Panel: same failure, same code, now with retryable + hint parity.
+    let panel_unknown_tool = panel_call(
+        daemon.core_url(),
+        "/services/demo/tools/call".to_string(),
+        serde_json::json!({"tool_name": "never_existed"}),
+    )
+    .await
+    .map_err(|error| format!("panel unknown-tool call failed: {error}"))?;
+    assert_eq!(
+        panel_unknown_tool.status().as_u16(),
+        404,
+        "panel unknown tool must 404"
+    );
+    let panel_unknown = panel_unknown_tool.json::<serde_json::Value>().await?;
+    let panel_unknown_code = panel_unknown["errors"][0]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        panel_unknown_code == "route_not_found" || panel_unknown_code == "tool_not_available",
+        "panel unknown tool must answer with a name-vocabulary code, got: {panel_unknown}"
+    );
+    assert!(
+        panel_unknown["errors"][0]["retryable"].is_boolean(),
+        "panel unknown-tool envelope must carry retryable like every other entry: {panel_unknown}"
+    );
+    assert!(
+        panel_unknown["errors"][0]["hint"].is_string(),
+        "panel unknown-tool envelope must carry the actionable hint: {panel_unknown}"
+    );
+
+    // ===== Unknown service at both operator entries =====
+    let cli_unknown_service = run_daemon_cli(&["call", "ghostsvc", "greet"]);
+    assert!(!cli_unknown_service.status.success());
+    let cli_unknown_service_stderr = String::from_utf8_lossy(&cli_unknown_service.stderr).to_string();
+    eprintln!("[probe] cli unknown service: {cli_unknown_service_stderr}");
+    assert!(cli_unknown_service_stderr.contains("service_not_found"));
+    assert!(cli_unknown_service_stderr.contains("hint:"));
+    let panel_unknown_service = panel_call(
+        daemon.core_url(),
+        "/tools/call".to_string(),
+        serde_json::json!({"service_name": "ghostsvc", "tool_name": "greet"}),
+    )
+    .await
+    .map_err(|error| format!("panel unknown-service call failed: {error}"))?;
+    assert_eq!(panel_unknown_service.status().as_u16(), 404);
+    let panel_unknown_service = panel_unknown_service.json::<serde_json::Value>().await?;
+    eprintln!("[probe] panel unknown service: {panel_unknown_service}");
+    assert_eq!(
+        panel_unknown_service["errors"][0]["code"].as_str(),
+        Some("service_not_found"),
+        "panel and cli must name the same failure code for an unknown service"
+    );
+    assert_eq!(
+        panel_unknown_service["errors"][0]["retryable"].as_bool(),
+        Some(false),
+        "unknown service is a naming mistake, not a transient state"
+    );
+    assert!(panel_unknown_service["errors"][0]["hint"].is_string());
+
+    // ===== Removed old name + other-scope-only name + never-existed name:
+    // identical unknown answers, zero hidden-surface leakage =====
+    let unbind = reqwest::Client::new()
+        .delete(format!(
+            "{}/services/demo/scopes/store",
+            daemon.core_url()
+        ))
+        .send()
+        .await
+        .map_err(|error| format!("unbind demo failed: {error}"))?;
+    assert!(
+        unbind.status().is_success(),
+        "unbind demo rejected: {}",
+        unbind.text().await.unwrap_or_default()
+    );
+    let forbidden = [
+        "slowpoke",
+        "deadsvc",
+        "agentsvc",
+        "claude",
+        "demo",
+    ];
+    let mut unknown_hints = Vec::new();
+    for (sent_name, step) in [
+        ("never_existed", "never-existed name"),
+        ("greet", "removed old name (unbind demo)"),
+        ("fixture_agent", "other-scope-only name"),
+    ] {
+        let response = gateway_call_raw(&base_url, sent_name).await?;
+        assert_unknown_leak_free(&response, sent_name, &forbidden, step);
+        let hint = response["error"]["data"]["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            hint.contains("tools/list"),
+            "{step}: unknown-name hint must offer the same escape hatch, got: {hint}"
+        );
+        unknown_hints.push(hint);
+    }
+    assert_eq!(
+        unknown_hints[0], unknown_hints[1],
+        "never-existed and removed-old names must share one hint"
+    );
+    assert_eq!(
+        unknown_hints[1], unknown_hints[2],
+        "removed-old and other-scope-only names must share one hint"
+    );
+
+    // ===== Execution timeout at the gateway: distinguishable from unknown
+    // (isError result, not protocol error) and from transient-unavailable
+    // (retryable=true, "may still be running") =====
+    let timed_out = client
+        .call_tool(CallToolRequestParams::new("slow"))
+        .await
+        .map_err(|error| format!("slow call itself errored: {error}"))?;
+    assert_eq!(timed_out.is_error, Some(true), "slow call must answer an error result");
+    let timeout_text = timed_out
+        .content
+        .first()
+        .and_then(ContentBlock::as_text)
+        .map(|text| text.text.clone())
+        .unwrap_or_default();
+    let timeout_envelope: serde_json::Value = serde_json::from_str(&timeout_text)
+        .map_err(|error| format!("timeout envelope unreadable: {error}; text: {timeout_text}"))?;
+    eprintln!("[probe] gateway timeout envelope: {timeout_envelope}");
+    assert_eq!(
+        timeout_envelope["code"].as_str(),
+        Some("call_timed_out"),
+        "gateway budget expiry must answer call_timed_out"
+    );
+    // Deliberate verdict: a timed-out call may still be running upstream, so
+    // retrying is the user's decision — retryable stays false while the hint
+    // still tells the agent what a retry would mean. This is exactly what
+    // distinguishes a timeout from transient unavailability, where the call
+    // never reached upstream and retrying is safe (retryable=true below).
+    assert_eq!(
+        timeout_envelope["retryable"].as_bool(),
+        Some(false),
+        "timeout verdict must stay non-retryable: the call may have executed"
+    );
+    assert!(
+        timeout_envelope["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("retry"),
+        "timeout hint must offer retry guidance: {timeout_envelope}"
+    );
+
+    // CLI timeout with an explicit budget: same code, same hint, fast.
+    let cli_timeout = run_daemon_cli(&[
+        "call",
+        "slowpoke",
+        "slow",
+        "--max-total-timeout",
+        "2",
+    ]);
+    assert!(!cli_timeout.status.success(), "cli slow call must fail");
+    let cli_timeout_stderr = String::from_utf8_lossy(&cli_timeout.stderr).to_string();
+    eprintln!("[probe] cli timeout: {cli_timeout_stderr}");
+    assert!(cli_timeout_stderr.contains("call_timed_out"));
+    assert!(cli_timeout_stderr.contains("hint:"));
+
+    // ===== Transient unavailability: connected once, then the upstream
+    // process refuses to come back. Gateway, CLI and panel must all answer
+    // with a connection-family code — never "Unknown tool", never a timeout.
+    std::fs::write(&die_flag, b"die").map_err(|error| format!("touch die flag: {error}"))?;
+    let disconnect = reqwest::Client::new()
+        .post(format!(
+            "{}/services/deadsvc/disconnect?scope=store",
+            daemon.core_url()
+        ))
+        .send()
+        .await
+        .map_err(|error| format!("disconnect deadsvc failed: {error}"))?;
+    assert!(
+        disconnect.status().is_success(),
+        "disconnect deadsvc rejected: {}",
+        disconnect.text().await.unwrap_or_default()
+    );
+
+    let transient = client
+        .call_tool(CallToolRequestParams::new("fixture_ping"))
+        .await
+        .map_err(|error| format!("transient call protocol-errored: {error}"))?;
+    assert_eq!(
+        transient.is_error,
+        Some(true),
+        "transient call must be an error result, not a protocol error"
+    );
+    let transient_text = transient
+        .content
+        .first()
+        .and_then(ContentBlock::as_text)
+        .map(|text| text.text.clone())
+        .unwrap_or_default();
+    let transient_envelope: serde_json::Value = serde_json::from_str(&transient_text)
+        .map_err(|error| format!("transient envelope unreadable: {error}; text: {transient_text}"))?;
+    eprintln!("[probe] gateway transient envelope: {transient_envelope}");
+    let transient_code = transient_envelope["code"].as_str().unwrap_or_default().to_string();
+    const CONNECTION_FAMILY: [&str; 9] = [
+        "not_connected",
+        "connection_spawn_failed",
+        "connection_refused",
+        "connection_timed_out",
+        "connection_closed",
+        "handshake_failed",
+        "handshake_rejected",
+        "handshake_uncorrelated",
+        "service_unavailable",
+    ];
+    assert!(
+        CONNECTION_FAMILY.contains(&transient_code.as_str()),
+        "transient answer must be a connection-family code, got: {transient_code} ({transient_envelope})"
+    );
+    assert_ne!(
+        transient_code, "call_timed_out",
+        "transient unavailability must not masquerade as a timeout"
+    );
+    assert!(
+        transient_envelope["hint"].is_string(),
+        "transient envelope must carry the actionable hint: {transient_envelope}"
+    );
+
+    let cli_transient = run_daemon_cli(&["call", "deadsvc", "fixture_ping"]);
+    assert!(!cli_transient.status.success());
+    let cli_transient_stderr = String::from_utf8_lossy(&cli_transient.stderr).to_string();
+    eprintln!("[probe] cli transient: {cli_transient_stderr}");
+    assert!(
+        CONNECTION_FAMILY.iter().any(|code| cli_transient_stderr.contains(code)),
+        "cli transient answer must be a connection-family code: {cli_transient_stderr}"
+    );
+    assert!(cli_transient_stderr.contains("hint:"));
+
+    let panel_transient_response = panel_call(
+        daemon.core_url(),
+        "/services/deadsvc/tools/call".to_string(),
+        serde_json::json!({"tool_name": "fixture_ping"}),
+    )
+    .await
+    .map_err(|error| format!("panel transient call failed: {error}"))?;
+    let panel_transient_status = panel_transient_response.status().as_u16();
+    let panel_transient = panel_transient_response.json::<serde_json::Value>().await?;
+    eprintln!("[probe] panel transient: {panel_transient}");
+    assert_eq!(
+        panel_transient["errors"][0]["code"].as_str(),
+        Some(transient_code.as_str()),
+        "panel and gateway must name the same failure code for the same transient failure"
+    );
+    assert!(
+        matches!(panel_transient_status, 502 | 503 | 504),
+        "panel transient must map into the upstream-unavailable status band, got {panel_transient_status}"
+    );
+    assert_eq!(
+        panel_transient["errors"][0]["retryable"].as_bool(),
+        Some(true),
+        "transient failure must advertise retryable on the panel surface: {panel_transient}"
+    );
+    assert!(
+        panel_transient["errors"][0]["hint"].is_string(),
+        "transient failure must carry the hint on the panel surface: {panel_transient}"
+    );
+
+    client.cancel().await?;
+    let _ = gateway_child.shutdown().await;
+    Ok(())
+}
+
 /// One isolated daemon per test. Gateway children are owned by this daemon;
 /// dropping the fixture stops its gateways and kills only that daemon, never
 /// the user's real one.
