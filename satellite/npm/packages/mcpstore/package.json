@@ -1,6 +1,6 @@
 {
   "name": "@ip2a/mcpstore",
-  "version": "2.3.6",
+  "version": "2.3.7",
   "description": "MCPStore CLI entry package; loads a prebuilt binary per platform",
   "license": "MIT",
   "repository": {
@@ -16,10 +16,10 @@
     "licenses"
   ],
   "optionalDependencies": {
-    "@ip2a/mcpstore-bin-darwin-arm64": "2.3.6",
-    "@ip2a/mcpstore-bin-linux-x64-gnu": "2.3.6",
-    "@ip2a/mcpstore-bin-linux-arm64-gnu": "2.3.6",
-    "@ip2a/mcpstore-bin-win32-x64-msvc": "2.3.6"
+    "@ip2a/mcpstore-bin-darwin-arm64": "2.3.7",
+    "@ip2a/mcpstore-bin-linux-x64-gnu": "2.3.7",
+    "@ip2a/mcpstore-bin-linux-arm64-gnu": "2.3.7",
+    "@ip2a/mcpstore-bin-win32-x64-msvc": "2.3.7"
   },
   "keywords": [
     "cli",
