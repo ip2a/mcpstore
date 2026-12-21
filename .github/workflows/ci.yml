@@ -18,6 +18,12 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # The workspace pulls pyo3 into every crate's debug build, fattening
+      # test frames until the deep store->rmcp poll chains overflow the
+      # 2MB libtest stack on this runner (macOS fits; Linux does not).
+      # Same headroom the daemon runtime grants itself.
+      RUST_MIN_STACK: 16777216
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
