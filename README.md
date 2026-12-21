@@ -9,7 +9,8 @@
 <h1 align="center">mcpstore</h1>
 
 <p align="center">
-  <strong>MCP management built with Rust</strong><br>
+  <strong>Your MCP servers, independent of any agent — installed once, shared everywhere, presented your way.</strong><br>
+  <sub>MCP management built with Rust</sub>
 </p>
 
 <p align="center">
@@ -31,9 +32,22 @@
   </a>
 </p>
 
+<p align="center">
+  <img src="./docs/assets/images/app-tools.png" width="100%" alt="mcpstore tools panel">
+</p>
+
 ## Why mcpstore
 
-mcpstore is built with Rust for high performance and low overhead. Its architecture mirrors Kubernetes-style control plane / data plane: the control plane handles orchestration, while the data plane focuses on invocation. On resource-constrained hosts you can attach only the data plane and call already-shared MCP services with zero local maintenance. SDKs are available for embedding into applications and Agents.
+Typical MCP setups couple everything to each client: every agent configures its own copy of every server, a server lives and dies with the process that launched it, and whatever the server names or describes its tools is exactly what your agent sees.
+
+mcpstore is a Rust control plane that breaks those couplings:
+
+- **Services outlive agents.** Install a service once into the daemon. Start, crash, or swap agents freely — connections, health checks, failure isolation, and recovery stay managed in one place.
+- **One install, every client.** The desktop app, CLI, and Python/Rust SDKs all talk to the same store. Per-agent scopes draw the isolation boundaries you need.
+- **Present tools your way.** Rename a tool, rewrite its description, or switch it off — edits project across every entry point, so the catalog your agent sees is the one you curated.
+- **Shell-native pipelines.** `mcpstore fs` publishes a scope as a directory of executable tools: `./search` to find one, `--help` to read its manual, pipes to compose calls.
+
+Under the hood it keeps a Kubernetes-style control plane / data plane split, so a resource-constrained host can attach only the data plane and call already-shared MCP services with zero local maintenance.
 
 ## Quick Start
 
@@ -95,11 +109,6 @@ The desktop app attaches to the local daemon and web panel or starts bundled cop
 **Desktop updates:** In builds with separate update controls, open **Settings → About** or **App updates** in the tray. A manual check never downloads a package. In update details, retry an interrupted download or skip this version. Closing the dialog does not skip it. Downloads continue while the window is hidden, but quitting discards the package. Save work before confirming installation: local connections may be interrupted. If an independently started daemon or panel blocks installation, stop it from its own terminal or service manager, then reopen the app. For manual updates, use the same installer format from Releases.
 
 **Windows 2.3.3:** Save work before checking for updates. This older client may start installation and exit immediately.
-
-<p align="center">
-  <img src="./docs/assets/images/app-tools.png" width="100%" alt="mcpstore tools panel">
-</p>
-
 
 ## SDK Usage
 

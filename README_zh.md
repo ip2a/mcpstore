@@ -9,7 +9,8 @@
 <h1 align="center">mcpstore</h1>
 
 <p align="center">
-  <strong>基于 Rust 构建的 MCP 管理</strong><br>
+  <strong>你的 MCP 服务，不必依附任何 agent——装一次、处处共享、按你的方式呈现。</strong><br>
+  <sub>基于 Rust 构建的 MCP 管理</sub>
 </p>
 
 <p align="center">
@@ -31,9 +32,22 @@
   </a>
 </p>
 
+<p align="center">
+  <img src="./docs/assets/images/app-tools.png" width="100%" alt="mcpstore 工具面板">
+</p>
+
 ## 为什么使用 mcpstore
 
-mcpstore 基于 Rust 构建，性能强、开销低。架构类似 Kubernetes 的控制面 / 数据面：控制面负责编排，数据面专注调用；资源受限时只需挂数据面，即可免维护调用已共享的 MCP。提供 SDK，方便嵌进应用与 Agent。
+常见的 MCP 用法把一切都绑在单个客户端上：每个 agent 各配一遍服务；服务跟着拉起它的进程生灭；服务器把工具叫什么名字、写什么描述，你的 agent 就只能看到什么。
+
+mcpstore 用 Rust 做了一个控制面，把这三层耦合拆开：
+
+- **服务比 agent 活得久。** 服务装进 daemon 一次；agent 随便启动、崩溃、更换——连接、健康检查、故障隔离与恢复始终在一处被管理。
+- **一次安装，处处可用。** 桌面应用、CLI、Python/Rust SDK 调的都是同一个 store；需要隔离时按 agent 作用域画边界。
+- **工具按你的方式呈现。** 改名、改描述、直接关闭——改动在所有入口对称生效，你的 agent 看到的目录就是你策展过的那份。
+- **脚本原生管线。** `mcpstore fs` 把 scope 发布成可执行工具的目录：`./search` 查找、`--help` 读手册、管道组合调用。
+
+底层保持 Kubernetes 风格的控制面 / 数据面分离，资源受限的机器可以只挂数据面，免维护调用已共享的 MCP。
 
 ## 快速开始
 
@@ -95,11 +109,6 @@ mcpstore fs publish --scope store --mount http://127.0.0.1:1830/mcp --out ./stor
 **桌面更新：** 在已分开检查、下载和安装的版本中，打开「设置 → 关于」或托盘的「应用更新」。手动检查不会下载。下载中断后可在更新详情中重试。关闭弹窗不会跳过版本，选择「跳过此版本」才会停止提醒。隐藏窗口后下载继续，完全退出后需重新下载。确认安装前请保存工作，重启可能中断本地连接。如果独立启动的后台服务或面板阻止更新，请从原终端或服务管理器停止它们，再重新打开桌面应用。手动更新请选择与现有安装格式相同的官方安装包。
 
 **Windows 2.3.3 用户注意：** 请先保存工作再点「检查更新」，旧版可能会直接安装并退出。
-
-<p align="center">
-  <img src="./docs/assets/images/app-tools.png" width="100%" alt="mcpstore 工具面板">
-</p>
-
 
 ## SDK 使用
 
