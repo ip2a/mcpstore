@@ -1134,6 +1134,20 @@ async fn remove_service_clears_definition_and_all_instance_cache() {
     let store_id = store_instance_id("svc");
     let agent_id = instance_id("svc", agent_scope("agent-a"));
 
+    // The delete refuses while bindings remain: unbind each scope first.
+    store
+        .remove_service_scope("svc", &ScopeRef::Store)
+        .await
+        .unwrap();
+    store
+        .remove_service_scope(
+            "svc",
+            &ScopeRef::Agent {
+                agent_id: "agent-a".to_string(),
+            },
+        )
+        .await
+        .unwrap();
     store.remove_service("svc").await.unwrap();
 
     assert!(store
@@ -1762,6 +1776,10 @@ async fn removing_openapi_service_clears_import_state() {
         .is_some());
     assert!(store.last_openapi_import().await.unwrap().is_some());
 
+    store
+        .remove_service_scope("inventory", &ScopeRef::Store)
+        .await
+        .unwrap();
     store.remove_service("inventory").await.unwrap();
 
     assert!(store
@@ -10303,6 +10321,10 @@ async fn oauth_service_state_and_api_response_do_not_expose_secrets() {
         .auth
         .set_status(instance_id, crate::auth::AuthStatus::Authenticated)
         .await;
+    store
+        .remove_service_scope("protected", &ScopeRef::Store)
+        .await
+        .unwrap();
     store.remove_service("protected").await.unwrap();
     assert!(store
         .kernel

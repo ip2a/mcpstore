@@ -149,6 +149,7 @@ pub(super) fn http_status(code: FailureCode) -> StatusCode {
         Code::ConnectionAuthRequired | Code::PanelAuthRequired => Http::UNAUTHORIZED,
         Code::ConnectionScope => Http::FORBIDDEN,
         Code::ConfigConflict
+        | Code::ServiceStillBound
         | Code::CallCancelled
         | Code::CapabilityUnsupported
         | Code::TaskNotCancellable

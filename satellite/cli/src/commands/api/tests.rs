@@ -1358,6 +1358,14 @@ async fn definition_and_scope_routes_are_explicit_and_isolated() {
         .unwrap();
     assert_eq!(legacy_route.status(), axum::http::StatusCode::NOT_FOUND);
 
+    // The delete refuses while bindings remain: unbind the store scope too.
+    let remove_store = client
+        .delete(format!("{base_url}/services/demo/scopes/store"))
+        .send()
+        .await
+        .unwrap();
+    assert!(remove_store.status().is_success());
+
     let remove_definition = client
         .delete(format!("{base_url}/services/demo"))
         .send()
