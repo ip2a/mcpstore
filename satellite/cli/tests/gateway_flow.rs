@@ -2189,14 +2189,26 @@ async fn catalog_status(
         .status())
 }
 
-/// Poll a mount's FS catalog until it answers `expected`.
+/// Poll a mount's FS catalog until it answers `expected`. Transport errors
+/// (the gateway listens only after `ensure`/`start` return, so early probes
+/// get refused under load) are retried like any wrong status: only the
+/// expected status ends the poll, the deadline ends the waiting.
 async fn wait_for_catalog_status(
     mount_url: &str,
     expected: reqwest::StatusCode,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        let status = catalog_status(mount_url).await?;
+        let status = match catalog_status(mount_url).await {
+            Ok(status) => status,
+            Err(error) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!("catalog never became reachable: {error}").into());
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+        };
         if status == expected {
             return Ok(());
         }
