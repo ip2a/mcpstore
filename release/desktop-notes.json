@@ -1,15 +1,11 @@
 {
-  "version": "2.3.4",
+  "version": "2.3.5",
   "zh": [
-    "检查、下载和安装现在分开进行。下载可以取消，安装前会再次确认。",
-    "可在设置中开启后台自动下载。下载完成后会验证签名，网络中断后可重试。",
-    "修复 Windows 安装和运行时弹出控制台窗口的问题。",
-    "从旧版 Windows 客户端升级前请先保存工作，旧版更新器可能直接退出应用。"
+    "连接可靠性专项修复：断线恢复更快，恢复后的调用不再受旧连接迟到失败的干扰。",
+    "单个实例的连接故障现在严格隔离在本实例内，不再波及同名其他实例。"
   ],
   "en": [
-    "Check, download and install separately. Cancel a download or wait to confirm installation when ready.",
-    "Enable background downloads in Settings. Packages are verified after download, and interrupted downloads can be retried.",
-    "Fix console windows appearing during installation and startup on Windows.",
-    "Save your work before updating from an older Windows client. Its updater may exit the app immediately."
+    "Connection reliability fixes: faster reconnects, and late failures from superseded connections no longer taint the new one.",
+    "A single instance's connection fault is now strictly scoped to that instance."
   ]
 }
