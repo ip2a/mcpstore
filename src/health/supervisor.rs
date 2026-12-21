@@ -271,7 +271,6 @@ impl InstanceSupervisor {
             .flatten()
             .map(|state| state.phase);
         if phase != Some(RuntimePhase::Running) {
-            tracing::debug!(%instance_id, ?phase, "skipping health observation; instance not Running");
             return None;
         }
         self.register(instance_id).await;
@@ -300,7 +299,6 @@ impl InstanceSupervisor {
             }),
         };
         if let Err(error) = self.state_manager.dispatch(instance_id, event, now).await {
-            tracing::warn!(%instance_id, %error, "failed to persist health observation");
             return None;
         }
 

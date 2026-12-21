@@ -473,23 +473,48 @@ impl ServiceState {
                 // already settled — re-applying would double-count the
                 // retry ladder, bump the version, and emit a second event
                 // for the same verdict. The check spans every recovery state
-                // the verdict's attempt may have moved through (Waiting,
-                // Exhausted, and Probing — the recovery probe of the very
-                // verdict being replayed), so the dedup survives recovery
-                // state changes. The check lives here, inside the dispatch
-                // lock, so two racing recorders for one attempt cannot both
-                // pass a read-snapshot gate. Unattributed verdicts (0) keep
-                // the legacy always-apply behavior.
+                // the verdict's attempt may have moved through (Waiting and
+                // Exhausted, plus Probing below), so the dedup survives
+                // recovery state changes. The check lives here, inside the
+                // dispatch lock, so two racing recorders for one attempt
+                // cannot both pass a read-snapshot gate. Unattributed
+                // verdicts (0) keep the legacy always-apply behavior.
                 if connect_attempt != 0
                     && connect_attempt == self.connect_attempt
                     && matches!(
                         self.recovery,
-                        RecoveryState::Waiting { .. }
-                            | RecoveryState::Exhausted { .. }
-                            | RecoveryState::Probing { .. }
+                        RecoveryState::Waiting { .. } | RecoveryState::Exhausted { .. }
                     )
                 {
                     return Ok(false);
+                }
+                // The Probing case needs a finer cut. Once the probing span's
+                // own handshake landed, `AttributedTransportConnected` stamped
+                // this attempt as the ownership floor, so the span's FIRST
+                // verdict also matches `connect_attempt == self.connect_attempt`
+                // here — blanket-dedup would swallow it and strand the state
+                // in Probing forever (the worker skips Probing, so no retry
+                // would ever fire). A first delivery and the settled
+                // schedule's replay share every field but one: the decision.
+                // The replay repeats the schedule that created this Probing
+                // (`attempt` unchanged); the probing span's own verdict names
+                // the NEXT ladder rung (`attempt + 1`, from the same ladder
+                // retry.rs uses) or exhaustion. Only the repeat is a
+                // duplicate; the first delivery must land.
+                if connect_attempt != 0
+                    && connect_attempt == self.connect_attempt
+                    && matches!(self.recovery, RecoveryState::Probing { .. })
+                {
+                    let replay_of_current_schedule = match (&self.recovery, &recovery) {
+                        (
+                            RecoveryState::Probing { attempt, .. },
+                            RecoveryDecision::Scheduled { attempt: scheduled, .. },
+                        ) => scheduled == attempt,
+                        _ => false,
+                    };
+                    if replay_of_current_schedule {
+                        return Ok(false);
+                    }
                 }
                 self.require_running("attempt_failed")?;
                 // Ownership at the state commit: an attributed verdict older
