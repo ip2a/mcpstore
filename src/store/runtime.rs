@@ -6,6 +6,7 @@ use crate::store::{CoreDiagnosticsOptions, MCPStore};
 pub(crate) struct StoreRuntimeConfig {
     pub(crate) connect_timeout_secs: i64,
     pub(crate) connect_timeout_stdio_secs: i64,
+    pub(crate) connect_hard_timeout_secs: i64,
     pub(crate) retry_backoff_base_secs: i64,
     pub(crate) retry_backoff_max_secs: i64,
     pub(crate) reconnect_hard_timeout_secs: i64,
@@ -16,6 +17,7 @@ pub(crate) struct StoreRuntimeConfig {
     pub(crate) supervisor_policy: SupervisorPolicy,
     pub(crate) service_lifecycle_defaults: ServiceLifecycleDefaults,
     pub(crate) diagnostics: CoreDiagnosticsOptions,
+    pub(crate) tool_execution: crate::store::CoreToolExecutionOptions,
 }
 
 impl StoreRuntimeConfig {
@@ -60,6 +62,7 @@ impl StoreRuntimeConfig {
         Self {
             connect_timeout_secs: ceil_seconds(health.startup_timeout, 1),
             connect_timeout_stdio_secs: ceil_seconds(health.startup_hard_timeout, 1),
+            connect_hard_timeout_secs: ceil_seconds(health.connect_hard_timeout, 1),
             retry_backoff_base_secs: ceil_seconds(health.backoff_base, 1),
             retry_backoff_max_secs: ceil_seconds(health.backoff_max, 1),
             reconnect_hard_timeout_secs: ceil_seconds(health.reconnect_hard_timeout, 1),
@@ -71,6 +74,10 @@ impl StoreRuntimeConfig {
             service_lifecycle_defaults: config.service_defaults.lifecycle.clone(),
             diagnostics: diagnostics_override
                 .unwrap_or_else(|| CoreDiagnosticsOptions::from(&config.diagnostics)),
+            tool_execution: crate::store::CoreToolExecutionOptions {
+                max_in_flight: config.tool_execution.max_in_flight.max(1),
+                max_waiting_calls: config.tool_execution.max_waiting_calls,
+            },
         }
     }
 }

@@ -13,6 +13,13 @@ next_elicitation_id = 1
 PROTOCOL_VERSION = "2026-07-28"
 
 
+def refuse_subscriptions():
+    """Advertise tools.listChanged so the client subscribes, then refuse the
+    subscription request itself. Off by default: a normal fixture connection
+    never mentions subscriptions."""
+    return os.getenv("MCPSTORE_FIXTURE_REFUSE_SUBSCRIPTIONS") == "1"
+
+
 def mark(message):
     if not marker_path:
         return
@@ -26,6 +33,19 @@ def send(message):
     with write_lock:
         sys.stdout.write(encoded + "\n")
         sys.stdout.flush()
+
+
+# Presence of this file at process start makes the server exit before the
+# initialize handshake: first connect succeeds while the file is absent, and
+# every later respawn (call-triggered reconnect) fails fast — a stable
+# "temporarily unavailable" upstream for call-failure probes.
+_die_file = os.environ.get("MCP_EXECUTION_DIE_FILE")
+if _die_file and os.path.exists(_die_file):
+    sys.exit(9)
+
+# Optional allow-list for tools/list, so several instances of this fixture
+# can advertise disjoint tool sets and keep mount names collision-free.
+_advertised = os.environ.get("MCP_EXECUTION_TOOLS")
 
 
 def respond(request_id, result):
@@ -47,6 +67,37 @@ def run_tool(request_id, params):
             request_id,
             {
                 "content": [{"type": "text", "text": "fixture-noop"}],
+                "isError": False,
+            },
+        )
+        return
+
+    if name == "slow":
+        time.sleep(float(os.environ.get("MCP_EXECUTION_SLOW_SECS", "50")))
+        respond(
+            request_id,
+            {
+                "content": [{"type": "text", "text": "fixture-slow-done"}],
+                "isError": False,
+            },
+        )
+        return
+
+    if name == "fixture_ping":
+        respond(
+            request_id,
+            {
+                "content": [{"type": "text", "text": "fixture-ping"}],
+                "isError": False,
+            },
+        )
+        return
+
+    if name == "fixture_agent":
+        respond(
+            request_id,
+            {
+                "content": [{"type": "text", "text": "fixture-agent"}],
                 "isError": False,
             },
         )
@@ -224,7 +275,7 @@ def handle(message):
             {
                 "protocolVersion": params.get("protocolVersion"),
                 "capabilities": {
-                    "tools": {"listChanged": False},
+                    "tools": {"listChanged": refuse_subscriptions()},
                     "extensions": {"io.modelcontextprotocol/tasks": {}},
                 },
                 "serverInfo": {"name": "execution-cli-fixture", "version": "1.0.0"},
@@ -239,7 +290,7 @@ def handle(message):
             {
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": {
-                    "tools": {"listChanged": False},
+                    "tools": {"listChanged": refuse_subscriptions()},
                     "extensions": {"io.modelcontextprotocol/tasks": {}},
                 },
                 "ttlMs": 0,
@@ -252,66 +303,105 @@ def handle(message):
                 },
             },
         )
+    elif method == "subscriptions/listen":
+        # Opt-in refusal (MCPSTORE_FIXTURE_REFUSE_SUBSCRIPTIONS=1, which also
+        # advertises tools.listChanged so the client actually subscribes):
+        # a subscription refresh that fails right after a successful
+        # handshake — the half-connected-generation scenario.
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": "fixture subscription refused"},
+            }
+        )
     elif method == "ping":
         respond(request_id, {})
     elif method == "tools/list":
-        respond(
-            request_id,
+        # Optional stall AFTER the handshake, so a connect-hard-timeout test
+        # can cancel the connecting span inside the Tools phase specifically.
+        tools_delay = float(os.getenv("MCPSTORE_FIXTURE_TOOLS_LIST_DELAY", "0"))
+        if tools_delay > 0:
+            time.sleep(tools_delay)
+        advertised = [
             {
-                "tools": [
-                    {
-                        "name": "progress",
-                        "description": "Emit progress and complete",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "noop",
-                        "description": "Return immediately",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "hang",
-                        "description": "Wait until cancelled",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "tool_error",
-                        "description": "Return an MCP tool error result",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "keep_progress",
-                        "description": "Emit progress until cancelled",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "elicit_form",
-                        "description": "Request form elicitation",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "elicit_url",
-                        "description": "Request URL elicitation",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "elicit_url_unsafe_scheme",
-                        "description": "Request an unsafe URL elicitation",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "elicit_url_credentials",
-                        "description": "Request a credential-bearing URL elicitation",
-                        "inputSchema": {"type": "object"},
-                    },
-                    {
-                        "name": "elicit_task_form",
-                        "description": "Request form elicitation in a task call",
-                        "inputSchema": {"type": "object"},
-                    },
-                ]
+                "name": "progress",
+                "description": "Emit progress and complete",
+                "inputSchema": {"type": "object"},
             },
-        )
+            {
+                "name": "noop",
+                "description": "Return immediately",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "slow",
+                "description": "Sleep MCP_EXECUTION_SLOW_SECS then complete",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "fixture_ping",
+                "description": "Answer fixture-ping immediately",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "fixture_agent",
+                "description": "Answer fixture-agent immediately",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "hang",
+                "description": "Wait until cancelled",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "tool_error",
+                "description": "Return an MCP tool error result",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "keep_progress",
+                "description": "Emit progress until cancelled",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "elicit_form",
+                "description": "Request form elicitation",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "elicit_url",
+                "description": "Request URL elicitation",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "elicit_url_unsafe_scheme",
+                "description": "Request an unsafe URL elicitation",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "elicit_url_credentials",
+                "description": "Request a credential-bearing URL elicitation",
+                "inputSchema": {"type": "object"},
+            },
+            {
+                "name": "elicit_task_form",
+                "description": "Request form elicitation in a task call",
+                "inputSchema": {"type": "object"},
+            },
+        ]
+        if _advertised is not None:
+            allowed = {name.strip() for name in _advertised.split(",") if name.strip()}
+            advertised = [tool for tool in advertised if tool["name"] in allowed]
+        respond(request_id, {"tools": advertised})
+
+        # Optional natural death shortly after the client reaches ready, so
+        # barrier tests can observe a committed connection whose transport
+        # has exited on its own.
+        exit_after_ready = float(os.getenv("MCPSTORE_FIXTURE_EXIT_AFTER_READY_MS", "0"))
+        if exit_after_ready > 0:
+            time.sleep(exit_after_ready / 1000.0)
+            sys.exit(0)
     elif method == "tools/call":
         threading.Thread(target=run_tool, args=(request_id, params), daemon=True).start()
     elif method == "notifications/cancelled":
@@ -319,6 +409,10 @@ def handle(message):
         mark("cancelled:" + (reason or ""))
         cancelled.set()
 
+
+if pid_file := os.getenv("MCPSTORE_FIXTURE_PID_FILE"):
+    with open(pid_file, "w", encoding="utf-8") as pid_out:
+        pid_out.write(str(os.getpid()))
 
 for line in sys.stdin:
     line = line.strip()

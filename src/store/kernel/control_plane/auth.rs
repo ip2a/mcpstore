@@ -1,6 +1,7 @@
 use crate::config::ServerConfig;
 use crate::error::Result;
 use crate::error::{Error, FailureCode};
+use crate::state::FailurePhase;
 use crate::identity::InstanceId;
 use crate::state::ServiceStateEvent;
 use crate::store::{ControlPlane, MCPStore};
@@ -329,6 +330,8 @@ impl ControlPlane {
         store: &MCPStore,
         instance_id: InstanceId,
         error: &Error,
+        phase: FailurePhase,
+        connect_attempt: u64,
     ) -> Result<()> {
         match error.code() {
             FailureCode::ConnectionAuthRequired => {
@@ -357,7 +360,9 @@ impl ControlPlane {
             _ => {}
         }
 
-        store.record_instance_failure(instance_id, error).await?;
+        store
+            .record_instance_failure(instance_id, error, phase, connect_attempt)
+            .await?;
         Ok(())
     }
 

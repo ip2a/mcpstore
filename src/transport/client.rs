@@ -38,6 +38,11 @@ pub struct McpConnection {
     instance_id: InstanceId,
     name: String,
     config: ServerConfig,
+    /// Per-process-start identity: every stdio spawn allocates a fresh epoch
+    /// and re-points the pool entry's generation to it, so an exit report is
+    /// attributed to the exact process that produced it — two spawns of one
+    /// connection (handshake fallback) never share an identity.
+    identity: crate::transport::pool::ConnectionIdentity,
     client: Option<ActiveClient>,
     stdio_process: Option<stdio_transport::StdioProcess>,
     auth_coordinator: AuthCoordinator,
@@ -52,10 +57,11 @@ pub struct McpConnection {
 }
 
 impl McpConnection {
-    pub fn new(
+    pub(crate) fn new(
         instance_id: InstanceId,
         name: String,
         config: ServerConfig,
+        identity: crate::transport::pool::ConnectionIdentity,
         auth_coordinator: AuthCoordinator,
         registry: ServiceRegistry,
         event_bus: EventBus,
@@ -67,6 +73,7 @@ impl McpConnection {
             instance_id,
             name,
             config: config.clone(),
+            identity,
             client: None,
             stdio_process: None,
             auth_coordinator,
@@ -112,6 +119,7 @@ impl McpConnection {
             instance_id,
             name: "protocol-test".to_string(),
             config: ServerConfig::default(),
+            identity: crate::transport::pool::ConnectionIdentity::detached(instance_id, 1),
             client: Some(ActiveClient::Stdio(client)),
             stdio_process: None,
             auth_coordinator: AuthCoordinator::for_tests(
@@ -128,12 +136,25 @@ impl McpConnection {
         }
     }
 
+    /// `generation` is the pool entry this connect runs under: the stdio
+    /// exit watcher carries it so a late ProcessExit observation is
+    /// currency-gated and cannot misattribute a successor generation.
     pub(crate) async fn connect(
         &mut self,
         supervisor: Option<Arc<InstanceSupervisor>>,
+        launches: &crate::transport::LaunchReceipts,
+        injection_scope: u64,
+        generation: std::sync::Weak<tokio::sync::Mutex<McpConnection>>,
     ) -> Result<()> {
         let mode = self.config.handshake_mode();
-        let result = self.connect_once(supervisor.clone()).await;
+        let result = self
+            .connect_once(
+                supervisor.clone(),
+                launches,
+                injection_scope,
+                generation.clone(),
+            )
+            .await;
         let error = match result {
             Err(error) if needs_fallback(&error, mode) => error,
             other => return other,
@@ -164,10 +185,17 @@ impl McpConnection {
             .mcpstore
             .get_or_insert_with(Default::default)
             .handshake_mode = Some(crate::config::HandshakeMode::Initialize);
-        self.connect_once(supervisor).await
+        self.connect_once(supervisor, launches, injection_scope, generation)
+            .await
     }
 
-    async fn connect_once(&mut self, supervisor: Option<Arc<InstanceSupervisor>>) -> Result<()> {
+    async fn connect_once(
+        &mut self,
+        supervisor: Option<Arc<InstanceSupervisor>>,
+        launches: &crate::transport::LaunchReceipts,
+        injection_scope: u64,
+        generation: std::sync::Weak<tokio::sync::Mutex<McpConnection>>,
+    ) -> Result<()> {
         let transport_type = self.config.infer_transport().to_owned();
         tracing::info!(
             "Connecting to service {} (transport={})",
@@ -176,7 +204,10 @@ impl McpConnection {
         );
 
         let result = match transport_type.as_str() {
-            "stdio" => self.connect_stdio(supervisor).await,
+            "stdio" => {
+                self.connect_stdio(supervisor, launches, injection_scope, generation)
+                    .await
+            }
             "streamable-http" | "http" => self.connect_http().await,
             other => Err(Error::new(
                 FailureCode::ConnectionUnsupported,
@@ -202,16 +233,30 @@ impl McpConnection {
         result
     }
 
-    async fn connect_stdio(&mut self, supervisor: Option<Arc<InstanceSupervisor>>) -> Result<()> {
+    async fn connect_stdio(
+        &mut self,
+        supervisor: Option<Arc<InstanceSupervisor>>,
+        launches: &crate::transport::LaunchReceipts,
+        injection_scope: u64,
+        generation: std::sync::Weak<tokio::sync::Mutex<McpConnection>>,
+    ) -> Result<()> {
+        // A fresh identity per real process start: the fallback attempt is a
+        // different process than the failed one, and only the CURRENT
+        // process's exit may ever influence this entry.
+        let connection_epoch = self.identity.begin_process();
         let (client, process) = stdio_transport::connect(
+            injection_scope,
             &self.name,
             &self.config,
             self.handler.clone(),
             self.instance_id,
+            connection_epoch,
             supervisor,
+            generation,
             self.frame_telemetry(),
             self.upstream_frames.capture_payload,
             self.stdio_stderr.clone(),
+            launches,
         )
         .await?;
         tracing::info!("stdio connected: {}", self.name);
@@ -383,187 +428,10 @@ fn needs_fallback(error: &Error, mode: crate::config::HandshakeMode) -> bool {
     )
 }
 
-/// Raw streamable-HTTP MCP fixture: answers `server/discover` with a
-/// configurable JSON-RPC error (or an id-mismatched response for the
-/// uncorrelated case) and `initialize` either properly or with -32601.
-/// One request per connection (`Connection: close`); counts the probes it
-/// served so tests can assert exactly-one fallback.
-#[cfg(test)]
-struct RawHandshakeServer {
-    discover_reply: DiscoverReply,
-    reject_initialize: bool,
-    discover_count: Arc<std::sync::atomic::AtomicUsize>,
-    initialize_count: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-#[derive(Clone)]
-#[cfg(test)]
-enum DiscoverReply {
-    RpcError(i32),
-    MismatchedId,
-}
-
-#[cfg(test)]
-impl RawHandshakeServer {
-    async fn spawn(self) -> String {
-        use tokio::io::AsyncReadExt;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let discover_reply = self.discover_reply;
-        let reject_initialize = self.reject_initialize;
-        let discover_count = self.discover_count;
-        let initialize_count = self.initialize_count;
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let discover_reply = discover_reply.clone();
-                let discover_count = discover_count.clone();
-                let initialize_count = initialize_count.clone();
-                tokio::spawn(async move {
-                    let mut head = Vec::new();
-                    let mut buffer = vec![0u8; 16 * 1024];
-                    // Read headers.
-                    let head_end = loop {
-                        let n = match socket.read(&mut buffer).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => n,
-                        };
-                        head.extend_from_slice(&buffer[..n]);
-                        if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break i + 4;
-                        }
-                    };
-                    let head_text = String::from_utf8_lossy(&head[..head_end]).to_string();
-                    let content_length = head_text
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().ok())?
-                        })
-                        .unwrap_or(0);
-                    let mut body = head[head_end..].to_vec();
-                    while body.len() < content_length {
-                        let n = match socket.read(&mut buffer).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => n,
-                        };
-                        body.extend_from_slice(&buffer[..n]);
-                    }
-                    serve_request(
-                        &mut socket,
-                        &head_text,
-                        &body,
-                        &discover_reply,
-                        reject_initialize,
-                        &discover_count,
-                        &initialize_count,
-                    )
-                    .await;
-                });
-            }
-        });
-        format!("http://{addr}/mcp")
-    }
-}
-
-#[cfg(test)]
-async fn serve_request(
-    socket: &mut tokio::net::TcpStream,
-    head: &str,
-    body: &[u8],
-    discover_reply: &DiscoverReply,
-    reject_initialize: bool,
-    discover_count: &std::sync::atomic::AtomicUsize,
-    initialize_count: &std::sync::atomic::AtomicUsize,
-) {
-    use std::sync::atomic::Ordering;
-    use tokio::io::AsyncWriteExt;
-    let is_get = head.starts_with("GET ");
-    async fn write(socket: &mut tokio::net::TcpStream, response: String) {
-        let _ = socket.write_all(response.as_bytes()).await;
-    }
-    if is_get {
-        write(
-            socket,
-            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                .to_string(),
-        )
-        .await;
-        return;
-    }
-    let request: serde_json::Value = match serde_json::from_slice(body) {
-        Ok(value) => value,
-        Err(_) => return,
-    };
-    let id = request.get("id").cloned();
-    let rpc_method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    let payload: serde_json::Value = match rpc_method {
-        "server/discover" => {
-            discover_count.fetch_add(1, Ordering::SeqCst);
-            match discover_reply {
-                DiscoverReply::RpcError(code) => serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {"code": code, "message": "discover rejected", "data": null},
-                }),
-                DiscoverReply::MismatchedId => serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": "mismatched-session-id",
-                    "result": {"status": "ok"},
-                }),
-            }
-        }
-        "initialize" => {
-            initialize_count.fetch_add(1, Ordering::SeqCst);
-            if reject_initialize {
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {"code": -32601, "message": "method not found: initialize", "data": null},
-                })
-            } else {
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "protocolVersion": "2025-06-18",
-                        "capabilities": {},
-                        "serverInfo": {"name": "raw-fixture", "version": "1.0"},
-                    },
-                })
-            }
-        }
-        _ if id.is_some() => serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": -32601, "message": "method not found", "data": null},
-        }),
-        // Notifications (e.g. notifications/initialized) get an empty 202.
-        _ => serde_json::Value::Null,
-    };
-    if payload.is_null() {
-        write(
-            socket,
-            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
-        )
-        .await;
-        return;
-    }
-    let body = payload.to_string();
-    write(
-        socket,
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        ),
-    )
-    .await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::test_support::{DiscoverReply, RawHandshakeServer};
 
     #[test]
     fn ping_method_not_found_means_server_responded() {
@@ -613,6 +481,7 @@ mod tests {
             instance_id,
             "sse-service".to_string(),
             config,
+            crate::transport::pool::ConnectionIdentity::detached(instance_id, 1),
             AuthCoordinator::for_tests(
                 crate::auth::SystemKeyring::new().expect("test keyring"),
                 crate::auth::test_state_manager(),
@@ -625,7 +494,15 @@ mod tests {
             crate::store::CoreDiagnosticsOptions::default().stdio_stderr,
         );
 
-        let error = connection.connect(None).await.unwrap_err();
+        let error = connection
+            .connect(
+                None,
+                &crate::transport::LaunchReceipts::new(),
+                4242,
+                std::sync::Weak::new(),
+            )
+            .await
+            .unwrap_err();
 
         assert_eq!(error.code(), FailureCode::ConnectionUnsupported);
         assert_eq!(error.message(), "Unsupported transport type: sse");
@@ -648,6 +525,7 @@ mod tests {
             instance_id,
             "fallback-service".to_string(),
             config,
+            crate::transport::pool::ConnectionIdentity::detached(instance_id, 1),
             AuthCoordinator::for_tests(
                 crate::auth::SystemKeyring::new().expect("test keyring"),
                 crate::auth::test_state_manager(),
@@ -677,7 +555,14 @@ mod tests {
         };
         let url = server.spawn().await;
         let mut connection = fallback_test_connection(url, mode);
-        let result = connection.connect(None).await;
+        let result = connection
+            .connect(
+                None,
+                &crate::transport::LaunchReceipts::new(),
+                4242,
+                std::sync::Weak::new(),
+            )
+            .await;
         // Give the fixture a beat to finish counting the last request.
         for _ in 0..50 {
             let served =
@@ -742,7 +627,15 @@ mod tests {
         let url = server.spawn().await;
         let mut connection =
             fallback_test_connection(url, crate::config::HandshakeMode::Initialize);
-        let error = connection.connect(None).await.unwrap_err();
+        let error = connection
+            .connect(
+                None,
+                &crate::transport::LaunchReceipts::new(),
+                4242,
+                std::sync::Weak::new(),
+            )
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), FailureCode::HandshakeIncompatible);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(initialize_count.load(Ordering::SeqCst), 1, "no retry");

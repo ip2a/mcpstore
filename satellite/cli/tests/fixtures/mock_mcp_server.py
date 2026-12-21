@@ -8,6 +8,14 @@ mcp = FastMCP("mcpstore-cli-fixture")
 label = os.getenv("MCPSTORE_FIXTURE_LABEL")
 call_log_path = os.getenv("MCPSTORE_FIXTURE_CALL_LOG")
 
+# Presence of this file at process start makes the server exit before the
+# MCP handshake: first connect succeeds while it is absent, and every later
+# respawn (call-triggered reconnect) fails fast — a stable disconnected
+# upstream for mount-lifecycle probes.
+_die_file = os.getenv("MCPSTORE_FIXTURE_DIE_FILE")
+if _die_file and os.path.exists(_die_file):
+    raise SystemExit(9)
+
 
 def labeled(default: str) -> str:
     return f"{label}: {default}" if label else default
@@ -19,11 +27,39 @@ def log_call(entry: str) -> None:
             handle.write(entry + "\n")
 
 
-@mcp.tool()
-def greet(name: str) -> str:
-    """Greet caller."""
-    log_call("tool:greet")
-    return labeled(f"Hello, {name}!")
+# MCPSTORE_FIXTURE_TOOLS is a comma allow-list; when set, only those tools
+# register — probes can pin an instance's surface (e.g. slow-only).
+_ALLOWED_TOOLS = {
+    item.strip()
+    for item in os.getenv("MCPSTORE_FIXTURE_TOOLS", "").split(",")
+    if item.strip()
+}
+
+
+def _allowed(name: str) -> bool:
+    return not _ALLOWED_TOOLS or name in _ALLOWED_TOOLS
+
+
+if _allowed("greet"):
+
+    @mcp.tool()
+    def greet(name: str) -> str:
+        """Greet caller."""
+        log_call("tool:greet")
+        return labeled(f"Hello, {name}!")
+
+
+# A slow tool for diagnostics probes: sleeps long enough that the gateway
+# budget expires first, giving terminal call_timed_out evidence.
+if os.getenv("MCPSTORE_FIXTURE_SLOW_SECS") and _allowed("slow"):
+    import time as _time
+
+    @mcp.tool()
+    def slow(notes: str = "") -> str:
+        """Answer after a deliberate delay."""
+        log_call("tool:slow")
+        _time.sleep(float(os.getenv("MCPSTORE_FIXTURE_SLOW_SECS")))
+        return labeled(f"slow done: {notes}")
 
 
 @mcp.resource("fixture://docs/readme")
@@ -152,6 +188,17 @@ if os.getenv("MCPSTORE_FIXTURE_COLLISION"):
         """Real upstream tool that happens to own the helper name."""
         log_call("tool:search_tools")
         return labeled(f"upstream search_tools: {query}")
+
+
+# A business tool named after a gateway management tool: any mount that also
+# exposes the tool-route family fails to build over the ambiguous surface.
+if os.getenv("MCPSTORE_FIXTURE_ROUTE_TOOL"):
+
+    @mcp.tool()
+    def mcpstore_tool_route_list(scope: str = "all") -> str:
+        """Real upstream tool that owns the route-list helper name."""
+        log_call("tool:mcpstore_tool_route_list")
+        return labeled(f"upstream mcpstore_tool_route_list: {scope}")
 
 
 # Catalog-scale knobs for the gateway search tests: each extra item widens the

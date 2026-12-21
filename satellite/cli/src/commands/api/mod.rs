@@ -71,7 +71,7 @@ pub struct ApiState {
     gateway: Arc<Mutex<Option<GatewayProcess>>>,
     /// The only MCP backend. Proxy children borrow it through the internal
     /// authenticated HTTP face; their lifetime never owns this runtime.
-    gateway_backend: Arc<Mutex<Option<Arc<crate::commands::gateway_cmd::GatewayRuntime>>>>,
+    gateway_backend: Arc<Mutex<GatewayBackendSlot>>,
     gateway_token: Arc<String>,
     /// Boot progress outlives the child handle so failures remain visible to status polls.
     gateway_boot: Arc<Mutex<Option<GatewayBoot>>>,
@@ -81,6 +81,9 @@ pub struct ApiState {
     /// Host-side telemetry persistence for history/detail/stats queries. The
     /// recording path goes through the store's sink; queries need the concrete type.
     telemetry: Arc<Mutex<Option<std::sync::Arc<crate::telemetry::TelemetryLog>>>>,
+    /// Shared sampler for the daemon's own process and the gateway child.
+    /// Held across polls so CPU% keeps its delta window.
+    process_monitor: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<mcpstore::ProcessResourceMonitor>>>,
     http_client: reqwest::Client,
 }
 
@@ -157,6 +160,9 @@ fn host_http_client() -> reqwest::Client {
 struct GatewayProcess {
     child: tokio::process::Child,
     pid: u32,
+    /// The launch generation this child was spawned under: stop/failure
+    /// bookkeeping uses it to undo exactly its own backend registration.
+    generation: u64,
     /// Management URL of the child's /calls route.
     calls_url: String,
     /// Management URL of the child's /projection route.
@@ -164,6 +170,12 @@ struct GatewayProcess {
     descriptor: GatewayLaunchDescriptor,
     summary: serde_json::Value,
 }
+
+/// The gateway backend slot lives in its own module so its fields are
+/// unreadable from sibling handlers: `observe()` is the only way in, which
+/// keeps the take-the-object adjudication inescapable at compile time.
+mod backend_slot;
+use backend_slot::{BackendObservation, GatewayBackendSlot, UnwindSignal};
 
 /// Resolve `(service_name, scope)` to an instance_id; 404 when the service isn't declared in that scope.
 /// New-style URLs address by service name + scope; instance_id stays internal to the API layer and is no longer exposed to users.
@@ -199,11 +211,12 @@ pub fn state_for_store(store: Arc<MCPStore>) -> Arc<ApiState> {
         callback_ports: Default::default(),
         store,
         gateway: Arc::new(Mutex::new(None)),
-        gateway_backend: Arc::new(Mutex::new(None)),
+        gateway_backend: Arc::new(Mutex::new(GatewayBackendSlot::default())),
         gateway_token: Arc::new(random_gateway_token()),
         gateway_boot: Arc::new(Mutex::new(None)),
         gateway_launch: Arc::new(tokio::sync::Mutex::new(())),
         telemetry: Arc::new(Mutex::new(None)),
+        process_monitor: Arc::new(std::sync::OnceLock::new()),
         http_client: host_http_client(),
     })
 }
@@ -222,6 +235,15 @@ impl ApiState {
 
     pub(crate) fn telemetry(&self) -> Option<std::sync::Arc<crate::telemetry::TelemetryLog>> {
         self.telemetry.lock().unwrap().clone()
+    }
+
+    pub(crate) fn process_monitor(
+        &self,
+    ) -> std::sync::Arc<mcpstore::ProcessResourceMonitor> {
+        std::sync::Arc::clone(
+            self.process_monitor
+                .get_or_init(|| std::sync::Arc::new(mcpstore::ProcessResourceMonitor::default())),
+        )
     }
 }
 
@@ -282,6 +304,7 @@ pub fn core_router(state: Arc<ApiState>) -> Router {
         .route("/health", get(app::health))
         .route("/v1/daemon/meta", get(app::daemon_meta))
         .route("/v1/daemon/status", get(app::daemon_status))
+        .route("/diagnostics/events", get(app::diagnostics_events))
         .with_state(state.clone())
         .merge(client::gateway_internal_router(Arc::clone(&state)))
         .merge(resource_routes(Arc::clone(&state)))

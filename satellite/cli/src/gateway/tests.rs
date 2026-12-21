@@ -53,6 +53,12 @@ mod tests {
             management: Arc::new(GatewayManagementTools::default()),
             caller: None,
             call_log: GatewayCallLog::new(),
+            tool_call_budget: super::super::tools::GATEWAY_TOOL_CALL_BUDGET,
+            routing_probe_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancellation_generation: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
         };
         let catalog = server.catalog_handle();
         Arc::make_mut(&mut catalog.snapshot.write().unwrap()).tools.push(Tool::new(
@@ -423,6 +429,12 @@ mod tests {
             management: Arc::new(GatewayManagementTools::default()),
             caller: None,
             call_log: GatewayCallLog::new(),
+            tool_call_budget: super::super::tools::GATEWAY_TOOL_CALL_BUDGET,
+            routing_probe_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cancellation_generation: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -489,13 +501,31 @@ mod tests {
     }
 
     #[test]
+    fn call_ended_without_terminal_response_is_recorded_cancelled() {
+        let log = GatewayCallLog::new();
+        let mut call = log.begin(None, GatewayCallKind::Tool, "demo__slow", None, "", None);
+        let call_id = call.record.call_id.clone();
+        call.set_phase(GatewayCallPhase::CallingUpstream);
+        // The handler future is cancelled before any answer: dropping the
+        // guard must leave a failed terminal with the cancel vocabulary.
+        drop(call);
+        let records = log.snapshot_after(0);
+        let record = records
+            .iter()
+            .find(|record| record.call_id == call_id)
+            .expect("dropped call still publishes a record");
+        assert_eq!(record.phase, GatewayCallPhase::Failed);
+        assert_eq!(record.error_code.as_deref(), Some("call_cancelled"));
+    }
+
+    #[test]
     fn call_log_collapses_phases_and_supports_incremental_reads() {
         let log = GatewayCallLog::new();
         let mut call = log.begin(None, GatewayCallKind::Tool, "demo__echo", None, "", None);
         let call_id = call.record.call_id.clone();
         let routing_seq = log.latest_seq();
         call.set_phase(GatewayCallPhase::CallingUpstream);
-        call.finish(true, None);
+        call.finish(true, None, None);
 
         let records = log.snapshot_after(0);
         assert_eq!(records.len(), 1);
@@ -542,7 +572,7 @@ mod tests {
                 None,
             );
             call.set_phase(GatewayCallPhase::CallingUpstream);
-            call.finish(true, None);
+            call.finish(true, None, None);
         }
 
         let records = log.snapshot_after(0);
@@ -715,7 +745,7 @@ mod tests {
         let log = GatewayCallLog::open(&path, &config).unwrap();
         let call = log.begin(None, GatewayCallKind::Tool, "memory__call", None, "", None);
         let call_id = call.record.call_id.clone();
-        call.finish(true, None);
+        call.finish(true, None, None);
         assert_eq!(log.snapshot_after(0).len(), 1);
         assert_eq!(log.snapshot_after(0)[0].call_id, call_id);
         drop(log);
@@ -1081,5 +1111,1682 @@ mod tests {
             "a clean snapshot must not rebuild again"
         );
         let _ = std::fs::remove_file(store_path);
+    }
+    // ---- RR-04: one shared deadline for a logical tool call ----
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A real rmcp upstream over streamable HTTP: one tool whose execution
+    /// latency the call controls via the `ms` argument, plus shared counters
+    /// that witness dispatch, natural completion and observed cancellation.
+    #[derive(Clone)]
+    struct CountingUpstream {
+        started: Arc<AtomicUsize>,
+        completed: Arc<AtomicUsize>,
+        abandoned: Arc<AtomicBool>,
+    }
+
+    impl rmcp::ServerHandler for CountingUpstream {
+        fn get_info(&self) -> McpServerConfig {
+            McpServerConfig::new(rmcp::model::ServerCapabilities::builder().enable_tools().build())
+                .with_server_info(rmcp::model::Implementation::new(
+                    "rr04-counting-upstream",
+                    "0",
+                ))
+        }
+
+        fn list_tools(
+            &self,
+            _request: Option<rmcp::model::PaginatedRequestParams>,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<rmcp::model::ListToolsResult, ErrorData>> + '_
+        {
+            std::future::ready(Ok(rmcp::model::ListToolsResult::with_all_items(vec![
+                rmcp::model::Tool::new(
+                    "counted_write".to_string(),
+                    "counted write probe".to_string(),
+                    Arc::new(serde_json::Map::new()),
+                ),
+            ])))
+        }
+
+        fn call_tool(
+            &self,
+            request: rmcp::model::CallToolRequestParams,
+            context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<CallToolResponse, ErrorData>> + '_ {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let completed = Arc::clone(&self.completed);
+            let abandoned = Arc::clone(&self.abandoned);
+            let ms = request
+                .arguments
+                .as_ref()
+                .and_then(|arguments| arguments.get("ms"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(10);
+            let cancellation = context.ct.clone();
+            async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {
+                        completed.fetch_add(1, Ordering::SeqCst);
+                        Ok(rmcp::model::CallToolResult::success(vec![
+                            rmcp::model::ContentBlock::text("done"),
+                        ]).into())
+                    }
+                    _ = cancellation.cancelled() => {
+                        abandoned.store(true, Ordering::SeqCst);
+                        Ok(rmcp::model::CallToolResult::error(vec![
+                            rmcp::model::ContentBlock::text("abandoned upstream"),
+                        ]).into())
+                    }
+                }
+            }
+        }
+    }
+
+    async fn serve_counting_upstream() -> (
+        String,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+    ) {
+        let server = CountingUpstream {
+            started: Arc::new(AtomicUsize::new(0)),
+            completed: Arc::new(AtomicUsize::new(0)),
+            abandoned: Arc::new(AtomicBool::new(false)),
+        };
+        let started = Arc::clone(&server.started);
+        let completed = Arc::clone(&server.completed);
+        let abandoned = Arc::clone(&server.abandoned);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service: rmcp::transport::streamable_http_server::StreamableHttpService<
+            CountingUpstream,
+            rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
+        > = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+            move || Ok(server.clone()),
+            Default::default(),
+            rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
+                .with_json_response(true),
+        );
+        let router = axum::Router::new().nest_service("/mcp", service);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (format!("http://{addr}/mcp"), started, completed, abandoned)
+    }
+
+    /// A raw JSON-RPC session against the gateway under test: enough of an
+    /// MCP client to call tools and send the cancelled notification.
+    struct GatewaySession {
+        client: reqwest::Client,
+        url: String,
+        session_id: Option<String>,
+        next_id: u64,
+        /// A client-supplied `Mcp-Session-Id` header, overriding whatever the
+        /// gateway issued — lets a test name two distinct sessions.
+        override_session: Option<String>,
+    }
+
+    impl GatewaySession {
+        async fn open(url: &str) -> Self {
+            let client = reqwest::Client::new();
+            let initialize = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": { "name": "rr04-test", "version": "0" },
+                    "capabilities": {}
+                }
+            });
+            let response = client
+                .post(url)
+                .header("Accept", "*/*")
+                .json(&initialize)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            // The gateway serves statelessly and may or may not issue a
+            // session id; carry it only when it exists.
+            let session_id = response
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            Self {
+                client,
+                url: url.to_string(),
+                session_id,
+                next_id: 2,
+                override_session: None,
+            }
+        }
+
+        /// A session that presents its own `Mcp-Session-Id` header on every
+        /// request — the identity the cancellation registry scopes by.
+        async fn open_with_session(url: &str, session: &str) -> Self {
+            let client = reqwest::Client::new();
+            let initialize = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": { "name": "rr04-test", "version": "0" },
+                    "capabilities": {}
+                }
+            });
+            let response = client
+                .post(url)
+                .header("Accept", "*/*")
+                .header("mcp-session-id", session)
+                .json(&initialize)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            Self {
+                client,
+                url: url.to_string(),
+                session_id: None,
+                next_id: 2,
+                override_session: Some(session.to_string()),
+            }
+        }
+
+        fn post(&self, body: serde_json::Value) -> reqwest::RequestBuilder {
+            let post = self.client.post(&self.url);
+            let post = match self
+                .override_session
+                .as_deref()
+                .or(self.session_id.as_deref())
+            {
+                Some(session_id) => post.header("mcp-session-id", session_id),
+                None => post,
+            };
+            post.json(&body)
+        }
+
+        async fn call(
+            &mut self,
+            tool: &str,
+            arguments: serde_json::Value,
+        ) -> (u64, serde_json::Value) {
+            let id = self.next_id;
+            self.next_id += 1;
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments }
+            });
+            let response = self.post(body).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            let body: serde_json::Value = response.json().await.unwrap();
+            (id, body["result"].clone())
+        }
+
+        async fn cancel(&self, request_id: u64) {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": { "requestId": request_id }
+            });
+            let response = self.post(body).send().await.unwrap();
+            assert!(
+                response.status().is_success(),
+                "cancel notification failed: {}",
+                response.status()
+            );
+        }
+    }
+
+    fn envelope_code_and_message(result: &serde_json::Value) -> (String, String) {
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(true),
+            "expected the gateway envelope, got {result}"
+        );
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        let envelope: serde_json::Value = serde_json::from_str(text)
+            .unwrap_or_else(|error| panic!("envelope text was not json: {error}: {text}"));
+        (
+            envelope["code"].as_str().unwrap_or_default().to_string(),
+            envelope["message"].as_str().unwrap_or_default().to_string(),
+        )
+    }
+
+    /// Mount the shared gateway over a store whose "probe" instance is the
+    /// counting upstream, and return the session, the server (for the
+    /// routing-probe seam and the budget), the call log and the upstream
+    /// witnesses.
+    async fn gateway_over_counting_upstream(
+        budget: std::time::Duration,
+        routing_probe_delay: std::time::Duration,
+    ) -> (
+        GatewaySession,
+        GatewayServer,
+        Arc<GatewayCallLog>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+    ) {
+        let (upstream_url, started, completed, abandoned) = serve_counting_upstream().await;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        // A temp config file keeps the fixture hermetic: the developer's real
+        // fleet at the default config path must never leak into these tests.
+        let store_path = std::env::temp_dir().join(format!("gateway-rr04-{nanos}.json"));
+        std::fs::write(&store_path, b"{}").unwrap();
+        let store = Arc::new(
+            mcpstore::MCPStore::setup_with_options(mcpstore::StoreOptions {
+                config_path: Some(store_path.to_string_lossy().into_owned()),
+                store: Some(mcpstore::JsonStoreConfig::memory()),
+                namespace: Some(format!("rr04-{nanos}")),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        store
+            .add_service(
+                "probe",
+                mcpstore::ServerConfig {
+                    url: Some(upstream_url),
+                    transport: Some("streamable-http".to_string()),
+                    ..mcpstore::ServerConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+        let instance_id = mcpstore::ServiceInstanceKey::new("probe", ScopeRef::Store).instance_id();
+        store.connect_service(instance_id).await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let connected = store
+                .find_instance(instance_id)
+                .await
+                .map(|instance| {
+                    instance.tools.iter().any(|tool| tool.name == "counted_write")
+                })
+                .unwrap_or(false);
+            if connected {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the probe tool never surfaced on the connected instance"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let options = GatewayOptions {
+            scope: ScopeRef::Store,
+            ..Default::default()
+        };
+        let call_log = GatewayCallLog::new();
+        let mut server =
+            GatewayServer::from_store(Arc::clone(&store), &options, None, Arc::clone(&call_log))
+                .await
+                .unwrap();
+        server.tool_call_budget = budget;
+        server.routing_probe_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(
+            routing_probe_delay.as_millis() as u64,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = server.clone();
+        let router = super::super::transport::streamable_http_router(server, "/mcp");
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let session = GatewaySession::open(&format!("http://{addr}/mcp")).await;
+        (
+            session,
+            server_handle,
+            call_log,
+            started,
+            completed,
+            abandoned,
+        )
+    }
+
+    #[tokio::test]
+    async fn shared_budget_expires_in_the_execution_phase_and_the_next_independent_call_completes()
+    {
+        let (mut session, _server, _call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_millis(700),
+                std::time::Duration::ZERO,
+            )
+            .await;
+
+        // The 5s tool runs against a 700ms shared budget: the envelope names
+        // the execution phase and how much routing spent, and the call is
+        // bounded by the budget, not the tool.
+        let began = std::time::Instant::now();
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 5000 }))
+            .await;
+        let elapsed = began.elapsed();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_timed_out", "message: {message}");
+        assert!(
+            message.contains("execution phase"),
+            "the envelope must name the phase where the budget ran out: {message}"
+        );
+        assert!(
+            message.contains("routing took"),
+            "the envelope must account the routing spend: {message}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "the budget, not the 5s tool, bounded the call: {elapsed:?}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "one logical request dispatches at most once"
+        );
+
+        // The abandoned background work ends bounded: the upstream observes
+        // the cancellation instead of running to completion.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !abandoned.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the abandoned dispatch never reached the upstream as a cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+
+        // A next independent request is untouched by the expired one.
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 10 }))
+            .await;
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(false),
+            "the independent call must complete: {result}"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+        assert_eq!(started.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn client_cancel_abandons_the_dispatch_without_claiming_revocation() {
+        // A 10s budget keeps the timeout arm out of the way; the 5s tool
+        // stays in flight until the client cancels it.
+        let (session, _server, _call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::ZERO,
+            )
+            .await;
+        // Cancellation is a session-scoped capability: present the header
+        // the registry keys by.
+        let url = session.url.clone();
+        let mut session = GatewaySession::open_with_session(&url, "rr04-cancel-main").await;
+
+        let id = session.next_id;
+        session.next_id += 1;
+        let post = session.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 5000 } }
+        }));
+        let response = tokio::spawn(async move {
+            post.send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        });
+
+        // Wait for the dispatch to land upstream, then cancel.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        session.cancel(id).await;
+
+        let reply = match tokio::time::timeout(std::time::Duration::from_secs(8), response).await {
+            Ok(reply) => reply.unwrap(),
+            Err(_elapsed) => {
+                panic!(
+                    "no response within 8s of the cancel: abandoned={} started={} completed={}",
+                    abandoned.load(Ordering::SeqCst),
+                    started.load(Ordering::SeqCst),
+                    completed.load(Ordering::SeqCst),
+                );
+            }
+        };
+        let result = reply["result"].clone();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_cancelled", "message: {message}");
+        assert!(
+            message.contains("abandoned and its outcome is unknown"),
+            "the envelope must name the abandoned dispatch: {message}"
+        );
+        assert!(
+            !message.contains("revoked"),
+            "the envelope must not claim the work was revoked — its outcome is unknown: {message}"
+        );
+
+        // Bounded background end: the upstream saw the cancellation.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !abandoned.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the abandoned dispatch never reached the upstream as a cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+    }
+
+    /// Two sessions share one JSON-RPC id space — ids collide constantly
+    /// across concurrent sessions. A cancel from one session must never
+    /// abandon the other session's in-flight call, and the same-session
+    /// correlation must keep working.
+    #[tokio::test]
+    async fn client_cancel_is_scoped_to_its_own_session() {
+        let (session_a, _server, _call_log, started, completed, _abandoned) =
+            gateway_over_counting_upstream(std::time::Duration::from_secs(10), std::time::Duration::ZERO)
+                .await;
+        let url = session_a.url.clone();
+        let session_b = GatewaySession::open_with_session(&url, "rr04-session-b").await;
+        // Re-present session A with its own explicit marker too.
+        let session_a = GatewaySession::open_with_session(&url, "rr04-session-a").await;
+
+        // Session A: a slow call carrying request id 2 (its first call id).
+        let id_a = session_a.next_id;
+        let post_a = session_a.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id_a,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_a = tokio::spawn(async move {
+            post_a.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session A's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Session B sends the cancel for the SAME numeric id — a different
+        // session, so the notification must not touch session A's call.
+        session_b.cancel(id_a).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !reply_a.is_finished(),
+            "session B's cancel must not abandon session A's in-flight call"
+        );
+
+        // Session A's call runs to natural completion.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(6), reply_a)
+            .await
+            .expect("session A's call must complete despite the foreign cancel");
+        let result = reply.unwrap()["result"].clone();
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(false),
+            "session A's call must complete: {result}"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+
+        // The same-session correlation still works: session B's own slow
+        // call with the same id is cancellable by session B.
+        let id_b = session_b.next_id;
+        let post_b = session_b.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id_b,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 5000 } }
+        }));
+        let reply_b = tokio::spawn(async move {
+            post_b.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session B's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        session_b.cancel(id_b).await;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_b)
+            .await
+            .expect("no response within 8s of the same-session cancel");
+        let result = reply.unwrap()["result"].clone();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_cancelled", "message: {message}");
+    }
+
+    /// First-wins registration: a concurrent duplicate reusing the same
+    /// session-scoped key never takes ownership, so the duplicate cannot
+    /// displace the first call's entry, and the FIRST call keeps its
+    /// cancellation — cancelling the id while both are in flight abandons
+    /// the owner, not the latecomer.
+    #[tokio::test]
+    async fn concurrent_duplicate_never_takes_the_key_or_the_cancellation() {
+        let (session, _server, _call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(std::time::Duration::from_secs(10), std::time::Duration::ZERO)
+                .await;
+        // One session reusing its own id concurrently — the first-wins
+        // contract is scoped by the session header, so present it.
+        let url = session.url.clone();
+        let mut session = GatewaySession::open_with_session(&url, "rr04-dup-owner").await;
+
+        // Two concurrent calls on one session carrying the SAME request id.
+        let slow_id = session.next_id;
+        session.next_id += 1;
+        let post_slow = session.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": slow_id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_slow = tokio::spawn(async move {
+            post_slow.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the slow dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // The duplicate reuses the id: under the first-wins contract its
+        // registration is refused, so the slow call keeps the key.
+        let post_fast = session.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": slow_id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 10 } }
+        }));
+        let reply_fast = post_fast.send().await.unwrap().json::<serde_json::Value>().await.unwrap();
+        assert_eq!(
+            reply_fast["result"]["isError"],
+            serde_json::Value::Bool(false),
+            "the unregistered duplicate must complete: {reply_fast}"
+        );
+
+        // Cancelling the id still reaches the owner, not nobody: the slow
+        // call gets the call_cancelled envelope and the upstream sees the
+        // abandonment.
+        session.cancel(slow_id).await;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_slow)
+            .await
+            .expect("no response within 8s of the cancel");
+        let result = reply.unwrap()["result"].clone();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_cancelled", "message: {message}");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !abandoned.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the abandoned dispatch never reached the upstream as a cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+    }
+
+    /// The round-5 reverse-misroute probe: a headless (stateless)
+    /// cancellation names no attributable sender — any concurrent headless
+    /// client can present the same id, so honoring it could only ever
+    /// abandon somebody else's call. Headless calls are therefore never
+    /// registered: the cancel is answered 202 and signals nothing, and
+    /// every same-id call runs to natural completion.
+    #[tokio::test]
+    async fn stateless_cancel_abandons_nothing() {
+        let (session_a, _server, _call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(std::time::Duration::from_secs(10), std::time::Duration::ZERO)
+                .await;
+        let url = session_a.url.clone();
+        let session_a = GatewaySession::open(&url).await;
+        let session_b = GatewaySession::open(&url).await;
+        let session_c = GatewaySession::open(&url).await;
+
+        // A and B: two headless calls sharing one id, both in flight.
+        let id = session_a.next_id;
+        let post_a = session_a.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_a = tokio::spawn(async move {
+            post_a.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session A's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let post_b = session_b.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_b = tokio::spawn(async move {
+            post_b.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session B's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // C cancels the shared id. With both calls in flight it is
+        // indistinguishable from A cancelling its own — which is exactly
+        // why no headless cancel is honored at all.
+        session_c.cancel(id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !abandoned.load(Ordering::SeqCst),
+            "a headless cancel must not abandon any dispatch"
+        );
+        assert!(
+            !reply_a.is_finished(),
+            "A's call must be untouched by the unattributable cancel"
+        );
+        assert!(
+            !reply_b.is_finished(),
+            "B's call must be untouched by the unattributable cancel"
+        );
+
+        // Both run to natural completion.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_a)
+            .await
+            .expect("A must complete naturally");
+        assert_eq!(
+            reply.unwrap()["result"]["isError"],
+            serde_json::Value::Bool(false),
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_b)
+            .await
+            .expect("B must complete naturally");
+        assert_eq!(
+            reply.unwrap()["result"]["isError"],
+            serde_json::Value::Bool(false),
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
+    }
+
+    /// Exit-order probe: after the owner exits, a same-id duplicate's
+    /// cancel reaches nothing and abandons nothing. A headless notification
+    /// is never honored in any order, and the duplicate was never
+    /// registered under any scope.
+    #[tokio::test]
+    async fn stateless_duplicate_cancel_abandons_nothing() {
+        let (session_a, _server, _call_log, _started, completed, abandoned) =
+            gateway_over_counting_upstream(std::time::Duration::from_secs(10), std::time::Duration::ZERO)
+                .await;
+        let url = session_a.url.clone();
+        let session_a = GatewaySession::open(&url).await;
+        let session_b = GatewaySession::open(&url).await;
+
+        let id = session_a.next_id;
+        // A: 1s owner; B: 5s duplicate sharing the headless id.
+        let post_a = session_a.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 1000 } }
+        }));
+        let reply_a = tokio::spawn(async move {
+            post_a.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let post_b = session_b.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 5000 } }
+        }));
+        let reply_b = tokio::spawn(async move {
+            post_b.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+
+        // The owner completes naturally and its entry leaves the registry.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(6), reply_a)
+            .await
+            .expect("the owner must complete");
+        assert_eq!(
+            reply.unwrap()["result"]["isError"],
+            serde_json::Value::Bool(false),
+        );
+
+        // B's late cancel of the shared id is never honored: a headless
+        // notification names no attributable sender, and nothing is in the
+        // registry under a headless scope anyway.
+        session_b.cancel(id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !abandoned.load(Ordering::SeqCst),
+            "a duplicate's cancel must not abandon any dispatch"
+        );
+
+        // B runs to natural completion.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_b)
+            .await
+            .expect("the duplicate must complete naturally");
+        let result = reply.unwrap()["result"].clone();
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(false),
+            "the duplicate's own cancel must not abandon it: {result}"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
+    }
+
+    /// Scope-collision probe: a client explicitly declaring
+    /// `Mcp-Session-Id: stateless` forms its OWN correlation scope — the
+    /// literal header value is kept verbatim and never merges with headless
+    /// requests that carry no header at all. A headless cancel cannot touch
+    /// the explicit-header call, and the explicit-header cancel correlates
+    /// with it through its declared scope alone.
+    #[tokio::test]
+    async fn stateless_session_header_is_its_own_scope() {
+        let (session_h, _server, _call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(std::time::Duration::from_secs(10), std::time::Duration::ZERO)
+                .await;
+        let url = session_h.url.clone();
+        let session_e = GatewaySession::open_with_session(&url, "stateless").await;
+        let session_h = GatewaySession::open(&url).await;
+
+        // Two concurrent same-id calls: E scoped by the explicit literal
+        // header, H carrying no header at all.
+        let id = session_e.next_id;
+        let post_e = session_e.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_e = tokio::spawn(async move {
+            post_e.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session E's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let post_h = session_h.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 3000 } }
+        }));
+        let reply_h = tokio::spawn(async move {
+            post_h.send().await.unwrap().json::<serde_json::Value>().await.unwrap()
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while started.load(Ordering::SeqCst) < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session H's dispatch never reached the upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // H's headless cancel of the shared id signals nothing: no header,
+        // no attributable sender.
+        session_h.cancel(id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !abandoned.load(Ordering::SeqCst),
+            "a headless cancel must not abandon the explicit-header call"
+        );
+        assert!(!reply_e.is_finished());
+        assert!(!reply_h.is_finished());
+
+        // E's cancel carries the same literal header value E declared: the
+        // notification correlates through that scope and abandons E's own
+        // dispatch only.
+        session_e.cancel(id).await;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_e)
+            .await
+            .expect("no response within 8s of the scoped cancel");
+        let (code, message) = envelope_code_and_message(&reply.unwrap()["result"].clone());
+        assert_eq!(code, "call_cancelled", "message: {message}");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !abandoned.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the explicit-header call's dispatch was never abandoned upstream"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // H ran to natural completion: the scoped cancel never reached it.
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), reply_h)
+            .await
+            .expect("the headless call must complete naturally");
+        assert_eq!(
+            reply.unwrap()["result"]["isError"],
+            serde_json::Value::Bool(false),
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+    }
+
+    /// Latest ledger state of the named routed call.
+    fn latest_routed_call(call_log: &GatewayCallLog, name: &str) -> GatewayCallRecord {
+        call_log
+            .snapshot_after(0)
+            .into_iter()
+            .rev()
+            .find(|record| record.name == name)
+            .unwrap_or_else(|| panic!("no routed call recorded for {name}"))
+    }
+
+    /// A cancel that lands while the call is still queued — registered in the
+    /// in-flight registry, routing not yet resolved — dispatches exactly zero
+    /// times: no upstream started, nothing completed, nothing abandoned, and
+    /// the reply is the pre-dispatch cancelled envelope carrying what routing
+    /// had already spent when the cancel was noticed.
+    #[tokio::test]
+    async fn cancel_while_queued_dispatches_zero_times() {
+        let (session, _server, call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(2000),
+            )
+            .await;
+        // Queued cancellation is a session-scoped capability: present the
+        // header the registry keys by.
+        let url = session.url.clone();
+        let mut session = GatewaySession::open_with_session(&url, "rr04-queued-cancel").await;
+
+        let id = session.next_id;
+        session.next_id += 1;
+        let post = session.post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "counted_write", "arguments": { "ms": 20 } }
+        }));
+        let response = tokio::spawn(async move {
+            post.send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        });
+
+        // The record is published at begin(), before routing resolves: seeing
+        // it means the call is registered and still pre-dispatch. The cancel
+        // then lands inside the 2s routing window with a wide margin.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let queued = call_log
+                .snapshot_after(0)
+                .iter()
+                .any(|record| record.name == "counted_write");
+            if queued {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the queued call never registered in the call log"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        session.cancel(id).await;
+
+        let reply = match tokio::time::timeout(std::time::Duration::from_secs(8), response).await {
+            Ok(reply) => reply.unwrap(),
+            Err(_elapsed) => {
+                panic!(
+                    "no response within 8s of the queued cancel: started={} completed={}",
+                    started.load(Ordering::SeqCst),
+                    completed.load(Ordering::SeqCst),
+                );
+            }
+        };
+        let result = reply["result"].clone();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_cancelled", "message: {message}");
+        assert!(
+            message.contains("no upstream call was dispatched"),
+            "the cancel must land while still queued: {message}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            0,
+            "a queued cancel dispatches exactly zero times"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        assert!(
+            !abandoned.load(Ordering::SeqCst),
+            "nothing was dispatched, so nothing can be abandoned"
+        );
+        let routing_ms = latest_routed_call(&call_log, "counted_write")
+            .routing_ms
+            .unwrap();
+        assert!(
+            routing_ms >= 1000,
+            "routing ran to completion before the queued cancel was checked, ledger must show it: {routing_ms}ms"
+        );
+    }
+
+    /// Milliseconds of routing spend the envelope claims, parsed from the
+    /// "routing took Nms" figure.
+    fn envelope_routing_ms(message: &str) -> u64 {
+        message
+            .split("routing took ")
+            .nth(1)
+            .and_then(|rest| rest.split("ms").next())
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                panic!("envelope must carry a routing millisecond figure: {message}")
+            })
+    }
+
+    /// The routing ledger is dynamic, not a constant zero: with the seam at
+    /// zero it reads ≈0 (the review's observed baseline), an injected routing
+    /// delay drives it up on that call alone, and zeroing it again drops the
+    /// reading back — per-call accounting, never sticky.
+    #[tokio::test]
+    async fn routing_ledger_tracks_the_injected_routing_delay_per_call() {
+        let (mut session, mut server, call_log, _started, _completed, _abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_secs(10),
+                std::time::Duration::ZERO,
+            )
+            .await;
+
+        // Baseline: unmodified routing costs ≈0ms and the ledger says so.
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 20 }))
+            .await;
+        assert_eq!(result["isError"], serde_json::Value::Bool(false));
+        assert!(
+            latest_routed_call(&call_log, "counted_write")
+                .routing_ms
+                .unwrap()
+                < 100,
+            "zero-injection routing must read ≈0ms in the ledger",
+        );
+
+        // Inject 400ms into the routing segment: the ledger follows.
+        server.routing_probe_delay_ms.store(400, Ordering::SeqCst);
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 20 }))
+            .await;
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(false),
+            "the injected routing delay must not fail the call: {result}"
+        );
+        let routing_ms = latest_routed_call(&call_log, "counted_write")
+            .routing_ms
+            .unwrap();
+        assert!(
+            routing_ms >= 350,
+            "the injected 400ms routing delay must reach the routing ledger, got {routing_ms}ms"
+        );
+        assert!(
+            routing_ms <= 1500,
+            "the ledger must not overstate the routing spend, got {routing_ms}ms"
+        );
+
+        // Back to zero on the very next call: the reading is per-call.
+        server.routing_probe_delay_ms.store(0, Ordering::SeqCst);
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 20 }))
+            .await;
+        assert_eq!(result["isError"], serde_json::Value::Bool(false));
+        assert!(
+            latest_routed_call(&call_log, "counted_write")
+                .routing_ms
+                .unwrap()
+                < 100,
+            "after the injection is removed the ledger must read ≈0ms again",
+        );
+    }
+
+    /// The execution-phase expiry envelope reports the routing spend it
+    /// inherited from the shared budget: inject 300ms of routing against a
+    /// 700ms budget and the envelope names the execution phase AND a routing
+    /// figure that matches the injection — both segments readable from one
+    /// envelope, matching the ledger's own routing reading.
+    #[tokio::test]
+    async fn execution_phase_envelope_reports_the_routing_spend_of_the_shared_budget() {
+        let (mut session, _server, call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_millis(700),
+                std::time::Duration::from_millis(300),
+            )
+            .await;
+
+        let began = std::time::Instant::now();
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 5000 }))
+            .await;
+        let elapsed = began.elapsed();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_timed_out", "message: {message}");
+        assert!(
+            message.contains("execution phase"),
+            "the envelope must name the phase where the budget ran out: {message}"
+        );
+        let reported = envelope_routing_ms(&message);
+        assert!(
+            reported >= 250,
+            "the injected 300ms routing spend must surface in the envelope: {message}"
+        );
+        assert!(
+            reported <= 550,
+            "the envelope must not overstate the routing spend: {message}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "the budget, not the 5s tool, bounded the call: {elapsed:?}"
+        );
+        let routing_ms = latest_routed_call(&call_log, "counted_write")
+            .routing_ms
+            .unwrap();
+        assert!(
+            routing_ms >= 250 && routing_ms <= 550,
+            "the ledger's routing reading must agree with the envelope: {routing_ms}ms vs {message}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "the call dispatched once before the shared budget expired"
+        );
+
+        // The abandoned dispatch ends bounded, as on every expiry path.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !abandoned.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the abandoned dispatch never reached the upstream as a cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+    }
+
+    /// Routing delay alone exhausts the shared budget: the envelope names the
+    /// routing phase, nothing is dispatched, and the ledger records the
+    /// routing segment as the spender — the budget is attributable to
+    /// routing, not only to execution.
+    #[tokio::test]
+    async fn routing_delay_alone_exhausts_the_shared_budget_before_dispatch() {
+        let (mut session, _server, call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_millis(400),
+                std::time::Duration::from_millis(1200),
+            )
+            .await;
+
+        let began = std::time::Instant::now();
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 20 }))
+            .await;
+        assert!(
+            began.elapsed() >= std::time::Duration::from_millis(380),
+            "the routing segment must spend the budget before the expiry fires: {:?}",
+            began.elapsed()
+        );
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_timed_out", "message: {message}");
+        assert!(
+            message.contains("routing phase before the tool was dispatched"),
+            "the envelope must name the routing phase as the spender: {message}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            0,
+            "a routing-phase expiry dispatches nothing"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        assert!(
+            !abandoned.load(Ordering::SeqCst),
+            "nothing was dispatched, so nothing can be abandoned"
+        );
+        let routing_ms = latest_routed_call(&call_log, "counted_write")
+            .routing_ms
+            .unwrap();
+        assert!(
+            routing_ms >= 350,
+            "the ledger must record the routing segment that spent the budget, got {routing_ms}ms"
+        );
+    }
+
+    /// The discriminating probe: routing and execution each fit inside the
+    /// budget alone (1200ms < 2000ms, 1300ms < 2000ms) but the two segments
+    /// stacked need 2500ms > 2000ms. A shared deadline must therefore expire
+    /// in the execution phase at ~2000ms with the tool never completing,
+    /// while an implementation that re-grants the execution phase its own
+    /// full budget lets the tool succeed at ~2500ms. The earlier
+    /// 700/300/5000 parameterization could not separate the two — both
+    /// implementations time out under it and both satisfy every assertion.
+    /// Here the two readings are mutually exclusive, so a red mutation run
+    /// actually discriminates.
+    #[tokio::test]
+    async fn execution_window_discriminates_shared_deadline_from_regranted_execution_budget() {
+        let (mut session, _server, call_log, started, completed, abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_millis(2000),
+                std::time::Duration::from_millis(1200),
+            )
+            .await;
+
+        let began = std::time::Instant::now();
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 1300 }))
+            .await;
+        let elapsed = began.elapsed();
+        let (code, message) = envelope_code_and_message(&result);
+        assert_eq!(code, "call_timed_out", "message: {message}");
+        assert!(
+            message.contains("execution phase"),
+            "the expiry must be attributable to the execution segment, not routing: {message}"
+        );
+        // The routing segment ran its full injected 1200ms and handed the
+        // leftover budget to the dispatch — proof the expiry fired downstream
+        // of routing, not in the routing phase (which dispatches nothing).
+        let reported = envelope_routing_ms(&message);
+        assert!(
+            reported >= 1000,
+            "the routing segment must complete its injected 1200ms before the handoff: {message}"
+        );
+        assert!(
+            reported <= 1900,
+            "the routing segment must still finish inside the shared budget: {message}"
+        );
+        // The shared deadline bounds the call near 2000ms — strictly below
+        // the 2500ms two-phase sum at which a re-granted execution budget
+        // would return the tool's success instead.
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1800),
+            "the expiry must fire after the 1200ms routing segment, at the shared deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(2500),
+            "the shared deadline must bound the call below the 2500ms two-phase sum: {elapsed:?}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "the call dispatched exactly once before the shared deadline expired"
+        );
+
+        // The abandoned dispatch ends bounded at the upstream, and the tool —
+        // whose 1300ms outruns the ~800ms routing left — never completes.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !abandoned.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the abandoned dispatch never reached the upstream as a cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            0,
+            "the tool must not complete under the shared deadline; a re-granted execution budget completes it at 2500ms"
+        );
+
+        let routing_ms = latest_routed_call(&call_log, "counted_write")
+            .routing_ms
+            .unwrap();
+        assert!(
+            routing_ms >= 1000 && routing_ms <= 1900,
+            "the ledger must agree with the envelope on the routing spend: {routing_ms}ms vs {message}"
+        );
+    }
+
+    /// Control for the discriminating probe: the same 2000ms budget and the
+    /// same 1300ms tool with no routing overlay. One segment alone fits with
+    /// 700ms to spare under either deadline discipline, so the call must
+    /// complete — a red here would mean the parameters are too harsh, not
+    /// that the two-phase overlap discriminates.
+    #[tokio::test]
+    async fn execution_window_control_completes_without_the_two_phase_overlap() {
+        let (mut session, _server, _call_log, started, completed, _abandoned) =
+            gateway_over_counting_upstream(
+                std::time::Duration::from_millis(2000),
+                std::time::Duration::ZERO,
+            )
+            .await;
+
+        let (_id, result) = session
+            .call("counted_write", serde_json::json!({ "ms": 1300 }))
+            .await;
+        assert_eq!(
+            result["isError"],
+            serde_json::Value::Bool(false),
+            "one 1300ms segment under a 2000ms budget must complete: {result}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "the control call dispatches exactly once"
+        );
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            1,
+            "the control call completes under either deadline discipline"
+        );
+    }
+
+    // ---- RR-06: restart policies over the HTTP transport ----
+
+
+    /// A real rmcp upstream over streamable HTTP whose availability a shared
+    /// switch controls: with `down` set, pings fail (the liveness observation)
+    /// while the transport stays reachable, modeling an upstream that stopped
+    /// responding and came back. `initializes` witnesses how many client
+    /// sessions the upstream actually served.
+    #[derive(Clone)]
+    struct SwitchableUpstream {
+        down: Arc<AtomicBool>,
+        initializes: Arc<AtomicUsize>,
+    }
+
+    impl rmcp::ServerHandler for SwitchableUpstream {
+        fn get_info(&self) -> McpServerConfig {
+            McpServerConfig::new(rmcp::model::ServerCapabilities::builder().enable_tools().build())
+                .with_server_info(rmcp::model::Implementation::new(
+                    "rr06-switchable-upstream",
+                    "0",
+                ))
+        }
+
+        fn initialize(
+            &self,
+            request: rmcp::model::InitializeRequestParams,
+            context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<rmcp::model::InitializeResult, ErrorData>>
+        {
+            self.initializes.fetch_add(1, Ordering::SeqCst);
+            context.peer.set_peer_info(request.clone());
+            std::future::ready(self.negotiate_initialize(&request))
+        }
+
+        fn ping(
+            &self,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<(), ErrorData>> + '_ {
+            let down = self.down.load(Ordering::SeqCst);
+            std::future::ready(if down {
+                Err(ErrorData::internal_error("upstream stopped responding", None))
+            } else {
+                Ok(())
+            })
+        }
+
+        fn list_tools(
+            &self,
+            _request: Option<rmcp::model::PaginatedRequestParams>,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<rmcp::model::ListToolsResult, ErrorData>> + '_
+        {
+            std::future::ready(Ok(rmcp::model::ListToolsResult::with_all_items(vec![
+                rmcp::model::Tool::new(
+                    "noop".to_string(),
+                    "return immediately".to_string(),
+                    Arc::new(serde_json::Map::new()),
+                ),
+            ])))
+        }
+
+        fn call_tool(
+            &self,
+            _request: rmcp::model::CallToolRequestParams,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<CallToolResponse, ErrorData>> + '_ {
+            std::future::ready(Ok(rmcp::model::CallToolResult::success(vec![
+                rmcp::model::ContentBlock::text("noop-ok"),
+            ])
+            .into()))
+        }
+    }
+
+    /// Store-level fixture (no gateway router): the recovery machinery under
+    /// test lives in the core store; the HTTP transport is the variable. The
+    /// test-local app config speeds the supervisor's liveness ticker so the
+    /// real worker loop fires the scheduled recovery in this probe's window;
+    /// shipped defaults stay untouched.
+    async fn rr06_store_over_switchable_upstream(
+        policy: mcpstore::config::RestartPolicyKind,
+    ) -> (
+        Arc<MCPStore>,
+        ServiceInstanceKey,
+        Arc<AtomicBool>,
+        Arc<AtomicUsize>,
+        std::path::PathBuf,
+    ) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("gateway-rr06-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "[health_check]\nliveness_interval = 1\n")
+            .unwrap();
+        let store_path = dir.join("mcp.json");
+        std::fs::write(&store_path, b"{}").unwrap();
+        let server = SwitchableUpstream {
+            down: Arc::new(AtomicBool::new(false)),
+            initializes: Arc::new(AtomicUsize::new(0)),
+        };
+        let down = Arc::clone(&server.down);
+        let initializes = Arc::clone(&server.initializes);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let service: rmcp::transport::streamable_http_server::StreamableHttpService<
+            SwitchableUpstream,
+            rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
+        > = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+            move || Ok(server.clone()),
+            Default::default(),
+            rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default()
+                .with_json_response(true),
+        );
+        let router = axum::Router::new().nest_service("/mcp", service);
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut config = mcpstore::ServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            transport: Some("streamable-http".to_string()),
+            ..mcpstore::ServerConfig::default()
+        };
+        config.mcpstore = Some(mcpstore::config::McpStoreExtension {
+            scopes: mcpstore::config::ScopeDeclarations::store_only(),
+            lifecycle: Some(mcpstore::config::ServiceLifecycleConfig {
+                startup_policy: None,
+                restart_policy: Some(mcpstore::config::RestartPolicy {
+                    kind: policy,
+                    max_retries: None,
+                }),
+                keep_alive: None,
+            }),
+            revision: 1,
+            ..mcpstore::config::McpStoreExtension::default()
+        });
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(store_path.to_string_lossy().into_owned()),
+            store: Some(JsonStoreConfig::memory()),
+            namespace: Some(format!("gateway-rr06-{nanos}")),
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store.add_service("switchable", config).await.unwrap();
+        let id = ServiceInstanceKey::new("switchable", ScopeRef::Store);
+        (store, id, down, initializes, dir)
+    }
+
+    /// Poll with real sleeps until the worker loop completes the recovery
+    /// (sync reads never yield the runtime by themselves).
+    async fn wait_until_running(store: &MCPStore, instance: mcpstore::InstanceId) {
+        let mut waited = 0.0f64;
+        loop {
+            let state = store.service_state_entry(instance).await.unwrap();
+            if state.phase == mcpstore::state::RuntimePhase::Running
+                && state.recovery == mcpstore::state::RecoveryState::Idle
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            waited += 0.15;
+            assert!(waited < 12.0, "the scheduled recovery never completed");
+        }
+    }
+
+    /// The recovery outcome must make the transport usable: poll the call
+    /// briefly instead of pinning a race-free instant. A call landing
+    /// exactly between the state flip and the pool swap — or under a
+    /// liveness probe still in flight from before the recovery — is
+    /// refused by the boundary by design; the worker's next tick heals it.
+    async fn call_eventually_serves(store: &MCPStore, instance: mcpstore::InstanceId) {
+        let mut waited = 0.0f64;
+        loop {
+            if let Ok(call) = store.call_tool(instance, "noop", serde_json::json!({})).await {
+                if !call.is_error {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            waited += 0.15;
+            assert!(
+                waited < 8.0,
+                "the recovered transport never served a call"
+            );
+        }
+    }
+
+    /// Wall-clock seconds; the recovery timestamps compare against the same
+    /// clock the supervisor stamps with.
+    fn rr06_now_f64() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    }
+
+    /// The outage must be queryable: waiting recovery with the health cause,
+    /// then the worker loop restores the transport without any manual connect.
+    #[tokio::test]
+    async fn http_upstream_outage_recovers_when_it_returns() {
+        let (store, id, down, initializes, dir) =
+            rr06_store_over_switchable_upstream(mcpstore::config::RestartPolicyKind::OnFailure)
+                .await;
+        let instance = id.instance_id();
+        store.connect_service(instance).await.unwrap();
+
+        // The upstream stops responding; accelerate the first observation
+        // through the real check path (the worker ticker would also record
+        // it, the explicit check only makes the probe deterministic).
+        down.store(true, Ordering::SeqCst);
+        store.health_check(instance).await.unwrap();
+        let mut waited = 0.0f64;
+        loop {
+            let state = store.service_state_entry(instance).await.unwrap();
+            if matches!(
+                state.recovery,
+                mcpstore::state::RecoveryState::Waiting { attempt: 1, .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            waited += 0.1;
+            assert!(waited < 8.0, "the outage never scheduled a recovery");
+        }
+        let failed = store.service_state_entry(instance).await.unwrap();
+        let (retry_at, hard_deadline) = match failed.recovery {
+            mcpstore::state::RecoveryState::Waiting {
+                attempt: 1,
+                retry_at,
+                hard_deadline,
+            } => (retry_at, hard_deadline),
+            other => panic!("expected waiting recovery, got {other:?}"),
+        };
+        assert!(retry_at > rr06_now_f64());
+        assert!(hard_deadline > retry_at);
+        let failure = failed.failure.expect("the outage cause must be queryable");
+        assert_eq!(
+            failure.code,
+            mcpstore::error::FailureCode::HealthCheckFailed
+        );
+        assert!(failure.retryable);
+
+        // The upstream comes back; the worker loop alone restores the
+        // transport and the original client lists and calls again.
+        down.store(false, Ordering::SeqCst);
+        wait_until_running(&store, instance).await;
+        assert_eq!(initializes.load(Ordering::SeqCst), 2);
+        let recovered = store.service_state_entry(instance).await.unwrap();
+        assert_eq!(recovered.failure, None);
+        let tools = store.list_tools(instance).await.unwrap();
+        assert!(tools.iter().any(|tool| tool.name == "noop"));
+        call_eventually_serves(&store, instance).await;
+
+        let _ = std::fs::remove_file(dir);
+    }
+
+    /// HTTP × No: the first committed failure must land the terminal state
+    /// (one exhausted attempt, phase stopped, non-retryable cause), the
+    /// worker must never resurrect the instance once the upstream returns,
+    /// and only a user-initiated start may recover the transport.
+    #[tokio::test]
+    async fn http_no_policy_lands_terminal_and_never_reschedules() {
+        let (store, id, down, initializes, dir) =
+            rr06_store_over_switchable_upstream(mcpstore::config::RestartPolicyKind::No).await;
+        let instance = id.instance_id();
+        store.connect_service(instance).await.unwrap();
+        assert_eq!(initializes.load(Ordering::SeqCst), 1);
+
+        // The upstream stops responding; the explicit check drives the first
+        // observation and the worker ticker commits the threshold.
+        down.store(true, Ordering::SeqCst);
+        store.health_check(instance).await.unwrap();
+        let mut waited = 0.0f64;
+        loop {
+            let state = store.service_state_entry(instance).await.unwrap();
+            if matches!(
+                state.recovery,
+                mcpstore::state::RecoveryState::Exhausted { attempts: 1 }
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            waited += 0.1;
+            assert!(waited < 8.0, "the No policy never landed the terminal state");
+        }
+        let exhausted = store.service_state_entry(instance).await.unwrap();
+        assert_eq!(exhausted.phase, mcpstore::state::RuntimePhase::Stopped);
+        let failure = exhausted
+            .failure
+            .expect("the terminal cause must be queryable");
+        assert_eq!(failure.code, mcpstore::error::FailureCode::HealthCheckFailed);
+        assert!(!failure.retryable, "a No-policy failure is not retryable");
+
+        // The upstream returns; no worker path may resurrect the instance.
+        down.store(false, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let still = store.service_state_entry(instance).await.unwrap();
+        assert_eq!(
+            still.recovery,
+            mcpstore::state::RecoveryState::Exhausted { attempts: 1 }
+        );
+        assert_eq!(
+            initializes.load(Ordering::SeqCst),
+            1,
+            "no automatic reconnect may re-handshake under the No policy"
+        );
+
+        // A user-initiated start owns the recovery and re-handshakes.
+        store.connect_service(instance).await.unwrap();
+        wait_until_running(&store, instance).await;
+        assert_eq!(initializes.load(Ordering::SeqCst), 2);
+        call_eventually_serves(&store, instance).await;
+
+        let _ = std::fs::remove_file(dir);
+    }
+
+    /// HTTP × Always: the outage schedules a retryable wait with a live
+    /// budget, the worker keeps re-approaching the dead upstream (fresh
+    /// handshakes land, no terminal state appears), and once the upstream
+    /// answers again the transport recovers without any user action.
+    #[tokio::test]
+    async fn http_always_policy_keeps_scheduling_and_recovers_on_its_own() {
+        let (store, id, down, initializes, dir) =
+            rr06_store_over_switchable_upstream(mcpstore::config::RestartPolicyKind::Always)
+                .await;
+        let instance = id.instance_id();
+        store.connect_service(instance).await.unwrap();
+
+        // The upstream stops responding; the outage schedules a retryable wait.
+        down.store(true, Ordering::SeqCst);
+        store.health_check(instance).await.unwrap();
+        let mut waited = 0.0f64;
+        loop {
+            let state = store.service_state_entry(instance).await.unwrap();
+            if matches!(
+                state.recovery,
+                mcpstore::state::RecoveryState::Waiting { attempt: 1, .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            waited += 0.1;
+            assert!(waited < 8.0, "the outage never scheduled a recovery");
+        }
+        let waiting = store.service_state_entry(instance).await.unwrap();
+        match waiting.recovery {
+            mcpstore::state::RecoveryState::Waiting { attempt: 1, retry_at, hard_deadline } => {
+                assert!(retry_at > rr06_now_f64());
+                assert!(hard_deadline > retry_at, "the budget must outlive the retry");
+            }
+            other => panic!("expected a waiting recovery, got {other:?}"),
+        }
+        let failure = waiting.failure.expect("the outage cause must be queryable");
+        assert_eq!(failure.code, mcpstore::error::FailureCode::HealthCheckFailed);
+        assert!(failure.retryable);
+
+        // The upstream stays down; the Always policy keeps re-approaching it:
+        // fresh handshakes land on the upstream and no terminal state may
+        // appear while the budget is alive.
+        let mut handshakes = initializes.load(Ordering::SeqCst);
+        let mut waited = 0.0f64;
+        loop {
+            let state = store.service_state_entry(instance).await.unwrap();
+            if matches!(
+                state.recovery,
+                mcpstore::state::RecoveryState::Exhausted { .. }
+            ) {
+                panic!("the Always policy landed a terminal state while the upstream was down");
+            }
+            handshakes = handshakes.max(initializes.load(Ordering::SeqCst));
+            if handshakes >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            waited += 0.15;
+            assert!(
+                waited < 15.0,
+                "the Always policy stopped re-approaching the dead upstream"
+            );
+        }
+
+        // The upstream answers again; the worker alone restores the transport.
+        down.store(false, Ordering::SeqCst);
+        wait_until_running(&store, instance).await;
+        let recovered = store.service_state_entry(instance).await.unwrap();
+        assert_eq!(recovered.failure, None);
+        call_eventually_serves(&store, instance).await;
+
+        let _ = std::fs::remove_file(dir);
     }
 }

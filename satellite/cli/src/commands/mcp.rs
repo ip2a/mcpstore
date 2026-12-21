@@ -374,25 +374,54 @@ pub async fn get(
         .to_ref(a.agent.as_deref())
         .map_err(|e| Error::new(FailureCode::InvalidInput, e.to_string()))?;
     let mut access = open_store(&a.store, embedded, endpoint.clone()).await?;
-    let instance_id = resolve_target(&mut access, &scope, &a.target)
-        .await
-        .map_err(resolve_error)?;
-    let payload = access
-        .request(
-            KernelOperation::GetServiceInfo,
-            json!({"instance_id": instance_id.to_string()}),
-        )
-        .await?;
+    // A definition with no scope binding left has no instance to resolve;
+    // the definition itself is the queryable object then.
+    let payload = match resolve_target(&mut access, &scope, &a.target).await {
+        Ok(instance_id) => {
+            let payload = access
+                .request(
+                    KernelOperation::GetServiceInfo,
+                    json!({"instance_id": instance_id.to_string()}),
+                )
+                .await?;
+            (instance_id.to_string(), payload)
+        }
+        Err(ResolveError::NotFound { .. }) => {
+            let definition = access
+                .request(
+                    KernelOperation::GetDefinitionConfig,
+                    json!({"name": a.target}),
+                )
+                .await?;
+            let config = definition["config"].clone();
+            if config.is_null() {
+                return Err(Box::new(resolve_error(ResolveError::NotFound {
+                    scope_name: scope_label(&scope),
+                    target: a.target.clone(),
+                })));
+            }
+            (
+                a.target.clone(),
+                json!({
+                    "service_name": a.target,
+                    "bound_scopes": [],
+                    "definition": config,
+                }),
+            )
+        }
+        Err(error) => return Err(Box::new(resolve_error(error))),
+    };
+    let (target_id, info) = payload;
     match a.output {
         OutputFormat::Human => {
-            let json = serde_json::to_string_pretty(&payload)
+            let json = serde_json::to_string_pretty(&info)
                 .map_err(|e| Error::new(FailureCode::Internal, e.to_string()))?;
             println!("{json}");
         }
         _ => {
             emit_call_value(
                 a.output,
-                json!({"event": "service.info", "instance_id": instance_id.to_string(), "info": payload}),
+                json!({"event": "service.info", "instance_id": target_id, "info": info}),
             )?;
         }
     }
@@ -411,6 +440,38 @@ pub struct RemoveArgs {
     pub agent: Option<String>,
 }
 
+/// Remove the service's binding in one scope; the definition stays queryable
+/// and deletable via the explicit `delete` command.
+#[derive(Args)]
+pub struct DeleteArgs {
+    #[arg(help = "Service name")]
+    pub name: String,
+    #[command(flatten)]
+    pub store: StoreSourceArgs,
+}
+
+pub async fn delete(
+    a: DeleteArgs,
+    embedded: bool,
+    endpoint: Option<crate::daemon::client::DaemonEndpoint>,
+) -> std::result::Result<(), BoxErr> {
+    let mut access = open_store(&a.store, embedded, endpoint.clone()).await?;
+    let result = access
+        .request(
+            KernelOperation::RemoveService,
+            json!({"service_name": a.name}),
+        )
+        .await?;
+    print_mutation(
+        &format!(
+            "Definition removed: {} (registry entry, projections and mcp.json member)",
+            a.name
+        ),
+        &result,
+    );
+    Ok(())
+}
+
 pub async fn remove(
     a: RemoveArgs,
     embedded: bool,
@@ -424,7 +485,13 @@ pub async fn remove(
             json!({"service_name": a.name, "scope": scope}),
         )
         .await?;
-    print_mutation(&format!("Service scope removed: {}", a.name), &result);
+    print_mutation(
+        &format!(
+            "Service scope removed: {} (the binding is gone; the definition stays)",
+            a.name
+        ),
+        &result,
+    );
     Ok(())
 }
 

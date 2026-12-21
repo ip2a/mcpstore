@@ -29,6 +29,8 @@ impl MCPStore {
                             crate::error::FailureCode::NotConnected,
                             "transport is not connected",
                         ),
+                        crate::state::FailurePhase::Health,
+                        0,
                     )
                     .await;
             }
@@ -172,6 +174,10 @@ impl MCPStore {
         }
 
         if let Some(supervisor) = self.kernel.execution.supervisor.get() {
+            // Ownership proof: the observation may only land while the
+            // generation snapshotted before the probe is still the pool's
+            // entry.
+            let probed = supervisor.probe_generation(instance_id).await;
             supervisor
                 .observe_and_commit(
                     instance_id,
@@ -180,7 +186,9 @@ impl MCPStore {
                         kind: observation_kind,
                         succeeded: ok,
                         latency_ms,
+                        connection_epoch: None,
                     },
+                    probed.as_ref(),
                 )
                 .await;
             return self

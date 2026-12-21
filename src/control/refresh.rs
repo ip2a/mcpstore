@@ -308,10 +308,23 @@ impl MCPStore {
                 || !self.kernel.execution.pool.contains(instance_id).await
             {
                 self.kernel.execution.pool.remove(instance_id).await.ok();
+                // The reload-installed entry is stamped ABOVE the currently
+                // claimed attempt: stamping that attempt's own number would
+                // let its in-flight hard-timeout boundary prove the entry
+                // its own (same number, and its epoch re-read after a pause
+                // names the reload's new generation) and reap the new
+                // generation mid-install. The stamp does not advance the
+                // attempt counter — the connect flow's own floor logic
+                // (pool vs persisted attempt) keeps numbering unchanged.
                 self.kernel
                     .execution
                     .pool
-                    .add(instance_id, &instance.service_name, transport_config)
+                    .add(
+                        instance_id,
+                        &instance.service_name,
+                        transport_config,
+                        self.kernel.execution.pool.connect_attempt(instance_id) + 1,
+                    )
                     .await;
             }
             instance_list.push(instance);

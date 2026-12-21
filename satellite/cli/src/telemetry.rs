@@ -444,9 +444,126 @@ pub struct TelemetryLog {
     path: PathBuf,
     tx: std::sync::mpsc::SyncSender<TelemetryItem>,
     dropped: AtomicU64,
+    /// Instantaneous queue occupancy: records accepted but not yet consumed by
+    /// the writer thread. The drop counter is cumulative; this is the gauge.
+    /// Shared with the writer thread, which decrements it as it consumes.
+    in_queue: std::sync::Arc<AtomicU64>,
     requests: RequestTelemetryConfig,
     frames: FrameTelemetryConfig,
 }
+
+/// Diagnostic payloads keep their shape — keys, structure, searchable text —
+/// but never carry business parameter values or credentials: every leaf value
+/// of the arguments tree is replaced, and credential-shaped keys are redacted
+/// wherever they appear. Unparseable payloads are fully replaced rather than
+/// passed through raw.
+const CREDENTIAL_KEYS: [&str; 11] = [
+    "env",
+    "authorization",
+    "token",
+    "secret",
+    "password",
+    "api_key",
+    "apikey",
+    "api-key",
+    "access_token",
+    "refresh_token",
+    "credentials",
+];
+const REDACTED: &str = "[redacted]";
+
+fn is_credential_key(key: &str) -> bool {
+    let normalized = key.to_ascii_lowercase();
+    CREDENTIAL_KEYS.contains(&normalized.as_str())
+}
+
+fn redact_leaf_values(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                if is_credential_key(key) {
+                    *item = serde_json::Value::String(REDACTED.to_string());
+                } else {
+                    redact_leaf_values(item);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_leaf_values(item);
+            }
+        }
+        _ => *value = serde_json::Value::String(REDACTED.to_string()),
+    }
+}
+
+/// Redact a tool-arguments payload: every leaf value goes.
+fn redact_arguments(raw: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(mut value) => {
+            redact_leaf_values(&mut value);
+            serde_json::to_string(&value).unwrap_or_else(|_| REDACTED.to_string())
+        }
+        Err(_) => REDACTED.to_string(),
+    }
+}
+
+/// Redact a management payload: argv arrays must keep their operation shape
+/// (an audit that cannot say what command ran is worthless), so only
+/// credential-shaped tokens are masked — the value following a credential
+/// flag, and `KEY=value` assignments whose key is credential-shaped. Any
+/// other payload shape is treated as arguments and leaf-redacted.
+fn redact_management_payload(raw: &str) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return REDACTED.to_string();
+    };
+    if let Some(items) = value.get_mut("argv").and_then(|argv| argv.as_array_mut()) {
+        let mut mask_next = false;
+        for item in items.iter_mut() {
+            let token = item.as_str().map(str::to_string).unwrap_or_default();
+            let normalized = token.trim_start_matches('-').replace('-', "_");
+            if token.starts_with("--") && is_credential_key(&normalized) {
+                mask_next = true;
+                continue;
+            }
+            if mask_next {
+                *item = serde_json::Value::String(REDACTED.to_string());
+                mask_next = false;
+                continue;
+            }
+            if let Some((key, _)) = token.split_once('=') {
+                if is_credential_key(key.trim_start_matches('-')) {
+                    *item = serde_json::Value::String(REDACTED.to_string());
+                }
+            }
+        }
+    } else {
+        redact_leaf_values(&mut value);
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| REDACTED.to_string())
+}
+
+/// Redact a JSON-RPC frame envelope: what the caller sent (`params.arguments`,
+/// `params._meta`) and credential-shaped keys anywhere are redacted; responses
+/// (`result`) stay readable because they are outputs, not parameters.
+fn redact_frame_payload(raw: &str) -> String {
+    let mut value = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(value) => value,
+        Err(_) => return REDACTED.to_string(),
+    };
+    if let Some(params) = value.get_mut("params") {
+        redact_leaf_values(params);
+    }
+    if let serde_json::Value::Object(map) = &mut value {
+        for (key, item) in map.iter_mut() {
+            if is_credential_key(key) {
+                *item = serde_json::Value::String(REDACTED.to_string());
+            }
+        }
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| REDACTED.to_string())
+}
+
 
 impl TelemetryLog {
     /// Open (creating schema if needed) and start the writer thread. Fails loud:
@@ -464,6 +581,12 @@ impl TelemetryLog {
         let (tx, rx) = std::sync::mpsc::sync_channel::<TelemetryItem>(QUEUE_CAP);
         let writer_path = path.clone();
         let writer_diagnostics = diagnostics.clone();
+        // Test seam: while the file exists the writer consumes nothing, so a
+        // probe can observe queue fill and drop counting deterministically and
+        // then watch the same queue drain back to zero.
+        let writer_hold = std::env::var("MCPSTORE_TELEMETRY_WRITER_HOLD_FILE").ok();
+        let in_queue = std::sync::Arc::new(AtomicU64::new(0));
+        let writer_in_queue = std::sync::Arc::clone(&in_queue);
         std::thread::Builder::new()
             .name("telemetry-writer".to_string())
             .spawn(move || {
@@ -473,6 +596,16 @@ impl TelemetryLog {
                 };
                 let mut last_purge = std::time::Instant::now();
                 loop {
+                    // The hold file pauses consumption mid-flight: senders
+                    // fill the queue, then drop; removing the file lets the
+                    // probe watch the same queue drain.
+                    if writer_hold
+                        .as_ref()
+                        .is_some_and(|path| std::path::Path::new(path).exists())
+                    {
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
                     match rx.recv_timeout(Duration::from_millis(100)) {
                         Ok(first) => {
                             let mut batch = Vec::with_capacity(BATCH_MAX);
@@ -483,6 +616,7 @@ impl TelemetryLog {
                                     Err(_) => break,
                                 }
                             }
+                            writer_in_queue.fetch_sub(batch.len() as u64, Ordering::Relaxed);
                             let mut requests = Vec::with_capacity(batch.len());
                             let mut frames = Vec::new();
                             for item in batch {
@@ -519,6 +653,7 @@ impl TelemetryLog {
             path,
             tx,
             dropped: AtomicU64::new(0),
+            in_queue,
             requests: diagnostics.requests.clone(),
             frames: diagnostics.frames.clone(),
         }))
@@ -545,6 +680,14 @@ impl TelemetryLog {
             return;
         }
         if self.requests.capture_payload {
+            // Redact before capping: a capped payload no longer parses, and
+            // the redactor would have to replace the whole thing. Tool calls
+            // lose every argument leaf; management records keep their argv
+            // shape and lose only credential-shaped tokens.
+            record.args_json = record.args_json.take().map(|raw| match record.kind.as_str() {
+                "management" => redact_management_payload(&raw),
+                _ => redact_arguments(&raw),
+            });
             (record.args_json, record.args_truncated) =
                 cap_payload(record.args_json.take(), self.requests.max_payload_bytes);
             (record.result_json, record.result_truncated) =
@@ -569,8 +712,9 @@ impl TelemetryLog {
             return;
         }
         if self.frames.capture_payload {
+            let redacted = redact_frame_payload(&record.payload);
             (record.payload, record.truncated) = match cap_payload(
-                Some(std::mem::take(&mut record.payload)),
+                Some(redacted),
                 self.frames.max_payload_bytes,
             ) {
                 (Some(payload), truncated) => (payload, truncated),
@@ -583,9 +727,12 @@ impl TelemetryLog {
         self.send(TelemetryItem::Frame(record));
     }
 
+
     fn send(&self, item: TelemetryItem) {
         match self.tx.try_send(item) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.in_queue.fetch_add(1, Ordering::Relaxed);
+            }
             Err(std::sync::mpsc::TrySendError::Full(_)) => {
                 let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 if dropped == 1 || dropped % 1000 == 0 {
@@ -598,6 +745,12 @@ impl TelemetryLog {
 
     pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Records accepted into the queue but not yet written. Returns to zero
+    /// once the writer drains; the cumulative drop count never resets.
+    pub fn queue_len(&self) -> u64 {
+        self.in_queue.load(Ordering::Relaxed)
     }
 
     fn read_conn(&self) -> rusqlite::Result<Connection> {
@@ -1114,6 +1267,8 @@ pub fn record_once(
         return Ok(());
     }
     if config.capture_payload {
+        // CLI audit argv keeps its shape; only credential tokens are masked.
+        record.args_json = record.args_json.take().map(|raw| redact_management_payload(&raw));
         (record.args_json, record.args_truncated) =
             cap_payload(record.args_json.take(), config.max_payload_bytes);
         (record.result_json, record.result_truncated) =
@@ -1326,6 +1481,78 @@ mod tests {
     }
 
     #[test]
+    fn arguments_and_frame_params_are_redacted_results_stay() {
+        let args = redact_arguments(r#"{"name":"SECRET","count":3,"flag":true}"#);
+        let args: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(args["name"], "[redacted]");
+        assert_eq!(args["count"], "[redacted]");
+        assert_eq!(args["flag"], "[redacted]");
+        // shape survives: keys stay searchable
+        assert!(args.get("name").is_some());
+        let envelope = redact_frame_payload(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call",
+                "params":{"name":"greet","arguments":{"name":"SECRET"},
+                          "_meta":{"session":"abc"}},
+                "result":{"content":[{"text":"Hello, SECRET!"}]}}"#,
+        );
+        let frame: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+        assert_eq!(frame["method"], "tools/call");
+        assert_eq!(frame["params"]["arguments"]["name"], "[redacted]");
+        assert_eq!(frame["params"]["_meta"]["session"], "[redacted]");
+        assert_eq!(
+            frame["result"]["content"][0]["text"],
+            "Hello, SECRET!",
+            "responses are outputs, not parameters — they stay readable"
+        );
+
+        let credential = redact_frame_payload(
+            r#"{"method":"initialize","params":{"env":{"API_KEY":"k-123"},"capabilities":{}}}"#,
+        );
+        let frame: serde_json::Value = serde_json::from_str(&credential).unwrap();
+        assert_eq!(
+            frame["params"]["env"], "[redacted]",
+            "credential-shaped keys lose their whole value, not just leaf text"
+        );
+
+        // unparseable payloads never pass through raw
+        assert_eq!(redact_arguments("not json"), "[redacted]");
+        assert_eq!(redact_frame_payload("not json"), "[redacted]");
+    }
+
+    #[test]
+    fn management_argv_keeps_shape_and_loses_credentials() {
+        let redacted = redact_management_payload(
+            r#"{"argv":["add","demo","--namespace","CLI_DEFAULT_SENTINEL",
+                       "--env","PASSWORD=hunter2","--token","sk-live-1",
+                       "--transport","stdio"]}"#,
+        );
+        let payload: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+        let argv: Vec<&str> = payload["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_str().unwrap())
+            .collect();
+        // operation shape survives: an audit that cannot say what ran is worthless
+        assert_eq!(argv[0], "add");
+        assert!(argv.contains(&"CLI_DEFAULT_SENTINEL"));
+        assert!(argv.contains(&"stdio"));
+        // credential-shaped tokens are masked: value after a credential flag,
+        // and KEY=value assignments with a credential key
+        assert!(argv.contains(&"[redacted]"), "exact masked count");
+        let masked = argv.iter().filter(|token| **token == "[redacted]").count();
+        assert_eq!(masked, 2, "--env value and --token value go, nothing else");
+    }
+
+    #[test]
+    fn management_payloads_without_argv_fall_back_to_leaf_redaction() {
+        let redacted = redact_management_payload(r#"{"env":{"API_KEY":"k"},"other":"x"}"#);
+        let payload: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+        assert_eq!(payload["env"], "[redacted]");
+        assert_eq!(payload["other"], "[redacted]");
+    }
+
+    #[test]
     fn payload_cap_truncates_and_flags() {
         let max_bytes = 1024 * 1024;
         let (payload, truncated) = cap_payload(Some("x".repeat(max_bytes + 1)), max_bytes);
@@ -1421,7 +1648,7 @@ mod tests {
         log.record(RequestRecord::new("management", "ignored"));
         let mut tool = tool_record("claude", "fs", true);
         tool.request_id = "new-tool".to_string();
-        tool.args_json = Some("123456789".to_string());
+        tool.args_json = Some(r#"{"q":"TOOL_SENTINEL"}"#.to_string());
         log.record(tool);
         std::thread::sleep(Duration::from_millis(300));
         let history = log
@@ -1436,7 +1663,11 @@ mod tests {
             .iter()
             .find(|record| record.request_id == "new-tool")
             .unwrap();
-        assert_eq!(tool.args_json.as_deref(), Some("12345678"));
+        // redaction runs before the cap, so what is stored is the truncated
+        // redacted form — the sentinel never reaches the file
+        let stored = tool.args_json.as_deref().unwrap_or_default();
+        assert!(stored.starts_with("{\"q\":\"[r"));
+        assert!(!stored.contains("TOOL_SENTINEL"));
         assert!(tool.args_truncated);
         drop(log);
         std::fs::remove_file(path).ok();

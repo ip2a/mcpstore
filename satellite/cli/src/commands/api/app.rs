@@ -182,12 +182,34 @@ pub(super) async fn daemon_status(State(state): State<Arc<ApiState>>) -> ApiResu
         mcpstore::PanelRole::DataPanel { panel_id } => (panel_id.clone(), "data"),
     };
 
+    // Self-observation: the daemon samples its own process tree. The sweep is
+    // a few ms of blocking sysinfo work — keep it off the async workers.
+    let pid = std::process::id();
+    let monitor = state.process_monitor();
+    let resources = tokio::task::spawn_blocking(move || {
+        monitor
+            .sample_trees(&[pid])
+            .get(&pid)
+            .cloned()
+    })
+    .await
+    .unwrap_or(None);
+    let uptime_s = resources.as_ref().map_or(0, |sample| sample.uptime_secs);
+    let telemetry = state.telemetry().map(|log| {
+        json!({
+            "dropped_total": log.dropped_count(),
+            "queue_len": log.queue_len(),
+        })
+    });
+
     Ok(success(
         "Daemon status fetched",
         json!({
             "running": true,
-            "uptime_s": 0,
-            "pid": std::process::id(),
+            "uptime_s": uptime_s,
+            "pid": pid,
+            "resources": resources,
+            "telemetry": telemetry,
             "version": env!("CARGO_PKG_VERSION"),
             "node_id": node_id,
             "node_mode": node_mode,
@@ -198,6 +220,27 @@ pub(super) async fn daemon_status(State(state): State<Arc<ApiState>>) -> ApiResu
             "auto_start_on_open": true,
             "auto_stop_on_exit": false,
         }),
+    ))
+}
+
+#[derive(Deserialize)]
+pub(super) struct EventsQuery {
+    count: Option<u64>,
+}
+
+/// GET /diagnostics/events?count=N — recent store events with timestamps
+/// (catalog refresh, tool sync, mount changes). The correlation reading for
+/// recovery-vs-refresh questions; the data already existed behind the kernel
+/// op, this exposes it to panel and probes.
+pub(super) async fn diagnostics_events(
+    State(state): State<Arc<ApiState>>,
+    axum::extract::Query(query): axum::extract::Query<EventsQuery>,
+) -> ApiResult {
+    let count = query.count.unwrap_or(100).min(1000) as usize;
+    let events = state.store.event_history(count).await;
+    Ok(success(
+        "Event history retrieved successfully",
+        serde_json::to_value(events).unwrap_or(serde_json::Value::Null),
     ))
 }
 

@@ -15,6 +15,9 @@ pub mod error;
 pub mod events;
 pub mod facade;
 pub(crate) mod health;
+// Self-observation surface for the daemon's own process and the gateway child
+// (RR-12 readings). The monitor keeps CPU delta windows across polls.
+pub use health::process_monitor::{ProcessResourceMonitor, ProcessResourceSample};
 pub mod http_limit;
 pub mod identity;
 pub mod kv;
@@ -89,12 +92,13 @@ pub use session::{
 
 // Facade re-exports: transport
 pub use transport::{
-    ContentItem, DiscoveredPrompt, DiscoveredResource, DiscoveredResourceTemplate, DiscoveredTool,
-    McpCompletion, McpCompletionReference, McpCompletionRequest, McpElicitationRequest,
-    McpElicitationRequestKind, McpElicitationResponseError, McpElicitationSession,
-    McpElicitationSessionOptions, McpExecutionOptions, McpExecutionProgress, McpExecutionUpdate,
-    McpServerCapabilities, McpServerImplementation, McpServerMetadata, McpTask, McpTaskRecord,
-    McpTaskStatus, McpToolExecution, McpToolExecutionHandle, ToolCallResult,
+    ConnectionPool, ContentItem, DiscoveredPrompt, DiscoveredResource, DiscoveredResourceTemplate,
+    DiscoveredTool, LaunchOutcome, LaunchReceipts, McpCompletion, McpCompletionReference,
+    McpCompletionRequest, McpElicitationRequest, McpElicitationRequestKind,
+    McpElicitationResponseError, McpElicitationSession, McpElicitationSessionOptions,
+    McpExecutionOptions, McpExecutionProgress, McpExecutionUpdate, McpServerCapabilities,
+    McpServerImplementation, McpServerMetadata, McpTask, McpTaskRecord, McpTaskStatus,
+    McpToolExecution, McpToolExecutionHandle, ToolCallResult,
 };
 
 // Facade re-exports: execution service

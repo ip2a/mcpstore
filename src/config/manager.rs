@@ -12,6 +12,11 @@ use super::{AppConfig, ConfigError, KvConfig, McpConfig, Result};
 pub struct ConfigManager {
     mcp_path: PathBuf,
     app_config_path: PathBuf,
+    /// Serializes every read-modify-write of mcp.json: a scoped check must
+    /// not be interleaved with another writer's whole-config save, or the
+    /// stale writer resurrects what the newer one just wrote (the file is
+    /// the binding identity's second durable surface).
+    file_io: std::sync::Mutex<()>,
 }
 
 impl ConfigManager {
@@ -22,6 +27,7 @@ impl ConfigManager {
             // not colocated with mcp.json — only explicit with_path() colocates.
             app_config_path: resolver::app_config_path(),
             mcp_path,
+            file_io: std::sync::Mutex::new(()),
         }
     }
 
@@ -30,6 +36,7 @@ impl ConfigManager {
         Self {
             app_config_path: resolver::app_config_path_for_mcp_path(&mcp_path),
             mcp_path,
+            file_io: std::sync::Mutex::new(()),
         }
     }
 
@@ -53,7 +60,7 @@ impl ConfigManager {
         self.app_config_path.exists()
     }
 
-    pub fn load(&self) -> Result<McpConfig> {
+    fn load_unlocked(&self) -> Result<McpConfig> {
         if !self.mcp_path.exists() {
             return Err(ConfigError::NotFound(self.mcp_path.clone()));
         }
@@ -63,15 +70,21 @@ impl ConfigManager {
         Ok(config)
     }
 
+    pub fn load(&self) -> Result<McpConfig> {
+        let _guard = self.file_io.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.load_unlocked()
+    }
+
     pub fn load_or_empty(&self) -> Result<McpConfig> {
-        match self.load() {
+        let _guard = self.file_io.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match self.load_unlocked() {
             Ok(config) => Ok(config),
             Err(ConfigError::NotFound(_)) => Ok(McpConfig::default()),
             Err(error) => Err(error),
         }
     }
 
-    pub fn save(&self, config: &McpConfig) -> Result<()> {
+    fn save_unlocked(&self, config: &McpConfig) -> Result<()> {
         config.validate_structure().map_err(ConfigError::Invalid)?;
         let mut config = config.clone();
         for server in config.mcp_servers.values_mut() {
@@ -83,6 +96,59 @@ impl ConfigManager {
         let content = serde_json::to_string_pretty(&config)?;
         std::fs::write(&self.mcp_path, content)?;
         Ok(())
+    }
+
+    pub fn save(&self, config: &McpConfig) -> Result<()> {
+        let _guard = self.file_io.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.save_unlocked(config)
+    }
+
+    /// Atomically remove one scope's descriptor from mcp.json ONLY while the
+    /// file still holds exactly `deleted_generation` for it. The check and
+    /// the write share the file lock with every other writer, so a rebuild
+    /// that landed this binding's newer generation between the unbind's
+    /// fence and its file sync can never be clobbered by the stale
+    /// whole-config save; the rebuild's entry simply wins and this writer
+    /// removes nothing. `Ok(false)` = the file is not ours to write.
+    pub fn save_scope_removal_if_generation_matches(
+        &self,
+        service_name: &str,
+        scope: &crate::identity::ScopeRef,
+        deleted_generation: u64,
+    ) -> Result<bool> {
+        let _guard = self.file_io.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut config = match self.load_unlocked() {
+            Ok(config) => config,
+            // The seed file vanished: nothing is ours to remove.
+            Err(ConfigError::NotFound(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let Some(entry) = config.mcp_servers.get_mut(service_name) else {
+            return Ok(false);
+        };
+        let Some(extension) = entry.mcpstore.as_mut() else {
+            return Ok(false);
+        };
+        let holder = match scope {
+            crate::identity::ScopeRef::Store => extension.scopes.store.as_mut(),
+            crate::identity::ScopeRef::Agent { agent_id } => {
+                extension.scopes.agents.get_mut(agent_id)
+            }
+        };
+        let Some(descriptor) = holder else {
+            return Ok(false);
+        };
+        if descriptor.generation != deleted_generation {
+            return Ok(false);
+        }
+        match scope {
+            crate::identity::ScopeRef::Store => extension.scopes.store = None,
+            crate::identity::ScopeRef::Agent { agent_id } => {
+                extension.scopes.agents.remove(agent_id);
+            }
+        }
+        self.save_unlocked(&config)?;
+        Ok(true)
     }
 
     pub fn load_app_config(&self) -> Result<AppConfig> {

@@ -6,8 +6,10 @@ impl MCPStore {
         &self,
         instance_id: InstanceId,
         error: &Error,
+        phase: FailurePhase,
+        connect_attempt: u64,
     ) -> Result<ServiceState> {
-        self.mark_instance_retryable_failure(instance_id, error)
+        self.mark_instance_retryable_failure(instance_id, error, phase, connect_attempt)
             .await
     }
 
@@ -70,10 +72,18 @@ impl MCPStore {
         std::time::Duration::from_millis(300)
     }
 
+    /// Record a failed attempt and its recovery verdict as one state write.
+    /// `connect_attempt` is the attribution: connect paths pass the attempt
+    /// they claimed, every other path passes 0 (unattributed). Typed in the
+    /// state-manager error so the hard-timeout boundary can tell "the
+    /// verdict lost the race to a newer state" (final) from "state writes
+    /// unavailable" (retryable).
     pub(crate) async fn mark_instance_retryable_failure(
         &self,
         instance_id: InstanceId,
         error: &Error,
+        phase: FailurePhase,
+        connect_attempt: u64,
     ) -> Result<ServiceState> {
         let now = Self::now_timestamp();
         let now_f64 = now as f64;
@@ -92,7 +102,15 @@ impl MCPStore {
                     .find_instance(instance_id)
                     .await
                     .ok_or_else(|| {
+                        // The instance is gone (deleted while a verdict was
+                        // in flight): carry the machine's NotFound so every
+                        // consumer — the backfill's stale-refusal chain
+                        // included — reads this as "the instance is gone",
+                        // not as an unrelated lookup failure.
                         Error::new(FailureCode::ServiceNotFound, instance_id.to_string())
+                            .with_source(
+                                crate::state::ServiceStateManagerError::NotFound(instance_id),
+                            )
                     })?;
                 tracing::warn!(%instance_id, "state record missing; recreating before scheduling recovery");
                 // DesiredState::Running is an inference, not a guess: every
@@ -116,12 +134,20 @@ impl MCPStore {
                 self.kernel
                     .control
                     .state
-                    .dispatch(instance_id, ServiceStateEvent::StartRequested, now)
+                    .dispatch(
+                        instance_id,
+                        ServiceStateEvent::StartRequested,
+                        now,
+                    )
                     .await?;
                 self.kernel
                     .control
                     .state
-                    .dispatch(instance_id, ServiceStateEvent::TransportConnected, now)
+                    .dispatch(
+                        instance_id,
+                        ServiceStateEvent::TransportConnected,
+                        now,
+                    )
                     .await?;
                 self.kernel
                     .control
@@ -133,6 +159,20 @@ impl MCPStore {
                     })?
             }
         };
+        // One terminal verdict per connect attempt: a replay (or the rare
+        // abandon/boundary overlap of one cancelled span) re-dispatches a
+        // verdict that already landed — re-applying would double-count the
+        // retry ladder. Unattributed records (connect_attempt == 0) keep
+        // the legacy always-apply behavior.
+        if connect_attempt != 0
+            && current.connect_attempt == connect_attempt
+            && matches!(
+                current.recovery,
+                RecoveryState::Waiting { .. } | RecoveryState::Exhausted { .. }
+            )
+        {
+            return Ok(current);
+        }
         let attempts = match current.recovery {
             RecoveryState::Waiting { attempt, .. }
             | RecoveryState::Probing { attempt, .. }
@@ -156,48 +196,41 @@ impl MCPStore {
             .restart_policy
             .should_restart_after_failure(attempts as i32)
             && now_f64 < hard_deadline;
-        let mut failure = FailureInfo::from_error(FailurePhase::Recovery, error);
+        // The phase says WHERE the attempt failed (start of a manual connect,
+        // a recovery probe, the startup probe, tool sync), not just "the
+        // recovery machinery ran" — read views surface it verbatim.
+        let mut failure = FailureInfo::from_error(phase, error);
         failure.retryable = should_restart;
         failure.since = now;
 
-        let failed = self
-            .kernel
+        // One consistent write: failure and recovery verdict land in the same
+        // state version. The old two-dispatch sequence (TransportFailed, then
+        // RecoveryScheduled/Exhausted) exposed a failure-without-decision
+        // state between the writes and let a stalled event subscriber delay
+        // the recovery decision past the hard-timeout cleanup budget —
+        // leaving the instance stuck between Failed and its retry.
+        let recovery = if should_restart {
+            crate::state::RecoveryDecision::Scheduled {
+                attempt: attempts,
+                retry_at: now_f64 + self.retry_delay_secs(attempts, instance_id) as f64,
+                hard_deadline,
+            }
+        } else {
+            crate::state::RecoveryDecision::Exhausted { attempts }
+        };
+        self.kernel
             .control
             .state
             .dispatch(
                 instance_id,
-                ServiceStateEvent::TransportFailed(failure.clone()),
+                ServiceStateEvent::AttributedAttemptFailed {
+                    failure,
+                    recovery,
+                    connect_attempt,
+                },
                 now,
             )
-            .await?;
-        if should_restart {
-            let retry_at = now_f64 + self.retry_delay_secs(attempts, instance_id) as f64;
-            Ok(self
-                .kernel
-                .control
-                .state
-                .dispatch(
-                    instance_id,
-                    ServiceStateEvent::RecoveryScheduled {
-                        attempt: attempts,
-                        retry_at,
-                        hard_deadline,
-                    },
-                    now,
-                )
-                .await?)
-        } else {
-            let _ = failed;
-            Ok(self
-                .kernel
-                .control
-                .state
-                .dispatch(
-                    instance_id,
-                    ServiceStateEvent::RecoveryExhausted { attempts, failure },
-                    now,
-                )
-                .await?)
-        }
+            .await
+            .map_err(crate::error::Error::from)
     }
 }

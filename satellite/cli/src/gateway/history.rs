@@ -9,6 +9,9 @@ use super::GatewayCallRecord;
 
 enum HistoryItem {
     Save(GatewayCallRecord),
+    // Drained only by the test-only flush() below; production matches it in
+    // the writer loop, so the arm must stay compilable in non-test builds.
+    #[cfg_attr(not(test), allow(dead_code))]
     Flush(std::sync::mpsc::Sender<()>),
 }
 
@@ -229,6 +232,7 @@ mod tests {
 
     fn record() -> GatewayCallRecord {
         GatewayCallRecord {
+            error_code: None,
             seq: 1,
             call_id: "persistent-call".to_string(),
             phase: GatewayCallPhase::CallingUpstream,

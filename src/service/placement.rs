@@ -45,7 +45,20 @@ impl MCPStore {
         &self,
         instance_id: InstanceId,
     ) -> Result<()> {
-        if self.kernel.execution.pool.is_connected(instance_id).await {
+        // A half-built pool entry (transport up, tool sync uncommitted — its
+        // connecting span was cancelled) must not satisfy data-plane callers:
+        // they would resolve against a tool list that does not exist yet.
+        // Virtual (OpenAPI) instances have no pool entry, so the wait-free
+        // read fails them and they fall through to connect_service_internal,
+        // which owns their state-machine-only lifecycle.
+        if self
+            .kernel
+            .execution
+            .pool
+            .is_connected_without_waiting(instance_id)
+            .await
+            && self.kernel.execution.pool.connection_committed(instance_id)
+        {
             return Ok(());
         }
         self.connect_service_internal(instance_id, false).await

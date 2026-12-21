@@ -374,15 +374,126 @@ async fn gateway_backend_preserves_memory_store_and_is_reused() {
 
     let first = client::ensure_gateway_backend(&state, &options)
         .await
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(store.store_config().await.store, "memory");
     assert!(!base.join("run").join("shm").exists());
 
+    // Registration is the launch's job — only a verified launch shares a
+    // backend, so an unregistered build is not reused: the slot is empty
+    // here. Registering it (as start_gateway_locked does after the scope
+    // verification) makes the next request reuse the same runtime.
+    assert!(matches!(state.gateway_backend.lock().unwrap().observe(), BackendObservation::Absent));
+    state
+        .gateway_backend
+        .lock()
+        .unwrap()
+        .register(Arc::clone(&first), Vec::new());
     let second = client::ensure_gateway_backend(&state, &options)
         .await
-        .unwrap();
+        .unwrap()
+        .0;
     assert!(Arc::ptr_eq(&first, &second));
 
+    drop(state);
+    drop(store);
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// Commit and restore are mutually exclusive per generation: whichever
+/// observes the terminal state first consumes it, and the late observer can
+/// neither clear the restored runtime nor retire the displaced backend.
+#[tokio::test]
+async fn slot_commit_and_restore_are_mutually_exclusive_per_generation() {
+    let base = unique_temp_dir_path("gateway-slot-terminal");
+    std::fs::create_dir_all(&base).unwrap();
+    let mcp_json = base.join("mcp.json");
+    std::fs::write(&mcp_json, b"{}").unwrap();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(mcp_json.to_string_lossy().into_owned()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some(unique_namespace()),
+        diagnostics: None,
+        panel: mcpstore::PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let state = state_for_store(store.clone());
+    let options = GatewayOptions::default();
+    let runtime = client::ensure_gateway_backend(&state, &options)
+        .await
+        .unwrap()
+        .0;
+
+    {
+        let mut slot = state.gateway_backend.lock().unwrap();
+        let generation = slot.register(Arc::clone(&runtime), Vec::new());
+        // Commit first: the late same-generation restore is a no-op — the
+        // committed backend must not be cleared out of the slot.
+        slot.commit(generation);
+        assert!(slot.restore(generation).is_none());
+        assert!(Arc::ptr_eq(&match slot.observe() { BackendObservation::Ready(runtime) => runtime, _ => panic!("expected the committed runtime") }, &runtime));
+        // Restore first: the late same-generation commit must not retire the
+        // restored runtime (a no-op restore would leave the slot empty).
+        let generation = slot.register(Arc::clone(&runtime), Vec::new());
+        assert!(slot.restore(generation).is_some());
+        slot.commit(generation);
+        assert!(Arc::ptr_eq(&match slot.observe() { BackendObservation::Ready(runtime) => runtime, _ => panic!("expected the committed runtime") }, &runtime));
+    }
+
+    drop(state);
+    drop(store);
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// A launch that mounted scopes on a reused runtime gets exactly those
+/// additions handed back by the restore, so its failure can unwind them from
+/// the runtime it displaced (the same object). A second restore consumes
+/// nothing.
+#[tokio::test]
+async fn slot_restore_hands_back_the_launchs_reused_additions() {
+    let base = unique_temp_dir_path("gateway-slot-pending-added");
+    std::fs::create_dir_all(&base).unwrap();
+    let mcp_json = base.join("mcp.json");
+    std::fs::write(&mcp_json, b"{}").unwrap();
+    let store = MCPStore::setup_with_options(StoreOptions {
+        config_path: Some(mcp_json.to_string_lossy().into_owned()),
+        store: Some(JsonStoreConfig::memory()),
+        namespace: Some(unique_namespace()),
+        diagnostics: None,
+        panel: mcpstore::PanelRole::ControlPanel,
+    })
+    .unwrap();
+    let state = state_for_store(store.clone());
+    let options = GatewayOptions::default();
+    let runtime = client::ensure_gateway_backend(&state, &options)
+        .await
+        .unwrap()
+        .0;
+
+    let mut slot = state.gateway_backend.lock().unwrap();
+    // Reuse implies the slot already held this runtime (a committed launch):
+    // seed that baseline, then register the reuse launch with its additions.
+    let generation = slot.register(Arc::clone(&runtime), Vec::new());
+    slot.commit(generation);
+    let generation = slot.register(
+        Arc::clone(&runtime),
+        vec!["good".to_string(), "other".to_string()],
+    );
+    let (restored, added, signal) =
+        slot.restore(generation).expect("restore hands the runtime back");
+    assert!(Arc::ptr_eq(&restored, &runtime));
+    assert_eq!(added, vec!["good".to_string(), "other".to_string()]);
+    assert!(
+        slot.in_flight_unwind()
+            .is_some_and(|pending| Arc::ptr_eq(&pending, &signal)),
+        "the restore records its unwind as in flight"
+    );
+    signal.complete();
+    slot.finish_unwind(&signal);
+    assert!(slot.in_flight_unwind().is_none());
+    assert!(slot.restore(generation).is_none());
+
+    drop(slot);
     drop(state);
     drop(store);
     std::fs::remove_dir_all(&base).ok();
@@ -403,7 +514,16 @@ async fn activation_registers_empty_scope_and_deactivation_revokes_live_url() {
     let state = state_for_store(store.clone());
     let runtime = client::ensure_gateway_backend(&state, &GatewayOptions::default())
         .await
-        .unwrap();
+        .unwrap()
+        .0;
+    // Activation reconciles against the registered backend; register it the
+    // way a verified launch does.
+    assert!(matches!(state.gateway_backend.lock().unwrap().observe(), BackendObservation::Absent));
+    state
+        .gateway_backend
+        .lock()
+        .unwrap()
+        .register(Arc::clone(&runtime), Vec::new());
     let request = || {
         axum::http::Request::builder()
             .method("POST")
@@ -433,6 +553,10 @@ async fn activation_registers_empty_scope_and_deactivation_revokes_live_url() {
         .unwrap();
     let message: Value = serde_json::from_slice(&body).unwrap();
     assert!(message["result"]["tools"].is_array(), "{message}");
+    // A launch unwind must not delete a mount a wired client took over: the
+    // caller-owned mount is the ledger's, not the launch's residue.
+    runtime.unwind_scope("detected-only").await;
+    assert_eq!(runtime.handle(request()).await.status(), 200);
     client::set_activation(&state, "detected-only", false)
         .await
         .unwrap();
@@ -1233,6 +1357,14 @@ async fn definition_and_scope_routes_are_explicit_and_isolated() {
         .await
         .unwrap();
     assert_eq!(legacy_route.status(), axum::http::StatusCode::NOT_FOUND);
+
+    // The delete refuses while bindings remain: unbind the store scope too.
+    let remove_store = client
+        .delete(format!("{base_url}/services/demo/scopes/store"))
+        .send()
+        .await
+        .unwrap();
+    assert!(remove_store.status().is_success());
 
     let remove_definition = client
         .delete(format!("{base_url}/services/demo"))

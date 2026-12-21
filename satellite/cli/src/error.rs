@@ -36,6 +36,7 @@ pub fn exit_code(code: FailureCode) -> i32 {
         Code::RouteNotFound => 12,
         Code::ConfigInvalid => 11,
         Code::ConfigConflict => 13,
+        Code::ServiceStillBound => 14,
         Code::ConnectionUnsupported => 20,
         Code::ConnectionSpawnFailed => 21,
         Code::ConnectionRefused => 22,

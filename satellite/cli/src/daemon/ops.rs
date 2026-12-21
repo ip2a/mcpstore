@@ -182,6 +182,11 @@ pub(crate) async fn execute(
             store.remove_service_scope(&service_name, &scope).await?;
             Ok(json!({"service_name": service_name, "scope": scope}))
         }
+        KernelOperation::RemoveService => {
+            let service_name = required_str(&payload, "service_name")?;
+            store.remove_service(&service_name).await?;
+            Ok(json!({"service_name": service_name, "definition_removed": true}))
+        }
         KernelOperation::ListAgents => {
             let agents = store.list_agents().await?;
             Ok(json!({"agents": agents, "total": agents.len()}))

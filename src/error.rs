@@ -12,6 +12,8 @@ use std::fmt;
 pub enum FailureCode {
     InvalidInput,
     ServiceNotFound,
+    /// A definition delete refused: scope bindings still reference it.
+    ServiceStillBound,
     /// No API route matches the request path/method — the HTTP plane's
     /// not-found (the four *NotFound codes above address store objects).
     RouteNotFound,
@@ -64,9 +66,10 @@ pub enum FailureCode {
 }
 
 impl FailureCode {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::InvalidInput,
         Self::ServiceNotFound,
+        Self::ServiceStillBound,
         Self::RouteNotFound,
         Self::ConfigInvalid,
         Self::ConfigConflict,
@@ -119,6 +122,7 @@ impl FailureCode {
         match self {
             Self::InvalidInput => "invalid_input",
             Self::ServiceNotFound => "service_not_found",
+            Self::ServiceStillBound => "service_still_bound",
             Self::RouteNotFound => "route_not_found",
             Self::ConfigInvalid => "config_invalid",
             Self::ConfigConflict => "config_conflict",
@@ -172,6 +176,7 @@ impl FailureCode {
         match self {
             Self::InvalidInput
             | Self::ServiceNotFound
+            | Self::ServiceStillBound
             | Self::RouteNotFound
             | Self::ConfigInvalid
             | Self::ConfigConflict => FailureCategory::Config,
@@ -253,6 +258,12 @@ impl FailureCode {
                 Some("check the tool schema with `mcpstore tools <target> --schema`")
             }
             Self::ServiceNotFound => Some("run `mcpstore list` to see configured services"),
+            Self::RouteNotFound => {
+                Some("run `mcpstore tools <target>` to list this service's tools")
+            }
+            Self::ServiceStillBound => {
+                Some("unbind each scope first (`mcpstore remove <name>`, `mcpstore unassign <name> --agent <id>`)")
+            }
             Self::ConnectionSpawnFailed
             | Self::ConnectionRefused
             | Self::ConnectionTimedOut
@@ -442,7 +453,13 @@ impl From<crate::auth::AuthError> for Error {
 
 impl From<crate::config::ConfigError> for Error {
     fn from(error: crate::config::ConfigError) -> Self {
-        Self::new(FailureCode::ConfigInvalid, error.to_string()).with_source(error)
+        // File I/O is environmental (full disk, revoked permission): it can
+        // recover, so it must not read as "your config is invalid".
+        let code = match &error {
+            crate::config::ConfigError::Io(_) => FailureCode::Internal,
+            _ => FailureCode::ConfigInvalid,
+        };
+        Self::new(code, error.to_string()).with_source(error)
     }
 }
 

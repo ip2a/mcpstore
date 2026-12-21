@@ -73,6 +73,9 @@ pub enum Commands {
     Unassign(commands::mcp::UnassignArgs),
     List(commands::mcp::ListArgs),
     Get(commands::mcp::GetArgs),
+    /// Delete a service definition everywhere (refuses while scope bindings remain)
+    Delete(commands::mcp::DeleteArgs),
+    /// Remove the service's binding in one scope; the definition stays
     Remove(commands::mcp::RemoveArgs),
     Connect(commands::mcp::ConnectArgs),
     Disconnect(commands::mcp::DisconnectArgs),
@@ -123,6 +126,7 @@ impl Commands {
             Self::Unassign(_) => "unassign",
             Self::List(_) => "list",
             Self::Get(_) => "get",
+            Self::Delete(_) => "delete",
             Self::Remove(_) => "remove",
             Self::Connect(_) => "connect",
             Self::Disconnect(_) => "disconnect",
@@ -170,6 +174,7 @@ impl Commands {
                 ) => path.as_deref(),
                 Some(ConfigAction::Init { path, .. }) => path.as_deref(),
                 Some(ConfigAction::ImportClient { store, .. }) => store.config_path.as_deref(),
+                Some(ConfigAction::RestoreClientRegistry { path, .. }) => path.as_deref(),
                 None => None,
             },
             Self::Add(args) => args.store.config_path.as_deref(),
@@ -178,6 +183,7 @@ impl Commands {
             Self::Unassign(args) => args.store.config_path.as_deref(),
             Self::List(args) => args.store.config_path.as_deref(),
             Self::Get(args) => args.store.config_path.as_deref(),
+            Self::Delete(args) => args.store.config_path.as_deref(),
             Self::Remove(args) => args.store.config_path.as_deref(),
             Self::Connect(args) => args.store.config_path.as_deref(),
             Self::Disconnect(args) => args.store.config_path.as_deref(),
@@ -348,6 +354,7 @@ fn run_inner(
             }
             Commands::List(args) => commands::mcp::list(args, embedded, endpoint.clone()).await,
             Commands::Get(args) => commands::mcp::get(args, embedded, endpoint.clone()).await,
+            Commands::Delete(args) => commands::mcp::delete(args, embedded, endpoint.clone()).await,
             Commands::Remove(args) => commands::mcp::remove(args, embedded, endpoint.clone()).await,
             Commands::Connect(args) => {
                 commands::mcp::connect(args, embedded, endpoint.clone()).await

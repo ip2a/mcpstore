@@ -7,6 +7,14 @@ use tokio::sync::{broadcast, RwLock};
 use crate::events::bus::{EventHandler, EventHistory, SubscriberMap};
 use crate::events::Event;
 
+/// How long a `wait=true` publish may wait across its WHOLE handler fan-out
+/// (one shared bound, not one per subscriber). The publisher (state
+/// transitions, teardown sequences) must never be hostage to a stalled
+/// subscriber: past this bound the handlers keep running detached — their
+/// tasks are not aborted, so they can never be killed mid-write — and the
+/// publish proceeds in order.
+const HANDLER_WAIT: Duration = Duration::from_secs(1);
+
 /// Core event bus using tokio async primitives.
 #[derive(Clone)]
 pub struct EventBus {
@@ -88,15 +96,37 @@ impl EventBus {
         }
 
         if wait {
+            // Handlers already run concurrently (each is its own task); the
+            // shared deadline caps the WHOLE fan-out at one bound, not one
+            // bound per subscriber — three stalled subscribers used to hold
+            // the publisher for three serial seconds, eating connect and
+            // cleanup budgets.
+            let deadline = tokio::time::Instant::now() + HANDLER_WAIT;
             for sub in subs {
-                let result = if let Some(timeout) = self.handler_timeout {
-                    tokio::time::timeout(timeout, sub.handler.handle(&event)).await
-                } else {
-                    let _: () = sub.handler.handle(&event).await;
-                    Ok(())
-                };
-                if let Err(err) = result {
-                    tracing::error!("[EVENT] Handler failed for {}: {:?}", event.event_type, err);
+                let payload = event.clone();
+                let handler = sub.handler.clone();
+                let timeout = self.handler_timeout;
+                let handle = tokio::spawn(async move {
+                    let result = if let Some(timeout) = timeout {
+                        tokio::time::timeout(timeout, handler.handle(&payload)).await
+                    } else {
+                        let _: () = handler.handle(&payload).await;
+                        Ok(())
+                    };
+                    if let Err(err) = result {
+                        tracing::error!(
+                            "[EVENT] Handler failed for {}: {:?}",
+                            payload.event_type,
+                            err
+                        );
+                    }
+                });
+                if tokio::time::timeout_at(deadline, handle).await.is_err() {
+                    tracing::warn!(
+                        "[EVENT] Handler for {} exceeded the {}s publish wait; left running detached",
+                        event.event_type,
+                        HANDLER_WAIT.as_secs()
+                    );
                 }
             }
         } else {

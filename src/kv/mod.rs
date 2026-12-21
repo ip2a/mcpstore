@@ -18,11 +18,14 @@ pub(crate) mod service_projection;
 pub(crate) mod snapshot;
 pub(crate) mod state;
 pub(crate) mod storage;
+#[cfg(test)]
+pub(crate) mod test_hooks;
 pub(crate) mod store;
 pub(crate) mod valkey;
 
 pub use layer::{KvError, KvLayerManager, KvSnapshot, Result};
 pub use metrics::KvRequestMetricsSnapshot;
+pub(crate) use service_projection::ToolsProjectionUndo;
 pub(crate) use store::KvStore;
 
 pub(crate) use storage::memory_kv_store;

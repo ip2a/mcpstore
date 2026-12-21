@@ -53,6 +53,7 @@ jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+libc = "0.2"
 
 [features]
 test-shared-memory = []

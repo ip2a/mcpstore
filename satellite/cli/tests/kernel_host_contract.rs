@@ -234,6 +234,146 @@ async fn host_and_cli_share_kernel_authority_through_redis_backend() -> TestResu
     result
 }
 
+/// RR-03 · T03 at the daemon face: a repeat unbind comes back as the original
+/// business reason over the kernel socket (never a consume timeout), a later
+/// valid operation still applies, and a redis-backed restart keeps the
+/// definition, the bindings and the rejection semantics intact.
+#[tokio::test]
+async fn repeat_unbind_reports_the_business_reason_across_a_restart() -> TestResult<()> {
+    let _guard = HOST_TEST_LOCK.lock().unwrap();
+    let Ok(redis_url) = std::env::var("MCPSTORE_TEST_REDIS_URL") else {
+        eprintln!("skipping redis integration test: MCPSTORE_TEST_REDIS_URL is not set");
+        return Ok(());
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let namespace = format!("mcpstore-kernel-unbind-{nanos}");
+    let service_name = "unbind-contract";
+    let source_args = [
+        "--source".to_string(),
+        "db".to_string(),
+        "--store".to_string(),
+        "redis".to_string(),
+        "--store-config".to_string(),
+        format!(r#"{{"url":"{redis_url}"}}"#),
+        "--namespace".to_string(),
+        namespace.clone(),
+    ];
+    let mut add_args = vec![
+        "add".to_string(),
+        service_name.to_string(),
+        "--transport".to_string(),
+        "stdio".to_string(),
+    ];
+    add_args.extend(source_args.clone());
+    add_args.extend([
+        "--".to_string(),
+        "python3".to_string(),
+        fixture_script().display().to_string(),
+    ]);
+    let fixture = HostFixture::start_redis(RedisHostSource {
+        url: redis_url.clone(),
+        namespace: namespace.clone(),
+    })
+    .await?;
+    let result = async {
+        let add = run_cli(&add_args)?;
+        assert!(add.status.success(), "add failed: {add:?}");
+
+        let mut host = connect_host(&fixture.socket, &namespace).await?;
+        let remove = host
+            .request(
+                "RemoveServiceScope",
+                &serde_json::json!({"service_name": service_name, "scope": {"type": "store"}}),
+            )
+            .await?;
+        assert!(remove["error"].is_null(), "first unbind failed: {remove}");
+
+        // Repeat unbind: the original business reason, promptly — not the
+        // consumer's wait timeout.
+        let started = std::time::Instant::now();
+        let repeat = host
+            .request(
+                "RemoveServiceScope",
+                &serde_json::json!({"service_name": service_name, "scope": {"type": "store"}}),
+            )
+            .await?;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "repeat unbind took {elapsed:?}"
+        );
+        assert_eq!(repeat["error"]["code"], "config_conflict", "{repeat}");
+        assert!(
+            repeat["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("not declared")),
+            "{repeat}"
+        );
+
+        // A later valid operation still applies.
+        let declare = host
+            .request(
+                "DeclareServiceScope",
+                &serde_json::json!({
+                    "service_name": service_name,
+                    "scope": {"type": "agent", "agent_id": "agent-1"},
+                    "descriptor": {},
+                }),
+            )
+            .await?;
+        assert!(declare["error"].is_null(), "{declare}");
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    fixture.stop().await?;
+    result?;
+
+    // Restart on the same redis plane: the definition survives, the store
+    // scope stays unbound (a further repeat unbind is again a clean
+    // rejection), and the still-bound agent scope unbinds cleanly.
+    let fixture = HostFixture::start_redis(RedisHostSource {
+        url: redis_url,
+        namespace: namespace.clone(),
+    })
+    .await?;
+    let result = async {
+        let mut host = connect_host(&fixture.socket, &namespace).await?;
+        let list = host
+            .request(
+                "ListServices",
+                &serde_json::json!({"scope": {"type": "agent", "agent_id": "agent-1"}}),
+            )
+            .await?;
+        assert_eq!(list["result"]["total"], 1, "{list}");
+        let again = host
+            .request(
+                "RemoveServiceScope",
+                &serde_json::json!({"service_name": service_name, "scope": {"type": "store"}}),
+            )
+            .await?;
+        assert_eq!(again["error"]["code"], "config_conflict", "{again}");
+        let unbind_agent = host
+            .request(
+                "RemoveServiceScope",
+                &serde_json::json!({
+                    "service_name": service_name,
+                    "scope": {"type": "agent", "agent_id": "agent-1"},
+                }),
+            )
+            .await?;
+        assert!(
+            unbind_agent["error"].is_null(),
+            "agent unbind failed: {unbind_agent}"
+        );
+        Ok::<(), Box<dyn std::error::Error>>(())
+    }
+    .await;
+    fixture.stop().await?;
+    result
+}
+
 async fn host_and_cli_share_kernel_authority(
     fixture: HostFixture,
     redis_url: String,

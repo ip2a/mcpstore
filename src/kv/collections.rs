@@ -1,5 +1,10 @@
 use crate::kv::{KvError, KvLayerManager, Result};
 
+/// Per-binding write generations, one counter entity per (service, scope).
+/// Execution metadata, not user state: it survives reset and is never
+/// decremented, so a generation value can never come back into use.
+pub(crate) const BINDING_GENERATIONS: &str = "binding_generations";
+
 impl KvLayerManager {
     pub(in crate::kv) fn entity_collection(&self, entity_type: &str) -> String {
         Self::entity_collection_with_namespace(&self.namespace(), entity_type)
@@ -12,10 +17,14 @@ impl KvLayerManager {
     pub(in crate::kv) fn validate_entity_type(entity_type: &str) -> Result<()> {
         const ENTITY_TYPES: &[&str] = &[
             "agents",
+            "binding_generations",
             "clients",
+            "connect_verdicts",
             "service_definitions",
             "service_instances",
             "service_events",
+            "service_event_failures",
+            "service_sync_debts",
             "sessions",
             "store",
             "tool_call_requests",

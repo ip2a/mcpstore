@@ -24,8 +24,17 @@ mod resources;
 mod stdio;
 mod task_state;
 mod tasks;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod telemetry_transport;
 mod tools;
+
+pub use pool::ConnectionPool;
+pub(crate) use pool::ConnectionIdentity;
+pub use stdio::{LaunchOutcome, LaunchReceipts};
+#[cfg(test)]
+#[cfg(test)]
+pub(crate) use stdio::arm_monitor_fault;
 
 pub(crate) use elicitation::McpElicitationController;
 pub use elicitation::{
@@ -108,6 +117,34 @@ pub(crate) fn pinned_protocol_version(
     serde_json::from_str::<rmcp::model::ProtocolVersion>(&format!("\"{}\"", pin.as_str())).ok()
 }
 
+/// Whether the handshake failure itself proves the peer answered with a
+/// response-shaped message. After a failed handshake this connect closes the
+/// child's stdin, so an exit observed during the error handling is the
+/// teardown, not a startup crash — the "exited during startup" detail must
+/// only be claimed when the raw error is transport-shaped (no response ever
+/// arrived). A JSON-RPC error reply (`JsonRpcError` — a plain `-32601` from
+/// a non-MCP server, for example) is itself a response: it proves the peer
+/// spoke the protocol, so the real rejection leads and any exit is a
+/// secondary fact.
+pub(crate) fn handshake_peer_responded(error: &rmcp::service::ClientInitializeError) -> bool {
+    use rmcp::service::ClientInitializeError;
+    match error {
+        ClientInitializeError::ExpectedInitResult(_)
+        | ClientInitializeError::ExpectedInitResponse(_)
+        | ClientInitializeError::ConflictInitResponseId(..)
+        | ClientInitializeError::UncorrelatedErrorResponse { .. }
+        | ClientInitializeError::NoCompatibleProtocolVersion { .. }
+        | ClientInitializeError::JsonRpcError(_) => true,
+        // Either phase answering proves the exchange happened: a discover
+        // rejection followed by a fallback-phase close is still a peer that
+        // spoke the protocol, never a startup crash.
+        ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
+            handshake_peer_responded(discover) || handshake_peer_responded(fallback)
+        }
+        _ => false,
+    }
+}
+
 /// Classifies a rmcp handshake failure into the unified error value.
 /// Structured rmcp variants map directly (no string matching); the ids and
 /// JSON-RPC code ride along in `ErrorContext::Handshake` for logs and the
@@ -166,15 +203,24 @@ pub(crate) fn handshake_error(
         }
         // rmcp's Auto already exhausted discover→initialize internally;
         // re-falling back would be a third attempt, so classify as a
-        // generic handshake failure (Retry policy, not fallback).
+        // generic handshake failure (Retry policy, not fallback). Both
+        // phase reasons and the first available JSON-RPC code ride along:
+        // a peer that answered the discover probe is not a blank failure.
         ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
+            let phase_rpc = |phase: &rmcp::service::ClientInitializeError| match phase {
+                rmcp::service::ClientInitializeError::JsonRpcError(data) => Some(data.code.0),
+                _ => None,
+            };
+            let rpc_code = phase_rpc(discover)
+                .or_else(|| phase_rpc(fallback))
+                .map(i64::from);
             return Error::new(
                     FailureCode::HandshakeFailed,
                     format!("handshake failed after fallback (discover: {discover}; initialize: {fallback})"),
                 )
                 .with_context(ErrorContext::Handshake {
                     mode,
-                    rpc_code: None,
+                    rpc_code,
                     expected_id: None,
                     received_id: None,
                 })
@@ -194,7 +240,7 @@ pub(crate) fn handshake_error(
         #[allow(unreachable_patterns)]
         _ => (FailureCode::HandshakeFailed, None, None, None),
     };
-    Error::new(code, format!("HTTP MCP handshake failed: {error}"))
+    Error::new(code, format!("MCP handshake failed: {error}"))
         .with_context(ErrorContext::Handshake {
             mode,
             rpc_code: rpc_code.map(i64::from),

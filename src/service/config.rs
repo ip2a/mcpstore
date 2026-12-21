@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 use crate::config::McpStoreExtension;
+use crate::kv::models::ServiceDefinitionEntity;
 use crate::store::prelude::*;
 
 impl MCPStore {
@@ -89,6 +90,12 @@ impl MCPStore {
         ) {
             self.load_from_db().await?;
             self.spawn_registry_reconcile_from_ref();
+            // A verdict parked by a runtime that died before its state write
+            // landed is picked up at hydration, by attribution — after the
+            // registry exists, before anything decides from the state.
+            if let Err(error) = self.backfill_pending_connect_verdicts().await {
+                tracing::warn!("pending connect-verdict backfill failed: {error}");
+            }
             return Ok(());
         }
 
@@ -99,8 +106,40 @@ impl MCPStore {
         self.spawn_service_event_feed_from_ref();
         self.spawn_tool_call_request_feed_from_ref();
         self.spawn_registry_reconcile_from_ref();
+        // Same recovery point on the control panel — and critically BEFORE
+        // the resume below: the resume must decide from the state the
+        // parked verdict already landed into, never reconnect over an
+        // unrecorded failure.
+        if let Err(error) = self.backfill_pending_connect_verdicts().await {
+            tracing::warn!("pending connect-verdict backfill failed: {error}");
+        }
         self.connect_desired_running_instances(None).await;
         Ok(())
+    }
+
+    /// Fold one durable value's committed_sync stamp into the owed map.
+    /// Both queue events and standalone sync-debt records share the shape.
+    fn collect_owed_stamp(
+        value: &Value,
+        owed: &mut std::collections::HashMap<String, Vec<(crate::identity::ScopeRef, u64)>>,
+    ) {
+        let Some(stamp) = value.get("committed_sync") else {
+            return;
+        };
+        let Some(service) = stamp.get("service_name").and_then(Value::as_str) else {
+            return;
+        };
+        let Ok(scope) = serde_json::from_value::<crate::identity::ScopeRef>(
+            stamp.get("scope").cloned().unwrap_or(Value::Null),
+        ) else {
+            return;
+        };
+        let Some(generation) = stamp.get("deleted_generation").and_then(Value::as_u64) else {
+            return;
+        };
+        owed.entry(service.to_string())
+            .or_default()
+            .push((scope, generation));
     }
 
     /// Startup seed: the control panel pours mcp.json into the source of truth (registered into kv + registry).
@@ -124,9 +163,115 @@ impl MCPStore {
             .clear();
         self.kernel.control.registry.clear().await;
         self.kernel.control.auth.clear_statuses().await;
+        // Committed-pending unbinds whose file/instance sync is still owed:
+        // a remove_scope whose definition commit landed but whose post-commit
+        // writes did not. Re-registering the file's stale echo here would
+        // resurrect the binding at a FRESH generation the queued event can
+        // never clean (its sync is fenced to the deleted generation) — so
+        // scopes whose file generation does not exceed the committed
+        // deletion are stripped from the seed entirely: no allocation, no
+        // instance, no definition entry, and the flushed file drops the
+        // stale echo. The queued event's re-entrant sync finishes the owed
+        // cleanup idempotently; a scope rebuilt AFTER the commit (file
+        // generation beyond it) is a successor and seeds normally.
+        let mut owed: std::collections::HashMap<String, Vec<(crate::identity::ScopeRef, u64)>> =
+            std::collections::HashMap::new();
+        for (_, event) in self
+            .kv()
+            .get_all_entities_async(crate::service::panel_feed::SERVICE_EVENTS)
+            .await?
+        {
+            Self::collect_owed_stamp(&event, &mut owed);
+        }
+        // The committed-sync debt also lives in its own durable record,
+        // written by the removal's definition commit itself — the only
+        // moment the deleted generation is known exactly. Both surfaces
+        // feed the same owed map; the records are consumed below, after
+        // the flush succeeded.
+        let mut debt_keys: Vec<String> = Vec::new();
+        for (key, debt) in self
+            .kv()
+            .get_all_entities_async(crate::service::panel_feed::SERVICE_SYNC_DEBTS)
+            .await?
+        {
+            Self::collect_owed_stamp(&debt, &mut owed);
+            debt_keys.push(key);
+        }
+        // register_configured_definition assigns fresh never-reused
+        // generations (and materializes implicit store bindings); the seed
+        // must flush those assigned identities back into the file, or the
+        // file keeps showing the stale generations an unbind will not match
+        // — the next seed then resurrects the binding from the stale file.
+        let mut seeded = config.clone();
         for (service_name, server) in &config.mcp_servers {
-            self.register_configured_definition(service_name, server)
+            let mut server = server.clone();
+            if server.mcpstore.is_none()
+                && owed
+                    .get(service_name)
+                    .into_iter()
+                    .flatten()
+                    .any(|(scope, _)| matches!(scope, crate::identity::ScopeRef::Store))
+            {
+                // A plain third-party entry carries no _mcpstore extension,
+                // but its schema still declares the implicit Store binding.
+                // Registering it would materialize that binding at a fresh
+                // generation the queued event can never clean — exactly the
+                // resurrection the explicit-extension strip above prevents.
+                // The owed sync covers the whole entry: drop it from the
+                // seed so the flushed file loses the stale echo too.
+                seeded.mcp_servers.remove(service_name);
+                continue;
+            }
+            if let Some(extension) = server.mcpstore.as_mut() {
+                for (scope, deleted_generation) in
+                    owed.get(service_name).into_iter().flatten()
+                {
+                    let stale = match scope {
+                        crate::identity::ScopeRef::Store => extension
+                            .scopes
+                            .store
+                            .as_ref()
+                            .is_some_and(|d| d.generation <= *deleted_generation),
+                        crate::identity::ScopeRef::Agent { agent_id } => extension
+                            .scopes
+                            .agents
+                            .get(agent_id.as_str())
+                            .is_some_and(|d| d.generation <= *deleted_generation),
+                    };
+                    if stale {
+                        match scope {
+                            crate::identity::ScopeRef::Store => extension.scopes.store = None,
+                            crate::identity::ScopeRef::Agent { agent_id } => {
+                                extension.scopes.agents.remove(agent_id.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+            let registered = self
+                .register_configured_definition(service_name, &server)
                 .await?;
+            seeded.mcp_servers.insert(service_name.clone(), registered);
+        }
+        let changed = match (
+            serde_json::to_value(&seeded),
+            serde_json::to_value(&config),
+        ) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => true,
+        };
+        if changed {
+            self.kernel.control.config_manager.save(&seeded)?;
+        }
+        // One-shot recovery records: consumed once the flush either removed
+        // their echoes or proved the world moved past them. A failed save
+        // aborts the seed above, so the records survive for the next
+        // restart.
+        for key in debt_keys {
+            self.kv()
+                .delete_entity(crate::service::panel_feed::SERVICE_SYNC_DEBTS, &key)
+                .await
+                .ok();
         }
         Ok(true)
     }
@@ -239,11 +384,16 @@ impl MCPStore {
         Ok(())
     }
 
+    /// Registers the definition and its instances, assigning every declared
+    /// scope a server-side binding identity. Returns the identity-assigned
+    /// config: callers that persist the config elsewhere (the mcp.json file
+    /// sync) must use it, so every persisted surface carries the same
+    /// generation the KV definition committed.
     pub(crate) async fn register_configured_definition(
         &self,
         service_name: &str,
         config: &ServerConfig,
-    ) -> Result<()> {
+    ) -> Result<ServerConfig> {
         let now = chrono::Utc::now().timestamp();
         let scopes = config.scopes();
         let existing_instances = self
@@ -256,7 +406,35 @@ impl MCPStore {
             .filter(|instance| instance.service_name == service_name)
             .map(|instance| (instance.instance_id, instance))
             .collect::<std::collections::HashMap<_, _>>();
-        self.sync_definition_projection(service_name, config, now)
+        // Server-assigned binding identity: every (re)write of a binding
+        // through this funnel (add, import, seed, reset-rebuild) takes a
+        // fresh never-reused generation from the shared counter — the same
+        // write-epoch semantics as the declare path — so a definition is
+        // never committed with the schema-default generation 0 that a stale
+        // queued unbind (premise 0) could match. Descriptors arriving with
+        // the event carry whatever generation the caller echoed back
+        // (usually 0: the field is omitted on the wire); it is never
+        // trusted here.
+        let mut config = config.clone();
+        // A plain third-party entry has no _mcpstore extension and its
+        // implicit store binding would otherwise stay at the schema-default
+        // generation 0 with no counter entry — no durable identity at all.
+        // Materialize first so the generation loop below assigns every
+        // declared binding a real never-reused generation.
+        config.ensure_native_scopes();
+        if let Some(extension) = config.mcpstore.as_mut() {
+            for scope in scopes.scopes() {
+                let Some(descriptor) = extension.scopes.descriptor_mut(&scope) else {
+                    continue;
+                };
+                descriptor.generation = self
+                    .kernel
+                    .control
+                    .next_binding_generation(self, service_name, &scope)
+                    .await?;
+            }
+        }
+        self.sync_definition_projection(service_name, &config, now)
             .await?;
 
         let mut declared_instance_ids = std::collections::HashSet::new();
@@ -347,7 +525,7 @@ impl MCPStore {
             self.kernel.control.auth.remove_status(instance_id).await;
             self.remove_instance_projection(instance_id).await?;
         }
-        Ok(())
+        Ok(config)
     }
 
     pub(crate) async fn sync_definition_projection(
@@ -384,6 +562,68 @@ impl MCPStore {
             .register_definition(definition.clone())
             .await;
         self.upsert_definition_projection(&definition).await
+    }
+
+    /// Same projection as [`Self::sync_definition_projection`], but the KV
+    /// entity lands through a revision CAS against `expected_revision` and
+    /// the in-memory registry is only refreshed when the write landed.
+    /// `Ok(false)` means another writer rewrote the definition entity in
+    /// between: their state is newer, and this caller must not clobber it —
+    /// the caller treats it as having lost ownership of the definition.
+    pub(crate) async fn sync_definition_projection_if_unchanged(
+        &self,
+        service_name: &str,
+        config: &ServerConfig,
+        now: i64,
+        expected_revision: &openkeyv::Revision,
+    ) -> Result<bool> {
+        let extension = config.mcpstore.as_ref();
+        let added_time = self
+            .kernel
+            .control
+            .registry
+            .find_definition(service_name)
+            .await
+            .map(|definition| definition.added_time)
+            .unwrap_or(now);
+        let definition = ServiceDefinition {
+            service_name: service_name.to_string(),
+            base_config: config.base_config(),
+            scopes: config.scopes(),
+            lifecycle: extension.and_then(|value| value.lifecycle.clone()),
+            handshake_mode: extension.and_then(|value| value.handshake_mode),
+            protocol_version: extension.and_then(|value| value.protocol_version.clone()),
+            base_revision: config.definition_revision(),
+            metadata: extension
+                .map(|value| value.extra.clone())
+                .unwrap_or_default(),
+            added_time,
+        };
+        let entity = ServiceDefinitionEntity::from(&definition);
+        match self
+            .kernel
+            .persistence
+            .kv
+            .compare_and_put_entity_revision(
+                "service_definitions",
+                service_name,
+                expected_revision,
+                serde_json::to_value(entity).unwrap_or_default(),
+            )
+            .await
+        {
+            Ok(Some(_)) => {
+                self.kernel
+                    .control
+                    .registry
+                    .register_definition(definition)
+                    .await;
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(crate::kv::KvError::Conflict(_)) => Ok(false),
+            Err(error) => Err(Error::from(error)),
+        }
     }
 
     pub(crate) fn server_config_from_definition(
