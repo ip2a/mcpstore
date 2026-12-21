@@ -61,6 +61,17 @@ impl MCPStore {
         for instance in &instances {
             match self.list_resources_for_instance(instance.instance_id).await {
                 Ok(instance_resources) => entries.extend(instance_resources),
+                // A category the upstream does not support is an empty page,
+                // not a failed listing: the capability is a permanent fact of
+                // the server, while a skip is a transient failure worth
+                // warning about.
+                Err(error) if error.code() == FailureCode::CapabilityUnsupported => {
+                    tracing::debug!(
+                        service = %instance.service_name,
+                        "scope resource catalog answered empty: the instance does not support \
+                         resources"
+                    );
+                }
                 Err(error) => {
                     skipped_services.push(instance.service_name.clone());
                     tracing::warn!(

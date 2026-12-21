@@ -1302,10 +1302,10 @@ async fn publish_inner(
         args.mount,
         root.display()
     );
-    for service in &catalog.degraded {
+    for (service, category) in &catalog.degraded {
         eprintln!(
-            "[Warn] {service} could not be listed, so its entries are absent from this \
-             publication; a refresh after it recovers adds them"
+            "[Warn] {service} {category}s could not be listed, so its {category} entries are \
+             absent from this publication; a refresh after it recovers adds them"
         );
     }
     eprintln!(
@@ -1412,10 +1412,10 @@ async fn rebuild_locked(
         registration.url(),
         root.display()
     );
-    for service in &catalog.degraded {
+    for (service, category) in &catalog.degraded {
         eprintln!(
-            "[Warn] {service} could not be listed, so its entries are absent from this \
-             generation; a later refresh after it recovers adds them"
+            "[Warn] {service} {category}s could not be listed, so its {category} entries are \
+             absent from this generation; a later refresh after it recovers adds them"
         );
     }
     let mut staging = Staging::at(locations.staging.clone());

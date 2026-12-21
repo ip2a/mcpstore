@@ -17,6 +17,17 @@ impl MCPStore {
             // route still reports the error loudly to its caller.
             match self.list_prompts_for_instance(instance.instance_id).await {
                 Ok(instance_prompts) => prompts.extend(instance_prompts),
+                // A category the upstream does not support is an empty page,
+                // not a failed listing: the capability is a permanent fact of
+                // the server, while a skip is a transient failure worth
+                // warning about.
+                Err(error) if error.code() == FailureCode::CapabilityUnsupported => {
+                    tracing::debug!(
+                        service = %instance.service_name,
+                        "scope prompts listing answered empty: the instance does not support \
+                         prompts"
+                    );
+                }
                 Err(error) => {
                     skipped_services.push(instance.service_name.clone());
                     tracing::warn!(

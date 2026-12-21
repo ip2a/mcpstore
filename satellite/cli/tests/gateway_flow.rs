@@ -8258,3 +8258,299 @@ async fn gateway_lifecycle_steps_keep_client_names_routed_to_their_instances_inn
     let _ = gateway_child.shutdown().await;
     Ok(())
 }
+
+// ---- RR-09: publish warnings match what was actually published, per category ----
+
+fn capability_fixture_script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/capability_serial_mcp_server.py")
+        .canonicalize()
+        .expect("failed to resolve capability fixture server path")
+}
+
+fn capability_add_args(
+    config_path: &Path,
+    service_name: &str,
+    scope: &str,
+    agent: Option<&str>,
+    extra_env: &[(&str, String)],
+) -> Vec<String> {
+    let pythonpath = format!(
+        "{}:{}",
+        repo_root().join("satellite/python").display(),
+        repo_root().join("satellite/cli/tests/fixtures").display()
+    );
+    let mut args = vec![
+        "add".to_string(),
+        service_name.to_string(),
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ];
+    if let Some(agent) = agent {
+        args.extend([
+            "--scope".to_string(),
+            scope.to_string(),
+            "--agent".to_string(),
+            agent.to_string(),
+        ]);
+    }
+    args.extend([
+        "--transport".to_string(),
+        "stdio".to_string(),
+        "--env".to_string(),
+        format!("PYTHONPATH={pythonpath}"),
+    ]);
+    for (key, value) in extra_env {
+        args.push("--env".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    args.push("--".to_string());
+    args.push("python3".to_string());
+    args.push(capability_fixture_script().display().to_string());
+    args
+}
+
+fn capability_publish_args(mount: &str, scope: &str, agent: Option<&str>, out: &Path) -> Vec<String> {
+    let mut args = vec![
+        "publish".to_string(),
+        "--scope".to_string(),
+        scope.to_string(),
+        "--mount".to_string(),
+        mount.to_string(),
+        "--out".to_string(),
+        out.display().to_string(),
+    ];
+    if let Some(agent) = agent {
+        args.extend(["--agent".to_string(), agent.to_string()]);
+    }
+    args
+}
+
+#[tokio::test]
+async fn fs_publish_warns_only_for_genuinely_failed_categories() -> TestResult {
+    run_test_with_timeout(
+        "fs_publish_warns_only_for_genuinely_failed_categories",
+        fs_publish_warns_only_for_genuinely_failed_categories_inner(),
+    )
+    .await
+}
+
+/// A tools-only service (no prompts or resources capability) must publish its
+/// tools without any warning and keep its directory; a service whose resources
+/// listing fails at runtime must be warned about the failed categories only,
+/// while its tools stay published, in the tree, in the manifest and in the
+/// counts — identically for the first publication and for a refresh, on the
+/// store scope and on an agent scope. A refresh after recovery fills the
+/// missing entries in and drops the old warnings.
+async fn fs_publish_warns_only_for_genuinely_failed_categories_inner() -> TestResult {
+    let temp_dir = unique_temp_dir();
+    let config_path = temp_dir.join("mcp.json");
+    let fail_file = temp_dir.join("resources-down");
+    let toolsonly_env = [
+        ("CAPS", "tools".to_string()),
+        ("TOOL_NAME", "whoami".to_string()),
+    ];
+    let flaky_env = [
+        ("CAPS", "tools,resources".to_string()),
+        ("TOOL_NAME", "greet".to_string()),
+        ("FAIL_RESOURCES_FILE", fail_file.display().to_string()),
+    ];
+    for (args, step) in [
+        (
+            capability_add_args(&config_path, "toolsonly", "store", None, &toolsonly_env),
+            "add store toolsonly",
+        ),
+        (
+            capability_add_args(
+                &config_path,
+                "toolsonly",
+                "agent",
+                Some("claude"),
+                &toolsonly_env,
+            ),
+            "add agent toolsonly",
+        ),
+        (
+            capability_add_args(&config_path, "flaky", "store", None, &flaky_env),
+            "add store flaky",
+        ),
+        (
+            capability_add_args(&config_path, "flaky", "agent", Some("claude"), &flaky_env),
+            "add agent flaky",
+        ),
+    ] {
+        assert_success(&run_cli(&args), step);
+    }
+    let daemon = TestDaemon::start(&[
+        "--config-path".to_string(),
+        config_path.display().to_string(),
+    ])
+    .await?;
+    daemon.connect_service("toolsonly", "scope=store").await?;
+    daemon.connect_service("flaky", "scope=store").await?;
+    daemon
+        .connect_service("toolsonly", "scope=agent&agent_id=claude")
+        .await?;
+    daemon
+        .connect_service("flaky", "scope=agent&agent_id=claude")
+        .await?;
+    let port = reserve_local_port();
+    let mount = format!("http://127.0.0.1:{port}/mcp");
+    let gateway_child = spawn_gateway_on(&daemon, port, &[]).await?;
+    let home = temp_dir.join("home");
+    let text_of = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let manifest = |root: &Path| -> serde_json::Value {
+        serde_json::from_str(&published_text(root, ".mcpstore/fs.json"))
+            .expect("a directory manifest")
+    };
+    let refresh = |root: &Path| {
+        run_fs(
+            &home,
+            &[
+                "refresh".to_string(),
+                "--root".to_string(),
+                root.display().to_string(),
+            ],
+            &[],
+        )
+    };
+    // The category warnings the harness expects while the failure is up.
+    let category_warns = |stderr: &str| {
+        assert!(
+            stderr.contains("[Warn] flaky resources could not be listed"),
+            "the warning must name the service and the failed category:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("flaky resource templates could not be listed"),
+            "the warning must name the template category too:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("toolsonly"),
+            "a tools-only service must publish silently, without a warning:\n{stderr}"
+        );
+    };
+
+    // ---- store scope: first publication with flaky's resources down ----
+    std::fs::write(&fail_file, b"down")?;
+    let root = temp_dir.join("scope-fs");
+    let published = run_fs(
+        &home,
+        &capability_publish_args(&mount, "store", None, &root),
+        &[],
+    );
+    assert_success(&published, "publish the store scope");
+    category_warns(&text_of(&published.stderr));
+    let tree = [
+        ".mcpstore/fs.json",
+        "flaky/tools/greet",
+        "search",
+        "tools/greet",
+        "tools/whoami",
+        "toolsonly/tools/whoami",
+    ];
+    assert_eq!(
+        files_under(&root),
+        tree,
+        "both services' tools must be published, with their service directories, while only \
+         flaky's resources are absent"
+    );
+    assert_eq!(
+        manifest(&root)["services"],
+        serde_json::json!(["flaky", "toolsonly"]),
+        "the manifest must list both services"
+    );
+    assert!(
+        text_of(&published.stdout)
+            .contains("2 tools, 0 resources, 0 skill files, 0 prompts, 0 resource templates in 5 \
+                       files"),
+        "{}",
+        text_of(&published.stdout)
+    );
+
+    // ---- refresh under the same failure obeys the same semantics ----
+    let refreshed = refresh(&root);
+    assert_success(&refreshed, "refresh the store scope");
+    category_warns(&text_of(&refreshed.stderr));
+    assert_eq!(files_under(&root), tree);
+    assert_eq!(manifest(&root)["generation"], 2);
+
+    // ---- recovery: the refresh fills the entries in and drops the warnings ----
+    std::fs::remove_file(&fail_file)?;
+    let refreshed = refresh(&root);
+    assert_success(&refreshed, "refresh the recovered store scope");
+    let stderr = text_of(&refreshed.stderr);
+    assert!(
+        !stderr.contains("[Warn]"),
+        "no category may stay warned after it recovered:\n{stderr}"
+    );
+    let recovered_tree = [
+        ".mcpstore/fs.json",
+        "flaky/resources/fixture/docs/readme",
+        "flaky/tools/greet",
+        "resources/fixture/docs/readme",
+        "search",
+        "tools/greet",
+        "tools/whoami",
+        "toolsonly/tools/whoami",
+    ];
+    assert_eq!(files_under(&root), recovered_tree);
+    assert_eq!(
+        published_text(&root, "resources/fixture/docs/readme"),
+        "Fixture resource body."
+    );
+    assert!(
+        text_of(&refreshed.stdout).contains("2 tools, 1 resources, 0 skill files, 0 prompts, 0 \
+                                            resource templates in 7 files"),
+        "{}",
+        text_of(&refreshed.stdout)
+    );
+    assert_eq!(manifest(&root)["generation"], 3);
+
+    // ---- agent scope: the same publication and refresh semantics ----
+    let _ = gateway_child.shutdown().await;
+    let agent_child = spawn_gateway_on(
+        &daemon,
+        port,
+        &[
+            "--scope".to_string(),
+            "agent".to_string(),
+            "--agent".to_string(),
+            "claude".to_string(),
+        ],
+    )
+    .await?;
+    std::fs::write(&fail_file, b"down")?;
+    let agent_root = temp_dir.join("agent-fs");
+    let published = run_fs(
+        &home,
+        &capability_publish_args(&mount, "agent", Some("claude"), &agent_root),
+        &[],
+    );
+    assert_success(&published, "publish the agent scope");
+    category_warns(&text_of(&published.stderr));
+    assert_eq!(files_under(&agent_root), tree);
+    assert_eq!(
+        manifest(&agent_root)["services"],
+        serde_json::json!(["flaky", "toolsonly"])
+    );
+    let refreshed = refresh(&agent_root);
+    assert_success(&refreshed, "refresh the agent scope");
+    category_warns(&text_of(&refreshed.stderr));
+    assert_eq!(files_under(&agent_root), tree);
+    std::fs::remove_file(&fail_file)?;
+    let refreshed = refresh(&agent_root);
+    assert_success(&refreshed, "refresh the recovered agent scope");
+    let stderr = text_of(&refreshed.stderr);
+    assert!(
+        !stderr.contains("[Warn]"),
+        "no category may stay warned after it recovered:\n{stderr}"
+    );
+    assert_eq!(files_under(&agent_root), recovered_tree);
+    assert_eq!(
+        published_text(&agent_root, "resources/fixture/docs/readme"),
+        "Fixture resource body."
+    );
+
+    let _ = agent_child.shutdown().await;
+    Ok(())
+}
