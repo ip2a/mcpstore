@@ -11753,6 +11753,3135 @@ mod scoped_contract {
         std::fs::remove_file(path).ok();
     }
 
+    /// RR-03 · T03: unbinding an already-unbound scope must return the original
+    /// business reason promptly, never the consumer's wait timeout.
+    #[tokio::test]
+    async fn repeat_unbind_returns_the_original_business_reason_without_a_consume_timeout() {
+        let path = temp_config_path();
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::from([("agent-1".to_string(), ScopeDescriptor::default())]),
+        };
+        let store = MCPStore::setup_with_options(store_options(Some(path.clone()))).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        let error = store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "repeat unbind stalled {:?}; the consume timeout masqueraded as the result",
+            started.elapsed()
+        );
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+        assert!(
+            error.message().contains("not declared"),
+            "unexpected rejection: {error}"
+        );
+        // First unbind preserved the definition.
+        assert!(store
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .is_some());
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · T03: a deterministically rejected event ends immediately —
+    /// nothing is left to replay, the outcome is queryable with the original
+    /// reason, later valid operations still apply, and a restart does not
+    /// revive the rejection.
+    #[tokio::test]
+    async fn rejected_unbind_event_terminates_replay_and_is_not_revived_on_restart() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("feed-reject-{}", uuid::Uuid::new_v4());
+        let options = |namespace: String| StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        };
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::from([("agent-1".to_string(), ScopeDescriptor::default())]),
+        };
+        let store = MCPStore::setup_with_options(options(namespace.clone())).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+        let error = store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+
+        // Terminal rejection: nothing pending, outcome queryable with the
+        // original business reason.
+        let pending = store
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        assert!(
+            pending.is_empty(),
+            "rejected event left in the replay queue: {pending:?}"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1, "rejection outcome not queryable");
+        let record = failures.values().next().unwrap();
+        assert_eq!(record["outcome"], "rejected");
+        assert_eq!(record["service_name"], "svc");
+        assert!(
+            record["error_message"]
+                .as_str()
+                .unwrap()
+                .contains("not declared"),
+            "dead-letter lost the original reason: {record}"
+        );
+
+        // A later valid operation still applies.
+        store
+            .declare_service_scope(
+                "svc",
+                &agent_scope("agent-2"),
+                ScopeDescriptor::default(),
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .unwrap()
+            .scopes
+            .agents
+            .contains_key("agent-2"));
+
+        // Restart: a fresh panel over the same store re-seeds from the flushed
+        // file and finds nothing to replay — the rejection stays dead.
+        drop(store);
+        let restarted = MCPStore::setup_with_options(options(namespace)).unwrap();
+        // The daemon's boot path: seed the registry from the flushed file.
+        restarted.load_from_config().await.unwrap();
+        let pending_after = restarted
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        assert!(
+            pending_after.is_empty(),
+            "restart revived pending events: {pending_after:?}"
+        );
+        let definition = restarted
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .unwrap();
+        assert!(definition.scopes.store.is_none());
+        assert!(definition.scopes.agents.contains_key("agent-1"));
+        assert!(definition.scopes.agents.contains_key("agent-2"));
+        let failures_after = restarted
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures_after.len(), 1);
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · T03 (dashi 阻断二): a decided event must never execute again.
+    /// Re-delivering the same key after the rejection — the crash window
+    /// between the dead-letter write and the queue delete — is an idempotent
+    /// cleanup, not a replay: the re-established binding survives.
+    #[tokio::test]
+    async fn redelivered_same_key_event_is_cleaned_up_never_replayed() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("feed-redeliver-{}", uuid::Uuid::new_v4());
+        let options = |namespace: String| StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        };
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(options(namespace.clone())).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+        let error = store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+
+        // The dead letter carries the event key.
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        let (event_key, record) = failures.into_iter().next().unwrap();
+
+        // Re-bind Store, then re-deliver the exact same event key and payload
+        // — the recovery state a crash between record-write and queue-delete
+        // leaves behind.
+        store
+            .declare_service_scope("svc", &store_scope(), ScopeDescriptor::default())
+            .await
+            .unwrap();
+        let store_id = instance_id("svc", store_scope());
+        assert!(store.find_instance(store_id).await.is_some());
+        let redelivered = serde_json::json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": serde_json::to_value(store_scope()).unwrap(),
+            "enqueued_unix_ms": chrono::Utc::now().timestamp_millis(),
+        });
+        store
+            .kv()
+            .put_entity("service_events", &event_key, redelivered)
+            .await
+            .unwrap();
+
+        // The consumer sees the decided outcome and only cleans up.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "re-delivered event never cleaned up: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            store.find_instance(store_id).await.is_some(),
+            "the re-delivered remove_scope replayed and deleted the re-established binding"
+        );
+        let failures_after = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures_after.len(), 1, "the dead letter must survive");
+        assert_eq!(
+            failures_after.values().next().unwrap()["outcome"],
+            record["outcome"],
+            "the dead letter must not be overwritten by the re-delivery"
+        );
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 3 (dashi 阻断一): a decided rejection whose dead-letter
+    /// write failed is stamped into the queued event. Recovery (later scans)
+    /// may only backfill the dead letter and clean up — never re-execute the
+    /// op, which would turn the original rejection into a legal removal and
+    /// delete the binding the caller re-established meanwhile.
+    #[tokio::test]
+    async fn decided_rejection_survives_rebind_and_is_backfilled_never_replayed() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("feed-backfill-{}", uuid::Uuid::new_v4());
+        let options = |namespace: String| StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        };
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(options(namespace.clone())).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+        let error = store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+
+        // Real rejection with its dead letter; keep the original key, reason
+        // and timestamps.
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        let (event_key, record) = failures.into_iter().next().unwrap();
+        let original_reason = record["error_message"].as_str().unwrap().to_string();
+
+        // Crash site: the dead-letter write failed and the decision was
+        // stamped into the queue value instead. Drop the dead letter and
+        // re-bind the Store scope first, THEN rebuild the stranded queue
+        // state — the dangerous recovery ordering, where a scan arrives
+        // after the caller re-established the binding (planting before the
+        // re-bind would let a pre-fix replay hit the undeclared scope and
+        // re-derive the same rejection, hiding the bug).
+        store
+            .kv()
+            .delete_entity("service_event_failures", &event_key)
+            .await
+            .unwrap();
+        store
+            .declare_service_scope("svc", &store_scope(), ScopeDescriptor::default())
+            .await
+            .unwrap();
+        let stamped = serde_json::json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": serde_json::to_value(store_scope()).unwrap(),
+            "enqueued_unix_ms": record["enqueued_unix_ms"].clone(),
+            "outcome": "rejected",
+            "error_code": record["error_code"].clone(),
+            "error_message": original_reason,
+            "attempts": 1,
+            "finished_unix_ms": record["finished_unix_ms"].clone(),
+        });
+        store
+            .kv()
+            .put_entity("service_events", &event_key, stamped)
+            .await
+            .unwrap();
+        let store_id = instance_id("svc", store_scope());
+        assert!(store.find_instance(store_id).await.is_some());
+
+        // Recovery: the stamped decision is backfilled and cleaned up; the op
+        // never re-executes.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stamped rejection never recovered: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            store.find_instance(store_id).await.is_some(),
+            "the stamped rejection replayed and deleted the re-established binding"
+        );
+        let failures_after = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures_after.len(), 1, "the dead letter was not backfilled");
+        let backfilled = failures_after.values().next().unwrap().clone();
+        assert_eq!(backfilled["outcome"], "rejected");
+        assert_eq!(
+            backfilled["error_message"].as_str().unwrap(),
+            original_reason,
+            "the backfilled dead letter lost the original reason"
+        );
+
+        // Idempotence: further scans leave the settled dead letter untouched.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let failures_settled = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures_settled.len(), 1);
+        assert_eq!(
+            failures_settled.values().next().unwrap(),
+            &backfilled,
+            "the settled dead letter was overwritten"
+        );
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 3: legacy queue values written by an older binary carry
+    /// failure bookkeeping (`last_error_code` + `attempts`) without a decided
+    /// `outcome`. A deterministic rejection code, or a spent retry budget,
+    /// means the event was already decided — promote it to the stamped form
+    /// and recover (backfill + cleanup) without re-executing; anything else
+    /// keeps the transient backoff.
+    #[tokio::test]
+    async fn legacy_queue_value_with_spent_budget_is_decided_not_replayed() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("feed-legacy-{}", uuid::Uuid::new_v4());
+        let options = |namespace: String| StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        };
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(options(namespace.clone())).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let scope_json = serde_json::to_value(store_scope()).unwrap();
+        // Already-decided rejection in the old format: the backoff is long
+        // spent, so an undecided consumer would re-execute the remove here.
+        let legacy_rejected = serde_json::json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": scope_json,
+            "enqueued_unix_ms": now,
+            "attempts": 1,
+            "last_error_code": "config_conflict",
+            "last_error_message": "scope store of svc is not declared",
+            "next_attempt_unix_ms": now - 1000,
+        });
+        store
+            .kv()
+            .put_entity("service_events", "legacy-rejected", legacy_rejected)
+            .await
+            .unwrap();
+        // Same shape, but the decision is budget exhaustion (transient code,
+        // attempts at the cap).
+        let legacy_exhausted = serde_json::json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": scope_json,
+            "enqueued_unix_ms": now,
+            "attempts": 5,
+            "last_error_code": "internal",
+            "last_error_message": "kv write failed",
+            "next_attempt_unix_ms": now - 1000,
+        });
+        store
+            .kv()
+            .put_entity("service_events", "legacy-exhausted", legacy_exhausted)
+            .await
+            .unwrap();
+
+        // Both legacy values are decided (rejection code, spent budget): the
+        // consumer promotes, backfills and cleans up — neither remove_scope
+        // re-executes against the live binding.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "legacy decided events never recovered: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            store
+                .kernel
+                .control
+                .registry
+                .find_definition("svc")
+                .await
+                .unwrap()
+                .scopes
+                .store
+                .is_some(),
+            "a legacy decided event replayed and deleted the declared Store scope"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 2, "both decisions must be backfilled");
+        assert_eq!(failures["legacy-rejected"]["outcome"], "rejected");
+        assert_eq!(
+            failures["legacy-rejected"]["error_message"],
+            "scope store of svc is not declared"
+        );
+        assert_eq!(failures["legacy-rejected"]["attempts"], 1);
+        assert_eq!(failures["legacy-exhausted"]["outcome"], "exhausted");
+        assert_eq!(failures["legacy-exhausted"]["error_code"], "internal");
+        assert_eq!(failures["legacy-exhausted"]["attempts"], 5);
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 4 (dashi P1, two live consumers): B holds a pre-decision
+    /// snapshot of a remove_scope event while A executes it as a deterministic
+    /// rejection and stamps the decision into the queue. Releasing B must not
+    /// let its stale snapshot replay the unbind against the caller's
+    /// re-established binding — the revision-CAS claim rejects the stale
+    /// snapshot, the queued rejection survives, and the business unbind runs
+    /// exactly twice (setup + the rejected attempt).
+    #[tokio::test]
+    async fn stale_consumer_snapshot_cannot_replay_a_decided_rejection() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let options = || StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace.clone()),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        };
+        let a = MCPStore::setup_with_options(options()).unwrap();
+        a.add_service(
+            "svc",
+            native_config(ScopeDeclarations {
+                store: Some(ScopeDescriptor::default()),
+                agents: HashMap::from([("agent-1".to_string(), ScopeDescriptor::default())]),
+            }),
+        )
+        .await
+        .unwrap();
+        // Settle the happy path once (business unbind #1), leaving the scope
+        // undeclared so the next remove is a deterministic rejection.
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        assert!(
+            a.find_instance(instance_id("svc", store_scope()))
+                .await
+                .is_none()
+        );
+        // Second consumer over the same store; give its feed time to subscribe.
+        let b = MCPStore::setup_with_options(options()).unwrap();
+        faults::B.store(b.kv() as *const _ as usize, SeqCst);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Barrier: hold B's read delivery of the pending event, fail A's
+        // dead-letter and bookkeeping writes, and run the rejection.
+        faults::MODE.store(
+            faults::FAIL_DL | faults::FAIL_BOOK | faults::HOLD_B,
+            SeqCst,
+        );
+        let error = a
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            2,
+            "the rejection must be the second and last unbind"
+        );
+        assert_eq!(faults::HELD.load(SeqCst), 1, "B never read a pending value");
+        let queue = a.kv().get_all_entities_async("service_events").await.unwrap();
+        let (key, stamped) = queue.into_iter().next().unwrap();
+        assert_eq!(stamped["outcome"], "rejected");
+        assert_eq!(stamped["attempts"], 1);
+
+        // The caller re-establishes a different binding while B still holds
+        // its pre-decision snapshot.
+        a.declare_service_scope(
+            "svc",
+            &store_scope(),
+            descriptor(json!({"args": ["--rebound-rr4"]})),
+        )
+        .await
+        .unwrap();
+
+        // Release B. Its stale snapshot must lose the claim CAS, re-read the
+        // stamped rejection and only backfill — never execute.
+        faults::MODE.store(0, SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let pending = a.kv().get_all_entities_async("service_events").await.unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "queue never drained: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            2,
+            "the stale snapshot replayed the rejected unbind (third unbind)"
+        );
+        let binding = a
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            binding.store.is_some(),
+            "the stale snapshot deleted the re-established binding"
+        );
+        assert_eq!(
+            serde_json::to_value(&binding.store).unwrap()["config"]["args"][0],
+            "--rebound-rr4"
+        );
+        assert!(binding.agents.contains_key("agent-1"));
+        let failures = a
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[&key]["outcome"], "rejected");
+        assert_eq!(failures[&key]["error_message"], stamped["error_message"]);
+
+        // Idempotence: further scans leave the settled state untouched.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(faults::CALLS.load(SeqCst), 2);
+        assert!(
+            a.find_instance(instance_id("svc", store_scope()))
+                .await
+                .is_some()
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (P2-δ) + round 8 (F4): the decision stamp is the
+    /// first durable step, claim-fenced. When its write fails transiently,
+    /// the feed moves on and a detached task re-submits the SAME decided
+    /// value against the SAME claim revision until it lands — the business
+    /// op is never re-run, and the scan leaves the in-flight event alone.
+    /// After the caller re-establishes a different binding and the fault
+    /// clears, the holder's OWN verdict reaches durability: the event
+    /// closes with the real rejection (original finish time), the rebind
+    /// survives untouched, and the dead-letter record carries the business
+    /// reason instead of an "outcome unknown" stale close.
+    #[tokio::test]
+    async fn decision_stamp_outage_lands_the_holders_verdict_without_replay() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+
+        // The decision stamp fails: the holder exits before the dead-letter
+        // store is ever touched, and the in-memory decision dies with the
+        // call frame.
+        faults::MODE.store(faults::FAIL_STAMP, SeqCst);
+        let error = store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::Internal);
+        assert!(faults::STAMP.load(SeqCst) >= 1);
+        assert_eq!(
+            faults::DL.load(SeqCst),
+            0,
+            "a failed decision stamp must short-circuit the dead-letter write"
+        );
+        let queue = store
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        let (key, value) = queue.into_iter().next().unwrap();
+        assert!(
+            value.get("outcome").is_none(),
+            "the undecided original must stay queued: {value:?}"
+        );
+        assert!(
+            value.get("claim_unix_ms").is_some(),
+            "execution must persist an identifiable processing state: {value:?}"
+        );
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            2,
+            "setup unbind plus the rejected attempt"
+        );
+
+        // The caller gives up (Internal), re-establishes a different binding.
+        store
+            .declare_service_scope(
+                "svc",
+                &store_scope(),
+                descriptor(json!({"args": ["--rebound-rr4"]})),
+            )
+            .await
+            .unwrap();
+        faults::MODE.store(0, SeqCst);
+
+        // Recovery: once the claim lease lapses, the premise (bindings
+        // unchanged since the claim) no longer holds — the holder's rejection
+        // (rejected, never replayed) is resubmitted, backfilled, and cleaned
+        // up. Never re-execute against the new binding.
+        let deadline = Instant::now() + Duration::from_secs(13);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the abandoned claim was never recovered: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let binding = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            binding.store.is_some(),
+            "the undecided replay deleted the re-established binding"
+        );
+        assert_eq!(
+            serde_json::to_value(&binding.store).unwrap()["config"]["args"][0],
+            "--rebound-rr4"
+        );
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            2,
+            "recovery replayed the undecided remove"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures[&key]["outcome"], "rejected",
+            "the holder's own verdict must reach durability, not an outcome-unknown stale close"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (P2-δ, dispossessed holder): a holder parked between
+    /// its in-memory decision and the decision stamp loses its claim to the
+    /// recovery takeover (second consumer, lease lapse + re-bound premise,
+    /// which closes the event stale). On release the dispossessed holder's
+    /// stamp CAS must lose and it must exit WITHOUT touching the dead-letter
+    /// store — the recovery decision stands, never overwritten by a stale
+    /// in-memory verdict.
+    #[tokio::test]
+    async fn a_dispossessed_holder_never_overwrites_the_recovery_decision() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let options = || StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace.clone()),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        };
+        let a = MCPStore::setup_with_options(options()).unwrap();
+        a.add_service(
+            "svc",
+            native_config(ScopeDeclarations {
+                store: Some(ScopeDescriptor::default()),
+                agents: HashMap::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        // Happy unbind first (business call #1), leaving the next remove a
+        // deterministic rejection.
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        // Second consumer over the same store; give its feed time to
+        // subscribe.
+        let b = MCPStore::setup_with_options(options()).unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Holder A executes the rejection, then parks before recording the
+        // decision. Its caller waits on the (now stalled) event.
+        faults::HOLD_UNBIND.store(1, SeqCst);
+        let parked = Arc::clone(&a);
+        let remover =
+            tokio::spawn(async move { parked.remove_service_scope("svc", &store_scope()).await.ok() });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while faults::UNBIND_PARKED.load(SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the holder never reached its pre-decision park"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            2,
+            "the rejected unbind must have executed"
+        );
+
+        // The caller re-establishes a different binding while A still holds
+        // its unrecorded verdict — inside the claim lease window.
+        a.declare_service_scope(
+            "svc",
+            &store_scope(),
+            descriptor(json!({"args": ["--rebound-delta"]})),
+        )
+        .await
+        .unwrap();
+
+        // Once the lease lapses, B takes over: premise mismatch (re-bound)
+        // → close stale, backfill, clean up. B never re-executes.
+        let mut key = String::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let failures = a
+                .kv()
+                .get_all_entities_async("service_event_failures")
+                .await
+                .unwrap();
+            if let Some((k, record)) = failures.into_iter().next() {
+                assert_eq!(
+                    record["outcome"], "stale",
+                    "recovery must close the taken-over event stale: {record:?}"
+                );
+                key = k;
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "recovery never took over the parked holder's claim"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            a.kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the stale-closed event must have left the queue"
+        );
+
+        // Release A. Its stamp CAS loses (the queue entity is gone) and it
+        // must exit without writing anything.
+        faults::HOLD_UNBIND.store(0, SeqCst);
+        faults::MODE.store(0, SeqCst);
+        remover.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            2,
+            "the dispossessed verdict must not re-execute the op"
+        );
+        assert_eq!(
+            faults::DL.load(SeqCst),
+            1,
+            "only recovery may have written the dead-letter record"
+        );
+        let failures = a
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures[&key]["outcome"], "stale",
+            "the dispossessed holder overwrote the recovery decision"
+        );
+        let queue = a
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        assert!(queue.is_empty(), "the queue must stay empty: {queue:?}");
+        let binding = a
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            binding.store.is_some(),
+            "the dispossessed verdict deleted the re-established binding"
+        );
+        assert_eq!(
+            serde_json::to_value(&binding.store).unwrap()["config"]["args"][0],
+            "--rebound-delta"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 4 (dashi backfill storm): with the rejection's
+    /// dead-letter write failing fast, per-key backfill backoff must keep the
+    /// write pace bounded and leave scan time for an unrelated event that
+    /// falls due during the fault — that event must complete while the fault
+    /// is still on.
+    #[tokio::test]
+    async fn dead_letter_fault_does_not_starve_other_due_events() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::from([("agent-1".to_string(), ScopeDescriptor::default())]),
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+
+        // Decided rejection whose dead-letter write keeps failing.
+        faults::MODE.store(faults::FAIL_DL, SeqCst);
+        let error = store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+        store
+            .declare_service_scope(
+                "svc",
+                &store_scope(),
+                descriptor(json!({"args": ["--rebound-rr4"]})),
+            )
+            .await
+            .unwrap();
+
+        // An unrelated, still-in-budget event due 250ms from now.
+        let start = chrono::Utc::now().timestamp_millis();
+        store
+            .kv()
+            .put_entity(
+                "service_events",
+                "otherwise-valid",
+                json!({
+                    "op": "remove_scope",
+                    "service_name": "svc",
+                    "scope": serde_json::to_value(agent_scope("agent-1")).unwrap(),
+                    "enqueued_unix_ms": start,
+                    "attempts": 1,
+                    "last_error_code": "internal",
+                    "last_error_message": "seeded earlier transient",
+                    "next_attempt_unix_ms": start + 250,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // While the fault stays on, the other event must complete and the
+        // dead-letter write pace must stay bounded (no notification storm).
+        let writes_before = faults::DL.load(SeqCst);
+        tokio::time::sleep(Duration::from_millis(3250)).await;
+        let writes = faults::DL.load(SeqCst) - writes_before;
+        assert!(
+            writes < 100,
+            "backfill storm: {writes} dead-letter attempts in 3.25s"
+        );
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            3,
+            "the unrelated due event was starved by the backfill loop"
+        );
+        let scopes = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            !scopes.agents.contains_key("agent-1"),
+            "the unrelated due removal never ran while the fault was on"
+        );
+        assert!(scopes.store.is_some());
+        let queue = store
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        assert_eq!(queue.len(), 1, "only the rejected event stays queued");
+        let (key, stamped) = queue.into_iter().next().unwrap();
+        assert_eq!(stamped["outcome"], "rejected");
+        assert_eq!(stamped["attempts"], 1);
+
+        // After the fault heals, the rejection backfills and settles.
+        faults::MODE.store(0, SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "queue never drained: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[&key]["error_message"], stamped["error_message"]);
+        assert_eq!(failures[&key]["outcome"], "rejected");
+        let scopes = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert_eq!(
+            serde_json::to_value(&scopes.store).unwrap()["config"]["args"][0],
+            "--rebound-rr4",
+            "the dead-letter fault deleted the re-established binding"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    // ---- RR-03 round 5 (dashi 四轮复审 修法要求) ----
+    //
+    // Premise/generation helpers shared by the round-5 regressions: the
+    // claim premise is built by the production builder (real shape), the
+    // generation readers go straight to the authoritative KV entities.
+
+    async fn premise_for(store: &MCPStore, op: &str, value: &Value) -> Value {
+        let filter = crate::service::panel_feed::premise_filter(op, value).unwrap();
+        store.binding_premise(filter).await.unwrap()
+    }
+
+    async fn store_scope_generation(store: &MCPStore, service: &str) -> u64 {
+        let entity = store
+            .kv()
+            .get_entity("service_definitions", service)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("no definition entity for {service}"));
+        let definition: crate::kv::models::ServiceDefinitionEntity =
+            serde_json::from_value(entity).unwrap();
+        definition
+            .scopes
+            .store
+            .as_ref()
+            .unwrap_or_else(|| panic!("no store scope declared for {service}"))
+            .generation
+    }
+
+    async fn counter_generation(store: &MCPStore, service: &str) -> Option<u64> {
+        let tag = crate::service::panel_feed::scope_tag(&store_scope());
+        store
+            .kv()
+            .get_entity("binding_generations", &format!("{service}:{tag}"))
+            .await
+            .unwrap()
+            .map(|value| value["generation"].as_u64().unwrap())
+    }
+
+    async fn wait_queue_drained(store: &MCPStore, secs: u64) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "queue never drained: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// RR-03 · round 5 (§二 跨租期执行权): a generation fences the unbind at
+    /// execution time. Deleting and rebuilding the binding restarts its
+    /// descriptor revision but not its generation, so a stale holder whose
+    /// premise names the pre-delete generation is refused — the rebuilt
+    /// binding survives.
+    #[tokio::test]
+    async fn stale_generation_premise_refuses_the_rebuilt_binding() {
+        use crate::kv::entity::event_faults as faults;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        let first = store_scope_generation(&store, "svc").await;
+
+        // Delete and rebuild the SAME binding with the SAME content: the
+        // descriptor revision restarts, the generation must not.
+        store
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let rebuilt = store_scope_generation(&store, "svc").await;
+        assert!(
+            rebuilt > first,
+            "generation reused across delete/rebuild: {first} -> {rebuilt}"
+        );
+        assert_eq!(
+            counter_generation(&store, "svc").await,
+            Some(rebuilt),
+            "counter and descriptor generation drifted apart"
+        );
+
+        // A stale holder whose premise still names the pre-delete generation
+        // is refused by the execution fence, without deleting anything.
+        let stale = json!([{
+            "service": "svc",
+            "definition": 1,
+            "scopes": [{"scope": "store", "generation": first, "revision": 1}],
+        }]);
+        let scope = store_scope();
+        let error = store
+            .kernel
+            .control
+            .commit_remove_service_scope(&store, "svc", &scope, Some(&stale))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+        assert!(
+            error
+                .message()
+                .contains("changed since the unbind was queued"),
+            "fence message: {}",
+            error.message()
+        );
+        assert!(
+            store
+                .show_config_entry()
+                .await
+                .unwrap()
+                .mcp_servers["svc"]
+                .scopes()
+                .store
+                .is_some(),
+            "the stale generation fence deleted the rebuilt binding"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (P1-β): bindings born outside the declare path are
+    /// never committed with the schema-default generation 0. The add funnel
+    /// (`register_configured_definition`, shared by public add, import,
+    /// seed and reset-rebuild) re-issues identity from the shared counter,
+    /// so a stale queued unbind whose premise names generation 0 cannot
+    /// match — let alone tear down — the rebuilt binding it predates.
+    #[tokio::test]
+    async fn rebuilt_bindings_carry_server_assigned_identity_against_zero_premises() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let first = store_scope_generation(&store, "svc").await;
+        assert!(
+            first >= 1,
+            "a fresh add committed the schema-default generation 0"
+        );
+        assert_eq!(
+            counter_generation(&store, "svc").await,
+            Some(first),
+            "counter and descriptor generation drifted apart on add"
+        );
+
+        // Rebuild through the public paths (full remove + add — the
+        // reset-recovery sequence from the round-5 fault log), then attack
+        // it with a stale unbind whose premise still names the pre-identity
+        // generation 0.
+        store.remove_service("svc").await.unwrap();
+        wait_queue_drained(&store, 8).await;
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let rebuilt = store_scope_generation(&store, "svc").await;
+        assert!(
+            rebuilt > first,
+            "generation reused across remove/add rebuild: {first} -> {rebuilt}"
+        );
+
+        let stale_zero = json!([{
+            "service": "svc",
+            "definition": 1,
+            "scopes": [{"scope": "store", "generation": 0, "revision": 1}],
+        }]);
+        let scope = store_scope();
+        let error = store
+            .kernel
+            .control
+            .commit_remove_service_scope(&store, "svc", &scope, Some(&stale_zero))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), crate::error::FailureCode::ConfigConflict);
+        assert!(
+            error
+                .message()
+                .contains("changed since the unbind was queued"),
+            "zero-premise fence message: {}",
+            error.message()
+        );
+        assert!(
+            store
+                .show_config_entry()
+                .await
+                .unwrap()
+                .mcp_servers["svc"]
+                .scopes()
+                .store
+                .is_some(),
+            "the zero-premise unbind deleted the rebuilt binding"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (P1-β): a counter entity that exists but does not
+    /// carry an explicit generation >= 1 is corruption — allocation must
+    /// refuse loudly instead of silently re-issuing generation 1, which
+    /// could collide with an identity some earlier binding already used.
+    #[tokio::test]
+    async fn a_damaged_generation_counter_refuses_allocation() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let healthy = store_scope_generation(&store, "svc").await;
+        assert!(healthy >= 1);
+
+        let tag = format!("svc:{}", crate::service::panel_feed::scope_tag(&store_scope()));
+        for (damaged, message) in [
+            (
+                json!({}),
+                "does not carry an explicit u64 generation",
+            ),
+            (
+                json!({ "generation": 0 }),
+                "holds generation 0",
+            ),
+            (
+                json!({ "generation": u64::MAX }),
+                "is exhausted",
+            ),
+        ] {
+            store
+                .kv()
+                .put_entity("binding_generations", &tag, damaged)
+                .await
+                .unwrap();
+            let error = store
+                .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), crate::error::FailureCode::Internal);
+            assert!(
+                error.message().contains(message),
+                "damaged counter {message:?}: {}",
+                error.message()
+            );
+            // The binding must be untouched by the refused allocation.
+            assert_eq!(
+                store_scope_generation(&store, "svc").await,
+                healthy,
+                "a refused allocation still rewrote the binding"
+            );
+        }
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (P1-α): a successor that rebuilds the binding between
+    /// a holder's definition commit and its post-commit half survives every
+    /// stale write. The generation fence dispossesses the holder — no file
+    /// rewrite, no projection, no instance teardown — the successor's world
+    /// stands, and the event closes normally.
+    #[tokio::test]
+    async fn a_dispossessed_unbind_holder_never_touches_the_successors_rebuild() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        // A declare seeds the counter so the premise and the fence compare
+        // explicit generations.
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let holder_generation = store_scope_generation(&store, "svc").await;
+        let premise = json!([{
+            "service": "svc",
+            "definition": 1,
+            "scopes": [{"scope": "store", "generation": holder_generation, "revision": 1}],
+        }]);
+
+        // Park the holder right after its definition commit.
+        faults::HOLD_UNBIND.store(1, SeqCst);
+        let holder_store = std::sync::Arc::clone(&store);
+        let holder_scope = store_scope();
+        let holder = tokio::spawn(async move {
+            let generation = holder_store
+                .kernel
+                .control
+                .commit_remove_service_scope(&holder_store, "svc", &holder_scope, Some(&premise))
+                .await?;
+            holder_store
+                .kernel
+                .control
+                .sync_removed_service_scope(&holder_store, "svc", &holder_scope, generation)
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while faults::UNBIND_PARKED.load(SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the holder never reached its post-commit park"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The definition commit landed: the scope is gone from the KV
+        // definition while the holder waits.
+        let entity = store
+            .kv()
+            .get_entity("service_definitions", "svc")
+            .await
+            .unwrap()
+            .unwrap();
+        let committed: crate::kv::models::ServiceDefinitionEntity =
+            serde_json::from_value(entity).unwrap();
+        assert!(
+            committed.scopes.store.is_none(),
+            "the holder parked before its definition commit"
+        );
+
+        // The successor rebuilds the binding inside the window.
+        store
+            .declare_service_scope(
+                "svc",
+                &store_scope(),
+                descriptor(json!({"args": ["--successor"]})),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let successor_generation = store_scope_generation(&store, "svc").await;
+        assert!(
+            successor_generation > holder_generation,
+            "the successor reused the deleted generation"
+        );
+
+        // Release the holder: it must return without writing anything.
+        faults::HOLD_UNBIND.store(0, SeqCst);
+        holder.await.unwrap().unwrap();
+
+        // The successor's binding survives in the KV view, the file, and the
+        // counter.
+        let scopes = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            scopes.store.is_some()
+                && serde_json::to_value(&scopes.store).unwrap()["config"]["args"][0]
+                    == "--successor",
+            "the dispossessed holder destroyed the successor's rebuild"
+        );
+        let file_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            file_text.contains("--successor"),
+            "the dispossessed holder rewrote the stale config over the file: {file_text}"
+        );
+        assert_eq!(
+            counter_generation(&store, "svc").await,
+            Some(successor_generation),
+            "the dispossessed holder disturbed the generation counter"
+        );
+        let successor_instance =
+            ServiceInstanceKey::new("svc".to_string(), store_scope()).instance_id();
+        assert!(
+            store
+                .kernel
+                .control
+                .registry
+                .find_instance(successor_instance)
+                .await
+                .is_some(),
+            "the dispossessed holder tore down the successor's live instance"
+        );
+        faults::reset();
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (P1-α): the fenced file save is scoped to the binding
+    /// this commit deleted. An unrelated service added to the file inside the
+    /// takeover window survives the save; the stale whole-config write it
+    /// replaces would have erased it.
+    #[tokio::test]
+    async fn a_fenced_unbind_save_keeps_a_concurrent_service_added_to_the_file() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let holder_generation = store_scope_generation(&store, "svc").await;
+        let premise = json!([{
+            "service": "svc",
+            "definition": 1,
+            "scopes": [{"scope": "store", "generation": holder_generation, "revision": 1}],
+        }]);
+
+        faults::HOLD_UNBIND.store(1, SeqCst);
+        let holder_store = std::sync::Arc::clone(&store);
+        let holder_scope = store_scope();
+        let holder = tokio::spawn(async move {
+            let generation = holder_store
+                .kernel
+                .control
+                .commit_remove_service_scope(&holder_store, "svc", &holder_scope, Some(&premise))
+                .await?;
+            holder_store
+                .kernel
+                .control
+                .sync_removed_service_scope(&holder_store, "svc", &holder_scope, generation)
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while faults::UNBIND_PARKED.load(SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the holder never reached its post-commit park"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // An unrelated service joins the file inside the window.
+        store
+            .add_service(
+                "svc2",
+                native_config(ScopeDeclarations {
+                    store: Some(descriptor(json!({"args": ["--svc2-file"]}))),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let file_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            file_text.contains("--svc2-file"),
+            "svc2 never reached the file: {file_text}"
+        );
+
+        faults::HOLD_UNBIND.store(0, SeqCst);
+        holder.await.unwrap().unwrap();
+
+        // The unbind committed: svc's store binding is gone from the file,
+        // and svc2's entry survived the scoped save untouched.
+        let file: Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            file["mcpServers"]["svc"]["_mcpstore"]["scopes"]["store"].is_null(),
+            "the unbind did not clean svc's store scope from the file: {file}"
+        );
+        assert_eq!(
+            file["mcpServers"]["svc2"]["_mcpstore"]["scopes"]["store"]["config"]["args"][0],
+            "--svc2-file",
+            "the fenced save clobbered the concurrent service: {file}"
+        );
+        faults::reset();
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (P1-α): the conditional definition projection reports
+    /// a lost revision race instead of writing, and skips the in-memory
+    /// registry refresh — the concurrent writer's newer definition stands.
+    #[tokio::test]
+    async fn a_lost_definition_projection_cas_reports_loss_and_writes_nothing() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let (_, revision) = store
+            .kv()
+            .get_entity_with_revision("service_definitions", "svc")
+            .await
+            .unwrap()
+            .unwrap();
+        let stale_view = store.definition_server_config("svc").await.unwrap().unwrap();
+
+        // A concurrent writer rewrites the definition behind the helper's
+        // back.
+        store
+            .declare_service_scope(
+                "svc",
+                &store_scope(),
+                descriptor(json!({"args": ["--later"]})),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+
+        let landed = store
+            .sync_definition_projection_if_unchanged(
+                "svc",
+                &stale_view,
+                chrono::Utc::now().timestamp(),
+                &revision,
+            )
+            .await
+            .unwrap();
+        assert!(!landed, "a stale-revision projection reported success");
+
+        // The newer definition stands in KV, and the in-memory registry was
+        // not rewound to the stale view.
+        let scopes = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            scopes.store.is_some()
+                && serde_json::to_value(&scopes.store).unwrap()["config"]["args"][0] == "--later",
+            "the lost projection clobbered the newer definition"
+        );
+        let registry_view = store
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .unwrap();
+        let registry_args = registry_view
+            .scopes
+            .store
+            .as_ref()
+            .map(|descriptor| {
+                descriptor.config.get("args").and_then(Value::as_array).map(|args| args[0].clone())
+            })
+            .flatten();
+        assert_eq!(
+            registry_args,
+            Some(json!("--later")),
+            "the lost projection rewound the in-memory registry"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 5 (§三.1): generations are never reused — an identical
+    /// re-declare, a content change, a reset-driven rebuild and a store
+    /// restart each continue the counter.
+    #[tokio::test]
+    async fn binding_generations_survive_reset_and_never_restart() {
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        let path = temp_config_path();
+        let namespace = format!("rr5-{}", uuid::Uuid::new_v4());
+        let options = || StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace.clone()),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        };
+        let store = MCPStore::setup_with_options(options()).unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        let first = store_scope_generation(&store, "svc").await;
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let after_same = store_scope_generation(&store, "svc").await;
+        assert!(after_same > first, "identical re-declare reused generation");
+        store
+            .declare_service_scope(
+                "svc",
+                &store_scope(),
+                descriptor(json!({"args": ["--changed"]})),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let after_changed = store_scope_generation(&store, "svc").await;
+        assert!(after_changed > after_same);
+
+        // Reset deletes user state; counters and the queue are execution
+        // metadata and must survive it.
+        store.reset_config().await.unwrap();
+        assert!(
+            counter_generation(&store, "svc").await.is_some(),
+            "reset deleted the binding generation counter"
+        );
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let after_reset = store_scope_generation(&store, "svc").await;
+        assert!(
+            after_reset > after_changed,
+            "generation restarted after reset: {after_reset}"
+        );
+
+        // A restart — a fresh instance on the same store — continues the
+        // counter too.
+        let restarted = MCPStore::setup_with_options(options()).unwrap();
+        restarted
+            .declare_service_scope(
+                "svc",
+                &store_scope(),
+                descriptor(json!({"args": ["--after-restart"]})),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&restarted, 8).await;
+        let after_restart = store_scope_generation(&restarted, "svc").await;
+        assert!(after_restart > after_reset, "restart reused a generation");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 5 (§三 recovery premise): a claim abandoned by a dead
+    /// holder recovers through the lease expiry — the op runs exactly once
+    /// against the unchanged bindings it locked.
+    #[tokio::test]
+    async fn interrupted_claim_recovers_when_the_world_is_unchanged() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let request = json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": serde_json::to_value(store_scope()).unwrap(),
+        });
+        let premise = premise_for(&store, "remove_scope", &request).await;
+        let start = chrono::Utc::now().timestamp_millis();
+        store
+            .kv()
+            .put_entity(
+                "service_events",
+                "interrupted",
+                json!({
+                    "op": "remove_scope",
+                    "service_name": "svc",
+                    "scope": serde_json::to_value(store_scope()).unwrap(),
+                    "enqueued_unix_ms": start,
+                    "claim_unix_ms": start - 10_000,
+                    "claim_premise": premise,
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            1,
+            "the interrupted unbind never recovered through the expired lease"
+        );
+        assert!(
+            store
+                .find_instance(instance_id("svc", store_scope()))
+                .await
+                .is_none()
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert!(failures.is_empty(), "a clean recovery dead-lettered: {failures:?}");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 5 (§三 双写失败恢复): an abandoned claim whose bindings
+    /// moved on (rebind while the holder was gone) closes stale with an
+    /// honest "could not be confirmed" — it never re-executes against the
+    /// rebound binding and never infers a rejection it cannot prove.
+    #[tokio::test]
+    async fn interrupted_claim_closes_stale_after_a_rebind() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let request = json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": serde_json::to_value(store_scope()).unwrap(),
+        });
+        let stale_premise = premise_for(&store, "remove_scope", &request).await;
+        // The world moves on while the holder is gone; only THEN does the
+        // abandoned claim surface to recovery.
+        store
+            .declare_service_scope(
+                "svc",
+                &store_scope(),
+                descriptor(json!({"args": ["--rebound-stale"]})),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let start = chrono::Utc::now().timestamp_millis();
+        store
+            .kv()
+            .put_entity(
+                "service_events",
+                "abandoned",
+                json!({
+                    "op": "remove_scope",
+                    "service_name": "svc",
+                    "scope": serde_json::to_value(store_scope()).unwrap(),
+                    "enqueued_unix_ms": start,
+                    "claim_unix_ms": start - 10_000,
+                    "claim_premise": stale_premise,
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            0,
+            "recovery replayed the abandoned unbind against the rebound binding"
+        );
+        let scopes = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            scopes.store.is_some()
+                && serde_json::to_value(&scopes.store).unwrap()["config"]["args"][0]
+                    == "--rebound-stale",
+            "the stale recovery lost the rebound binding"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures["abandoned"]["outcome"], "stale");
+        let message = failures["abandoned"]["error_message"].as_str().unwrap();
+        assert!(
+            message.contains("could not be confirmed"),
+            "stale close must not claim an outcome it cannot prove: {message}"
+        );
+        assert!(
+            !message.contains("not applied"),
+            "stale close must never infer 'not applied': {message}"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 5 (补充1 退避期换绑): a request sitting out a transient
+    /// backoff keeps its ORIGINAL claim premise; a binding re-established
+    /// during the window is protected by the generation fence, and the old
+    /// request stays findable as a closed rejection.
+    #[tokio::test]
+    async fn backoff_window_rebind_never_becomes_the_unbind_target() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let request = json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": serde_json::to_value(store_scope()).unwrap(),
+        });
+        let premise = premise_for(&store, "remove_scope", &request).await;
+        // One transient failure happened; the retry waits out its backoff
+        // holding the premise observed at that failure.
+        let start = chrono::Utc::now().timestamp_millis();
+        store
+            .kv()
+            .put_entity(
+                "service_events",
+                "backoff-rebind",
+                json!({
+                    "op": "remove_scope",
+                    "service_name": "svc",
+                    "scope": serde_json::to_value(store_scope()).unwrap(),
+                    "enqueued_unix_ms": start,
+                    "attempts": 1,
+                    "last_error_code": "internal",
+                    "last_error_message": "seeded earlier transient",
+                    "next_attempt_unix_ms": start + 400,
+                    "claim_premise": premise,
+                }),
+            )
+            .await
+            .unwrap();
+        // The rebind lands inside the backoff window.
+        store
+            .declare_service_scope(
+                "svc",
+                &store_scope(),
+                descriptor(json!({"args": ["--rebound-backoff"]})),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        wait_queue_drained(&store, 8).await;
+
+        // The fence itself is the one apply_remove invocation (CALLS == 1):
+        // it refused the request instead of deleting anything — proven by
+        // the surviving rebound binding and the refusal record below.
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            1,
+            "the backoff retry ran more than the single fenced invocation"
+        );
+        let scopes = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            scopes.store.is_some()
+                && serde_json::to_value(&scopes.store).unwrap()["config"]["args"][0]
+                    == "--rebound-backoff",
+            "the backoff retry deleted the rebound binding"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures["backoff-rebind"]["outcome"], "rejected");
+        assert!(
+            failures["backoff-rebind"]["error_message"]
+                .as_str()
+                .unwrap()
+                .contains("changed since the unbind was queued"),
+            "the old request must stay findable with its real refusal: {:?}",
+            failures["backoff-rebind"]
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (γ, real transient): a committed unbind whose file
+    /// flush fails carries its committed-pending stamp through the backoff;
+    /// a rebind landing inside the window is protected by the generation
+    /// fence when the resumed sync fires — and the resume itself never
+    /// re-runs the business half.
+    #[tokio::test]
+    async fn a_committed_unbinds_resume_yields_to_a_rebound_binding() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        // A declare seeds the definition entity's scope projection (and the
+        // generation counter) so the unbind below commits against it.
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+
+        // Block the file flush: the unbind's KV commit succeeds but its
+        // config-file save fails — a real transient failure recorded with
+        // backoff bookkeeping. The initiator parks in its own wait; the
+        // test drives the window from here.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let parked = Arc::clone(&store);
+        let remover = tokio::spawn(async move {
+            parked
+                .remove_service_scope("svc", &store_scope())
+                .await
+                .ok()
+        });
+
+        // The rebind lands inside the unbind's backoff window.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        std::fs::set_permissions(
+            &path,
+            {
+                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+                permissions.set_readonly(false);
+                permissions
+            },
+        )
+        .unwrap();
+        store
+            .declare_service_scope(
+                "svc",
+                &store_scope(),
+                descriptor(json!({"args": ["--rebound-real"]})),
+            )
+            .await
+            .unwrap();
+        let _ = remover.await;
+
+        // The retry fires after the backoff: the committed-pending stamp
+        // routes it to the OWED SYNC (the business half must not re-run),
+        // and the generation fence makes the resume yield to the rebound
+        // binding — nothing of the successor's world is touched, the event
+        // closes applied, and no rejection is invented.
+        wait_queue_drained(&store, 15).await;
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert!(
+            failures.is_empty(),
+            "the resume must not invent a rejection: {failures:?}"
+        );
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            1,
+            "the retry must not re-run the business unbind"
+        );
+        let scopes = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            scopes.store.is_some()
+                && serde_json::to_value(&scopes.store).unwrap()["config"]["args"][0]
+                    == "--rebound-real",
+            "the backoff retry deleted the rebound binding"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (γ headline): a committed unbind whose file flush
+    /// keeps failing must NOT close as a deterministic rejection — the
+    /// committed-pending stamp routes the retry to the owed file/instance
+    /// sync (the business half runs exactly once), and once the file is
+    /// writable again the resume lands the sync: the stale binding leaves
+    /// the file, so the next seed cannot resurrect it into the KV truth.
+    #[tokio::test]
+    async fn a_committed_unbind_resumes_its_owed_sync_instead_of_rerunning() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let binding_generation = store_scope_generation(&store, "svc").await;
+
+        // Freeze the flush target: the definition commit lands, the stamp
+        // lands, the file save fails.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let parked = Arc::clone(&store);
+        let remover = tokio::spawn(async move {
+            parked
+                .remove_service_scope("svc", &store_scope())
+                .await
+                .ok()
+        });
+
+        // The commit + stamp + first sync failure: the event stays queued
+        // with the stamp and backoff bookkeeping, the KV truth lost the
+        // binding, the file (frozen) still holds it, and the business half
+        // ran exactly once.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let events = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            let stamped = events.values().find(|value| {
+                value["op"] == "remove_scope" && value["committed_sync"].is_object()
+            });
+            if let Some(value) = stamped {
+                assert_eq!(
+                    value["committed_sync"]["deleted_generation"],
+                    binding_generation,
+                    "the stamp must name the generation this commit deleted"
+                );
+                assert!(
+                    value["attempts"].as_u64().unwrap_or(0) >= 1,
+                    "the sync failure must carry backoff bookkeeping: {value}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the committed-pending stamp never landed within 8s: {events:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let kv_view = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers
+            .get("svc")
+            .map(|server| server.scopes().store.is_none())
+            .unwrap_or(true);
+        assert!(kv_view, "the definition commit must be visible in KV");
+        let file_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            file_text.contains("\"store\""),
+            "the frozen file must still hold the stale binding"
+        );
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            1,
+            "the business unbind must run exactly once"
+        );
+
+        // Heal the file: the resumed sync removes the stale binding.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let _ = remover.await;
+        wait_queue_drained(&store, 15).await;
+
+        let file_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !file_text.contains("\"store\""),
+            "the resumed sync must remove the stale binding from the file: {file_text}"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert!(
+            failures.is_empty(),
+            "the resume must not close as a rejection: {failures:?}"
+        );
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            1,
+            "the resume must not re-run the business unbind"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 6 (γ crash coverage): a holder that dies between its
+    /// committed-pending stamp and its sync leaves an expired claim whose
+    /// premise no longer matches (the commit changed the world itself).
+    /// Recovery must resume the owed sync — not close the event stale with
+    /// the stale file binding still able to resurrect.
+    #[tokio::test]
+    async fn a_committed_pending_unbind_survives_its_holder_death() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let binding_generation = store_scope_generation(&store, "svc").await;
+
+        // Park the feed's consumer right after the commit (inside the sync
+        // half), with the file frozen so the sync cannot complete.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        faults::HOLD_UNBIND.store(1, SeqCst);
+        let parked = Arc::clone(&store);
+        let remover = tokio::spawn(async move {
+            parked
+                .remove_service_scope("svc", &store_scope())
+                .await
+                .ok()
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while faults::UNBIND_PARKED.load(SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the consumer never reached its post-commit park"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let events = store
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        let value = events.values().next().unwrap();
+        assert!(
+            value["committed_sync"].is_object(),
+            "the stamp must land before the post-commit half: {value}"
+        );
+        assert_eq!(
+            value["committed_sync"]["deleted_generation"],
+            binding_generation,
+            "the stamp must name the generation this commit deleted"
+        );
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            1,
+            "the business unbind must run exactly once"
+        );
+
+        // Release the park: the sync fails (file frozen) and the transient
+        // bookkeeping lands with the CURRENT revision (the stamp bumped it).
+        faults::HOLD_UNBIND.store(0, SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let events = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            let pending = events.values().find(|value| value["op"] == "remove_scope");
+            if let Some(value) = pending {
+                if value.get("claim_unix_ms").is_none()
+                    && value["attempts"].as_u64().unwrap_or(0) >= 1
+                    && value["committed_sync"].is_object()
+                {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the failed sync never reached its bookkeeping: {events:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // A holder that dies before its bookkeeping leaves an expired claim
+        // instead. Hand-forge exactly that state on the queued entity.
+        let (mut forged, revision) = store
+            .kv()
+            .get_entity_with_revision("service_events", events.keys().next().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Some(object) = forged.as_object_mut() {
+            object.insert(
+                "claim_unix_ms".to_string(),
+                serde_json::json!(chrono::Utc::now().timestamp_millis() - 30_000),
+            );
+        }
+        store
+            .kv()
+            .compare_and_put_entity_revision(
+                "service_events",
+                events.keys().next().unwrap(),
+                &revision,
+                forged,
+            )
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("the forged expired claim lost its CAS"));
+
+        // Heal the file: the next scan must resume the owed sync, not close
+        // the event stale.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let _ = remover.await;
+        wait_queue_drained(&store, 15).await;
+
+        let file_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !file_text.contains("\"store\""),
+            "the resumed sync must remove the stale binding from the file: {file_text}"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert!(
+            failures.is_empty(),
+            "the resume must not close stale with the sync still owed: {failures:?}"
+        );
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            1,
+            "the resume must not re-run the business unbind"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 5 (§三.3 无关服务指纹): the premise covers only what the
+    /// op reads and writes — an unrelated service added while the unbind
+    /// waits out its backoff must not invalidate it.
+    #[tokio::test]
+    async fn unrelated_service_changes_do_not_invalidate_a_pending_unbind() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+
+        let request = json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": serde_json::to_value(store_scope()).unwrap(),
+        });
+        let premise = premise_for(&store, "remove_scope", &request).await;
+        let start = chrono::Utc::now().timestamp_millis();
+        store
+            .kv()
+            .put_entity(
+                "service_events",
+                "unrelated",
+                json!({
+                    "op": "remove_scope",
+                    "service_name": "svc",
+                    "scope": serde_json::to_value(store_scope()).unwrap(),
+                    "enqueued_unix_ms": start,
+                    // Expired claim from the failed attempt: the retry's
+                    // premise equality check runs against the scoped
+                    // fingerprint.
+                    "claim_unix_ms": start - 10_000,
+                    "claim_premise": premise,
+                    "attempts": 1,
+                    "last_error_code": "internal",
+                    "last_error_message": "seeded earlier transient",
+                    "next_attempt_unix_ms": start + 250,
+                }),
+            )
+            .await
+            .unwrap();
+        // Unrelated service lands inside the window.
+        store
+            .add_service(
+                "other",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            1,
+            "the legal unbind was invalidated by an unrelated service"
+        );
+        let config = store.show_config_entry().await.unwrap();
+        assert!(
+            config.mcp_servers["svc"].scopes().store.is_none(),
+            "the unbind never executed"
+        );
+        assert!(
+            config.mcp_servers.contains_key("other"),
+            "the unrelated service was disturbed"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 5 (补充2 重置丢重试): reset deletes user state but must
+    /// leave queued events and generation counters alone — the pending
+    /// unbind stays queued through the reset and closes with an honest
+    /// deterministic outcome afterwards, and a rebuilt binding continues
+    /// the generation sequence.
+    #[tokio::test]
+    async fn reset_keeps_queued_events_and_generations() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        // A declare seeds the generation counter before the pending unbind
+        // exists, so the survival assertion below is meaningful.
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        let generation = store_scope_generation(&store, "svc").await;
+
+        let request = json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": serde_json::to_value(store_scope()).unwrap(),
+        });
+        let premise = premise_for(&store, "remove_scope", &request).await;
+        // Due well after the reset completes, so the reset wins the race
+        // deterministically.
+        let start = chrono::Utc::now().timestamp_millis();
+        store
+            .kv()
+            .put_entity(
+                "service_events",
+                "pending-reset",
+                json!({
+                    "op": "remove_scope",
+                    "service_name": "svc",
+                    "scope": serde_json::to_value(store_scope()).unwrap(),
+                    "enqueued_unix_ms": start,
+                    "attempts": 1,
+                    "last_error_code": "internal",
+                    "last_error_message": "seeded earlier transient",
+                    "next_attempt_unix_ms": start + 1500,
+                    "claim_premise": premise,
+                }),
+            )
+            .await
+            .unwrap();
+        store.reset_config().await.unwrap();
+        // The queued unbind survived the reset.
+        let queue = store
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        assert!(
+            queue.contains_key("pending-reset"),
+            "reset deleted the queued event: {queue:?}"
+        );
+        assert!(
+            counter_generation(&store, "svc").await.is_some(),
+            "reset deleted the binding generation counter"
+        );
+        // After the reset the unbind closes deterministically: the
+        // definition it targeted no longer exists. The single fenced
+        // invocation (CALLS == 1) is the refusal, not a deletion.
+        wait_queue_drained(&store, 10).await;
+        assert_eq!(
+            faults::CALLS.load(SeqCst),
+            1,
+            "the unbind ran more than the single fenced invocation"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures["pending-reset"]["outcome"], "rejected");
+
+        // A rebuilt binding continues the generation sequence.
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::new(),
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .declare_service_scope("svc", &store_scope(), descriptor(json!({})))
+            .await
+            .unwrap();
+        wait_queue_drained(&store, 8).await;
+        assert!(
+            store_scope_generation(&store, "svc").await > generation,
+            "generation restarted after reset"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · round 5 (§四 计时器): a steady stream of legal notifications
+    /// must not starve the rescan — the decided event's backfill keeps its
+    /// bounded pace during the storm and settles once the fault heals.
+    #[tokio::test]
+    async fn notification_storm_cannot_starve_the_backoff_rescan() {
+        use crate::kv::entity::event_faults as faults;
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let _shared_store = super::shared_store_test_guard().lock().await;
+        faults::reset();
+        let path = temp_config_path();
+        let namespace = format!("rr4-{}", uuid::Uuid::new_v4());
+        let store = MCPStore::setup_with_options(StoreOptions {
+            config_path: Some(path.clone()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(namespace),
+            panel: PanelRole::ControlPanel,
+            ..StoreOptions::default()
+        })
+        .unwrap();
+        store
+            .add_service(
+                "svc",
+                native_config(ScopeDeclarations {
+                    store: Some(ScopeDescriptor::default()),
+                    agents: HashMap::from([("agent-1".to_string(), ScopeDescriptor::default())]),
+                }),
+            )
+            .await
+            .unwrap();
+
+        // A decided rejection whose dead-letter write keeps failing.
+        faults::MODE.store(faults::FAIL_DL, SeqCst);
+        let start = chrono::Utc::now().timestamp_millis();
+        store
+            .kv()
+            .put_entity(
+                "service_events",
+                "stuck",
+                json!({
+                    "op": "remove_scope",
+                    "service_name": "svc",
+                    "scope": serde_json::to_value(agent_scope("agent-1")).unwrap(),
+                    "enqueued_unix_ms": start,
+                    "outcome": "rejected",
+                    "error_code": "config_conflict",
+                    "error_message": "scope store of svc is not declared",
+                    "attempts": 1,
+                    "finished_unix_ms": start,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Notification storm: legal declare/remove churn, one pair after
+        // another, keeping the feed busy for a fixed 4s window — the rescan
+        // interval should fire several times inside it.
+        let storm_end = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < storm_end {
+            store
+                .declare_service_scope(
+                    "svc",
+                    &agent_scope("agent-1"),
+                    descriptor(json!({"args": ["--storm"]})),
+                )
+                .await
+                .unwrap();
+            store
+                .remove_service_scope("svc", &agent_scope("agent-1"))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // The interval rescan fired through the storm: the stuck event's
+        // backfill made progress instead of waiting for a quiet second.
+        let stuck = store
+            .kv()
+            .get_entity("service_events", "stuck")
+            .await
+            .unwrap()
+            .expect("the stuck event vanished");
+        let writes = stuck["outcome_write_attempts"].as_u64().unwrap_or(0);
+        assert!(
+            writes >= 2,
+            "the rescan was starved by the notification storm: {writes} backfill attempts"
+        );
+        assert_eq!(stuck["outcome"], "rejected", "the rejection was overwritten");
+        let queue = store
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        assert_eq!(
+            queue.len(),
+            1,
+            "the storm's own events never settled: {queue:?}"
+        );
+        let scopes = store
+            .show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes();
+        assert!(
+            !scopes.agents.contains_key("agent-1"),
+            "the storm's removal never ran"
+        );
+
+        // After the fault heals, the rejection backfills and settles.
+        faults::MODE.store(0, SeqCst);
+        wait_queue_drained(&store, 8).await;
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures["stuck"]["outcome"], "rejected");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · T03 (dashi 阻断二): an event already stamped applied answers
+    /// the waiting initiator and is cleaned up WITHOUT the op re-executing —
+    /// a replay of a remove_scope would tear down the declared binding.
+    #[tokio::test]
+    async fn applied_tombstone_is_cleaned_up_and_never_replayed() {
+        let path = temp_config_path();
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(store_options(Some(path.clone()))).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+
+        // An event whose outcome is already decided (success tombstone) for
+        // an operation that would succeed if replayed — removing the declared
+        // Store scope. The consumer must skip the apply and clean it up.
+        store
+            .put_service_event(serde_json::json!({
+                "op": "remove_scope",
+                "service_name": "svc",
+                "scope": serde_json::to_value(store_scope()).unwrap(),
+                "outcome": "applied",
+            }))
+            .await
+            .unwrap();
+
+        // The event left the queue and the binding survives the replay.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tombstoned event never cleaned up: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            store
+                .kernel
+                .control
+                .registry
+                .find_definition("svc")
+                .await
+                .unwrap()
+                .scopes
+                .store
+                .is_some(),
+            "the tombstoned remove_scope replayed and deleted the declared Store scope"
+        );
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert!(failures.is_empty(), "no rejection was recorded: {failures:?}");
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · T03: a transient apply failure backs off with bounded retries
+    /// and recovers once the environment heals — the event is not abandoned
+    /// and not rejected.
+    #[tokio::test]
+    async fn transient_apply_failure_backs_off_then_recovers_within_budget() {
+        let path = temp_config_path();
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(store_options(Some(path.clone()))).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+
+        // Freeze the flush target: the KV truth updates but the file flush
+        // fails, so the event stays pending with retry bookkeeping.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let mut patched = native_config(ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        });
+        patched.command = Some("fixture-command-patched".to_string());
+        // Scope edits go through scope APIs; update_service only takes the base config.
+        patched.mcpstore = None;
+        let producer_error = store.update_service("svc", patched).await.unwrap_err();
+        assert!(
+            producer_error.message().contains("not consumed"),
+            "expected an honest wait timeout, got: {producer_error}"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen_attempts = 0u64;
+        while Instant::now() < deadline {
+            let events = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if let Some((_, value)) = events.iter().next() {
+                seen_attempts = seen_attempts.max(value["attempts"].as_u64().unwrap_or(0));
+                if seen_attempts >= 1 {
+                    assert!(value["next_attempt_unix_ms"].is_u64());
+                }
+            }
+            if seen_attempts >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            seen_attempts >= 1,
+            "no retry bookkeeping on the pending event within 5s"
+        );
+
+        // Heal the environment: a later retry applies and the event clears.
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let pending = store
+                .kv()
+                .get_all_entities_async("service_events")
+                .await
+                .unwrap();
+            if pending.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "event never recovered after the environment healed; last: {pending:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(store
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .unwrap()
+            .base_config["command"]
+            == "fixture-command-patched");
+        let failures = store
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap();
+        assert!(failures.is_empty(), "recovery must not dead-letter: {failures:?}");
+
+        std::fs::remove_file(path).ok();
+    }
+
+    /// RR-03 · T03: when the transient failure persists, retries stop at the
+    /// budget and leave a queryable exhausted record — never a silent drop and
+    /// never an infinite replay.
+    #[tokio::test]
+    async fn transient_apply_failure_exhausts_its_budget_into_a_queryable_record() {
+        let path = temp_config_path();
+        let scopes = ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        };
+        let store = MCPStore::setup_with_options(store_options(Some(path.clone()))).unwrap();
+        store
+            .add_service("svc", native_config(scopes))
+            .await
+            .unwrap();
+
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        let mut patched = native_config(ScopeDeclarations {
+            store: Some(ScopeDescriptor::default()),
+            agents: HashMap::new(),
+        });
+        patched.command = Some("fixture-command-patched".to_string());
+        // Scope edits go through scope APIs; update_service only takes the base config.
+        patched.mcpstore = None;
+        let producer_error = store.update_service("svc", patched.clone()).await.unwrap_err();
+        assert!(
+            producer_error.message().contains("not consumed"),
+            "expected an honest wait timeout, got: {producer_error}"
+        );
+
+        // Five attempts at 1/2/4/8s backoff, then a queryable exhausted record.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let record = loop {
+            let failures = store
+                .kv()
+                .get_all_entities_async("service_event_failures")
+                .await
+                .unwrap();
+            if let Some(record) = failures.values().next().cloned() {
+                break record;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no exhausted record within 30s — retries are unbounded or silently dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        assert_eq!(record["outcome"], "exhausted");
+        assert_eq!(record["attempts"], 5);
+        assert!(
+            record["error_message"].as_str().unwrap().contains("IO error"),
+            "exhausted record lost the last failure: {record}"
+        );
+        let pending = store
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        assert!(
+            pending.is_empty(),
+            "exhausted event left in the replay queue: {pending:?}"
+        );
+        // KV truth carried the update; only the file flush failed.
+        assert!(store
+            .kernel
+            .control
+            .registry
+            .find_definition("svc")
+            .await
+            .unwrap()
+            .base_config["command"]
+            == "fixture-command-patched");
+
+        std::fs::set_permissions(&path, {
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(false);
+            permissions
+        })
+        .unwrap();
+        std::fs::remove_file(path).ok();
+    }
+
     #[tokio::test]
     async fn removing_scope_only_removes_its_exact_instance() {
         let _shared_store = super::shared_store_test_guard().lock().await;
@@ -12430,9 +15559,1338 @@ mod scoped_contract {
         );
         std::fs::remove_file(path).ok();
     }
+
+    // -----------------------------------------------------------------------
+    // Round-6 adoption: binding-world ownership regressions (dashi probes).
+    // Helpers observe the three durable surfaces of one binding: the config
+    // file generation, the KV definition generation and the live instance.
+    // -----------------------------------------------------------------------
+
+    use crate::kv::entity::event_faults as faults6;
+    use std::sync::atomic::Ordering::SeqCst as Seq6;
+
+    fn r6_options(path: &str, ns: &str) -> StoreOptions {
+        StoreOptions {
+            config_path: Some(path.to_string()),
+            store: Some(JsonStoreConfig::shared_memory()),
+            namespace: Some(ns.to_string()),
+            diagnostics: None,
+            panel: PanelRole::ControlPanel,
+        }
+    }
+
+    /// Store binding at generation 1 (file seeded with a legacy 777 that the
+    /// first declare replaces), agent-1 co-declared, queue drained.
+    async fn r6_setup(tag: &str) -> (Arc<MCPStore>, String, String) {
+        faults6::reset();
+        let path = temp_config_path();
+        let ns = format!("rr4-r6-{tag}-{}", uuid::Uuid::new_v4());
+        let a = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+        let mut config = native_config(ScopeDeclarations {
+            store: Some(descriptor(serde_json::json!({"args": ["--first"]}))),
+            agents: HashMap::from([("agent-1".to_string(), descriptor(serde_json::json!({})))]),
+        });
+        config.mcpstore.as_mut().unwrap().scopes.store.as_mut().unwrap().generation = 777;
+        a.add_service("svc", config).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        assert_eq!(store_scope_generation(&a, "svc").await, 1);
+        assert_eq!(counter_generation(&a, "svc").await, Some(1));
+        assert_eq!(r6_file(&a), Some(1));
+        (a, path, ns)
+    }
+
+    /// Generation of the file's Store scope, tolerating a stripped entry:
+    /// the plain-seed regression asserts the echo is GONE from the file,
+    /// which would panic the strict r6_file index.
+    fn r6_file_opt(a: &MCPStore) -> Option<u64> {
+        a.kernel
+            .control
+            .config_manager
+            .load()
+            .ok()
+            .and_then(|config| config.mcp_servers.get("svc").cloned())
+            .and_then(|server| server.scopes().store.map(|d| d.generation))
+    }
+
+    fn r6_file(a: &MCPStore) -> Option<u64> {
+        a.kernel
+            .control
+            .config_manager
+            .load()
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes()
+            .store
+            .map(|d| d.generation)
+    }
+
+    async fn r6_kv(a: &MCPStore) -> Option<u64> {
+        a.show_config_entry()
+            .await
+            .unwrap()
+            .mcp_servers["svc"]
+            .scopes()
+            .store
+            .map(|d| d.generation)
+    }
+
+    async fn r6_instance(a: &MCPStore, scope: ScopeRef) -> bool {
+        a.kv()
+            .get_entity("service_instances", &instance_id("svc", scope).to_string())
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    async fn r6_observe(a: &MCPStore, label: &str) {
+        let registry = a
+            .kernel
+            .control
+            .registry
+            .find_instance(instance_id("svc", store_scope()))
+            .await;
+        eprintln!(
+            "[dashi] {label} file={:?} kv={:?} counter={:?} registry={} store_instance={} agent_instance={} calls={}",
+            r6_file(a),
+            r6_kv(&a).await,
+            counter_generation(a, "svc").await,
+            registry.is_some(),
+            r6_instance(a, store_scope()).await,
+            r6_instance(a, agent_scope("agent-1")).await,
+            faults6::CALLS.load(Seq6)
+        );
+    }
+
+    fn r6_freeze(path: &str) -> std::fs::Permissions {
+        let permissions = std::fs::metadata(path).unwrap().permissions();
+        let mut frozen = permissions.clone();
+        frozen.set_readonly(true);
+        std::fs::set_permissions(path, frozen).unwrap();
+        permissions
+    }
+
+    async fn r6_wait_park() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while faults6::UNBIND_PARKED.load(Seq6) == 0 {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The unbind parks (file section for `file`, instance teardown for
+    /// `instance`), a successor patch rebuilds the binding at generation 2 on
+    /// every surface while it sits there, and the released holder must leave
+    /// the successor's world untouched on all three surfaces.
+    ///
+    /// `successor_parks_on_binding_domain`: windows inside the serial binding
+    /// section hold the same mutex the re-declare takes, so the successor's
+    /// patch stays parked until the sweep releases; windows before the
+    /// section (the file stop) let the successor complete inside the park and
+    /// exercise the ownership gates against a finished successor.
+    async fn r6_alpha(tag: &str, successor_parks_on_binding_domain: bool) {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup(tag).await;
+        faults6::HOLD_UNBIND.store(1, Seq6);
+        let owner = a.clone();
+        let remove = tokio::spawn(async move {
+            owner
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        r6_wait_park().await;
+        assert_eq!(r6_kv(&a).await, None);
+        r6_observe(&a, &format!("{tag} parked")).await;
+        let parked_patch = if successor_parks_on_binding_domain {
+            let patcher = a.clone();
+            let patch = tokio::spawn(async move {
+                patcher
+                    .patch_service_scope_auth("svc", &store_scope(), None, None)
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // The holder stripped the gen-1 file entry before parking; a
+            // parked re-declare leaves the file stripped, a completed one
+            // would have re-saved it at generation 2.
+            assert_eq!(
+                r6_file(&a),
+                None,
+                "the re-declare must stay parked on the serial binding domain"
+            );
+            r6_observe(&a, &format!("{tag} patch parked on the binding domain"))
+                .await;
+            Some(patch)
+        } else {
+            a.patch_service_scope_auth("svc", &store_scope(), None, None)
+                .await
+                .unwrap();
+            assert_eq!(r6_kv(&a).await, Some(2));
+            assert_eq!(r6_file(&a), Some(2));
+            assert!(r6_instance(&a, store_scope()).await);
+            r6_observe(&a, &format!("{tag} patch done")).await;
+            None
+        };
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        eprintln!("[dashi] {tag} unbind result={:?}", remove.await.unwrap());
+        if let Some(patch) = parked_patch {
+            patch.await.unwrap().unwrap();
+            assert_eq!(r6_kv(&a).await, Some(2));
+            assert_eq!(r6_file(&a), Some(2));
+            assert!(r6_instance(&a, store_scope()).await);
+            r6_observe(&a, &format!("{tag} patch landed after release"))
+                .await;
+        }
+        wait_queue_drained(&a, 8).await;
+        r6_observe(&a, &format!("{tag} drained")).await;
+        let before = (
+            r6_file(&a),
+            r6_kv(&a).await,
+            r6_instance(&a, store_scope()).await,
+            r6_instance(&a, agent_scope("agent-1")).await,
+        );
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, &format!("{tag} reseed")).await;
+        let reloaded = r6_kv(&a).await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            before,
+            (Some(2), Some(2), true, true),
+            "successor must survive on all surfaces"
+        );
+        assert!(reloaded.is_some());
+    }
+
+    #[tokio::test]
+    async fn dashi_ab_alpha_file() {
+        r6_alpha("file", false).await;
+    }
+
+    #[tokio::test]
+    async fn dashi_ab_alpha_instance() {
+        r6_alpha("instance", true).await;
+    }
+
+    /// The sweep section holds the serial binding domain: a re-declare
+    /// started inside it stays parked on the binding mutex until the sweep
+    /// releases, and its rebuilt world (file, KV definition, store instance,
+    /// sibling agent instance) must be fully intact afterwards.
+    #[tokio::test]
+    async fn dashi_ab_alpha_sweep() {
+        r6_alpha("sweep", true).await;
+    }
+
+    /// The sweep gate passing must not end the ownership proof: a re-declare
+    /// started after the gate read is parked on the serial binding domain
+    /// until the whole teardown (live surfaces, projections) has finished,
+    /// and only then rebuilds — every surface of its world must survive.
+    #[tokio::test]
+    async fn dashi_ab_alpha_postgate() {
+        r6_alpha("postgate", true).await;
+    }
+
+    /// An aborted allocation (generation allocated, durable writes never
+    /// landed) is NOT a published successor: the unbind that committed the
+    /// removal still owns the world and must clean the file and the instance.
+    #[tokio::test]
+    async fn dashi_g_aborted_allocation() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("allocation").await;
+        let original = r6_freeze(&path);
+        let failed = a
+            .patch_service_scope_auth("svc", &store_scope(), None, None)
+            .await
+            .unwrap_err();
+        eprintln!("[dashi] allocation failed before declaration publication: {failed}");
+        std::fs::set_permissions(&path, original).unwrap();
+        r6_observe(&a, "allocation failed patch").await;
+        assert_eq!(r6_kv(&a).await, Some(1));
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        r6_observe(&a, "allocation successful unbind").await;
+        let result = (
+            r6_file(&a),
+            r6_kv(&a).await,
+            r6_instance(&a, store_scope()).await,
+        );
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, "allocation reseed").await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (result, r6_kv(&a).await),
+            ((None, None, false), None),
+            "an unused generation is not a live successor"
+        );
+    }
+
+    /// The seed entry must flush the generations register_configured_
+    /// definition assigned back into the file: a native file whose entry was
+    /// rewritten while the daemon was down must not keep showing the stale
+    /// generation an unbind will not match (and a later seed must not
+    /// resurrect the binding from it).
+    #[tokio::test]
+    async fn dashi_ab_beta_native_seed() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("seed").await;
+        a.remove_service("svc").await.unwrap();
+        a.add_service("svc", native_config(ScopeDeclarations::store_only()))
+            .await
+            .unwrap();
+        wait_queue_drained(&a, 5).await;
+        r6_observe(&a, "native after public remove + add").await;
+        assert_eq!(
+            (
+                r6_file(&a),
+                r6_kv(&a).await,
+                counter_generation(&a, "svc").await
+            ),
+            (Some(2), Some(2), Some(2))
+        );
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, "native after first load").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        r6_observe(&a, "native unbind returned Ok").await;
+        let after = (r6_file(&a), r6_kv(&a).await);
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, "native after second load").await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (after, r6_kv(&a).await),
+            ((None, None), None),
+            "resurrection after native seed"
+        );
+    }
+
+    /// A plain third-party file entry has no _mcpstore extension: its
+    /// implicit store binding still needs a real allocated identity, and the
+    /// unbind must reach the file so a restart cannot resurrect it.
+    #[tokio::test]
+    async fn dashi_ab_beta_plain_seed() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        faults6::reset();
+        let path = temp_config_path();
+        let ns = format!("rr4-r6-plain-{}", uuid::Uuid::new_v4());
+        let a = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!({"mcpServers": {"svc": {"command": "fixture-command", "args": ["--old"]}}})
+                .to_string(),
+        )
+        .unwrap();
+        a.load_from_config().await.unwrap();
+        let first = (r6_kv(&a).await, counter_generation(&a, "svc").await);
+        r6_observe(&a, "plain after first load").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        r6_observe(&a, "plain unbind returned Ok").await;
+        let after = (r6_file(&a), r6_kv(&a).await);
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, "plain after second load").await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (first, after, r6_kv(&a).await),
+            ((Some(1), Some(1)), (None, None), None),
+            "implicit Store needs identity and durable unbind"
+        );
+    }
+
+    async fn r6_pending(a: &MCPStore, check: impl Fn(&serde_json::Value) -> bool) -> (String, serde_json::Value) {
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            let queue = a.kv().get_all_entities_async("service_events").await.unwrap();
+            if let Some(pair) = queue.into_iter().find(|(_, v)| check(v)) {
+                return pair;
+            }
+            assert!(Instant::now() < until, "pending state never observed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A remove_scope whose definition commit landed but whose file sync hit
+    /// a transient failure must resume through the committed-sync stamp: the
+    /// backoff value carries the debt (either from the landed stamp write or
+    /// retained in memory when it failed), the resumed claim runs ONLY the
+    /// sync half, and no second unbind is ever executed or dead-lettered.
+    async fn r6_gamma(tag: &str, freeze: bool) {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup(tag).await;
+        let original = freeze.then(|| r6_freeze(&path));
+        let actor = a.clone();
+        let remove = tokio::spawn(async move {
+            actor
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        if let Some(permissions) = original {
+            let (_, q) = r6_pending(&a, |v| {
+                v["attempts"] == 1 && v.get("claim_unix_ms").is_none()
+            })
+            .await;
+            r6_observe(&a, &format!("{tag} backoff")).await;
+            assert!(
+                q["committed_sync"].is_object(),
+                "backoff value must carry the committed-pending debt"
+            );
+            assert_eq!(r6_kv(&a).await, None);
+            assert_eq!(r6_file(&a), Some(1));
+            assert_eq!(faults6::CALLS.load(Seq6), 1);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+        let result = remove.await.unwrap();
+        eprintln!("[dashi] {tag} reply={result:?}");
+        wait_queue_drained(&a, 10).await;
+        r6_observe(&a, &format!("{tag} drained")).await;
+        let final_state = (
+            faults6::CALLS.load(Seq6),
+            r6_file(&a),
+            r6_kv(&a).await,
+            r6_instance(&a, store_scope()).await,
+            a.kv()
+                .get_all_entities_async("service_event_failures")
+                .await
+                .unwrap()
+                .len(),
+        );
+        a.load_from_config().await.unwrap();
+        r6_observe(&a, &format!("{tag} reseed")).await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (final_state, r6_kv(&a).await),
+            ((1, None, None, false, 0), None),
+            "sync must resume without executing a second unbind"
+        );
+        assert!(r6_instance(&a, agent_scope("agent-1")).await);
+    }
+
+    #[tokio::test]
+    async fn dashi_g_resume() {
+        r6_gamma("resume", true).await;
+    }
+
+    #[tokio::test]
+    async fn dashi_g_no_stamp_file_ok() {
+        r6_gamma("nostamp", false).await;
+    }
+
+    #[tokio::test]
+    async fn dashi_g_no_stamp_file_fails() {
+        r6_gamma("nostamp", true).await;
+    }
+
+    fn r6_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// A real control-panel startup (fresh runtime over the same shared
+    /// store) while a committed-pending unbind sits in the queue: the seed
+    /// must NOT re-register the file's stale echo (that would resurrect the
+    /// binding at a fresh generation the queued sync can never clean), and
+    /// the resumed event finishes exactly the owed sync with no second
+    /// business execution.
+    #[test]
+    fn dashi_g_restart_after_real_stamp() {
+        let _guard = super::shared_store_test_guard().blocking_lock();
+        let (path, ns, key) = r6_runtime().block_on(async {
+            let (a, path, ns) = r6_setup("crash").await;
+            faults6::HOLD_UNBIND.store(1, Seq6);
+            let actor = a.clone();
+            tokio::spawn(async move {
+                actor
+                    .remove_service_scope("svc", &store_scope())
+                    .await
+            });
+            r6_wait_park().await;
+            let (key, q) = r6_pending(&a, |v| {
+                v["committed_sync"]["deleted_generation"] == 1
+            })
+            .await;
+            assert!(q.get("claim_unix_ms").is_some());
+            assert_eq!(r6_kv(&a).await, None);
+            assert_eq!(r6_file(&a), Some(1));
+            r6_observe(&a, "crash before runtime destroyed").await;
+            (path, ns, key)
+        });
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        r6_runtime().block_on(async {
+            let b = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+            let before = b
+                .kv()
+                .get_entity("service_events", &key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(before["committed_sync"]["deleted_generation"], 1);
+            assert_eq!(r6_kv(&b).await, None);
+            b.load_from_config().await.unwrap();
+            r6_observe(&b, "crash real startup before lease expiry").await;
+            wait_queue_drained(&b, 12).await;
+            r6_observe(&b, "crash recovered and drained").await;
+            let recovered = (
+                faults6::CALLS.load(Seq6),
+                r6_file(&b),
+                r6_kv(&b).await,
+                r6_instance(&b, store_scope()).await,
+            );
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(
+                recovered,
+                (1, None, None, false),
+                "pending stamp must survive a real control-panel startup"
+            );
+            assert!(r6_instance(&b, agent_scope("agent-1")).await);
+        });
+    }
+
+    /// A plain legacy file (no _mcpstore extension) whose implicit Store
+    /// binding is owed a committed-pending sync must be stripped by the
+    /// seed exactly like an explicit-extension echo: the schema still
+    /// declares the Store scope, so registering the plain entry would
+    /// materialize a fresh generation the queued sync can never clean and
+    /// the binding would resurrect on every restart.
+    #[test]
+    fn dashi_g_restart_after_plain_stamp() {
+        let _guard = super::shared_store_test_guard().blocking_lock();
+        let (path, ns, key) = r6_runtime().block_on(async {
+            let (a, path, ns) = r6_setup("plainstamp").await;
+            faults6::HOLD_UNBIND.store(1, Seq6);
+            let actor = a.clone();
+            tokio::spawn(async move {
+                actor
+                    .remove_service_scope("svc", &store_scope())
+                    .await
+            });
+            r6_wait_park().await;
+            let (key, q) = r6_pending(&a, |v| {
+                v["committed_sync"]["deleted_generation"] == 1
+            })
+            .await;
+            assert!(q.get("claim_unix_ms").is_some());
+            assert_eq!(r6_kv(&a).await, None);
+            assert_eq!(r6_file(&a), Some(1));
+            (path, ns, key)
+        });
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        // The restart sees a plain legacy file: the generation-1 echo
+        // without its _mcpstore extension, still owed its sync.
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["mcpServers"]["svc"]
+            .as_object_mut()
+            .unwrap()
+            .remove("_mcpstore");
+        std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+        r6_runtime().block_on(async {
+            let b = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+            assert_eq!(r6_kv(&b).await, None);
+            b.load_from_config().await.unwrap();
+            wait_queue_drained(&b, 12).await;
+            let recovered = (
+                faults6::CALLS.load(Seq6),
+                r6_file_opt(&b),
+                r6_kv(&b).await,
+                r6_instance(&b, store_scope()).await,
+            );
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(
+                recovered,
+                (1, None, None, false),
+                "a plain legacy echo with a committed-pending debt must not resurrect"
+            );
+        });
+    }
+
+    /// Cross-lease race: a dispossessed holder (A) parks with its in-memory
+    /// rejection while a successor pane (B) takes the lapsed lease, decides
+    /// the same key and wins the stamp. Whatever B's dead-letter write does
+    /// afterwards, A must return without writing anything: the final record
+    /// and its finished time stay exactly B's, and A's post-win write count
+    /// is zero.
+    async fn r6_delta(keep: bool) {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, ns) = r6_setup("delta").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        faults6::HOLD_UNBIND.store(1, Seq6);
+        let caller = a.clone();
+        let task = tokio::spawn(async move {
+            caller
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        r6_wait_park().await;
+        let (key, q) = r6_pending(&a, |v| v.get("claim_unix_ms").is_some()).await;
+        assert_eq!(faults6::CALLS.load(Seq6), 2);
+        assert!(q.get("outcome").is_none());
+        assert_eq!(faults6::DL.load(Seq6), 0);
+        eprintln!("[dashi] delta keep={keep} A parked original claim {key} {q}");
+        if keep {
+            faults6::MODE.store(faults6::FAIL_DL, Seq6);
+        }
+        let b = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+        faults6::B.store(b.kv() as *const _ as usize, Seq6);
+        let winner = if keep {
+            let (k, d) = r6_pending(&b, |v| {
+                v["outcome"] == "rejected" && v.get("next_backfill_unix_ms").is_some()
+            })
+            .await;
+            assert_eq!(k, key);
+            assert!(b
+                .kv()
+                .get_entity("service_event_failures", &key)
+                .await
+                .unwrap()
+                .is_none());
+            d
+        } else {
+            wait_queue_drained(&b, 10).await;
+            b.kv()
+                .get_entity("service_event_failures", &key)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(winner["outcome"], "rejected");
+        assert_eq!(faults6::CALLS.load(Seq6), 3);
+        let initial_dl = faults6::DL.load(Seq6);
+        let elapsed =
+            winner["finished_unix_ms"].as_i64().unwrap() - q["claim_unix_ms"].as_i64().unwrap();
+        assert!(elapsed >= 5000);
+        eprintln!("[dashi] B winner keep={keep} after={elapsed}ms record={winner}");
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        let _ = task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !faults6::OLD_DONE.load(Seq6) {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap();
+        eprintln!(
+            "[dashi] keep={keep} A returned after CAS. DL attempts {} -> {}, stale DL/cleanup attempts={}",
+            initial_dl,
+            faults6::DL.load(Seq6),
+            faults6::OLD_WRITES.load(Seq6)
+        );
+        assert_eq!(faults6::OLD_WRITES.load(Seq6), 0);
+        assert_eq!(initial_dl, faults6::DL.load(Seq6));
+        if keep {
+            let still = a
+                .kv()
+                .get_entity("service_events", &key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(still, winner);
+        }
+        faults6::MODE.store(0, Seq6);
+        wait_queue_drained(&a, 9).await;
+        let final_dl = a
+            .kv()
+            .get_entity("service_event_failures", &key)
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!("[dashi] delta keep={keep} final same-key record={final_dl}");
+        for field in [
+            "op",
+            "service_name",
+            "error_code",
+            "error_message",
+            "outcome",
+            "attempts",
+            "enqueued_unix_ms",
+            "finished_unix_ms",
+        ] {
+            assert_eq!(winner[field], final_dl[field], "{field}");
+        }
+        assert_eq!(faults6::CALLS.load(Seq6), 3);
+        assert!(r6_instance(&a, agent_scope("agent-1")).await);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn dashi_de_delta_live_key() {
+        r6_delta(true).await;
+    }
+
+    #[tokio::test]
+    async fn dashi_de_delta_gone_key() {
+        r6_delta(false).await;
+    }
+
+    /// The live holder's rejection survives a transient decision-stamp
+    /// failure: the stamp is re-submitted on the same claim and lands with
+    /// the decision time fixed at the in-memory decision moment — no
+    /// business re-execution, no lease-expiry rerun, no time drift.
+    #[tokio::test]
+    async fn dashi_de_epsilon_unchanged() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("epsilon").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        faults6::MODE.store(faults6::FAIL_STAMP, Seq6);
+        let actor = a.clone();
+        let client = tokio::spawn(async move {
+            actor
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        // The stamp failure is observable while the ring re-submits on the
+        // same claim. Mid-flight, the rejection is already fixed in memory:
+        // one business execution, decision time captured, dead letter
+        // untouched.
+        let (key, claim) = r6_pending(&a, |v| {
+            v.get("claim_unix_ms").is_some() && faults6::STAMP.load(Seq6) > 0
+        })
+        .await;
+        let first = faults6::FIRST_FINISHED.load(Seq6);
+        assert!(first > 0);
+        assert_eq!(faults6::CALLS.load(Seq6), 2);
+        assert_eq!(faults6::DL.load(Seq6), 0);
+        eprintln!(
+            "[dashi] unchanged outage window key={key} claim={claim} stamp_failures={} calls=2 first_finished={first}",
+            faults6::STAMP.load(Seq6)
+        );
+        // The outage clears inside the ring budget: a later re-submission
+        // lands the SAME decision and the caller is consumed normally.
+        faults6::MODE.store(0, Seq6);
+        let reply = client.await.unwrap();
+        eprintln!("[dashi] unchanged live holder client={reply:?}");
+        let rejection = format!(
+            "{}",
+            reply.as_ref().err().expect("the caller must receive the rejection verdict")
+        );
+        assert!(
+            rejection.contains("not declared") && rejection.contains("config_conflict"),
+            "the live holder's own rejection must reach the caller, got: {rejection}"
+        );
+        wait_queue_drained(&a, 10).await;
+        let (key, dl) = a
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the rejection must be durably readable");
+        let last = dl["finished_unix_ms"].as_i64().unwrap();
+        eprintln!(
+            "[dashi] unchanged final calls={} first_finished={first} last_finished={last} diff={}ms key={key} record={dl}",
+            faults6::CALLS.load(Seq6),
+            last - first
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (faults6::CALLS.load(Seq6), last),
+            (2, first),
+            "the same live consumer must preserve its rejection"
+        );
+    }
+
+    /// The live holder's re-submission has no retry budget: an outage that
+    /// outlasts any bounded window must not drop the decision, because the
+    /// lease-expiry recovery would re-run the business op (a second unbind
+    /// for an already-rejected event) and drift the completion time. The
+    /// fault stays armed well past 10x100ms (the rejected bounded budget);
+    /// once it clears inside the caller's 2s wait, the SAME holder lands
+    /// the SAME decision and the caller receives the original rejection.
+    #[tokio::test]
+    async fn dashi_de_epsilon_extended_outage() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("epsilon").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        faults6::MODE.store(faults6::FAIL_STAMP, Seq6);
+        let actor = a.clone();
+        let client = tokio::spawn(async move {
+            actor
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        let (key, claim) = r6_pending(&a, |v| {
+            v.get("claim_unix_ms").is_some() && faults6::STAMP.load(Seq6) > 0
+        })
+        .await;
+        let first = faults6::FIRST_FINISHED.load(Seq6);
+        assert!(first > 0);
+        assert_eq!(faults6::CALLS.load(Seq6), 2);
+        assert_eq!(faults6::DL.load(Seq6), 0);
+        eprintln!(
+            "[dashi] extended outage key={key} claim={claim} first_finished={first}"
+        );
+        // Review-probe shape: hold the fault 1500ms past the first
+        // observation - far beyond any bounded retry budget, still inside
+        // the caller's 2s wait.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        faults6::MODE.store(0, Seq6);
+        let reply = client.await.unwrap();
+        let rejection = format!(
+            "{}",
+            reply.as_ref().err().expect("the caller must receive the rejection verdict")
+        );
+        assert!(
+            rejection.contains("not declared") && rejection.contains("config_conflict"),
+            "the live holder's own rejection must reach the caller, got: {rejection}"
+        );
+        wait_queue_drained(&a, 10).await;
+        let (dl_key, dl) = a
+            .kv()
+            .get_all_entities_async("service_event_failures")
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the rejection must be durably readable");
+        let last = dl["finished_unix_ms"].as_i64().unwrap();
+        eprintln!(
+            "[dashi] extended final calls={} first_finished={first} last_finished={last} diff={}ms key={dl_key}",
+            faults6::CALLS.load(Seq6),
+            last - first
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (faults6::CALLS.load(Seq6), last),
+            (2, first),
+            "an outage beyond any bounded budget must not re-run the business or drift the decision"
+        );
+    }
+
+    /// Control for the epsilon fix: with the stamp landing but the
+    /// dead-letter and bookkeeping writes failing, the caller still learns
+    /// the business reason and recovery backfills a record identical to the
+    /// stamped decision.
+    #[tokio::test]
+    async fn dashi_de_epsilon_dl_fault() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("epsilon").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        faults6::MODE.store(faults6::FAIL_DL | faults6::FAIL_BOOK, Seq6);
+        let err = a
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), crate::error::FailureCode::ConfigConflict);
+        let (key, stamp) = r6_pending(&a, |v| {
+            v["outcome"] == "rejected" && faults6::BOOK.load(Seq6) > 0
+        })
+        .await;
+        assert!(a
+            .kv()
+            .get_entity("service_event_failures", &key)
+            .await
+            .unwrap()
+            .is_none());
+        eprintln!("[dashi] DL and book failed, stamped key={key} {stamp}");
+        faults6::MODE.store(0, Seq6);
+        wait_queue_drained(&a, 8).await;
+        let dl = a
+            .kv()
+            .get_entity("service_event_failures", &key)
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!("[dashi] backfilled calls={} key={key} {dl}", faults6::CALLS.load(Seq6));
+        for field in [
+            "error_code",
+            "error_message",
+            "outcome",
+            "attempts",
+            "finished_unix_ms",
+        ] {
+            assert_eq!(dl[field], stamp[field], "{field}");
+        }
+        assert_eq!(faults6::CALLS.load(Seq6), 2);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Test isolation: the rejection-parking barrier is rr4-namespace
+    /// scoped. A store with an unrelated namespace must never park on it.
+    #[tokio::test]
+    async fn dashi_de_unrelated_namespace() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        faults6::reset();
+        let path = temp_config_path();
+        let a = MCPStore::setup_with_options(store_options(Some(path.clone()))).unwrap();
+        a.add_service("svc", native_config(ScopeDeclarations::store_only()))
+            .await
+            .unwrap();
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        faults6::HOLD_UNBIND.store(1, Seq6);
+        let actor = a.clone();
+        let task = tokio::spawn(async move {
+            actor
+                .remove_service_scope("svc", &store_scope())
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !task.is_finished()
+            && faults6::UNBIND_PARKED.load(Seq6) == 0
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        let parked = faults6::UNBIND_PARKED.load(Seq6);
+        eprintln!(
+            "[dashi] unrelated ns={} HOLD_UNBIND=1 parked={parked} caller_finished={}",
+            a.namespace(),
+            task.is_finished()
+        );
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        let reply = task.await.unwrap();
+        eprintln!("[dashi] unrelated after release {reply:?}");
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            parked, 0,
+            "non-rr4 consumer must not park on a global rr4 test seam"
+        );
+    }
+
+    /// The backfill bookkeeping write must stay a revision CAS: paused
+    /// after its fresh read, a successor can recover and close the same key
+    /// — and when the resumed holder's bookkeeping write finally runs, the
+    /// closed key must NOT reappear.
+    #[tokio::test]
+    async fn dashi_book_after_cleanup() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, ns) = r6_setup("book").await;
+        a.remove_service_scope("svc", &store_scope()).await.unwrap();
+        wait_queue_drained(&a, 5).await;
+        faults6::BOOK_GATE.store(1, Seq6);
+        faults6::MODE.store(faults6::FAIL_DL, Seq6);
+        let err = a
+            .remove_service_scope("svc", &store_scope())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), crate::error::FailureCode::ConfigConflict);
+        let (key, stamp) = r6_pending(&a, |v| {
+            v["outcome"] == "rejected" && faults6::BOOK_GATE.load(Seq6) == 2
+        })
+        .await;
+        assert!(stamp.get("outcome_write_attempts").is_none());
+        eprintln!("[dashi] A paused after fresh queue read, before bookkeeping write key={key} stamp={stamp}");
+        faults6::MODE.store(0, Seq6);
+        let options = r6_options(&path, &ns);
+        let k = key.clone();
+        let winner = tokio::task::spawn_blocking(move || {
+            r6_runtime().block_on(async move {
+                let b = MCPStore::setup_with_options(options).unwrap();
+                wait_queue_drained(&b, 5).await;
+                b.kv()
+                    .get_entity("service_event_failures", &k)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(stamp["finished_unix_ms"], winner["finished_unix_ms"]);
+        assert!(a
+            .kv()
+            .get_entity("service_events", &key)
+            .await
+            .unwrap()
+            .is_none());
+        eprintln!("[dashi] B has durably backfilled and removed the key, B runtime dropped. {winner}");
+        faults6::BOOK_GATE.store(3, Seq6);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while faults6::BOOK_GATE.load(Seq6) < 4 {
+                tokio::time::sleep(Duration::from_millis(3)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let observed = a.kv().get_entity("service_events", &key).await.unwrap();
+        eprintln!("[dashi] public KV read after A bookkeeping, before A rescan: {observed:?}");
+        faults6::BOOK_GATE.store(5, Seq6);
+        wait_queue_drained(&a, 6).await;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(faults6::CALLS.load(Seq6), 2);
+        assert!(
+            observed.is_none(),
+            "A restored a queue entity B had already closed"
+        );
+    }
+
+    /// A committed-sync stamp that loses its queue CAS (another holder
+    /// rewrote or closed the event on the expired claim) must leave a
+    /// durable takeover record: the losing holder's in-memory stamp dies
+    /// with it, its backoff write fails on the stale revision, and without
+    /// the record a restart would re-seed the file echo the committed
+    /// removal was supposed to clean. Real CAS loss, real file fault, real
+    /// restart - the echo must not resurrect.
+    #[tokio::test]
+    async fn meishu_gamma_cas_loss_file_fails() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, ns) = r6_setup("casloss").await;
+        let original = r6_freeze(&path);
+        faults6::HOLD_UNBIND.store(1, Seq6);
+        let actor = a.clone();
+        let task = tokio::spawn(async move {
+            actor.remove_service_scope("svc", &store_scope()).await
+        });
+        r6_wait_park().await;
+        assert_eq!(r6_kv(&a).await, None);
+        assert_eq!(r6_file(&a), Some(1));
+
+        // A has committed the definition but has not stamped the debt. B
+        // takes the expired claim, observes the changed premise, and closes
+        // the still-unstamped event stale. This makes A's stamp CAS lose.
+        let b = MCPStore::setup_with_options(r6_options(&path, &ns)).unwrap();
+        wait_queue_drained(&b, 10).await;
+        assert!(a
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap()
+            .is_empty());
+        eprintln!("[meishu] B closed the unstamped expired claim before A's stamp");
+
+        // The debt must already be durable while the original holder is
+        // still parked — the commit wrote it, so scheduling never decides
+        // whether the file echo resurrects.
+        let debts = a
+            .kv()
+            .get_all_entities_async("service_sync_debts")
+            .await
+            .unwrap();
+        assert!(
+            !debts.is_empty(),
+            "the committed-sync debt must already be durable while the parked holder cannot write"
+        );
+        eprintln!(
+            "[meishu] durable debts already present while A is parked: {}",
+            debts.len()
+        );
+
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        let reply = task.await.unwrap();
+        eprintln!("[meishu] A after stamp CAS loss and file failure: {reply:?}");
+        std::fs::set_permissions(&path, original).unwrap();
+        let before = (
+            r6_file(&a),
+            r6_kv(&a).await,
+            r6_instance(&a, store_scope()).await,
+        );
+        a.load_from_config().await.unwrap();
+        let after = r6_kv(&a).await;
+        eprintln!("[meishu] before reseed={before:?}; after reseed={after:?}");
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (before, after),
+            ((Some(1), None, true), None),
+            "a lost committed-sync stamp must not strand the file debt"
+        );
+    }
+
+    /// The crash-window belt: a taker that rewrites the claim on the expired
+    /// lease and dies before any close leaves nothing to act on the queue.
+    /// The commit's own durable sync-debt record — written while the holder
+    /// is still parked — is the witness of the committed removal, and the
+    /// seed must consume it instead of resurrecting the file echo.
+    #[tokio::test]
+    async fn dashi_gamma_debt_survives_an_abandoned_claim() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _ns) = r6_setup("casloss-taker").await;
+        let original = r6_freeze(&path);
+        faults6::HOLD_UNBIND.store(1, Seq6);
+        let actor = a.clone();
+        let task = tokio::spawn(async move {
+            actor.remove_service_scope("svc", &store_scope()).await
+        });
+        r6_wait_park().await;
+        assert_eq!(r6_kv(&a).await, None);
+
+        // The taker wins the claim with a raw revision CAS and dies before
+        // any close: nothing will ever derive the debt from a close.
+        let mut events = a
+            .kv()
+            .get_all_entities_async("service_events")
+            .await
+            .unwrap();
+        if events.len() != 1 {
+            panic!("expected exactly the queued unbind event, got {events:?}");
+        }
+        let (key, value) = events.drain().next().expect("len checked above");
+        let (_, revision) = a
+            .kv()
+            .get_entity_with_revision("service_events", &key)
+            .await
+            .unwrap()
+            .expect("the queued event must still exist");
+        let mut claimed = value.clone();
+        if let Some(object) = claimed.as_object_mut() {
+            // The taker's lease outlives its death: the scan must keep
+            // presuming a live holder (no stale close, no closer-side debt
+            // derivation) for the whole probe window, so the dispossessed
+            // holder's own record is the only witness.
+            object.insert(
+                "claim_unix_ms".to_string(),
+                serde_json::json!(chrono::Utc::now().timestamp_millis() + 3_600_000),
+            );
+        }
+        assert!(
+            a.kv()
+                .compare_and_put_entity_revision("service_events", &key, &revision, claimed)
+                .await
+                .unwrap()
+                .is_some(),
+            "the abandoned taker's claim rewrite must land"
+        );
+        eprintln!("[dashi] the taker rewrote the claim and died");
+
+        // The debt is already durable while the holder is still parked: the
+        // commit wrote it, so no later close, stamp or scheduling decides
+        // whether the file echo survives.
+        let debts = a
+            .kv()
+            .get_all_entities_async("service_sync_debts")
+            .await
+            .unwrap();
+        assert_eq!(
+            debts.len(),
+            1,
+            "the commit must have written its durable debt before the holder parked, got {debts:?}"
+        );
+
+        faults6::HOLD_UNBIND.store(0, Seq6);
+        let reply = task.await.unwrap();
+        eprintln!("[dashi] A after the abandoned-claim stamp CAS loss: {reply:?}");
+        std::fs::set_permissions(&path, original).unwrap();
+        let before = (
+            r6_file(&a),
+            r6_kv(&a).await,
+            r6_instance(&a, store_scope()).await,
+        );
+        a.load_from_config().await.unwrap();
+        let after = r6_kv(&a).await;
+        eprintln!("[dashi] before reseed={before:?}; after reseed={after:?}");
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            (before, after),
+            ((Some(1), None, true), None),
+            "an abandoned claim must not strand the committed removal without its durable debt"
+        );
+    }
+
+    /// The commit-time debt is generation-exact by construction: it names
+    /// the descriptor generation the CAS actually deleted, never a counter
+    /// value a concurrent declare has already advanced. A successor parked
+    /// inside the allocation gap (counter at 2, nothing published yet) must
+    /// not be named by the debt, and its gen-2 world must survive the
+    /// reseed with its file and instance intact.
+    #[tokio::test]
+    async fn dashi_gamma_commit_debt_names_the_deleted_generation_under_an_allocation_gap() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("gap").await;
+        // Park a successor declare right after the counter moved to 2,
+        // before it publishes anything.
+        faults6::HOLD_GAP_ALLOC.store(1, Seq6);
+        let declarer = a.clone();
+        let declare = tokio::spawn(async move {
+            declarer
+                .patch_service_scope_auth("svc", &store_scope(), None, None)
+                .await
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while faults6::GAP_ALLOC_PARKED.load(Seq6) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the successor declare never reached the allocation gap"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            counter_generation(&a, "svc").await,
+            Some(2),
+            "the successor must have allocated generation 2 without publishing it"
+        );
+
+        // Commit the removal inside the gap: the descriptor is still at
+        // generation 1, so the debt must name 1 — never the counter's 2.
+        let deleted = a
+            .kernel
+            .control
+            .commit_remove_service_scope(&a, "svc", &store_scope(), None)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        let debts = a
+            .kv()
+            .get_all_entities_async("service_sync_debts")
+            .await
+            .unwrap();
+        let debt = debts
+            .get("svc:store:1:sync-debt")
+            .unwrap_or_else(|| panic!("the commit-time debt is missing, got {debts:?}"));
+        assert_eq!(
+            debts.len(),
+            1,
+            "one committed removal owes exactly one debt, got {debts:?}"
+        );
+        assert_eq!(
+            debt["committed_sync"]["deleted_generation"],
+            json!(1),
+            "the debt must name the generation the commit deleted, not the counter's current value, got {debts:?}"
+        );
+
+        // The successor completes: its gen-2 world lands on every face.
+        faults6::HOLD_GAP_ALLOC.store(0, Seq6);
+        declare.await.unwrap().unwrap();
+        assert_eq!(r6_kv(&a).await, Some(2));
+        assert_eq!(r6_file(&a), Some(2));
+        assert!(r6_instance(&a, store_scope()).await);
+
+        // The reseed strips only generation <= 1: the gen-2 binding
+        // survives with its file, and the debt is consumed.
+        a.load_from_config().await.unwrap();
+        let alive = r6_kv(&a).await;
+        let file = r6_file(&a);
+        let residual = a
+            .kv()
+            .get_all_entities_async("service_sync_debts")
+            .await
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            file.is_some_and(|generation| generation >= 2)
+                && alive.is_some_and(|generation| generation >= 2)
+                && residual.is_empty(),
+            "the successor's world must survive the reseed with the file intact, got (file={file:?}, kv={alive:?}, residual={residual:?})"
+        );
+    }
+
+    /// A stale close whose claim never committed must write no sync debt at
+    /// all: a debt exists only where a commit landed (and the commit writes
+    /// its own), so a close that derived one could strip whatever generation
+    /// it guessed — including the rebound binding's.
+    #[tokio::test]
+    async fn dashi_gamma_stale_close_writes_no_debt() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("casloss-alive").await;
+        let request = json!({
+            "op": "remove_scope",
+            "service_name": "svc",
+            "scope": serde_json::to_value(store_scope()).unwrap(),
+        });
+        let stale_premise = premise_for(&a, "remove_scope", &request).await;
+        // The world moves on while the claim is abandoned: a base-config
+        // update re-projects the definition and the store binding leaves the
+        // generation the claim locked (fresh generation 2).
+        let mut updated = native_config(ScopeDeclarations::default());
+        updated.mcpstore = None;
+        updated.args = vec!["--base-moved".to_string()];
+        a.update_service("svc", updated).await.unwrap();
+        wait_queue_drained(&a, 8).await;
+        assert_ne!(
+            premise_for(&a, "remove_scope", &request).await,
+            stale_premise,
+            "the probe premise must actually move, else the event executes instead of closing stale"
+        );
+        let start = chrono::Utc::now().timestamp_millis();
+        a.kv()
+            .put_entity(
+                "service_events",
+                "alive-claim",
+                json!({
+                    "op": "remove_scope",
+                    "service_name": "svc",
+                    "scope": serde_json::to_value(store_scope()).unwrap(),
+                    "enqueued_unix_ms": start,
+                    "claim_unix_ms": start - 10_000,
+                    "claim_premise": stale_premise,
+                }),
+            )
+            .await
+            .unwrap();
+        wait_queue_drained(&a, 8).await;
+        // The close stamps the undecided claim stale and derives nothing:
+        // no commit landed, so no debt may exist — otherwise the seed could
+        // strip a generation the close only guessed.
+        let debts = a
+            .kv()
+            .get_all_entities_async("service_sync_debts")
+            .await
+            .unwrap();
+        assert!(
+            debts.is_empty(),
+            "a stale close of an uncommitted claim must not write a sync debt, got {debts:?}"
+        );
+        // And the rebound binding must survive a reseed with its file intact.
+        a.load_from_config().await.unwrap();
+        let alive = r6_kv(&a).await;
+        let file = r6_file(&a);
+        std::fs::remove_file(path).unwrap();
+        // The reseed re-declares the binding at a fresh generation (>= 2).
+        assert!(
+            file.is_some_and(|generation| generation >= 2)
+                && alive.is_some_and(|generation| generation >= 2),
+            "the rebound binding (generation >= 2) must survive the reseed, got (file={file:?}, kv={alive:?})"
+        );
+    }
+
+    /// The commit writes its own durable debt at the only moment the deleted
+    /// generation is known exactly — before any sync runs, before any other
+    /// holder or restart can lose the witness. The seed must strip the stale
+    /// file echo instead of resurrecting the binding.
+    #[tokio::test]
+    async fn dashi_gamma_commit_time_debt_drives_the_seed_strip() {
+        let _guard = super::shared_store_test_guard().lock().await;
+        let (a, path, _) = r6_setup("commit-debt").await;
+        let deleted = a
+            .kernel
+            .control
+            .commit_remove_service_scope(&a, "svc", &store_scope(), None)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(r6_kv(&a).await, None);
+        assert_eq!(r6_file(&a), Some(1));
+
+        // The debt exists the instant the commit landed — no close, no
+        // stamp, no second process involved.
+        let debts = a
+            .kv()
+            .get_all_entities_async("service_sync_debts")
+            .await
+            .unwrap();
+        let debt = debts
+            .get("svc:store:1:sync-debt")
+            .unwrap_or_else(|| panic!("the commit-time debt is missing, got {debts:?}"));
+        assert_eq!(
+            debts.len(),
+            1,
+            "the commit itself must write exactly one sync debt, got {debts:?}"
+        );
+        assert_eq!(
+            debt["committed_sync"]["deleted_generation"],
+            json!(1),
+            "the commit-time debt must name the deleted generation, got {debt:?}"
+        );
+
+        a.load_from_config().await.unwrap();
+        let alive = r6_kv(&a).await;
+        let file = r6_file(&a);
+        let residual = a
+            .kv()
+            .get_all_entities_async("service_sync_debts")
+            .await
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(
+            (file, alive) == (None, None) && residual.is_empty(),
+            "a committed removal must not resurrect through the reseed, got (file={file:?}, kv={alive:?}, residual={residual:?})"
+        );
+    }
+
+
 }
 
-#[tokio::test]
 async fn first_oauth_connection_returns_auth_required_without_network_retry() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

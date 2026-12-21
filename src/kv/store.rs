@@ -6,7 +6,7 @@ use crate::kv::codec;
 use crate::kv::layer::{KvError, Result};
 use openkeyv::{
     AsyncCompareAndSwap, AsyncEnumerateCollections, AsyncEnumerateKeys, CompareAndDeleteResult,
-    CompareAndSwapResult, StoreHandle,
+    CompareAndSwapResult, Revision, StoreHandle,
 };
 
 /// mcpstore's unified KV store. Internally holds an OpenKeyv StoreHandle and
@@ -134,7 +134,9 @@ impl KvStore {
     }
 
     /// Value and revision observed from the same atomic store entry, for
-    /// callers that rewrite only through the revision they read.
+    /// callers that rewrite only through the revision they read. The
+    /// revision is the argument for [`Self::compare_and_put_revision`]:
+    /// a CAS built on it succeeds only while nobody else writes the key.
     pub(crate) async fn get_with_revision(
         &self,
         key: &str,
@@ -167,6 +169,33 @@ impl KvStore {
         }
     }
 
+    /// Put only while the stored entry still carries `expected`'s revision.
+    /// Returns the fresh revision on success and `None` on conflict — the
+    /// caller treats a conflict as "my snapshot is stale, discard and re-read".
+    pub(crate) async fn compare_and_put_revision(
+        &self,
+        key: &str,
+        expected: &Revision,
+        value: JsonValue,
+        collection: &str,
+    ) -> Result<Option<Revision>> {
+        if !value.is_object() {
+            return Err(KvError::NotAnObject(format!(
+                "collection={collection}, key={key}"
+            )));
+        }
+        let cas = self.cas()?;
+        let okv_value = codec::json_to_value(value)?;
+        match cas
+            .compare_and_swap(key, Some(expected), okv_value, Some(collection), None)
+            .await
+            .map_err(map_openkeyv_err)?
+        {
+            CompareAndSwapResult::Applied { revision } => Ok(Some(revision)),
+            CompareAndSwapResult::Conflict { .. } => Ok(None),
+        }
+    }
+
     pub(crate) async fn delete(&self, key: &str, collection: &str) -> Result<()> {
         self.handle
             .base
@@ -192,6 +221,27 @@ impl KvStore {
         {
             CompareAndDeleteResult::Deleted => Ok(Some(codec::value_to_json(revisioned.value)?)),
             CompareAndDeleteResult::Conflict { .. } => Ok(None),
+        }
+    }
+
+    /// Delete only while the stored entry still carries `expected`'s
+    /// revision. `Ok(true)` = deleted under that revision; `Ok(false)` =
+    /// another writer touched the key first (conflict), and the caller's
+    /// snapshot is stale.
+    pub(crate) async fn compare_and_delete_revision(
+        &self,
+        key: &str,
+        expected: &Revision,
+        collection: &str,
+    ) -> Result<bool> {
+        let cas = self.cas()?;
+        match cas
+            .compare_and_delete(key, expected, Some(collection))
+            .await
+            .map_err(map_openkeyv_err)?
+        {
+            CompareAndDeleteResult::Deleted => Ok(true),
+            CompareAndDeleteResult::Conflict { .. } => Ok(false),
         }
     }
 

@@ -442,7 +442,13 @@ impl From<crate::auth::AuthError> for Error {
 
 impl From<crate::config::ConfigError> for Error {
     fn from(error: crate::config::ConfigError) -> Self {
-        Self::new(FailureCode::ConfigInvalid, error.to_string()).with_source(error)
+        // File I/O is environmental (full disk, revoked permission): it can
+        // recover, so it must not read as "your config is invalid".
+        let code = match &error {
+            crate::config::ConfigError::Io(_) => FailureCode::Internal,
+            _ => FailureCode::ConfigInvalid,
+        };
+        Self::new(code, error.to_string()).with_source(error)
     }
 }
 
