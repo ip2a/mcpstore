@@ -8640,9 +8640,29 @@ async fn failure_record_replay_survives_a_persistent_write_outage_beyond_the_old
 /// commit fault for one namespace hits only that store's same-named twin —
 /// the bystander instance in the faulted store and the same-named twin in
 /// the other store connect concurrently and unaffected.
-#[tokio::test]
+#[test]
 #[cfg(unix)]
-async fn connect_fault_isolation_is_scoped_to_one_store_and_instance() {
+fn connect_fault_isolation_is_scoped_to_one_store_and_instance() {
+    // The triple concurrent connect joins three full store->rmcp poll
+    // chains in one future; libtest threads run on the 2MB default and the
+    // chain overflows on CI Linux (role_tests hit the same wall — same
+    // headroom the daemon runtime grants itself).
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(connect_fault_isolation_is_scoped_to_one_store_and_instance_case())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(unix)]
+async fn connect_fault_isolation_is_scoped_to_one_store_and_instance_case() {
     let fixture_dir =
         std::env::temp_dir().join(format!("mcpstore-fault-scope-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&fixture_dir).unwrap();
@@ -8739,9 +8759,28 @@ async fn connect_fault_isolation_is_scoped_to_one_store_and_instance() {
 /// namespace. A fault armed on store one must not reach store two's
 /// same-named instance — the injection scope is the manager identity, not
 /// the namespace string both stores carry.
-#[tokio::test]
+#[test]
 #[cfg(unix)]
-async fn same_namespace_independent_stores_do_not_share_faults() {
+fn same_namespace_independent_stores_do_not_share_faults() {
+    // Two concurrent full store->rmcp poll chains in one future; libtest
+    // threads run on the 2MB default and the chain overflows on CI Linux
+    // (same headroom the daemon runtime grants itself).
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(same_namespace_independent_stores_do_not_share_faults_case())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(unix)]
+async fn same_namespace_independent_stores_do_not_share_faults_case() {
     let fixture_dir =
         std::env::temp_dir().join(format!("mcpstore-fault-same-ns-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&fixture_dir).unwrap();
@@ -10209,8 +10248,26 @@ async fn always_policy_keeps_scheduling_reconnect_attempts() {
     std::fs::remove_file(path).ok();
 }
 
-#[tokio::test]
-async fn concurrent_recovery_shares_one_successful_spawn() {
+#[test]
+fn concurrent_recovery_shares_one_successful_spawn() {
+    // Two concurrent full store->rmcp poll chains in one future; libtest
+    // threads run on the 2MB default and the chain overflows on CI Linux
+    // (same headroom the daemon runtime grants itself).
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(concurrent_recovery_shares_one_successful_spawn_case())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn concurrent_recovery_shares_one_successful_spawn_case() {
     let path = temp_config_path();
     let store = MCPStore::setup_with_options(StoreOptions {
         config_path: Some(path.clone()),
