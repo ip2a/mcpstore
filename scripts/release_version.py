@@ -9,7 +9,8 @@ SDK domain: canonical = [workspace.package] version in the root Cargo.toml.
 App domain: canonical = literal version in satellite/cli/Cargo.toml.
     Files: satellite/cli (Cargo.toml + Cargo.lock), satellite/desktop/tauri
     (Cargo.toml + tauri.conf.json + Cargo.lock), satellite/web/package.json,
-    satellite/npm packages.
+    satellite/npm packages, release/desktop-notes.json (version field only;
+    the zh/en content is written by hand per release).
     Tags: vX.Y.Z / vX.Y.Z-rc.N.
 
 Cross-domain contract (enforced by app and all verification, maintained by
@@ -97,9 +98,9 @@ def _read_json_version(path: Path) -> str:
     return version
 
 
-def _write_json_file(path: Path, data: dict) -> bool:
+def _write_json_file(path: Path, data: dict, ensure_ascii: bool = True) -> bool:
     original = path.read_text(encoding="utf-8")
-    updated = json.dumps(data, indent=2, ensure_ascii=True) + "\n"
+    updated = json.dumps(data, indent=2, ensure_ascii=ensure_ascii) + "\n"
     if updated == original:
         return False
     path.write_text(updated, encoding="utf-8")
@@ -278,6 +279,22 @@ def sync_app(version: str) -> list[str]:
         if _write_json_file(path, data):
             changed.append(str(path.relative_to(ROOT)))
 
+    # The desktop updater notes carry the App version too (release-build
+    # validates notes.version against the stable tag). Sync the field so it
+    # can never drift behind the tag; the zh/en content stays hand-written.
+    notes_path = ROOT / "release" / "desktop-notes.json"
+    if not notes_path.exists():
+        raise SystemExit(
+            "[error] release/desktop-notes.json is missing; it ships with every App release"
+        )
+    notes_data = json.loads(notes_path.read_text(encoding="utf-8"))
+    if notes_data.get("version") != version:
+        notes_data["version"] = version
+        # Notes carry hand-written zh/en content: keep it unescaped so the
+        # sync touches only the version line, never mangles the text.
+        if _write_json_file(notes_path, notes_data, ensure_ascii=False):
+            changed.append(str(notes_path.relative_to(ROOT)))
+
     # npm lock mirrors of the web package version (root + packages[""]).
     web_lock_path = ROOT / "satellite" / "web" / "package-lock.json"
     web_lock = json.loads(web_lock_path.read_text(encoding="utf-8"))
@@ -357,6 +374,38 @@ def verify_app() -> str:
             "[error] Satellite SDK lock blocks are stale; "
             "run scripts/sync_version.py sdk <version> to re-lock against the current SDK"
         )
+
+    notes_path = ROOT / "release" / "desktop-notes.json"
+    try:
+        notes_data = json.loads(notes_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise SystemExit(
+            "[error] release/desktop-notes.json is missing; desktop builds validate it against the stable tag"
+        )
+    if not isinstance(notes_data, dict) or set(notes_data) != {"version", "zh", "en"}:
+        raise SystemExit("[error] Desktop notes must contain exactly version, zh, and en")
+    if notes_data["version"] != app:
+        raise SystemExit(
+            f"[error] Desktop notes version {notes_data['version']!r} != App version {app} "
+            "(run scripts/sync_version.py app <version>, then write this release's zh/en lines)"
+        )
+    for language, entries in notes_data.items():
+        if language == "version":
+            continue
+        if not isinstance(entries, list) or not 1 <= len(entries) <= 5:
+            raise SystemExit(f"[error] {language} release notes must contain 1-5 entries")
+        for entry in entries:
+            if (
+                not isinstance(entry, str)
+                or not entry.strip()
+                or entry != entry.strip()
+                or len(entry) > 140
+                or "\n" in entry
+                or "\r" in entry
+            ):
+                raise SystemExit(
+                    f"[error] Invalid {language} release note: expected one non-empty plain-text line of at most 140 characters"
+                )
     return app
 
 

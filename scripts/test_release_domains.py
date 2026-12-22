@@ -160,6 +160,13 @@ NPM_MAIN = {
 
 NPM_BIN = {"name": BIN_PKG, "version": BASE_APP}
 
+# zh text is data, not code: exercises the non-ASCII notes path.
+DESKTOP_NOTES = {
+    "version": BASE_APP,
+    "zh": ["修复桌面更新器检查节奏。", "英文词条保持原样不翻译。"],
+    "en": ["Fix the desktop updater check cadence.", "English entries stay as written."],
+}
+
 PLATFORMS = f"""\
 [meta]
 binary_name = "mcpstore"
@@ -209,6 +216,7 @@ def make_fixture(tmp: Path, bin_pkg_name: str = BIN_PKG) -> Path:
     _write(root, "satellite/npm/packages/mcpstore/package.json", main_pkg)
     _write(root, "satellite/npm/packages/mcpstore-bin-test-x64/package.json", {"name": bin_pkg_name, "version": BASE_APP})
     _write(root, "satellite/platforms.toml", PLATFORMS)
+    _write(root, "release/desktop-notes.json", DESKTOP_NOTES)
     for name in VENDORED_NOTICES:
         _write(root, f"{VENDORED}/{name}", f"vendored {name}\n")
     fixture_scripts = root / "scripts"
@@ -315,7 +323,8 @@ def app_version_files(root: Path, version: str = BASE_APP) -> list[str]:
     main_pkg = json.loads((root / "satellite/npm/packages/mcpstore/package.json").read_text(encoding="utf-8"))
     bin_pkg = json.loads((root / "satellite/npm/packages/mcpstore-bin-test-x64/package.json").read_text(encoding="utf-8"))
     web_lock = json.loads((root / "satellite/web/package-lock.json").read_text(encoding="utf-8"))
-    assert conf["version"] == web["version"] == main_pkg["version"] == bin_pkg["version"] == version
+    notes = json.loads((root / "release/desktop-notes.json").read_text(encoding="utf-8"))
+    assert conf["version"] == web["version"] == main_pkg["version"] == bin_pkg["version"] == notes["version"] == version
     assert web_lock["version"] == web_lock["packages"][""]["version"] == version
     assert web_lock["packages"]["some-dep"]["version"] == "1.0.0"
     assert all(v == version for v in main_pkg["optionalDependencies"].values())
@@ -404,6 +413,58 @@ def test_divergent_major_minor_patch(tmp: Path) -> None:
     # Idempotent: re-running each sync changes nothing.
     assert rv.sync_sdk("2.3.2") == []
     assert rv.sync_app("4.5.6") == []
+
+
+def test_desktop_notes_gate(tmp: Path) -> None:
+    """sync_app carries notes.version; verify_app rejects stale or malformed
+    notes so a tag-triggered desktop build can never hit the notes mismatch
+    that burned v2.3.5."""
+    root = make_fixture(tmp)
+    rv = load_module(root, "release_version")
+    notes_path = root / "release/desktop-notes.json"
+
+    changed = rv.sync_app("5.0.0")
+    assert any(entry == "release/desktop-notes.json" for entry in changed)
+    notes = json.loads(notes_path.read_text(encoding="utf-8"))
+    assert notes["version"] == "5.0.0"
+    # Hand-written zh content survives unescaped (no \uXXXX mangling).
+    assert notes["zh"] == DESKTOP_NOTES["zh"]
+    assert "修复桌面更新器" in notes_path.read_text(encoding="utf-8")
+    assert rv.verify_app() == "5.0.0"
+    # Idempotent: a second sync is a no-op.
+    assert rv.sync_app("5.0.0") == []
+
+    def set_notes(data) -> None:
+        notes_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    baseline = dict(DESKTOP_NOTES, version="5.0.0")
+
+    # Stale version (the v2.3.5 burn): loud, actionable error.
+    set_notes(dict(baseline, version=BASE_APP))
+    expect_exit(rv.verify_app, "Desktop notes version", f"!= App version 5.0.0", "sync_version.py app")
+    expect_exit(lambda: rv.verify_release_metadata("all"), "Desktop notes version")
+
+    set_notes(dict(baseline, extra="x"))
+    expect_exit(rv.verify_app, "exactly version, zh, and en")
+    set_notes({"version": "5.0.0", "zh": baseline["zh"]})
+    expect_exit(rv.verify_app, "exactly version, zh, and en")
+    set_notes(dict(baseline, zh=[]))
+    expect_exit(rv.verify_app, "must contain 1-5 entries")
+    set_notes(dict(baseline, zh=[f"x" * 141]))
+    expect_exit(rv.verify_app, "at most 140 characters")
+    set_notes(dict(baseline, zh=[" padded "]))
+    expect_exit(rv.verify_app, "plain-text line")
+    set_notes(dict(baseline, zh=["two\nlines"]))
+    expect_exit(rv.verify_app, "plain-text line")
+    set_notes(dict(baseline, zh=["ok", None]))
+    expect_exit(rv.verify_app, "plain-text line")
+
+    # Missing file fails both sync and verify.
+    notes_path.unlink()
+    expect_exit(lambda: rv.sync_app("5.0.0"), "desktop-notes.json is missing")
+    expect_exit(rv.verify_app, "desktop-notes.json is missing")
+    set_notes(baseline)
+    assert rv.verify_app() == "5.0.0"
 
 
 def test_sync_sdk_repairs_hand_broken_contract(tmp: Path) -> None:
@@ -643,6 +704,7 @@ TESTS = [
     test_sync_sdk_major_divergence,
     test_sync_app_only_touches_app_domain,
     test_divergent_major_minor_patch,
+    test_desktop_notes_gate,
     test_sync_sdk_repairs_hand_broken_contract,
     test_invalid_version_rejected,
     test_missing_lock_block_clean_error,
