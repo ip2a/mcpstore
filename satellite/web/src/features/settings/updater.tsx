@@ -65,6 +65,7 @@ export function ResetWindowSizeButton() {
         data-icon="inline-start"
         className={pending ? "animate-spin" : undefined}
       />
+      {t("reset")}
     </Button>
   )
 }
