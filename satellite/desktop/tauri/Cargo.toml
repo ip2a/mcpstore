@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 mcpstore-cli = { path = "../../cli" }
 anyhow = "1.0"
-dirs = "6.0"
+dirs = "7.0"
 reqwest = { version = "0.12", features = ["json"] }
 sys-locale = "0.3"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
