@@ -70,24 +70,29 @@ mcpstore web
 
 ## 桌面应用（Beta）
 
-[下载桌面应用](https://github.com/ip2a/mcpstore/releases/latest)（macOS、Windows、Linux）
 
-mcpstore 独立管理 MCP 服务的启动与重启。你可以把资源占用较高的服务部署在工作站上，关掉笔记本上的 Agent，服务仍能继续运行。
+把 MCP 服务交给 mcpstore 管理，关掉 Agent，服务也能继续运行。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/service-config-options.png" width="100%" alt="MCP 服务的启动策略与重启策略">
+  <img src="https://github.com/user-attachments/assets/13244b6f-e2e8-49bd-8e66-cb8631f7af5a" width="100%" alt="mcpstore 首页仪表盘，展示调用趋势与活跃时段">
 </p>
 
-服务只需配置一次，就能按用途分到不同的作用域。
+服务只需配置一次，就能按 Agent 或工作场景分配到不同的作用域。比如，Codex 和开发环境共用 Context7，前者还接入了 Cloudflare Docs，后者则接入了 Git。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/scope-detail.png" width="100%" alt="作用域详情与已分配的 MCP 服务">
+  <img src="https://github.com/user-attachments/assets/c54b60a1-1538-4288-a119-99ce95d3eb48" width="100%" alt="切换 Codex 和 Development 作用域，对比两组服务">
 </p>
 
-无需改动上游服务，就能隐藏不需要的工具，改写工具名称、描述和参数说明。
+无需改动上游服务，就能隐藏工具、修改工具名称和参数说明，还能把团队约定写进工具描述，比如「未指定时区时，使用伦敦时间」。
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/tool-edit-editing.png" width="100%" alt="Apifox 的 deleteMethod 工具说明编辑入口与参数列表">
+  <img src="https://github.com/user-attachments/assets/52d24bea-6471-4b78-85dc-e8af9584b5e7" width="100%" alt="编辑并保存 get_current_time 的工具描述，提示 Agent 在未指定时区时使用 Europe/London">
+</p>
+
+工具改名后，网关会把 Agent 调用的新名称映射回上游的原名。打开调用记录，就能看到两个名称、执行结果和响应耗时。
+
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/83930657-c1e6-4b29-86ff-0cd211284715" width="100%" alt="查看 Claude 作用域的时间工具说明，以及 Codex 作用域中 find_library 到 resolve-library-id 的名称映射">
 </p>
 
 通过 [mcpfs](docs/mcpstore-fs.md)，工具变成可执行脚本，资源变成文件。Agent 可以用 Shell 管道串联工具，让中间结果直接在命令间传递，只把需要的数据带回上下文。

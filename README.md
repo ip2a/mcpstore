@@ -9,7 +9,7 @@
 <h1 align="center">mcpstore</h1>
 
 <p align="center">
-  <strong>MCP management built with Rust</strong><br>
+  <strong>MCP management, built with Rust</strong><br>
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@
 
 ## Why mcpstore
 
-mcpstore is built with Rust and independently manages the full lifecycle of MCP services, with support for cross-device deployment, scope-based grouping, and multi-Agent sharing. Without changing upstream services, you can finely control tool visibility and redefine tool names, descriptions, and parameter docs. Built-in mcpfs maps MCP tools and resources to executable scripts and files, enabling native Shell pipeline orchestration and workflow reuse while reducing model context overhead.
+mcpstore is built with Rust and independently manages the full lifecycle of MCP services. It supports cross-device deployment, scope-based grouping, and multi-agent sharing. Without changing upstream services, you can fine-tune tool visibility and redefine tool names, descriptions, and parameter docs. Built-in mcpfs maps MCP tools and resources to executable scripts and files, so you can compose native Shell pipelines and reuse workflows while reducing model context overhead.
 
 ## Quick Start
 
@@ -47,7 +47,7 @@ or
 curl -fsSL https://raw.githubusercontent.com/ip2a/mcpstore/main/install.sh | bash
 ```
 
-Prefer code integration? → [Use via SDK](#sdk-usage)
+Prefer code integration? → [Use the SDK](#sdk-usage)
 
 
 
@@ -55,7 +55,7 @@ Prefer code integration? → [Use via SDK](#sdk-usage)
 
 Manage MCP services and runtime state from the CLI.
 
-Add, connect, restart, or remove a service:
+Add, connect, restart, or remove services:
 
 ```bash
 mcpstore add wiki https://example.com/mcp
@@ -70,36 +70,41 @@ mcpstore web
 
 ## Desktop App (Beta)
 
-[Download the desktop app](https://github.com/ip2a/mcpstore/releases/latest) (macOS, Windows, Linux)
 
-mcpstore independently manages starting and restarting MCP services. You can deploy resource-heavy services on a workstation; even if you close the Agent on your laptop, the services keep running.
+Hand MCP services over to mcpstore. Even after you quit the Agent, the services keep running.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/service-config-options.png" width="100%" alt="MCP service start and restart policies">
+  <img src="https://github.com/user-attachments/assets/13244b6f-e2e8-49bd-8e66-cb8631f7af5a" width="100%" alt="mcpstore home dashboard showing call trends and active hours">
 </p>
 
-Configure a service once, then assign it to different scopes by use case.
+Configure a service once, then assign it to different scopes by Agent or work context. For example, Codex and a development environment both share Context7; Codex also gets Cloudflare Docs, while Development gets Git.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/scope-detail.png" width="100%" alt="Scope details and assigned MCP services">
+  <img src="https://github.com/user-attachments/assets/c54b60a1-1538-4288-a119-99ce95d3eb48" width="100%" alt="Switch between Codex and Development scopes to compare two service sets">
 </p>
 
-Without changing upstream services, hide tools you do not need and rewrite tool names, descriptions, and parameter docs.
+Without changing upstream services, you can hide tools, rename them, edit parameter docs, and put team conventions into tool descriptions—for example, “when no timezone is specified, use London time.”
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/tool-edit-editing.png" width="100%" alt="Apifox deleteMethod tool description editor and parameter list">
+  <img src="https://github.com/user-attachments/assets/52d24bea-6471-4b78-85dc-e8af9584b5e7" width="100%" alt="Edit and save the get_current_time tool description, telling the Agent to use Europe/London when no timezone is specified">
 </p>
 
-With [mcpfs](docs/mcpstore-fs.md), tools become executable scripts and resources become files. Agents can chain tools with Shell pipelines so intermediate results pass between commands, bringing only the needed data back into context.
+After a rename, the gateway maps the new name the Agent calls back to the upstream original. Open call history to see both names, the result, and response latency.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/mcpfs-published-directory.png" width="100%" alt="mcpfs-published scope directory and resource files">
+  <img src="https://github.com/user-attachments/assets/83930657-c1e6-4b29-86ff-0cd211284715" width="100%" alt="View the time tool description in the Claude scope, and the find_library to resolve-library-id name mapping in the Codex scope">
+</p>
+
+With [mcpfs](docs/mcpstore-fs.md), tools become executable scripts and resources become files. Agents can chain tools with Shell pipelines so intermediate results pass between commands, and only the data you need returns to the context.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/mcpfs-published-directory.png" width="100%" alt="mcpfs published scope directory and resource files">
 </p>
 
 
 ## SDK Usage
 
-Integrate mcpstore into your application via the Python SDK or Rust Lib.
+Integrate mcpstore into your app with the Python SDK or the Rust library.
 
 <details>
 <summary><strong>Python</strong></summary>
@@ -110,9 +115,9 @@ Integrate mcpstore into your application via the Python SDK or Rust Lib.
 pip install mcpstore
 ```
 
-### Quick Start
+### Quick start
 
-Initialize a `store`:
+Initialize `store`:
 
 ```python
 from mcpstore import MCPStore
@@ -169,7 +174,7 @@ print(events)
 
 #### Group by Agent
 
-Use `for_agent(agent_id)` to create an independent scope per Agent:
+Use `for_agent(agent_id)` to create an independent scope for each Agent:
 
 ```python
 store.for_agent("agent1").add_service({
@@ -181,6 +186,7 @@ store.for_agent("agent2").add_service({
     "name": "github",
     "command": "npx",
     "args": ["-y", "@modelcontextprotocol/server-github"]
+    },
 })
 
 agent1_tools = store.for_agent("agent1").list_tools()
@@ -198,7 +204,7 @@ agent2_tools = store.for_agent("agent2").list_tools()
 cargo add mcpstore
 ```
 
-### Quick Start
+### Quick start
 
 ```rust
 use std::time::Duration;
