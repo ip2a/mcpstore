@@ -488,22 +488,14 @@ export function SettingsView() {
                     </div>
                     <DesktopUpdateSettings />
                   </div>
+                  <div className="flex flex-col gap-2">
+                    <div className="px-0.5">
+                      <h3 className="text-sm font-medium text-foreground">{t("aboutLinks")}</h3>
+                    </div>
+                    <AboutSocialLinks />
+                  </div>
                 </section>
               </ScrollPane>
-              <div className="relative z-10 flex shrink-0 flex-col items-center gap-2 px-4 pb-3 pt-1">
-                <p className="text-sm text-muted-foreground">
-                  {t("poweredBy")}{" "}
-                  <a
-                    href="https://crates.io/crates/mcpstore"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="font-medium text-blue-600 hover:underline dark:text-blue-400"
-                  >
-                    mcpstore
-                  </a>
-                </p>
-                <AboutSocialLinks />
-              </div>
             </TabsContent>
           </Tabs>
         ) : (
@@ -821,7 +813,8 @@ const ABOUT_SOCIAL_LINKS = [
   {
     id: "github",
     href: "https://github.com/ip2a/mcpstore",
-    label: "github.com/ip2a/mcpstore",
+    name: "GitHub",
+    detail: "github.com/ip2a/mcpstore",
     icon: (
       <svg
         viewBox="0 0 24 24"
@@ -835,7 +828,8 @@ const ABOUT_SOCIAL_LINKS = [
   {
     id: "rust",
     href: "https://crates.io/crates/mcpstore",
-    label: "crates.io/crates/mcpstore",
+    name: "crates.io",
+    detail: "crates.io/crates/mcpstore",
     icon: (
       <svg viewBox="0 0 24 24" aria-hidden="true" className="size-6 shrink-0 fill-[#dea584]">
         <path d="M12.9 2.1 21 6.7v10.6l-8.1 4.6L4.8 17.3V6.7l8.1-4.6zm0 1.8L6.6 7.5v8.8l6.3 3.6 6.3-3.6V7.5l-6.3-3.6zm0 2.3 3.9 2.2v1.3l-3.9 2.2-3.9-2.2V8.4l3.9-2.2zm-3.2 4.4 3.2 1.8v3.6l-3.2-1.8v-3.6zm6.4 0v3.6l3.2 1.8v-3.6l-3.2-1.8z" />
@@ -845,7 +839,8 @@ const ABOUT_SOCIAL_LINKS = [
   {
     id: "python",
     href: "https://pypi.org/project/mcpstore/",
-    label: "pypi.org/project/mcpstore",
+    name: "PyPI",
+    detail: "pypi.org/project/mcpstore",
     icon: (
       <svg viewBox="0 0 24 24" aria-hidden="true" className="size-6 shrink-0 fill-[#3776ab]">
         <path d="M12 0C5.83 0 5.39.22 5.39 5.02v1.84h6.73v.55H3.52C1.03 7.41 0 8.84 0 12.02c0 3.26 1.1 4.63 3.93 4.63h2.25V14.4c0-2.61 2.25-4.89 4.89-4.89h5.94c2.17 0 3.93-1.8 3.93-3.97V5.02C20.94.2 19.77 0 12 0zm-3.3 2.18c.68 0 1.23.55 1.23 1.23S9.38 4.64 8.7 4.64s-1.23-.55-1.23-1.23.55-1.23 1.23-1.23zM20.07 7.97v2.11c0 2.72-2.31 5.05-5.05 5.05H9.08c-2.17 0-3.93 1.85-3.93 4.02v2.83C5.15 23.8 6.72 24 12 24c6.2 0 6.61-.23 6.61-5.02v-1.84h-6.67v-.55h8.54c2.49 0 3.52-1.37 3.52-4.55 0-3.26-1.1-4.63-3.93-4.63zm-3.34 12.54c.68 0 1.23.55 1.23 1.23s-.55 1.23-1.23 1.23-1.23-.55-1.23-1.23.55-1.23 1.23-1.23z" />
@@ -855,7 +850,8 @@ const ABOUT_SOCIAL_LINKS = [
   {
     id: "npm",
     href: "https://www.npmjs.com/package/@ip2a/mcpstore",
-    label: "@ip2a/mcpstore",
+    name: "npm",
+    detail: "@ip2a/mcpstore",
     icon: (
       <svg viewBox="0 0 24 24" aria-hidden="true" className="size-6 shrink-0 fill-[#cb3837]">
         <path d="M0 7.334v8h6.666v1.332H12v-1.332h12v-8zm6.666 6.664H5.334v-4H3.999v4H1.335V8.667h5.331zm4 0v1.336H8.001V8.667h5.334v5.331zm12 0h-1.33v-4h-1.336v4h-1.335v-4h-1.33v4h-2.671V8.667h8.002zM10.665 10H12v2.667h-1.335z" />
@@ -866,23 +862,24 @@ const ABOUT_SOCIAL_LINKS = [
 
 function AboutSocialLinks() {
   return (
-    <div className="flex items-center justify-center gap-1.5">
+    <nav className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/60 bg-card">
       {ABOUT_SOCIAL_LINKS.map((link) => (
         <a
           key={link.id}
           href={link.href}
           target="_blank"
           rel="noreferrer"
-          title={link.label}
-          className="group flex h-12 w-12 items-center justify-center overflow-hidden rounded-[10px] bg-transparent text-foreground transition-all duration-300 hover:w-[18rem] hover:rounded-md"
+          className="flex items-center gap-4 px-4 py-4 transition-colors hover:bg-muted/40"
         >
           {link.icon}
-          <span className="ml-0 w-0 overflow-hidden text-center text-sm font-medium whitespace-nowrap opacity-0 transition-all duration-300 group-hover:ml-1.5 group-hover:w-48 group-hover:opacity-100">
-            {link.label}
-          </span>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-sm font-semibold text-foreground">{link.name}</div>
+            <p className="mt-1 truncate text-xs text-muted-foreground">{link.detail}</p>
+          </div>
+          <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" />
         </a>
       ))}
-    </div>
+    </nav>
   )
 }
 

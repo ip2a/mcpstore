@@ -168,15 +168,6 @@ export function updateDownloadPercent(snapshot: UpdateSnapshot): number | null {
   return Math.min(100, Math.round((snapshot.received / snapshot.total) * 100))
 }
 
-export function shouldShowSidebarUpdate(snapshot: UpdateSnapshot | null): boolean {
-  if (!snapshot) return false
-  if (snapshot.phase === "downloading" || snapshot.phase === "installing") return true
-  if (snapshot.error === "incomplete") return true
-  if (snapshot.dismissedVersion && snapshot.dismissedVersion === snapshot.release?.version)
-    return false
-  return snapshot.phase === "available" || snapshot.phase === "ready" || snapshot.phase === "failed"
-}
-
 export function DesktopUpdateProvider({ children }: { children: ReactNode }) {
   const [snapshot, setSnapshot] = useState<UpdateSnapshot | null>(null)
   const [unavailable, setUnavailable] = useState(false)

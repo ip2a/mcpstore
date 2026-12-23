@@ -3,6 +3,7 @@
 export const dictionaries = {
   en: {
     "about": "About",
+    "aboutLinks": "Links",
     "aboutMcpstore": "About mcpstore",
     "access": "Access",
     "actions": " Actions ",
@@ -1154,7 +1155,6 @@ export const dictionaries = {
     "pluginsTabNotInstalled": "Not Installed",
     "policySaved": "Policy saved.",
     "port": "Port",
-    "poweredBy": "Powered by",
     "preview": "Preview",
     "previewAndProfile": "Config preview and profile",
     "previousInstallTarget": "Previous installation target",
@@ -1498,6 +1498,7 @@ export const dictionaries = {
   },
   zh: {
     "about": "关于",
+    "aboutLinks": "链接",
     "aboutMcpstore": "关于 mcpstore",
     "access": "访问",
     "actions": " 操作 ",
@@ -2649,7 +2650,6 @@ export const dictionaries = {
     "pluginsTabNotInstalled": "未安装",
     "policySaved": "策略已保存。",
     "port": "端口",
-    "poweredBy": "Powered by",
     "preview": "预览",
     "previewAndProfile": "配置预览与档案",
     "previousInstallTarget": "上次安装目标",

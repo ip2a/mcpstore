@@ -7,15 +7,9 @@ import {
   type CSSProperties,
   type SVGProps,
 } from "react"
-import { CircleAlertIcon, DownloadIcon, RotateCwIcon } from "lucide-react"
 
 import { type AppView, useNavSections } from "@/app/app-view"
 import { MarkIcon } from "@/components/shared/mark-icon"
-import {
-  shouldShowSidebarUpdate,
-  updateStatusText,
-  useDesktopUpdate,
-} from "@/features/settings/desktop-update"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 
@@ -169,7 +163,6 @@ export function AppSidebar({
   view: AppView
 }) {
   const { t } = useI18n()
-  const { snapshot, setDetailsOpen } = useDesktopUpdate()
   const sections = useNavSections()
   const itemRefs = useRef(new Map<string, HTMLButtonElement>())
   const [fluidTip, setFluidTip] = useState<FluidTip | null>(null)
@@ -180,14 +173,6 @@ export function AppSidebar({
   const mode = modeForWidth(width)
   const rail = mode === "rail"
   const showLabel = !rail && width >= SIDEBAR_LABEL_MIN_PX
-  const updateLabel =
-    snapshot && shouldShowSidebarUpdate(snapshot) ? updateStatusText(snapshot, t) : null
-  const UpdateIcon =
-    snapshot?.phase === "failed" || snapshot?.error === "incomplete"
-      ? CircleAlertIcon
-      : snapshot?.phase === "available"
-        ? DownloadIcon
-        : RotateCwIcon
 
   useEffect(() => {
     if (!rail) {
@@ -264,23 +249,6 @@ export function AppSidebar({
         ))}
       </nav>
       <div className="flex shrink-0 flex-col border-t border-border/40">
-        {updateLabel ? (
-          <div className={cn("p-2", rail && "p-1.5")}>
-            <SidebarItem
-              active={false}
-              ariaLabel={updateLabel}
-              icon={UpdateIcon}
-              label={updateLabel}
-              mode={mode}
-              onSelect={() => setDetailsOpen(true)}
-              buttonRef={(node) => {
-                if (node) itemRefs.current.set("desktop-update", node)
-                else itemRefs.current.delete("desktop-update")
-              }}
-              onHoverChange={(hovered) => showTipFor("desktop-update", updateLabel, hovered)}
-            />
-          </div>
-        ) : null}
         <div className="flex h-14 items-center justify-center overflow-hidden">
           <MarkIcon
             className={cn(

@@ -10,7 +10,6 @@ const jiti = createJiti(pathToFileURL(`${WEB}/package.json`).href, {
 })
 const {
   canCancelDownload,
-  shouldShowSidebarUpdate,
   updateDownloadPercent,
   updateFailureFromUnknown,
   updatePrimaryAction,
@@ -80,15 +79,6 @@ assert.equal(canCancelDownload(snapshot("installing")), false)
 assert.equal(updateDownloadPercent(snapshot("downloading")), null)
 assert.equal(updateDownloadPercent(snapshot("downloading", { received: 50, total: 200 })), 25)
 assert.equal(updateDownloadPercent(snapshot("downloading", { received: 500, total: 200 })), 100)
-
-assert.equal(shouldShowSidebarUpdate(snapshot("available")), true)
-assert.equal(shouldShowSidebarUpdate(snapshot("available", { dismissedVersion: "2.4.0" })), false)
-assert.equal(shouldShowSidebarUpdate(snapshot("available", { dismissedVersion: "2.3.9" })), true)
-assert.equal(shouldShowSidebarUpdate(snapshot("downloading", { dismissedVersion: "2.4.0" })), true)
-assert.equal(
-  shouldShowSidebarUpdate(snapshot("failed", { release: null, error: "incomplete" })),
-  true,
-)
 
 assert.equal(updateFailureFromUnknown("INCOMPLETE"), "incomplete")
 assert.equal(updateFailureFromUnknown('"mismatch"'), "mismatch")

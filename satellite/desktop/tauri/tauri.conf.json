@@ -20,6 +20,7 @@
       "deb",
       "appimage"
     ],
+    "copyright": "Copyright © 2026 ip2a",
     "externalBin": [
       "binaries/mcpstore"
     ],
