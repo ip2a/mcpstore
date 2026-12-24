@@ -3,7 +3,10 @@
 </h4>
 
 <p align="center">
-  <img src="docs/assets/images/logo.png" width="128" alt="mcpstore logo">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/brand/mark-dark.svg">
+    <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/brand/mark.svg" width="128" height="128" alt="mcpstore logo">
+  </picture>
 </p>
 
 <h1 align="center">mcpstore</h1>
@@ -74,25 +77,25 @@ mcpstore web
 Hand MCP services over to mcpstore. Even after you quit the Agent, the services keep running.
 
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/13244b6f-e2e8-49bd-8e66-cb8631f7af5a" width="100%" alt="mcpstore home dashboard showing call trends and active hours">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/home-app.png" width="100%" alt="mcpstore home dashboard showing call trends and active hours">
 </p>
 
 Configure a service once, then assign it to different scopes by Agent or work context. For example, Codex and a development environment both share Context7; Codex also gets Cloudflare Docs, while Development gets Git.
 
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/c54b60a1-1538-4288-a119-99ce95d3eb48" width="100%" alt="Switch between Codex and Development scopes to compare two service sets">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/demo/scope-sharing.gif" width="100%" alt="Switch between Codex and Development scopes to compare two service sets">
 </p>
 
 Without changing upstream services, you can hide tools, rename them, edit parameter docs, and put team conventions into tool descriptions—for example, “when no timezone is specified, use London time.”
 
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/52d24bea-6471-4b78-85dc-e8af9584b5e7" width="100%" alt="Edit and save the get_current_time tool description, telling the Agent to use Europe/London when no timezone is specified">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/demo/tool-edit.gif" width="100%" alt="Edit and save the get_current_time tool description, telling the Agent to use Europe/London when no timezone is specified">
 </p>
 
 After a rename, the gateway maps the new name the Agent calls back to the upstream original. Open call history to see both names, the result, and response latency.
 
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/83930657-c1e6-4b29-86ff-0cd211284715" width="100%" alt="View the time tool description in the Claude scope, and the find_library to resolve-library-id name mapping in the Codex scope">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/demo/gateway-calls.gif" width="100%" alt="View the time tool description in the Claude scope, and the find_library to resolve-library-id name mapping in the Codex scope">
 </p>
 
 With [mcpfs](docs/mcpstore-fs.md), tools become executable scripts and resources become files. Agents can chain tools with Shell pipelines so intermediate results pass between commands, and only the data you need returns to the context.
