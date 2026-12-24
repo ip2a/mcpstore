@@ -25,6 +25,7 @@ import {
   ServiceCardDialog,
   type ServiceCardAsideTab,
 } from "@/features/services/service-card-dialog"
+import type { HistoryPanelFilter } from "@/features/history/history-view"
 import { ServicesFilterDialog } from "@/features/services/services-filter-dialog"
 import { useServicesList } from "@/features/services/use-services-list"
 import { usePagination, getPaginationInfo } from "@/hooks/use-pagination"
@@ -66,6 +67,8 @@ export function ServicesView(props: {
   onDelete: (service: ServiceInstance) => void
   onDisconnect: (service: ServiceInstance) => void
   onOpen: (service: ServiceInstance) => void
+  /** Jump to Traces → history pre-filtered (deep link from the usage pane). */
+  onOpenHistory?: (filter: HistoryPanelFilter) => void
   onRefresh: () => void
   onRestart: (service: ServiceInstance) => void
 }) {
@@ -191,6 +194,7 @@ export function ServicesView(props: {
                     onDisconnect={props.onDisconnect}
                     onOpen={props.onOpen}
                     onOpenCardConsumed={props.onOpenCardConsumed}
+                    onOpenHistory={props.onOpenHistory}
                     onRefresh={handleRefresh}
                     onRestart={props.onRestart}
                     openCardInstanceId={props.openCardInstanceId}
@@ -244,6 +248,7 @@ function ServicesScopeContent({
   onDisconnect,
   onOpen,
   onOpenCardConsumed,
+  onOpenHistory,
   onRefresh,
   onRestart,
   openCardInstanceId,
@@ -263,6 +268,7 @@ function ServicesScopeContent({
   onDisconnect: (service: ServiceInstance) => void
   onOpen: (service: ServiceInstance) => void
   onOpenCardConsumed?: () => void
+  onOpenHistory?: (filter: HistoryPanelFilter) => void
   onRefresh: () => void
   onRestart: (service: ServiceInstance) => void
   openCardInstanceId?: string
@@ -365,6 +371,7 @@ function ServicesScopeContent({
         onDelete={onDelete}
         onDisconnect={onDisconnect}
         onOpen={onOpen}
+        onOpenHistory={onOpenHistory}
         onRestart={onRestart}
         onUpdated={async () => {
           await onRefresh()

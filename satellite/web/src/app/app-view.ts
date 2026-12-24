@@ -43,6 +43,8 @@ export type AppView =
         | "kv"
         | "calls"
         | "projection"
+      /** Pre-applied request-history filter (deep link from the service usage pane). */
+      historyFilter?: { service?: string; tool?: string; success?: boolean }
     }
   | { name: "traceSession"; sessionId: string; face: "gateway" | "upstream" }
   | { name: "settings" }

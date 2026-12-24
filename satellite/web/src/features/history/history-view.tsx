@@ -42,6 +42,9 @@ import { getRequestHistory, type RequestRecord } from "@/lib/api"
 
 const PAGE_SIZES = [10, 20, 50] as const
 
+/** Server-side history filter, deep-linkable from the service usage pane. */
+export type HistoryPanelFilter = { service?: string; tool?: string; success?: boolean }
+
 function formatClock(ms: number): string {
   return new Date(ms).toLocaleTimeString(undefined, {
     hour: "2-digit",
@@ -52,7 +55,7 @@ function formatClock(ms: number): string {
 }
 
 /** Request-history table body for embedding (e.g. Traces tabs). */
-export function HistoryPanel() {
+export function HistoryPanel({ filter }: { filter?: HistoryPanelFilter } = {}) {
   const { t } = useI18n()
   const [pageSize, setPageSize] = useState<(typeof PAGE_SIZES)[number]>(20)
   const [page, setPage] = useState(0)
@@ -60,8 +63,8 @@ export function HistoryPanel() {
 
   const offset = page * pageSize
   const history = useQuery({
-    queryKey: queryKeys.gatewayHistoryPage(pageSize, offset),
-    queryFn: () => getRequestHistory({ limit: pageSize, offset }),
+    queryKey: [...queryKeys.gatewayHistoryPage(pageSize, offset), filter ?? null],
+    queryFn: () => getRequestHistory({ limit: pageSize, offset, ...filter }),
     refetchInterval: 15_000,
   })
 
@@ -120,6 +123,26 @@ export function HistoryPanel() {
 
   return (
     <>
+      {filter && Object.keys(filter).length > 0 ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-4 pt-3">
+          <span className="text-xs text-muted-foreground">{t("serviceUsageFiltered")}:</span>
+          {filter.service ? (
+            <Badge variant="outline" className="font-mono text-[10px]">
+              {filter.service}
+            </Badge>
+          ) : null}
+          {filter.tool ? (
+            <Badge variant="outline" className="font-mono text-[10px]">
+              {filter.tool}
+            </Badge>
+          ) : null}
+          {filter.success === false ? (
+            <Badge variant="destructive" className="text-[10px]">
+              ERR
+            </Badge>
+          ) : null}
+        </div>
+      ) : null}
       {total === 0 && !history.isLoading ? (
         <p className="px-4 py-3 text-sm text-muted-foreground">{t("gatewayHistoryEmpty")}</p>
       ) : (
@@ -337,7 +360,8 @@ function FormattedTarget({ text, tokens }: { text: string; tokens?: string[] | n
   )
 }
 
-function RequestDetailDialog({
+/** One request record's full detail (args/result/error); shared with the service usage pane. */
+export function RequestDetailDialog({
   record,
   onOpenChange,
 }: {

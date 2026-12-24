@@ -97,6 +97,33 @@ pub struct UsageSeriesPoint {
     pub max_ms: i64,
 }
 
+/// Per-tool usage inside one service, ranked by call count for the service
+/// card's usage pane. Only `kind = 'tool'` rows count.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ToolUsageRow {
+    pub tool: String,
+    pub calls: i64,
+    pub errors: i64,
+    pub avg_ms: f64,
+    pub max_ms: i64,
+    pub last_called_at_unix_ms: i64,
+}
+
+/// Usage stats for ONE service (optionally scope-qualified) over a time window.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ServiceUsageStats {
+    pub from_unix_ms: i64,
+    pub to_unix_ms: i64,
+    pub total_calls: i64,
+    pub total_errors: i64,
+    pub avg_ms: f64,
+    pub by_tool: Vec<ToolUsageRow>,
+    /// `(error_code, count)` over failed calls, most frequent first.
+    pub by_error_code: Vec<(String, i64)>,
+    pub by_caller: Vec<UsageSeriesPoint>,
+    pub by_hour: Vec<UsageTotals>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct UsageStats {
     pub from_unix_ms: i64,
@@ -943,6 +970,112 @@ impl TelemetryLog {
         })
     }
 
+    /// Usage stats for one service over the trailing `hours` window: per-tool
+    /// ranking, error-code distribution, callers, hourly timeline. Only
+    /// `kind = 'tool'` counts. `scope` is the recorded scope label (`"store"`
+    /// or `"agent:<id>"`); `None` aggregates across scopes.
+    pub fn service_stats(
+        &self,
+        service: &str,
+        scope: Option<&str>,
+        hours: u32,
+    ) -> rusqlite::Result<ServiceUsageStats> {
+        let conn = self.read_conn()?;
+        let to = now_ms();
+        let from = to - i64::from(hours.max(1)) * 3600 * 1000;
+        let mut where_sql = String::from("WHERE kind = 'tool' AND service_name = ?1");
+        let mut args: Vec<Value> = vec![Value::Text(service.to_string())];
+        if let Some(scope) = scope {
+            where_sql.push_str(&format!(" AND scope = ?{}", args.len() + 1));
+            args.push(Value::Text(scope.to_string()));
+        }
+        where_sql.push_str(&format!(" AND started_at_unix_ms >= ?{}", args.len() + 1));
+        args.push(Value::from(from));
+        let params = args.iter();
+
+        let (total_calls, total_errors, avg_ms): (i64, i64, f64) = conn.query_row(
+            &format!(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), 0), \
+                 COALESCE(AVG(duration_ms), 0) FROM requests {where_sql}"
+            ),
+            rusqlite::params_from_iter(params.clone()),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT COALESCE(tool, '') AS tool, COUNT(*), \
+             SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), AVG(duration_ms), MAX(duration_ms), \
+             MAX(started_at_unix_ms) \
+             FROM requests {where_sql} \
+             GROUP BY tool ORDER BY COUNT(*) DESC LIMIT 200"
+        ))?;
+        let by_tool = stmt
+            .query_map(rusqlite::params_from_iter(params.clone()), |row| {
+                Ok(ToolUsageRow {
+                    tool: row.get(0)?,
+                    calls: row.get(1)?,
+                    errors: row.get(2)?,
+                    avg_ms: row.get(3)?,
+                    max_ms: row.get(4)?,
+                    last_called_at_unix_ms: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT COALESCE(error_code, 'UNKNOWN'), COUNT(*) \
+             FROM requests {where_sql} AND success = 0 \
+             GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 20"
+        ))?;
+        let by_error_code = stmt
+            .query_map(rusqlite::params_from_iter(params.clone()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT 0, COALESCE(caller, '') AS label, COUNT(*), \
+             SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), AVG(duration_ms), MAX(duration_ms) \
+             FROM requests {where_sql} GROUP BY label ORDER BY COUNT(*) DESC LIMIT 50"
+        ))?;
+        let by_caller = stmt
+            .query_map(rusqlite::params_from_iter(params.clone()), |row| {
+                Ok(UsageSeriesPoint {
+                    bucket_unix_ms: row.get(0)?,
+                    label: row.get(1)?,
+                    calls: row.get(2)?,
+                    errors: row.get(3)?,
+                    avg_ms: row.get(4)?,
+                    max_ms: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT (started_at_unix_ms / 3600000) * 3600000 AS bucket, COUNT(*), \
+             SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END), AVG(duration_ms), MAX(duration_ms) \
+             FROM requests {where_sql} GROUP BY bucket ORDER BY bucket"
+        ))?;
+        let by_hour = stmt
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                Ok(UsageTotals {
+                    bucket_unix_ms: row.get(0)?,
+                    calls: row.get(1)?,
+                    errors: row.get(2)?,
+                    avg_ms: row.get(3)?,
+                    max_ms: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ServiceUsageStats {
+            from_unix_ms: from,
+            to_unix_ms: to,
+            total_calls,
+            total_errors,
+            avg_ms,
+            by_tool,
+            by_error_code,
+            by_caller,
+            by_hour,
+        })
+    }
+
     /// Per-day tool-call totals (UTC day buckets) over the trailing `days` window.
     pub fn daily_stats(&self, days: u32) -> rusqlite::Result<Vec<UsageTotals>> {
         let conn = self.read_conn()?;
@@ -1623,6 +1756,46 @@ mod tests {
             .iter()
             .all(|p| p.label != "mcpstore_service_add"));
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn service_stats_rank_tools_and_respect_scope() {
+        let path = temp_path("service-stats");
+        let log = TelemetryLog::open(&path, &DiagnosticsConfig::default()).unwrap();
+        let rec = |tool: &str, scope: &str, service: &str, success: bool| {
+            let mut record = tool_record("claude", service, success);
+            record.tool = Some(tool.to_string());
+            record.scope = Some(scope.to_string());
+            record
+        };
+        log.record(rec("search", "store", "fs", true));
+        let mut failed = rec("search", "store", "fs", false);
+        failed.error_code = Some("TOOL_FAILED".to_string());
+        log.record(failed);
+        log.record(rec("read", "store", "fs", true));
+        log.record(rec("search", "agent:demo", "fs", true));
+        log.record(rec("search", "store", "git", true));
+        std::thread::sleep(Duration::from_millis(300));
+
+        let stats = log.service_stats("fs", Some("store"), 24).unwrap();
+        assert_eq!(stats.total_calls, 3);
+        assert_eq!(stats.total_errors, 1);
+        assert_eq!(stats.by_tool.len(), 2, "other service and scope stay out");
+        assert_eq!(stats.by_tool[0].tool, "search");
+        assert_eq!(stats.by_tool[0].calls, 2);
+        assert_eq!(stats.by_tool[0].errors, 1);
+        assert!(stats.by_tool[0].last_called_at_unix_ms > 0);
+        assert_eq!(stats.by_tool[1].tool, "read");
+        assert_eq!(
+            stats.by_error_code,
+            vec![("TOOL_FAILED".to_string(), 1)]
+        );
+        assert_eq!(stats.by_caller[0].label, "claude");
+        assert_eq!(stats.by_hour.len(), 1);
+
+        // Omitting the scope aggregates across scopes.
+        assert_eq!(log.service_stats("fs", None, 24).unwrap().total_calls, 4);
         std::fs::remove_file(&path).ok();
     }
 

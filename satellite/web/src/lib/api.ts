@@ -629,6 +629,7 @@ export {
 } from "./api/clients"
 export {
   getUsageStats,
+  getServiceUsageStats,
   getDailyUsageStats,
   getHeatmapStats,
   getFrameActivityStats,
@@ -643,6 +644,8 @@ export {
   type RequestRecord,
   type HistoryPage,
   type UsageStats,
+  type ServiceUsageStats,
+  type ToolUsageRow,
   type UsageSeriesPoint,
   type UsageTotals,
   type HeatmapDay,

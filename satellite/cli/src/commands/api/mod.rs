@@ -385,6 +385,7 @@ fn resource_routes(state: Arc<ApiState>) -> Router {
             get(telemetry::request_detail),
         )
         .route("/gateway/stats", get(telemetry::usage_stats))
+        .route("/gateway/stats/service", get(telemetry::service_stats))
         .route("/gateway/stats/daily", get(telemetry::usage_stats_daily))
         .route(
             "/gateway/stats/heatmap",

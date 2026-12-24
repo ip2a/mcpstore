@@ -1069,7 +1069,7 @@ async fn execute_call_tool(
         let schema = load_tool_input_schema(&mut access, instance_id, &a.tool_name).await?;
         let args = build_call_arguments(&a.args, &a.arguments, schema.as_ref(), a.output)?;
 
-        let mut options = McpExecutionOptions::default();
+        let mut options = McpExecutionOptions::default().with_caller("cli");
         if let Some(timeout) = a.timeout {
             options = options.with_idle_timeout(Duration::from_secs(timeout));
         }
@@ -1203,6 +1203,11 @@ async fn call_remote(
     }
     if let Some(timeout) = options.max_total_timeout {
         payload["max_total_timeout"] = json!(timeout.as_millis() as u64);
+    }
+    // The daemon-side kernel reads `caller` from the payload; without it the
+    // tool-call telemetry row records a remote call as direct.
+    if let Some(caller) = options.caller.as_deref() {
+        payload["caller"] = json!(caller);
     }
 
     let output = a.output;
