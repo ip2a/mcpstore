@@ -3,13 +3,16 @@
 </h4>
 
 <p align="center">
-  <img src="docs/assets/images/logo.png" width="128" alt="mcpstore logo">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/brand/mark-dark.svg">
+    <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/brand/mark.svg" width="128" height="128" alt="mcpstore logo">
+  </picture>
 </p>
 
 <h1 align="center">mcpstore</h1>
 
 <p align="center">
-  <strong>MCP management built with Rust</strong><br>
+  <strong>MCP management, built with Rust</strong><br>
 </p>
 
 <p align="center">
@@ -33,7 +36,7 @@
 
 ## Why mcpstore
 
-mcpstore is built with Rust for high performance and low overhead. Its architecture mirrors Kubernetes-style control plane / data plane: the control plane handles orchestration, while the data plane focuses on invocation. On resource-constrained hosts you can attach only the data plane and call already-shared MCP services with zero local maintenance. SDKs are available for embedding into applications and Agents.
+mcpstore is built with Rust and independently manages the full lifecycle of MCP services. It supports cross-device deployment, scope-based grouping, and multi-agent sharing. Without changing upstream services, you can fine-tune tool visibility and redefine tool names, descriptions, and parameter docs. Built-in mcpfs maps MCP tools and resources to executable scripts and files, so you can compose native Shell pipelines and reuse workflows while reducing model context overhead.
 
 ## Quick Start
 
@@ -47,63 +50,64 @@ or
 curl -fsSL https://raw.githubusercontent.com/ip2a/mcpstore/main/install.sh | bash
 ```
 
-Prefer code integration? → [Use via SDK](#sdk-usage)
+Prefer code integration? → [Use the SDK](#sdk-usage)
 
 
 
 ## CLI Usage
 
-Manage MCP services and runtime state from the CLI. See Quick Start above for installation.
+Manage MCP services and runtime state from the CLI.
 
-Add, connect, restart, or remove a service:
+Add, connect, restart, or remove services:
 
 ```bash
 mcpstore add wiki https://example.com/mcp
 mcpstore list
-mcpstore connect wiki
-mcpstore remove wiki
 ```
 
-Inspect local config, or open the Web UI:
+Or open the Web UI:
 
 ```bash
-mcpstore config show
 mcpstore web
 ```
 
-Expose an HTTP API:
-
-```bash
-mcpstore api --host 127.0.0.1 --port 1820
-```
-
-Start a gateway mount, then publish a scope as a directory of executable tools for an agent to run with pipes:
-
-```bash
-curl -X POST 'http://127.0.0.1:1820/gateway/start?port=1830&path=/mcp'
-mcpstore fs publish --scope store --mount http://127.0.0.1:1830/mcp --out ./store-fs
-```
-
-Inside it, `./search` finds a tool, `./tools/<tool> --help` prints its manual and `./tools/<tool> --name value` runs it. `mcpstore fs --help` lists examples for Bash and for Windows PowerShell. See [docs/mcpstore-fs.md](docs/mcpstore-fs.md).
-
 ## Desktop App (Beta)
 
-The GUI is the control plane: manage MCP services and tools, inspect parameters, and try invocations. Currently in Beta — download from [GitHub Releases](https://github.com/ip2a/mcpstore/releases/latest).
 
-The desktop app attaches to the local daemon and web panel or starts bundled copies when needed.
-
-**Desktop updates:** In builds with separate update controls, open **Settings → About** or **App updates** in the tray. A manual check never downloads a package. In update details, retry an interrupted download or skip this version. Closing the dialog does not skip it. Downloads continue while the window is hidden, but quitting discards the package. Save work before confirming installation: local connections may be interrupted. If an independently started daemon or panel blocks installation, stop it from its own terminal or service manager, then reopen the app. For manual updates, use the same installer format from Releases.
-
-**Windows 2.3.3:** Save work before checking for updates. This older client may start installation and exit immediately.
+Hand MCP services over to mcpstore. Even after you quit the Agent, the services keep running.
 
 <p align="center">
-  <img src="./docs/assets/images/app-tools.png" width="100%" alt="mcpstore tools panel">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/home-app.png" width="100%" alt="mcpstore home dashboard showing call trends and active hours">
+</p>
+
+Configure a service once, then assign it to different scopes by Agent or work context. For example, Codex and a development environment both share Context7; Codex also gets Cloudflare Docs, while Development gets Git.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/demo/scope-sharing.gif" width="100%" alt="Switch between Codex and Development scopes to compare two service sets">
+</p>
+
+Without changing upstream services, you can hide tools, rename them, edit parameter docs, and put team conventions into tool descriptions—for example, “when no timezone is specified, use London time.”
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/demo/tool-edit.gif" width="100%" alt="Edit and save the get_current_time tool description, telling the Agent to use Europe/London when no timezone is specified">
+</p>
+
+After a rename, the gateway maps the new name the Agent calls back to the upstream original. Open call history to see both names, the result, and response latency.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/demo/gateway-calls.gif" width="100%" alt="View the time tool description in the Claude scope, and the find_library to resolve-library-id name mapping in the Codex scope">
+</p>
+
+With [mcpfs](docs/mcpstore-fs.md), tools become executable scripts and resources become files. Agents can chain tools with Shell pipelines so intermediate results pass between commands, and only the data you need returns to the context.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/mcpfs-published-directory.png" width="100%" alt="mcpfs published scope directory and resource files">
 </p>
 
 
 ## SDK Usage
 
-Integrate mcpstore into your application via the Python SDK or Rust Lib.
+Integrate mcpstore into your app with the Python SDK or the Rust library.
 
 <details>
 <summary><strong>Python</strong></summary>
@@ -114,9 +118,9 @@ Integrate mcpstore into your application via the Python SDK or Rust Lib.
 pip install mcpstore
 ```
 
-### Quick Start
+### Quick start
 
-Initialize a `store`:
+Initialize `store`:
 
 ```python
 from mcpstore import MCPStore
@@ -173,7 +177,7 @@ print(events)
 
 #### Group by Agent
 
-Use `for_agent(agent_id)` to create an independent scope per Agent:
+Use `for_agent(agent_id)` to create an independent scope for each Agent:
 
 ```python
 store.for_agent("agent1").add_service({
@@ -203,7 +207,7 @@ agent2_tools = store.for_agent("agent2").list_tools()
 cargo add mcpstore
 ```
 
-### Quick Start
+### Quick start
 
 ```rust
 use std::time::Duration;
@@ -235,25 +239,6 @@ async fn main() -> Result<()> {
 }
 ```
 
-
-</details>
-
-<details>
-<summary><strong>Common APIs</strong></summary>
-
-| Action | Example |
-| --- | --- |
-| Add service | `store.for_store().add_service(config)` |
-| Get service info | `store.for_store().find_service("service_name").info()` |
-| Update service | `store.for_store().update_service("service_name", new_config)` |
-| Restart service | `store.for_store().restart_service("service_name")` |
-| Disconnect service | `store.for_store().disconnect_service("service_name")` |
-| Remove service | `store.for_store().remove_service(service_name="service_name")` |
-| List services | `store.for_store().list_services()` |
-| List tools | `store.for_store().list_tools()` |
-| List prompts in current scope | `store.for_store().list_prompts()` |
-| Show config | `store.for_store().show_config()` |
-| List agents | `store.list_agents()` |
 
 </details>
 

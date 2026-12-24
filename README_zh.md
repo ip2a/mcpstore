@@ -3,7 +3,10 @@
 </h4>
 
 <p align="center">
-  <img src="docs/assets/images/logo.png" width="128" alt="mcpstore logo">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/brand/mark-dark.svg">
+    <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/brand/mark.svg" width="128" height="128" alt="mcpstore logo">
+  </picture>
 </p>
 
 <h1 align="center">mcpstore</h1>
@@ -33,7 +36,7 @@
 
 ## 为什么使用 mcpstore
 
-mcpstore 基于 Rust 构建，性能强、开销低。架构类似 Kubernetes 的控制面 / 数据面：控制面负责编排，数据面专注调用；资源受限时只需挂数据面，即可免维护调用已共享的 MCP。提供 SDK，方便嵌进应用与 Agent。
+mcpstore 采用 Rust 构建，独立管理 MCP 服务的完整生命周期，支持跨设备部署、按作用域分组及多 Agent 共享。无需改动上游服务，即可精细控制工具的可见性，重定义工具名称、描述与参数说明。内置 mcpfs，将 MCP 工具与资源映射为可执行脚本和文件，支持原生 Shell 管道编排与流程复用，降低模型上下文开销。
 
 ## 快速开始
 
@@ -53,51 +56,52 @@ curl -fsSL https://raw.githubusercontent.com/ip2a/mcpstore/main/install.sh | bas
 
 ## CLI 使用
 
-通过 CLI 管理 MCP 服务与运行状态。安装见上方「快速开始」。
+通过 CLI 管理 MCP 服务与运行状态。
 
 添加、连接、重启或删除服务：
 
 ```bash
 mcpstore add wiki https://example.com/mcp
 mcpstore list
-mcpstore connect wiki
-mcpstore remove wiki
 ```
 
-查看本地配置，或打开 Web UI：
+或打开 Web UI：
 
 ```bash
-mcpstore config show
 mcpstore web
 ```
 
-对外暴露 HTTP API：
-
-```bash
-mcpstore api --host 127.0.0.1 --port 1820
-```
-
-先启动一个网关挂载，再把一个 scope 发布成可执行工具的目录，供 Agent 用管道组合调用：
-
-```bash
-curl -X POST 'http://127.0.0.1:1820/gateway/start?port=1830&path=/mcp'
-mcpstore fs publish --scope store --mount http://127.0.0.1:1830/mcp --out ./store-fs
-```
-
-进入目录后，`./search` 查找工具，`./tools/<tool> --help` 打印工具手册，`./tools/<tool> --name value` 运行工具。`mcpstore fs --help` 给出 Bash 与 Windows PowerShell 各一组例子。详见 [docs/mcpstore-fs.md](docs/mcpstore-fs.md)。
-
 ## 桌面应用（Beta）
 
-图形界面即控制面：管理 MCP 服务与工具，可查看参数、试跑调用。当前为 Beta，可从 [GitHub Releases](https://github.com/ip2a/mcpstore/releases/latest) 下载。
 
-桌面应用会连接本机已运行的后台服务和 Web 面板，缺少时使用内置程序启动。
-
-**桌面更新：** 在已分开检查、下载和安装的版本中，打开「设置 → 关于」或托盘的「应用更新」。手动检查不会下载。下载中断后可在更新详情中重试。关闭弹窗不会跳过版本，选择「跳过此版本」才会停止提醒。隐藏窗口后下载继续，完全退出后需重新下载。确认安装前请保存工作，重启可能中断本地连接。如果独立启动的后台服务或面板阻止更新，请从原终端或服务管理器停止它们，再重新打开桌面应用。手动更新请选择与现有安装格式相同的官方安装包。
-
-**Windows 2.3.3 用户注意：** 请先保存工作再点「检查更新」，旧版可能会直接安装并退出。
+把 MCP 服务交给 mcpstore 管理，关掉 Agent，服务也能继续运行。
 
 <p align="center">
-  <img src="./docs/assets/images/app-tools.png" width="100%" alt="mcpstore 工具面板">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/home-app.png" width="100%" alt="mcpstore 首页仪表盘，展示调用趋势与活跃时段">
+</p>
+
+服务只需配置一次，就能按 Agent 或工作场景分配到不同的作用域。比如，Codex 和开发环境共用 Context7，前者还接入了 Cloudflare Docs，后者则接入了 Git。
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/demo/scope-sharing.gif" width="100%" alt="切换 Codex 和 Development 作用域，对比两组服务">
+</p>
+
+无需改动上游服务，就能隐藏工具、修改工具名称和参数说明，还能把团队约定写进工具描述，比如「未指定时区时，使用伦敦时间」。
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/demo/tool-edit.gif" width="100%" alt="编辑并保存 get_current_time 的工具描述，提示 Agent 在未指定时区时使用 Europe/London">
+</p>
+
+工具改名后，网关会把 Agent 调用的新名称映射回上游的原名。打开调用记录，就能看到两个名称、执行结果和响应耗时。
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/demo/gateway-calls.gif" width="100%" alt="查看 Claude 作用域的时间工具说明，以及 Codex 作用域中 find_library 到 resolve-library-id 的名称映射">
+</p>
+
+通过 [mcpfs](docs/mcpstore-fs.md)，工具变成可执行脚本，资源变成文件。Agent 可以用 Shell 管道串联工具，让中间结果直接在命令间传递，只把需要的数据带回上下文。
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/wiki/ip2a/mcpstore/img/mcpfs-published-directory.png" width="100%" alt="mcpfs 发布的作用域目录与资源文件">
 </p>
 
 
@@ -235,25 +239,6 @@ async fn main() -> Result<()> {
 }
 ```
 
-
-</details>
-
-<details>
-<summary><strong>常用接口</strong></summary>
-
-| 动作 | 示例 |
-| --- | --- |
-| 添加服务 | `store.for_store().add_service(config)` |
-| 查看服务信息 | `store.for_store().find_service("service_name").info()` |
-| 更新服务 | `store.for_store().update_service("service_name", new_config)` |
-| 重启服务 | `store.for_store().restart_service("service_name")` |
-| 断开服务 | `store.for_store().disconnect_service("service_name")` |
-| 删除服务 | `store.for_store().remove_service(service_name="service_name")` |
-| 列出服务 | `store.for_store().list_services()` |
-| 列出工具 | `store.for_store().list_tools()` |
-| 列出当前作用域 Prompts | `store.for_store().list_prompts()` |
-| 查看配置 | `store.for_store().show_config()` |
-| 列出 Agent | `store.list_agents()` |
 
 </details>
 

@@ -3006,6 +3006,7 @@ dependencies = [
  "iri-string",
  "jsonwebtoken",
  "keyring",
+ "libc",
  "openkeyv",
  "regex",
  "reqwest 0.13.4",
