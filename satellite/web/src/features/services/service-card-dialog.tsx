@@ -38,6 +38,7 @@ import {
   type ServiceRoutePaneHandle,
 } from "@/features/services/service-route-pane"
 import { isAuthFailure } from "@/features/services/auth-failure-hint"
+import type { HistoryPanelFilter } from "@/features/history/history-view"
 import { LoginActionsTarget, ServiceAuthPanel } from "@/features/services/service-auth-panel"
 import { ServiceConfigFormFields } from "@/features/services/service-config-form-fields"
 import {
@@ -50,6 +51,7 @@ import {
   ServiceRestartPolicySelect,
   ServiceStartupPolicySelect,
 } from "@/features/services/service-lifecycle-fields"
+import { ServiceUsagePane } from "@/features/services/service-usage-pane"
 import { useEditServiceForm } from "@/features/services/use-edit-service-form"
 import { useServiceCardSessionFrames } from "@/features/services/use-service-card-session-frames"
 import { FrameDetailPane } from "@/features/traces/frame-session-panes"
@@ -58,7 +60,7 @@ import { queryKeys } from "@/lib/query-keys"
 import type { FrameRecord, ServiceInstance } from "@/lib/api"
 import { cn } from "@/lib/utils"
 
-export type ServiceCardAsideTab = "edit" | "preview" | "profile" | "gateway" | "sessions"
+export type ServiceCardAsideTab = "edit" | "preview" | "profile" | "gateway" | "sessions" | "usage"
 
 type DetailAsideTab = ServiceCardAsideTab
 
@@ -155,6 +157,7 @@ export function ServiceCardDialog({
   onDisconnect,
   onOpen,
   onOpenChange,
+  onOpenHistory,
   onRestart,
   onUpdated,
   open,
@@ -167,6 +170,8 @@ export function ServiceCardDialog({
   onDisconnect: (service: ServiceInstance) => void
   onOpen: (service: ServiceInstance) => void
   onOpenChange: (open: boolean) => void
+  /** Jump to Traces → history pre-filtered (deep link from the usage pane). */
+  onOpenHistory?: (filter: HistoryPanelFilter) => void
   onRestart: (service: ServiceInstance) => void
   onUpdated: () => Promise<void>
   open: boolean
@@ -186,6 +191,7 @@ export function ServiceCardDialog({
       onDisconnect={onDisconnect}
       onOpen={onOpen}
       onOpenChange={onOpenChange}
+      onOpenHistory={onOpenHistory}
       onRestart={onRestart}
       onUpdated={onUpdated}
     />
@@ -201,6 +207,7 @@ function ServiceCardDialogBody({
   onDisconnect,
   onOpen,
   onOpenChange,
+  onOpenHistory,
   onRestart,
   onUpdated,
   open,
@@ -213,6 +220,7 @@ function ServiceCardDialogBody({
   onDisconnect: (service: ServiceInstance) => void
   onOpen: (service: ServiceInstance) => void
   onOpenChange: (open: boolean) => void
+  onOpenHistory?: (filter: HistoryPanelFilter) => void
   onRestart: (service: ServiceInstance) => void
   onUpdated: () => Promise<void>
   open: boolean
@@ -460,6 +468,9 @@ function ServiceCardDialogBody({
                   <TabsTrigger value="sessions" className="flex-none">
                     {t("sessions")}
                   </TabsTrigger>
+                  <TabsTrigger value="usage" className="flex-none">
+                    {t("serviceUsageTab")}
+                  </TabsTrigger>
                 </TabsList>
 
                 <TabsContent
@@ -557,6 +568,18 @@ function ServiceCardDialogBody({
                         : t("gatewayFramesNoFrames")}
                     </p>
                   )}
+                </TabsContent>
+
+                <TabsContent value="usage" className="min-h-0 flex-1 overflow-hidden">
+                  <QuietScroll className="h-full">
+                    <ServiceUsagePane
+                      service={service}
+                      onOpenHistory={(filter) => {
+                        onOpenChange(false)
+                        onOpenHistory?.(filter)
+                      }}
+                    />
+                  </QuietScroll>
                 </TabsContent>
               </Tabs>
             </aside>

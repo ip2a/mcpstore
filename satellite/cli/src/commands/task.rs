@@ -143,7 +143,7 @@ async fn run_task(
         )
         .await
         .map_err(|error| attach_instance(error, args.instance_id))?;
-    let mut options = McpExecutionOptions::default();
+    let mut options = McpExecutionOptions::default().with_caller("cli");
     if let Some(timeout) = args.timeout {
         options = options.with_idle_timeout(Duration::from_secs(timeout));
     }
@@ -287,6 +287,9 @@ async fn run_task_remote(
     }
     if let Some(timeout) = options.max_total_timeout {
         payload["max_total_timeout"] = json!(timeout.as_millis() as u64);
+    }
+    if let Some(caller) = options.caller.as_deref() {
+        payload["caller"] = json!(caller);
     }
 
     let result = {

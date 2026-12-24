@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 
 import { WorkspacePageHeader } from "@/components/shared/workspace-page-header"
 import { KvPanel } from "@/features/kv/kv-view"
-import { HistoryPanel } from "@/features/history/history-view"
+import { HistoryPanel, type HistoryPanelFilter } from "@/features/history/history-view"
 import {
   FrameStreamCard,
   normalizeFrameView,
@@ -18,9 +18,11 @@ export type TracesTab = FrameViewMode | "table" | "inbound" | "outbound"
 
 /** Insights → Traces: inbound/outbound MCP frames + request history + routed calls + KV. */
 export function TracesView({
+  historyFilter,
   initialTab,
   onOpenSession,
 }: {
+  historyFilter?: HistoryPanelFilter
   initialTab?: TracesTab
   onOpenSession?: (session: FrameSessionSummary) => void
 } = {}) {
@@ -42,7 +44,10 @@ export function TracesView({
         fill
         kvSlot={(search) => <KvPanel search={search} />}
         callsSlot={<RoutedCallsPanel />}
-        historySlot={<HistoryPanel />}
+        {/* Remount on filter change so pagination resets with the new query. */}
+        historySlot={
+          <HistoryPanel key={JSON.stringify(historyFilter ?? null)} filter={historyFilter} />
+        }
         projectionSlot={<ProjectionPanel />}
         initialView={normalizeFrameView(initialTab) ?? "sessions"}
         onOpenSession={onOpenSession}

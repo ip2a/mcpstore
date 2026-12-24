@@ -54,6 +54,38 @@ export function getUsageStats(hours = 24): Promise<UsageStats> {
   return api(`/gateway/stats${buildQuery({ hours })}`)
 }
 
+/** One tool's usage inside a single service's window. */
+export type ToolUsageRow = {
+  tool: string
+  calls: number
+  errors: number
+  avg_ms: number
+  max_ms: number
+  last_called_at_unix_ms: number
+}
+
+/** Per-tool usage ranking for ONE service (scope-qualified). */
+export type ServiceUsageStats = {
+  from_unix_ms: number
+  to_unix_ms: number
+  total_calls: number
+  total_errors: number
+  avg_ms: number
+  by_tool: ToolUsageRow[]
+  by_error_code: [string, number][]
+  by_caller: UsageSeriesPoint[]
+  by_hour: UsageTotals[]
+}
+
+/** Service-scoped usage stats. `scope` is the record label: `"store"` or `"agent:<id>"`. */
+export function getServiceUsageStats(
+  service: string,
+  scope?: string,
+  hours = 24,
+): Promise<ServiceUsageStats> {
+  return api(`/gateway/stats/service${buildQuery({ service, scope, hours })}`)
+}
+
 /** Daily tool call totals (UTC day buckets); heatmap data source. */
 export function getDailyUsageStats(days = 35): Promise<UsageTotals[]> {
   return api(`/gateway/stats/daily${buildQuery({ days })}`)

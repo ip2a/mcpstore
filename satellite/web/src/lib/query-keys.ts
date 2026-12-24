@@ -100,6 +100,10 @@ export const queryKeys = {
   get gatewayHistory() {
     return ["gateway", ...hostSeg(), "requests-history"] as const
   },
+  serviceUsageStats: (service: string, scope: string, hours: number) =>
+    ["gateway", ...hostSeg(), "service-usage", service, scope, hours] as const,
+  serviceUsageFailures: (service: string, tool: string) =>
+    ["gateway", ...hostSeg(), "service-usage-failures", service, tool] as const,
   gatewayHistoryPage: (limit: number, offset: number) =>
     ["gateway", ...hostSeg(), "requests-history", limit, offset] as const,
   get gatewayFrameSessions() {

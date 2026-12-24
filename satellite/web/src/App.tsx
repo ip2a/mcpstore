@@ -320,6 +320,7 @@ function AppContent() {
                   />
                 ) : view.name === "traces" ? (
                   <TracesView
+                    historyFilter={view.historyFilter}
                     initialTab={view.tab}
                     onOpenSession={(session) => {
                       if (
@@ -368,6 +369,9 @@ function AppContent() {
                     onDelete={removeServiceEntry}
                     onDisconnect={disconnectServiceEntry}
                     onOpen={(service) => setView({ name: "instance", addr: service })}
+                    onOpenHistory={(filter) =>
+                      setView({ name: "traces", tab: "history", historyFilter: filter })
+                    }
                     onRefresh={refresh}
                     onRestart={restartServiceEntry}
                     onAdded={handleServiceAdded}

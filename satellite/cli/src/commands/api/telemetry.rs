@@ -90,6 +90,34 @@ pub(super) async fn usage_stats(
 }
 
 #[derive(Deserialize)]
+pub(super) struct ServiceStatsQuery {
+    service: String,
+    /// Recorded scope label: `"store"` or `"agent:<id>"`; omitted = all scopes.
+    scope: Option<String>,
+    hours: Option<u32>,
+}
+
+/// GET /gateway/stats/service — per-tool usage ranking for ONE service
+/// (scope-qualified), with error-code distribution, callers and hourly timeline.
+pub(super) async fn service_stats(
+    State(state): State<Arc<ApiState>>,
+    Query(query): Query<ServiceStatsQuery>,
+) -> ApiResult {
+    let telemetry = require_telemetry(&state)?;
+    let stats = telemetry
+        .service_stats(
+            &query.service,
+            query.scope.as_deref(),
+            query.hours.unwrap_or(24),
+        )
+        .map_err(|error| ApiError::invalid_request(format!("telemetry read failed: {error}")))?;
+    Ok(success(
+        "Service usage stats retrieved successfully",
+        serde_json::to_value(stats).unwrap_or(Value::Null),
+    ))
+}
+
+#[derive(Deserialize)]
 pub(super) struct DailyStatsQuery {
     days: Option<u32>,
 }
