@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { ClipboardIcon, PanelRightCloseIcon, PanelRightIcon, ScrollTextIcon } from "lucide-react"
+import { PanelRightCloseIcon, PanelRightIcon, ScrollTextIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { PageEmpty, PageError, PageSkeleton } from "@/components/shared/page-states"
@@ -21,7 +21,7 @@ import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { useInstancePromptsQueries } from "@/features/prompts/queries"
 import { usePromptArgsForm } from "@/features/prompts/use-prompt-args-form"
-import { getInstancePrompt, type PromptInfo, type ServiceInstance } from "@/lib/api"
+import { getInstancePrompt, type ServiceInstance } from "@/lib/api"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 
@@ -148,12 +148,6 @@ export function PromptDetailView(props: {
                   {getting ? t("executing") : t("get")}
                 </Button>
               ) : null}
-              {prompt ? (
-                <Button size="sm" variant="outline" onClick={() => void copyPrompt(prompt)}>
-                  <ClipboardIcon data-icon="inline-start" />
-                  {t("copy")}
-                </Button>
-              ) : null}
               <Button
                 size="sm"
                 variant="outline"
@@ -232,9 +226,4 @@ export function PromptDetailView(props: {
       </PanelCard>
     </>
   )
-}
-
-async function copyPrompt(prompt: PromptInfo) {
-  await navigator.clipboard.writeText(JSON.stringify(prompt, null, 2))
-  toast.success("Prompt copied")
 }

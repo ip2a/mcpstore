@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { ClipboardIcon, PanelRightCloseIcon, PanelRightIcon, WrenchIcon } from "lucide-react"
+import { PanelRightCloseIcon, PanelRightIcon, WrenchIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { PageEmpty, PageError, PageSkeleton } from "@/components/shared/page-states"
@@ -161,12 +161,6 @@ export function ToolDetailView(props: {
                   {running ? t("executing") : t("call")}
                 </Button>
               ) : null}
-              {tool ? (
-                <Button size="sm" variant="outline" onClick={() => void copyTool(tool)}>
-                  <ClipboardIcon data-icon="inline-start" />
-                  {t("copy")}
-                </Button>
-              ) : null}
               <Button
                 size="sm"
                 variant="outline"
@@ -243,9 +237,4 @@ export function ToolDetailView(props: {
       </PanelCard>
     </>
   )
-}
-
-async function copyTool(tool: ToolInfo) {
-  await navigator.clipboard.writeText(JSON.stringify(tool, null, 2))
-  toast.success("Tool copied")
 }

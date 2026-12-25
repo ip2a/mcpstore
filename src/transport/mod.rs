@@ -30,6 +30,7 @@ mod telemetry_transport;
 mod tools;
 
 pub use pool::ConnectionPool;
+#[cfg(test)]
 pub(crate) use pool::ConnectionIdentity;
 pub use stdio::{LaunchOutcome, LaunchReceipts};
 #[cfg(test)]

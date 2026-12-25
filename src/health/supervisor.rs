@@ -398,7 +398,7 @@ impl InstanceSupervisor {
                 since: now,
             }),
         };
-        if let Err(error) = self.state_manager.dispatch(instance_id, event, now).await {
+        if let Err(_error) = self.state_manager.dispatch(instance_id, event, now).await {
             return None;
         }
 

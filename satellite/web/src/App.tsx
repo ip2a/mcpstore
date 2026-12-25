@@ -167,6 +167,15 @@ function AppContent() {
                       onToolDetail={(tool, service, statusReport) =>
                         openServiceToolDetail(service, tool, statusReport)
                       }
+                      onOpenTool={(instanceId, toolName) =>
+                        setView({ name: "tool", instanceId, toolName })
+                      }
+                      onOpenResource={(instanceId, resourceUri) =>
+                        setView({ name: "resource", instanceId, resourceUri })
+                      }
+                      onOpenPrompt={(instanceId, promptName) =>
+                        setView({ name: "prompt", instanceId, promptName })
+                      }
                       onConnect={() => connectServiceEntry(selectedService)}
                       onDisconnect={() => disconnectServiceEntry(selectedService)}
                       onRestart={() => restartServiceEntry(selectedService)}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { CircleCheckBigIcon, LayoutTemplateIcon } from "lucide-react"
 import { toast } from "sonner"
 
@@ -90,6 +90,10 @@ export function ServiceDetailView(props: {
     service: ServiceInstance,
     statusReport?: ServiceState | null,
   ) => void
+  /** Open the full primitive detail page (drawer Expand). */
+  onOpenTool?: (instanceId: string, toolName: string) => void
+  onOpenResource?: (instanceId: string, resourceUri: string) => void
+  onOpenPrompt?: (instanceId: string, promptName: string) => void
   onConnect: () => void
   onDisconnect: () => void
   onRestart: () => void
@@ -103,7 +107,7 @@ export function ServiceDetailView(props: {
   const [selectedResourceKey, setSelectedResourceKey] = useState<string | null>(null)
   const [selectedTemplateKey, setSelectedTemplateKey] = useState<string | null>(null)
   const [selectedPromptKey, setSelectedPromptKey] = useState<string | null>(null)
-  const [catalogExpanded, setCatalogExpanded] = useState(false)
+  const catalogAnchorRef = useRef<HTMLDivElement>(null)
   const [playgroundOpen, setPlaygroundOpen] = useState(false)
   const [resourceContent, setResourceContent] = useState<unknown>(null)
   const [readingResource, setReadingResource] = useState(false)
@@ -184,8 +188,35 @@ export function ServiceDetailView(props: {
     setSelectedPromptKey(null)
     setSelectedResourceKey(null)
     setSelectedTemplateKey(null)
-    setCatalogExpanded(false)
   }
+
+  function openCatalogDetailPage() {
+    const instanceId = service.instance_id
+    if (activeTab === "tools" && selectedTool && props.onOpenTool) {
+      props.onOpenTool(instanceId, selectedTool.name)
+      return
+    }
+    if (
+      activeTab === "resources" &&
+      resourceSubTab === "items" &&
+      selectedResource &&
+      props.onOpenResource
+    ) {
+      props.onOpenResource(instanceId, selectedResource.uri)
+      return
+    }
+    if (activeTab === "prompts" && selectedPrompt && props.onOpenPrompt) {
+      props.onOpenPrompt(instanceId, selectedPrompt.name)
+    }
+  }
+
+  const canOpenCatalogDetail =
+    (activeTab === "tools" && Boolean(selectedTool) && Boolean(props.onOpenTool)) ||
+    (activeTab === "resources" &&
+      resourceSubTab === "items" &&
+      Boolean(selectedResource) &&
+      Boolean(props.onOpenResource)) ||
+    (activeTab === "prompts" && Boolean(selectedPrompt) && Boolean(props.onOpenPrompt))
 
   useEffect(() => {
     if (!tools.length) {
@@ -278,7 +309,6 @@ export function ServiceDetailView(props: {
     setSelectedPromptKey(null)
     setSelectedResourceKey(null)
     setSelectedTemplateKey(null)
-    setCatalogExpanded(false)
     setPlaygroundOpen(false)
   }, [props.service.instance_id])
 
@@ -327,28 +357,35 @@ export function ServiceDetailView(props: {
     onConnect: props.onConnect,
     onDisconnect: props.onDisconnect,
     busy: props.busy,
+    // When the catalog drawer is open, only Refresh stays in the outer toolbar.
     onRun:
-      activeTab === "tools" && selectedTool
+      !catalogOpen && activeTab === "tools" && selectedTool
         ? () => props.onRunTool(selectedTool, serializeToolArgs(toolArgs, toolArgsSchema))
         : undefined,
     runningTool: runningSelectedTool,
     onDetail:
-      activeTab === "tools" && selectedTool
+      !catalogOpen && activeTab === "tools" && selectedTool
         ? () => props.onToolDetail(selectedTool, service, statusReport)
         : undefined,
     onReadResource:
-      activeTab === "resources" && resourceSubTab === "items" && selectedResource
+      !catalogOpen &&
+      activeTab === "resources" &&
+      resourceSubTab === "items" &&
+      selectedResource
         ? () => void onReadSelectedResource()
         : undefined,
     readingResource,
     onGetPrompt:
-      activeTab === "prompts" && selectedPrompt ? () => void onGetSelectedPrompt() : undefined,
+      !catalogOpen && activeTab === "prompts" && selectedPrompt
+        ? () => void onGetSelectedPrompt()
+        : undefined,
     gettingPrompt,
     playgroundOpen,
     onTogglePlayground:
-      (activeTab === "tools" && selectedTool) ||
-      (activeTab === "resources" && resourceSubTab === "items" && selectedResource) ||
-      (activeTab === "prompts" && selectedPrompt)
+      !catalogOpen &&
+      ((activeTab === "tools" && selectedTool) ||
+        (activeTab === "resources" && resourceSubTab === "items" && selectedResource) ||
+        (activeTab === "prompts" && selectedPrompt))
         ? () => setPlaygroundOpen((open) => !open)
         : undefined,
   }
@@ -384,7 +421,7 @@ export function ServiceDetailView(props: {
     return (
       <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
         {error ? (
-          <ScrollPane className="flex-1">
+          <ScrollPane className="flex-1" innerClassName="px-4 py-4">
             <PageError
               title={t("serviceDetailLoadFailed")}
               message={errorMessage}
@@ -393,7 +430,11 @@ export function ServiceDetailView(props: {
           </ScrollPane>
         ) : activeTab === "tools" && selectedTool ? (
           <div
-            className={cn(toolDetailPlaygroundGrid, !playgroundOpen && "@min-[42rem]:grid-cols-1")}
+            className={cn(
+              toolDetailPlaygroundGrid,
+              "min-h-0 flex-1 px-4 pb-4 pt-3",
+              !playgroundOpen && "@min-[42rem]:grid-cols-1",
+            )}
           >
             <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
               <ScrollPane className="min-h-0 flex-1">
@@ -422,27 +463,31 @@ export function ServiceDetailView(props: {
             ) : null}
           </div>
         ) : activeTab === "resources" && resourceSubTab === "items" && selectedResource ? (
-          <ServiceResourceDetailPane
-            resource={selectedResource}
-            service={service}
-            playgroundOpen={playgroundOpen}
-            onRead={() => void onReadSelectedResource()}
-            reading={readingResource}
-            content={resourceContent}
-          />
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 pb-4 pt-3">
+            <ServiceResourceDetailPane
+              resource={selectedResource}
+              service={service}
+              playgroundOpen={playgroundOpen}
+              onRead={() => void onReadSelectedResource()}
+              reading={readingResource}
+              content={resourceContent}
+            />
+          </div>
         ) : activeTab === "prompts" && selectedPrompt ? (
-          <ServicePromptDetailPane
-            prompt={selectedPrompt}
-            service={service}
-            promptArgs={promptArgs}
-            onPromptArgChange={setPromptArg}
-            playgroundOpen={playgroundOpen}
-            onGet={() => void onGetSelectedPrompt()}
-            getting={gettingPrompt}
-            content={promptContent}
-          />
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 pb-4 pt-3">
+            <ServicePromptDetailPane
+              prompt={selectedPrompt}
+              service={service}
+              promptArgs={promptArgs}
+              onPromptArgChange={setPromptArg}
+              playgroundOpen={playgroundOpen}
+              onGet={() => void onGetSelectedPrompt()}
+              getting={gettingPrompt}
+              content={promptContent}
+            />
+          </div>
         ) : activeTab === "resources" && resourceSubTab === "templates" && selectedTemplate ? (
-          <ScrollPane className="flex-1">
+          <ScrollPane className="flex-1" innerClassName="px-4 pb-4 pt-3">
             <ServiceResourceTemplateDetailPane template={selectedTemplate} service={service} />
           </ScrollPane>
         ) : null}
@@ -578,6 +623,10 @@ export function ServiceDetailView(props: {
             <ServicePreviewActions {...previewActionsProps} className="ml-auto" />
           </div>
 
+          <div
+            ref={catalogAnchorRef}
+            className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          >
           <TabsContent
             value="service"
             className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
@@ -711,15 +760,16 @@ export function ServiceDetailView(props: {
               <PageEmpty title={t("noFound")} />
             )}
           </TabsContent>
+          </div>
         </Tabs>
       </PanelCard>
 
       <CatalogDetailDrawer
         open={catalogOpen}
-        expanded={catalogExpanded}
-        onExpandedChange={setCatalogExpanded}
+        onOpenDetail={canOpenCatalogDetail ? openCatalogDetailPage : undefined}
         onClose={clearCatalogSelection}
         title={String(catalogDrawerTitle)}
+        anchorRef={catalogAnchorRef}
       >
         {renderCatalogDetail()}
       </CatalogDetailDrawer>
