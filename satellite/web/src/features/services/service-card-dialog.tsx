@@ -23,6 +23,7 @@ import {
 import { McpIcon } from "@/components/shared/mcp-icon"
 import { PageSkeleton } from "@/components/shared/page-states"
 import { SERVICE_STATUS_LABEL_KEYS } from "@/components/shared/service-status-badge"
+import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -224,36 +225,92 @@ function CardSessionStatusChip({
   )
 }
 
+function statusDetailTime(unix: number | null | undefined) {
+  if (unix == null || unix <= 0) return null
+  const date = new Date(unix > 100_000_000_000 ? unix : unix * 1000)
+  if (Number.isNaN(date.getTime())) return null
+  return date.toLocaleString()
+}
+
 function CardSessionStatusDetail({
+  kind,
   title,
   summary,
+  detail,
   usable,
   nextStep,
   rows,
+  at,
 }: {
+  kind: ServiceStatusKind
   title: string
   summary: string
+  detail: string | null
   usable: boolean
   nextStep: string | null
   rows: Array<{ label: string; value: string }>
+  at?: number | null
 }) {
   const { t } = useI18n()
+  const Icon = STATUS_KIND_ICON[kind]
+  const spin = kind === "connecting" || kind === "syncing" || kind === "retrying"
+  const fullTime = statusDetailTime(at)
+  const badgeLabel =
+    kind === "ready"
+      ? t("statusTitleReady")
+      : kind === "syncing"
+        ? t("statusTitleSyncing")
+        : kind === "connecting"
+          ? t("statusTitleConnecting")
+          : kind === "retrying"
+            ? t("statusTitleRetrying")
+            : kind === "auth_required"
+              ? t("statusTitleSignInRequired")
+              : kind === "error"
+                ? t("statusTitleError")
+                : t("statusTitleDisconnected")
   return (
-    <QuietScroll className="min-h-0 p-3">
-      <div className="flex flex-col gap-4">
-        <div>
-          <p className="font-mono text-sm font-semibold">{title}</p>
-          <p className="mt-1 text-sm text-muted-foreground">{summary}</p>
-          <p
-            className={cn(
-              "mt-2 text-xs font-medium",
-              usable ? "text-emerald-600 dark:text-emerald-500" : "text-muted-foreground",
-            )}
-          >
-            {usable ? t("statusUsableYes") : t("statusUsableNo")}
+    <QuietScroll className="min-h-0 flex-1">
+      <div className="flex flex-col gap-3 px-0 py-0">
+        <div className="flex flex-col gap-2 border-b pb-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Icon
+              aria-hidden
+              className={cn("size-4 shrink-0", STATUS_KIND_COLOR[kind], spin && "animate-spin")}
+            />
+            <h2 className="min-w-0 truncate font-mono text-base font-semibold">{title}</h2>
+            <Badge variant={kind === "error" ? "destructive" : usable ? "default" : "secondary"}>
+              {badgeLabel}
+            </Badge>
+            {fullTime ? (
+              <p
+                className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground"
+                title={fullTime}
+              >
+                {fullTime}
+              </p>
+            ) : null}
+          </div>
+          <p className="truncate font-mono text-xs text-muted-foreground" title={summary}>
+            {summary}
           </p>
         </div>
-        <div className="flex flex-col gap-2 border-t pt-3">
+        {detail ? (
+          <div className="border-b pb-3">
+            <p className="whitespace-pre-wrap break-words font-mono text-xs leading-5 text-foreground">
+              {detail}
+            </p>
+          </div>
+        ) : null}
+        <p
+          className={cn(
+            "text-xs font-medium",
+            usable ? "text-emerald-600 dark:text-emerald-500" : "text-muted-foreground",
+          )}
+        >
+          {usable ? t("statusUsableYes") : t("statusUsableNo")}
+        </p>
+        <div className="flex flex-col gap-2">
           {rows.map((row) => (
             <div key={row.label} className="flex min-w-0 items-start justify-between gap-3 text-xs">
               <span className="shrink-0 text-muted-foreground">{row.label}</span>
@@ -490,6 +547,7 @@ function ServiceCardDialogBody({
                       setStatusSelected(true)
                     }}
                   />
+                  <div className="mx-1 shrink-0 border-t border-border/60" role="separator" />
                   <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
                     {sessionFrames.loading ? (
                       <PageSkeleton />
@@ -603,6 +661,9 @@ function ServiceCardDialogBody({
                   <TabsTrigger value="preview" className="flex-none">
                     {t("preview")}
                   </TabsTrigger>
+                  <TabsTrigger value="sessions" className="flex-none">
+                    {t("sessions")}
+                  </TabsTrigger>
                   <TabsTrigger value="edit" className="flex-none">
                     {t("edit")}
                   </TabsTrigger>
@@ -611,9 +672,6 @@ function ServiceCardDialogBody({
                   </TabsTrigger>
                   <TabsTrigger value="gateway" className="flex-none">
                     {t("gateway")}
-                  </TabsTrigger>
-                  <TabsTrigger value="sessions" className="flex-none">
-                    {t("sessions")}
                   </TabsTrigger>
                   <TabsTrigger value="usage" className="flex-none">
                     {t("serviceUsageTab")}
@@ -706,14 +764,21 @@ function ServiceCardDialogBody({
                     <QuietScroll className="min-h-0 p-3">{authPanel}</QuietScroll>
                   ) : statusSelected ? (
                     <CardSessionStatusDetail
+                      kind={statusView.kind}
                       title={t(statusView.titleKey)}
                       summary={t(statusView.summaryKey, statusView.summaryParams)}
+                      detail={statusView.detail}
                       usable={statusView.usable}
                       nextStep={statusView.nextStepKey ? t(statusView.nextStepKey) : null}
                       rows={statusView.rows.map((row) => ({
                         label: t(row.labelKey),
                         value: row.value,
                       }))}
+                      at={
+                        service.state.failure?.since ||
+                        service.state.readiness.last_transition_at ||
+                        service.state.updated_at
+                      }
                     />
                   ) : sessionFrames.loading ? (
                     <PageSkeleton />
