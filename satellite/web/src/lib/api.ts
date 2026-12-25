@@ -68,6 +68,8 @@ export type ServiceState = {
     last_transition_at: number
   }
   failure: FailureInfo | null
+  /** Ownership floor for the current connect attempt; 0 = unattributed. */
+  connect_attempt?: number
   version: number
   updated_at: number
 }

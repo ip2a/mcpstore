@@ -44,7 +44,7 @@ export function TracesView({
         fill
         kvSlot={(search) => <KvPanel search={search} />}
         callsSlot={<RoutedCallsPanel />}
-        {/* Remount on filter change so pagination resets with the new query. */}
+        // Remount on filter change so pagination resets with the new query.
         historySlot={
           <HistoryPanel key={JSON.stringify(historyFilter ?? null)} filter={historyFilter} />
         }

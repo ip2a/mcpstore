@@ -585,14 +585,23 @@ fn build_main_window(app: &AppHandle, url: String) -> Result<WebviewWindow> {
         width: DEFAULT_INNER_WIDTH as u32,
         height: DEFAULT_INNER_HEIGHT as u32,
     };
-    let builder = WebviewWindowBuilder::new(
+    let mut builder = WebviewWindowBuilder::new(
         app,
         "main",
         WebviewUrl::External(url.parse().expect("desktop URL is valid")),
     )
     .title("mcpstore");
     #[cfg(target_os = "macos")]
-    let builder = builder.hidden_title(true);
+    {
+        builder = builder.hidden_title(true);
+    }
+    // Windows/Linux taskbar (and the window chrome icon) use this handle.
+    // Config `app.windows` is empty — we create the window at runtime — so
+    // Tauri does not auto-apply bundle.icon; without this, Windows shows the
+    // generic executable glyph on the taskbar even though tray/exe icons exist.
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone())?;
+    }
     let window = builder
         .inner_size(initial_state.width as f64, initial_state.height as f64)
         .min_inner_size(ABSOLUTE_MIN_INNER_WIDTH, DESIGN_MIN_INNER_HEIGHT)
