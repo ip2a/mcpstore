@@ -1,7 +1,7 @@
 {
   "$schema": "../.schema/tauri-config-schema.json",
   "productName": "mcpstore",
-  "version": "2.3.7",
+  "version": "2.3.8",
   "identifier": "com.mcpstore.desktop",
   "app": {
     "windows": [],
@@ -20,7 +20,7 @@
       "deb",
       "appimage"
     ],
-    "copyright": "Copyright © 2026 ip2a",
+    "copyright": "Copyright \u00a9 2026 ip2a",
     "externalBin": [
       "binaries/mcpstore"
     ],
