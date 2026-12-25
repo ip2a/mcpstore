@@ -176,12 +176,8 @@ export function ServiceDetailView(props: {
   const catalogOpen =
     (activeTab === "tools" && Boolean(selectedTool)) ||
     (activeTab === "prompts" && Boolean(selectedPrompt)) ||
-    (activeTab === "resources" &&
-      resourceSubTab === "items" &&
-      Boolean(selectedResource)) ||
-    (activeTab === "resources" &&
-      resourceSubTab === "templates" &&
-      Boolean(selectedTemplate))
+    (activeTab === "resources" && resourceSubTab === "items" && Boolean(selectedResource)) ||
+    (activeTab === "resources" && resourceSubTab === "templates" && Boolean(selectedTemplate))
 
   function clearCatalogSelection() {
     setSelectedToolKey(null)
@@ -368,10 +364,7 @@ export function ServiceDetailView(props: {
         ? () => props.onToolDetail(selectedTool, service, statusReport)
         : undefined,
     onReadResource:
-      !catalogOpen &&
-      activeTab === "resources" &&
-      resourceSubTab === "items" &&
-      selectedResource
+      !catalogOpen && activeTab === "resources" && resourceSubTab === "items" && selectedResource
         ? () => void onReadSelectedResource()
         : undefined,
     readingResource,
@@ -627,139 +620,137 @@ export function ServiceDetailView(props: {
             ref={catalogAnchorRef}
             className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
           >
-          <TabsContent
-            value="service"
-            className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
-          >
-            {renderServiceDetail()}
-          </TabsContent>
+            <TabsContent
+              value="service"
+              className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              {renderServiceDetail()}
+            </TabsContent>
 
-          <TabsContent value="tools" className={catalogPaneClassName}>
-            {tools.length ? (
-              <ScrollPane className="min-h-0 flex-1" innerClassName="px-0 py-2">
-                <FluidCardGrid>
-                  {tools.map((tool) => {
-                    const key = toolKey(service.instance_id, tool)
-                    return (
-                      <ToolListCard
-                        key={key}
-                        className={cn(key === selectedToolKey && selectedCardClassName)}
-                        instance={service}
-                        tool={tool}
-                        onSelect={() => {
-                          setSelectedToolKey(key)
-                          setPlaygroundOpen(false)
-                        }}
-                      />
-                    )
-                  })}
-                </FluidCardGrid>
-              </ScrollPane>
-            ) : (
-              <PageEmpty title={t("noFound")} />
-            )}
-          </TabsContent>
+            <TabsContent value="tools" className={catalogPaneClassName}>
+              {tools.length ? (
+                <ScrollPane className="min-h-0 flex-1" innerClassName="px-0 py-2">
+                  <FluidCardGrid>
+                    {tools.map((tool) => {
+                      const key = toolKey(service.instance_id, tool)
+                      return (
+                        <ToolListCard
+                          key={key}
+                          className={cn(key === selectedToolKey && selectedCardClassName)}
+                          instance={service}
+                          tool={tool}
+                          onSelect={() => {
+                            setSelectedToolKey(key)
+                            setPlaygroundOpen(false)
+                          }}
+                        />
+                      )
+                    })}
+                  </FluidCardGrid>
+                </ScrollPane>
+              ) : (
+                <PageEmpty title={t("noFound")} />
+              )}
+            </TabsContent>
 
-          <TabsContent value="prompts" className={catalogPaneClassName}>
-            {prompts.length ? (
-              <ScrollPane className="min-h-0 flex-1" innerClassName="px-0 py-2">
-                <FluidCardGrid>
-                  {prompts.map((prompt) => {
-                    const key = promptKey(prompt)
-                    return (
-                      <PromptListCard
-                        key={key}
-                        className={cn(key === selectedPromptKey && selectedCardClassName)}
-                        instance={service}
-                        prompt={prompt}
-                        onSelect={() => {
-                          setSelectedPromptKey(key)
-                          setPlaygroundOpen(false)
-                        }}
-                      />
-                    )
-                  })}
-                </FluidCardGrid>
-              </ScrollPane>
-            ) : (
-              <PageEmpty title={t("noFound")} />
-            )}
-          </TabsContent>
+            <TabsContent value="prompts" className={catalogPaneClassName}>
+              {prompts.length ? (
+                <ScrollPane className="min-h-0 flex-1" innerClassName="px-0 py-2">
+                  <FluidCardGrid>
+                    {prompts.map((prompt) => {
+                      const key = promptKey(prompt)
+                      return (
+                        <PromptListCard
+                          key={key}
+                          className={cn(key === selectedPromptKey && selectedCardClassName)}
+                          instance={service}
+                          prompt={prompt}
+                          onSelect={() => {
+                            setSelectedPromptKey(key)
+                            setPlaygroundOpen(false)
+                          }}
+                        />
+                      )
+                    })}
+                  </FluidCardGrid>
+                </ScrollPane>
+              ) : (
+                <PageEmpty title={t("noFound")} />
+              )}
+            </TabsContent>
 
-          <TabsContent value="resources" className={catalogPaneClassName}>
-            {resources.length || resourceTemplates.length ? (
-              <ScrollPane className="min-h-0 flex-1" innerClassName="px-0 py-2">
-                <FluidCardGrid>
-                  {resources.map((resource) => {
-                    const key = resourceKey(resource)
-                    const selected =
-                      resourceSubTab === "items" && key === selectedResourceKey
-                    return (
-                      <ResourceListCard
-                        key={`resource:${key}`}
-                        className={cn(selected && selectedCardClassName)}
-                        instance={service}
-                        resource={resource}
-                        onSelect={() => {
-                          setResourceSubTab("items")
-                          setSelectedResourceKey(key)
-                          setSelectedTemplateKey(null)
-                          setPlaygroundOpen(false)
-                        }}
-                      />
-                    )
-                  })}
-                  {resourceTemplates.map((template) => {
-                    const key = resourceTemplateKey(template)
-                    const mimeType = resourceTemplateMimeType(template)
-                    const uriTemplate = resourceTemplateUri(template)
-                    const displayName =
-                      template.title?.trim() || template.name?.trim() || uriTemplate
-                    const description = template.description?.trim() || uriTemplate
-                    const selected =
-                      resourceSubTab === "templates" && key === selectedTemplateKey
-                    return (
-                      <BasicCard
-                        key={`template:${key}`}
-                        className={cn(selected && selectedCardClassName)}
-                        onClick={() => {
-                          setResourceSubTab("templates")
-                          setSelectedTemplateKey(key)
-                          setSelectedResourceKey(null)
-                          setPlaygroundOpen(false)
-                        }}
-                        icon={<LayoutTemplateIcon className={basicCardIconClassName} />}
-                        title={displayName}
-                        subtitle={
-                          <>
-                            <CircleCheckBigIcon className="size-3.5 shrink-0" />
-                            <span className="truncate">{service.service_name}</span>
-                          </>
-                        }
-                        body={
-                          <>
-                            <p className="truncate">{description || t("noDescription")}</p>
-                            {mimeType ? (
-                              <p className="truncate font-mono lowercase">{mimeType}</p>
-                            ) : (
-                              <p className="truncate text-muted-foreground/60">&nbsp;</p>
-                            )}
-                          </>
-                        }
-                        footer={
-                          <p className="truncate">
-                            by <span className="text-[#0077c2]">{scopeLabel}</span>
-                          </p>
-                        }
-                      />
-                    )
-                  })}
-                </FluidCardGrid>
-              </ScrollPane>
-            ) : (
-              <PageEmpty title={t("noFound")} />
-            )}
-          </TabsContent>
+            <TabsContent value="resources" className={catalogPaneClassName}>
+              {resources.length || resourceTemplates.length ? (
+                <ScrollPane className="min-h-0 flex-1" innerClassName="px-0 py-2">
+                  <FluidCardGrid>
+                    {resources.map((resource) => {
+                      const key = resourceKey(resource)
+                      const selected = resourceSubTab === "items" && key === selectedResourceKey
+                      return (
+                        <ResourceListCard
+                          key={`resource:${key}`}
+                          className={cn(selected && selectedCardClassName)}
+                          instance={service}
+                          resource={resource}
+                          onSelect={() => {
+                            setResourceSubTab("items")
+                            setSelectedResourceKey(key)
+                            setSelectedTemplateKey(null)
+                            setPlaygroundOpen(false)
+                          }}
+                        />
+                      )
+                    })}
+                    {resourceTemplates.map((template) => {
+                      const key = resourceTemplateKey(template)
+                      const mimeType = resourceTemplateMimeType(template)
+                      const uriTemplate = resourceTemplateUri(template)
+                      const displayName =
+                        template.title?.trim() || template.name?.trim() || uriTemplate
+                      const description = template.description?.trim() || uriTemplate
+                      const selected = resourceSubTab === "templates" && key === selectedTemplateKey
+                      return (
+                        <BasicCard
+                          key={`template:${key}`}
+                          className={cn(selected && selectedCardClassName)}
+                          onClick={() => {
+                            setResourceSubTab("templates")
+                            setSelectedTemplateKey(key)
+                            setSelectedResourceKey(null)
+                            setPlaygroundOpen(false)
+                          }}
+                          icon={<LayoutTemplateIcon className={basicCardIconClassName} />}
+                          title={displayName}
+                          subtitle={
+                            <>
+                              <CircleCheckBigIcon className="size-3.5 shrink-0" />
+                              <span className="truncate">{service.service_name}</span>
+                            </>
+                          }
+                          body={
+                            <>
+                              <p className="truncate">{description || t("noDescription")}</p>
+                              {mimeType ? (
+                                <p className="truncate font-mono lowercase">{mimeType}</p>
+                              ) : (
+                                <p className="truncate text-muted-foreground/60">&nbsp;</p>
+                              )}
+                            </>
+                          }
+                          footer={
+                            <p className="truncate">
+                              by <span className="text-[#0077c2]">{scopeLabel}</span>
+                            </p>
+                          }
+                        />
+                      )
+                    })}
+                  </FluidCardGrid>
+                </ScrollPane>
+              ) : (
+                <PageEmpty title={t("noFound")} />
+              )}
+            </TabsContent>
           </div>
         </Tabs>
       </PanelCard>

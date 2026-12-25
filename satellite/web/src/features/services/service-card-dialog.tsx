@@ -206,9 +206,7 @@ function CardSessionStatusChip({
       onClick={onSelect}
       className={cn(
         "flex w-full min-w-0 shrink-0 flex-col gap-0.5 rounded-md border px-2.5 py-2 text-left transition-colors",
-        selected
-          ? "border-border bg-secondary"
-          : "border-border/60 hover:bg-muted/40",
+        selected ? "border-border bg-secondary" : "border-border/60 hover:bg-muted/40",
       )}
     >
       <span className="flex min-w-0 items-center gap-1.5">

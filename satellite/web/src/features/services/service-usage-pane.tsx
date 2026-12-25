@@ -83,12 +83,9 @@ export function ServiceUsagePane({
   }
   const data = stats.data
   if (!data || data.total_calls === 0) {
-    return (
-      <p className="px-1 py-6 text-sm text-muted-foreground">{t("serviceUsageNoCalls")}</p>
-    )
+    return <p className="px-1 py-6 text-sm text-muted-foreground">{t("serviceUsageNoCalls")}</p>
   }
-  const errorRate =
-    data.total_calls === 0 ? 0 : (data.total_errors / data.total_calls) * 100
+  const errorRate = data.total_calls === 0 ? 0 : (data.total_errors / data.total_calls) * 100
 
   return (
     <div className="flex flex-col gap-4">
@@ -98,8 +95,8 @@ export function ServiceUsagePane({
             {data.total_calls} {t("serviceUsageColCalls")}
           </span>
           <span className="tabular-nums text-muted-foreground">
-            {data.total_errors} {t("serviceUsageColErrors")} ·{" "}
-            {errorRate.toFixed(1)}% {t("errorRate")}
+            {data.total_errors} {t("serviceUsageColErrors")} · {errorRate.toFixed(1)}%{" "}
+            {t("errorRate")}
           </span>
           <span className="tabular-nums text-muted-foreground">
             {t("serviceUsageColAvg")} {Math.round(data.avg_ms)}ms
@@ -148,10 +145,7 @@ export function ServiceUsagePane({
           {data.by_tool.map((row) => (
             <TableRow
               key={row.tool}
-              className={cn(
-                "cursor-pointer",
-                drillTool === row.tool && "bg-secondary",
-              )}
+              className={cn("cursor-pointer", drillTool === row.tool && "bg-secondary")}
               onClick={() => setDrillTool((prev) => (prev === row.tool ? null : row.tool))}
             >
               <TableCell className="max-w-[14rem] truncate font-mono text-xs font-medium">
@@ -203,9 +197,7 @@ export function ServiceUsagePane({
               <Spinner />
             </div>
           ) : (failures.data?.requests.length ?? 0) === 0 ? (
-            <p className="px-3 py-3 text-xs text-muted-foreground">
-              {t("serviceUsageNoFailures")}
-            </p>
+            <p className="px-3 py-3 text-xs text-muted-foreground">{t("serviceUsageNoFailures")}</p>
           ) : (
             <div className="max-h-40 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
               {failures.data!.requests.map((record) => (
