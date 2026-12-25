@@ -1,23 +1,27 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react"
-import { useDefaultLayout } from "react-resizable-panels"
+import { useEffect, useMemo, useState } from "react"
+import { CircleCheckBigIcon, LayoutTemplateIcon } from "lucide-react"
 import { toast } from "sonner"
 
+import { BasicCard, basicCardIconClassName } from "@/components/shared/basic-card"
+import { CatalogDetailDrawer } from "@/components/shared/catalog-detail-drawer"
+import { FluidCardGrid } from "@/components/shared/fluid-card-grid"
 import { PageEmpty, PageError } from "@/components/shared/page-states"
 import { PanelCard } from "@/components/shared/panel-card"
+import { PromptListCard } from "@/components/shared/prompt-list-card"
+import { ResourceListCard } from "@/components/shared/resource-list-card"
 import {
   breadcrumbUppercase,
   WorkspaceBreadcrumb,
   type WorkspaceCrumb,
 } from "@/components/shared/workspace-page-header"
 import { ScrollPane } from "@/components/shared/scroll-pane"
-import { SelectableRowButton } from "@/components/shared/selectable-row-button"
+import { ToolListCard } from "@/components/shared/tool-list-card"
 import {
   ToolDetailDocBody,
   ToolDetailDocHeader,
   ToolPlaygroundAside,
 } from "@/components/shared/tool-detail-playground"
 import { toolDetailPlaygroundGrid } from "@/components/shared/tool-detail-section-layout"
-import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   useServiceAuthQuery,
@@ -30,7 +34,7 @@ import {
 } from "@/features/services/queries"
 import { useToolArgsForm } from "@/features/tools/use-tool-args-form"
 import { serializeToolArgs } from "@/lib/tool-args"
-import { getOriginalToolName, getToolSchema, toolKey } from "@/lib/tool-info"
+import { getOriginalToolName, toolKey } from "@/lib/tool-info"
 import {
   resourceTemplateKey,
   resourceTemplateMimeType,
@@ -52,7 +56,6 @@ import { usePromptArgsForm } from "@/features/prompts/use-prompt-args-form"
 
 import {
   ServiceOverviewPane,
-  promptArgCount,
   ServicePreviewActions,
   ServicePromptDetailPane,
   ServiceResourceDetailPane,
@@ -69,45 +72,9 @@ function promptKey(prompt: PromptInfo) {
   return prompt.name
 }
 
-function resourceMimeType(resource: ResourceInfo) {
-  return String(resource.mimeType || "").trim()
-}
+const catalogPaneClassName = "mt-0 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
 
-const CATALOG_SPLIT_LAYOUT_ID = "service-detail-catalog"
-const CATALOG_LIST_PANEL_ID = "list"
-const CATALOG_DETAIL_PANEL_ID = "detail"
-
-function CatalogSplitLayout(props: {
-  list: ReactNode
-  detail: ReactNode
-  defaultLayout: ReturnType<typeof useDefaultLayout>["defaultLayout"]
-  onLayoutChanged: ReturnType<typeof useDefaultLayout>["onLayoutChanged"]
-}) {
-  return (
-    <ResizablePanelGroup
-      id={CATALOG_SPLIT_LAYOUT_ID}
-      orientation="horizontal"
-      className="min-h-0 flex-1"
-      defaultLayout={props.defaultLayout}
-      onLayoutChanged={props.onLayoutChanged}
-    >
-      <ResizablePanel
-        id={CATALOG_LIST_PANEL_ID}
-        defaultSize="16rem"
-        minSize="11rem"
-        maxSize="40%"
-        groupResizeBehavior="preserve-pixel-size"
-        className="min-h-0"
-      >
-        <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden pr-3">{props.list}</div>
-      </ResizablePanel>
-      <ResizableHandle />
-      <ResizablePanel id={CATALOG_DETAIL_PANEL_ID} minSize="40%" className="min-h-0">
-        <div className="flex h-full min-h-0 flex-col overflow-hidden pl-3">{props.detail}</div>
-      </ResizablePanel>
-    </ResizablePanelGroup>
-  )
-}
+const selectedCardClassName = "border-sky-500/40 ring-1 ring-sky-500/25"
 
 export function ServiceDetailView(props: {
   service: ServiceInstance
@@ -136,6 +103,7 @@ export function ServiceDetailView(props: {
   const [selectedResourceKey, setSelectedResourceKey] = useState<string | null>(null)
   const [selectedTemplateKey, setSelectedTemplateKey] = useState<string | null>(null)
   const [selectedPromptKey, setSelectedPromptKey] = useState<string | null>(null)
+  const [catalogExpanded, setCatalogExpanded] = useState(false)
   const [playgroundOpen, setPlaygroundOpen] = useState(false)
   const [resourceContent, setResourceContent] = useState<unknown>(null)
   const [readingResource, setReadingResource] = useState(false)
@@ -175,25 +143,23 @@ export function ServiceDetailView(props: {
     ? serviceConfig.args.map(String).join(" ")
     : null
   const selectedTool = useMemo(() => {
-    if (!tools.length) return null
-    return tools.find((tool) => toolKey(service.instance_id, tool) === selectedToolKey) || tools[0]
+    if (!selectedToolKey || !tools.length) return null
+    return tools.find((tool) => toolKey(service.instance_id, tool) === selectedToolKey) || null
   }, [selectedToolKey, service.instance_id, tools])
   const selectedResource = useMemo(() => {
-    if (!resources.length) return null
-    return (
-      resources.find((resource) => resourceKey(resource) === selectedResourceKey) || resources[0]
-    )
+    if (!selectedResourceKey || !resources.length) return null
+    return resources.find((resource) => resourceKey(resource) === selectedResourceKey) || null
   }, [resources, selectedResourceKey])
   const selectedTemplate = useMemo(() => {
-    if (!resourceTemplates.length) return null
+    if (!selectedTemplateKey || !resourceTemplates.length) return null
     return (
       resourceTemplates.find((template) => resourceTemplateKey(template) === selectedTemplateKey) ||
-      resourceTemplates[0]
+      null
     )
   }, [resourceTemplates, selectedTemplateKey])
   const selectedPrompt = useMemo(() => {
-    if (!prompts.length) return null
-    return prompts.find((prompt) => promptKey(prompt) === selectedPromptKey) || prompts[0]
+    if (!selectedPromptKey || !prompts.length) return null
+    return prompts.find((prompt) => promptKey(prompt) === selectedPromptKey) || null
   }, [prompts, selectedPromptKey])
   const {
     values: toolArgs,
@@ -203,16 +169,34 @@ export function ServiceDetailView(props: {
   const { values: promptArgs, setField: setPromptArg } = usePromptArgsForm(selectedPrompt)
   const runningSelectedTool = Boolean(selectedTool && props.isToolRunning?.(selectedTool))
 
+  const catalogOpen =
+    (activeTab === "tools" && Boolean(selectedTool)) ||
+    (activeTab === "prompts" && Boolean(selectedPrompt)) ||
+    (activeTab === "resources" &&
+      resourceSubTab === "items" &&
+      Boolean(selectedResource)) ||
+    (activeTab === "resources" &&
+      resourceSubTab === "templates" &&
+      Boolean(selectedTemplate))
+
+  function clearCatalogSelection() {
+    setSelectedToolKey(null)
+    setSelectedPromptKey(null)
+    setSelectedResourceKey(null)
+    setSelectedTemplateKey(null)
+    setCatalogExpanded(false)
+  }
+
   useEffect(() => {
     if (!tools.length) {
       setSelectedToolKey(null)
       return
     }
     if (
-      !selectedToolKey ||
+      selectedToolKey &&
       !tools.some((tool) => toolKey(service.instance_id, tool) === selectedToolKey)
     ) {
-      setSelectedToolKey(toolKey(service.instance_id, tools[0]))
+      setSelectedToolKey(null)
     }
   }, [selectedToolKey, service.instance_id, tools])
 
@@ -222,10 +206,10 @@ export function ServiceDetailView(props: {
       return
     }
     if (
-      !selectedResourceKey ||
+      selectedResourceKey &&
       !resources.some((resource) => resourceKey(resource) === selectedResourceKey)
     ) {
-      setSelectedResourceKey(resourceKey(resources[0]))
+      setSelectedResourceKey(null)
     }
   }, [resources, selectedResourceKey])
 
@@ -243,28 +227,20 @@ export function ServiceDetailView(props: {
       return
     }
     if (
-      !selectedTemplateKey ||
+      selectedTemplateKey &&
       !resourceTemplates.some((template) => resourceTemplateKey(template) === selectedTemplateKey)
     ) {
-      setSelectedTemplateKey(resourceTemplateKey(resourceTemplates[0]))
+      setSelectedTemplateKey(null)
     }
   }, [resourceTemplates, selectedTemplateKey])
-
-  useEffect(() => {
-    if (resourceSubTab === "items" && !resources.length && resourceTemplates.length) {
-      setResourceSubTab("templates")
-    } else if (resourceSubTab === "templates" && !resourceTemplates.length && resources.length) {
-      setResourceSubTab("items")
-    }
-  }, [resourceSubTab, resourceTemplates.length, resources.length])
 
   useEffect(() => {
     if (!prompts.length) {
       setSelectedPromptKey(null)
       return
     }
-    if (!selectedPromptKey || !prompts.some((prompt) => promptKey(prompt) === selectedPromptKey)) {
-      setSelectedPromptKey(promptKey(prompts[0]))
+    if (selectedPromptKey && !prompts.some((prompt) => promptKey(prompt) === selectedPromptKey)) {
+      setSelectedPromptKey(null)
     }
   }, [prompts, selectedPromptKey])
 
@@ -298,6 +274,12 @@ export function ServiceDetailView(props: {
   useEffect(() => {
     setActiveTab("service")
     setResourceSubTab("items")
+    setSelectedToolKey(null)
+    setSelectedPromptKey(null)
+    setSelectedResourceKey(null)
+    setSelectedTemplateKey(null)
+    setCatalogExpanded(false)
+    setPlaygroundOpen(false)
   }, [props.service.instance_id])
 
   useEffect(() => {
@@ -307,14 +289,6 @@ export function ServiceDetailView(props: {
   useEffect(() => {
     if (activeTab === "prompts" || activeTab === "resources") void loadCatalog()
   }, [activeTab, props.service.instance_id])
-
-  const catalogSplitClassName = "mt-0 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-  const { defaultLayout: catalogDefaultLayout, onLayoutChanged: onCatalogLayoutChanged } =
-    useDefaultLayout({
-      id: CATALOG_SPLIT_LAYOUT_ID,
-      panelIds: [CATALOG_LIST_PANEL_ID, CATALOG_DETAIL_PANEL_ID],
-      storage: localStorage,
-    })
 
   async function onReadSelectedResource() {
     if (!selectedResource) return
@@ -471,21 +445,22 @@ export function ServiceDetailView(props: {
           <ScrollPane className="flex-1">
             <ServiceResourceTemplateDetailPane template={selectedTemplate} service={service} />
           </ScrollPane>
-        ) : activeTab === "tools" ? (
-          <PageEmpty title={t("noToolSelected")} />
-        ) : activeTab === "resources" && resourceSubTab === "templates" ? (
-          <PageEmpty
-            title={t("noTemplateSelected")}
-            description={t("noTemplateSelectedDescription")}
-          />
-        ) : activeTab === "resources" ? (
-          <PageEmpty title={t("noResourceSelected")} />
-        ) : (
-          <PageEmpty title={t("noPromptSelected")} />
-        )}
+        ) : null}
       </div>
     )
   }
+
+  const catalogDrawerTitle =
+    (activeTab === "tools" && selectedTool?.name) ||
+    (activeTab === "prompts" && (selectedPrompt?.title || selectedPrompt?.name)) ||
+    (activeTab === "resources" &&
+      resourceSubTab === "templates" &&
+      selectedTemplate &&
+      (selectedTemplate.title || selectedTemplate.name || resourceTemplateUri(selectedTemplate))) ||
+    (activeTab === "resources" &&
+      selectedResource &&
+      (selectedResource.title || selectedResource.name || selectedResource.uri)) ||
+    t("details")
 
   const headerSubtitle = [transport, description].filter(Boolean).join(" · ")
   const defaultTrailPrefix = useMemo((): WorkspaceCrumb[] => {
@@ -512,10 +487,7 @@ export function ServiceDetailView(props: {
             ? undefined
             : () => {
                 setActiveTab("service")
-                setSelectedToolKey(null)
-                setSelectedPromptKey(null)
-                setSelectedResourceKey(null)
-                setSelectedTemplateKey(null)
+                clearCatalogSelection()
               },
       },
     ]
@@ -523,7 +495,7 @@ export function ServiceDetailView(props: {
     if (activeTab === "tools") {
       crumbs.push({
         label: breadcrumbUppercase(t("tools")),
-        onClick: selectedTool ? () => setSelectedToolKey(null) : undefined,
+        onClick: selectedTool ? () => clearCatalogSelection() : undefined,
       })
       if (selectedTool) crumbs.push({ label: selectedTool.name })
       return crumbs
@@ -532,7 +504,7 @@ export function ServiceDetailView(props: {
     if (activeTab === "prompts") {
       crumbs.push({
         label: breadcrumbUppercase(t("prompts")),
-        onClick: selectedPrompt ? () => setSelectedPromptKey(null) : undefined,
+        onClick: selectedPrompt ? () => clearCatalogSelection() : undefined,
       })
       if (selectedPrompt) {
         crumbs.push({ label: selectedPrompt.title || selectedPrompt.name })
@@ -546,12 +518,7 @@ export function ServiceDetailView(props: {
         (resourceSubTab !== "templates" && selectedResource)
       crumbs.push({
         label: breadcrumbUppercase(t("resources")),
-        onClick: hasLeaf
-          ? () => {
-              setSelectedResourceKey(null)
-              setSelectedTemplateKey(null)
-            }
-          : undefined,
+        onClick: hasLeaf ? () => clearCatalogSelection() : undefined,
       })
       if (resourceSubTab === "templates" && selectedTemplate) {
         crumbs.push({
@@ -581,6 +548,8 @@ export function ServiceDetailView(props: {
     trailPrefix,
   ])
 
+  const scopeLabel = service.scope.type === "store" ? "store" : service.scope.agent_id
+
   return (
     <>
       <WorkspaceBreadcrumb
@@ -592,7 +561,11 @@ export function ServiceDetailView(props: {
       <PanelCard className="@container flex h-full min-h-0 flex-1 flex-col gap-0 overflow-hidden p-0">
         <Tabs
           value={activeTab}
-          onValueChange={(value) => setActiveTab(value as ServiceDetailTab)}
+          onValueChange={(value) => {
+            setActiveTab(value as ServiceDetailTab)
+            clearCatalogSelection()
+            setPlaygroundOpen(false)
+          }}
           className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden px-4 pt-2 pb-2"
         >
           <div className="flex min-w-0 shrink-0 items-center gap-3">
@@ -612,138 +585,144 @@ export function ServiceDetailView(props: {
             {renderServiceDetail()}
           </TabsContent>
 
-          <TabsContent value="tools" className={catalogSplitClassName}>
-            <CatalogSplitLayout
-              defaultLayout={catalogDefaultLayout}
-              onLayoutChanged={onCatalogLayoutChanged}
-              list={
-                tools.length ? (
-                  <ScrollPane className="flex-1" innerClassName="flex flex-col gap-2">
-                    {tools.map((tool) => {
-                      const key = toolKey(service.instance_id, tool)
-                      const schema = getToolSchema(tool) as {
-                        properties?: Record<string, unknown>
-                      }
-                      const paramCount = Object.keys(schema.properties || {}).length
-                      return (
-                        <SelectableRowButton
-                          key={key}
-                          meta={t("paramCount", { count: paramCount })}
-                          onClick={() => setSelectedToolKey(key)}
-                          selected={key === toolKey(service.instance_id, selectedTool || tool)}
-                          title={tool.name}
-                        />
-                      )
-                    })}
-                  </ScrollPane>
-                ) : (
-                  <PageEmpty
-                    className="px-2 md:px-2"
-                    title={t("noFound")}
-                    titleClassName="whitespace-nowrap"
-                  />
-                )
-              }
-              detail={renderCatalogDetail()}
-            />
+          <TabsContent value="tools" className={catalogPaneClassName}>
+            {tools.length ? (
+              <ScrollPane className="min-h-0 flex-1" innerClassName="px-0 py-2">
+                <FluidCardGrid>
+                  {tools.map((tool) => {
+                    const key = toolKey(service.instance_id, tool)
+                    return (
+                      <ToolListCard
+                        key={key}
+                        className={cn(key === selectedToolKey && selectedCardClassName)}
+                        instance={service}
+                        tool={tool}
+                        onSelect={() => {
+                          setSelectedToolKey(key)
+                          setPlaygroundOpen(false)
+                        }}
+                      />
+                    )
+                  })}
+                </FluidCardGrid>
+              </ScrollPane>
+            ) : (
+              <PageEmpty title={t("noFound")} />
+            )}
           </TabsContent>
 
-          <TabsContent value="prompts" className={catalogSplitClassName}>
-            <CatalogSplitLayout
-              defaultLayout={catalogDefaultLayout}
-              onLayoutChanged={onCatalogLayoutChanged}
-              list={
-                prompts.length ? (
-                  <ScrollPane className="flex-1" innerClassName="flex flex-col gap-2">
-                    {prompts.map((prompt) => {
-                      const key = promptKey(prompt)
-                      const argCount = promptArgCount(prompt)
-                      return (
-                        <SelectableRowButton
-                          key={key}
-                          meta={
-                            prompt.description ||
-                            (argCount ? t("paramCount", { count: argCount }) : t("noArgs"))
-                          }
-                          onClick={() => setSelectedPromptKey(key)}
-                          selected={key === promptKey(selectedPrompt || prompt)}
-                          title={prompt.title || prompt.name}
-                        />
-                      )
-                    })}
-                  </ScrollPane>
-                ) : (
-                  <PageEmpty
-                    className="px-2 md:px-2"
-                    title={t("noFound")}
-                    titleClassName="whitespace-nowrap"
-                  />
-                )
-              }
-              detail={renderCatalogDetail()}
-            />
+          <TabsContent value="prompts" className={catalogPaneClassName}>
+            {prompts.length ? (
+              <ScrollPane className="min-h-0 flex-1" innerClassName="px-0 py-2">
+                <FluidCardGrid>
+                  {prompts.map((prompt) => {
+                    const key = promptKey(prompt)
+                    return (
+                      <PromptListCard
+                        key={key}
+                        className={cn(key === selectedPromptKey && selectedCardClassName)}
+                        instance={service}
+                        prompt={prompt}
+                        onSelect={() => {
+                          setSelectedPromptKey(key)
+                          setPlaygroundOpen(false)
+                        }}
+                      />
+                    )
+                  })}
+                </FluidCardGrid>
+              </ScrollPane>
+            ) : (
+              <PageEmpty title={t("noFound")} />
+            )}
           </TabsContent>
 
-          <TabsContent value="resources" className={catalogSplitClassName}>
-            <CatalogSplitLayout
-              defaultLayout={catalogDefaultLayout}
-              onLayoutChanged={onCatalogLayoutChanged}
-              list={
-                resources.length || resourceTemplates.length ? (
-                  <ScrollPane className="flex-1" innerClassName="flex flex-col gap-2">
-                    {resources.map((resource) => {
-                      const key = resourceKey(resource)
-                      const mimeType = resourceMimeType(resource)
-                      return (
-                        <SelectableRowButton
-                          key={`resource:${key}`}
-                          meta={mimeType || resource.uri}
-                          onClick={() => {
-                            setResourceSubTab("items")
-                            setSelectedResourceKey(key)
-                          }}
-                          selected={
-                            resourceSubTab === "items" &&
-                            key === resourceKey(selectedResource || resource)
-                          }
-                          title={resource.title || resource.name || resource.uri}
-                        />
-                      )
-                    })}
-                    {resourceTemplates.map((template) => {
-                      const key = resourceTemplateKey(template)
-                      const mimeType = resourceTemplateMimeType(template)
-                      const uriTemplate = resourceTemplateUri(template)
-                      return (
-                        <SelectableRowButton
-                          key={`template:${key}`}
-                          meta={mimeType || uriTemplate}
-                          onClick={() => {
-                            setResourceSubTab("templates")
-                            setSelectedTemplateKey(key)
-                          }}
-                          selected={
-                            resourceSubTab === "templates" &&
-                            key === resourceTemplateKey(selectedTemplate || template)
-                          }
-                          title={template.title || template.name || uriTemplate}
-                        />
-                      )
-                    })}
-                  </ScrollPane>
-                ) : (
-                  <PageEmpty
-                    className="px-2 md:px-2"
-                    title={t("noFound")}
-                    titleClassName="whitespace-nowrap"
-                  />
-                )
-              }
-              detail={renderCatalogDetail()}
-            />
+          <TabsContent value="resources" className={catalogPaneClassName}>
+            {resources.length || resourceTemplates.length ? (
+              <ScrollPane className="min-h-0 flex-1" innerClassName="px-0 py-2">
+                <FluidCardGrid>
+                  {resources.map((resource) => {
+                    const key = resourceKey(resource)
+                    const selected =
+                      resourceSubTab === "items" && key === selectedResourceKey
+                    return (
+                      <ResourceListCard
+                        key={`resource:${key}`}
+                        className={cn(selected && selectedCardClassName)}
+                        instance={service}
+                        resource={resource}
+                        onSelect={() => {
+                          setResourceSubTab("items")
+                          setSelectedResourceKey(key)
+                          setSelectedTemplateKey(null)
+                          setPlaygroundOpen(false)
+                        }}
+                      />
+                    )
+                  })}
+                  {resourceTemplates.map((template) => {
+                    const key = resourceTemplateKey(template)
+                    const mimeType = resourceTemplateMimeType(template)
+                    const uriTemplate = resourceTemplateUri(template)
+                    const displayName =
+                      template.title?.trim() || template.name?.trim() || uriTemplate
+                    const description = template.description?.trim() || uriTemplate
+                    const selected =
+                      resourceSubTab === "templates" && key === selectedTemplateKey
+                    return (
+                      <BasicCard
+                        key={`template:${key}`}
+                        className={cn(selected && selectedCardClassName)}
+                        onClick={() => {
+                          setResourceSubTab("templates")
+                          setSelectedTemplateKey(key)
+                          setSelectedResourceKey(null)
+                          setPlaygroundOpen(false)
+                        }}
+                        icon={<LayoutTemplateIcon className={basicCardIconClassName} />}
+                        title={displayName}
+                        subtitle={
+                          <>
+                            <CircleCheckBigIcon className="size-3.5 shrink-0" />
+                            <span className="truncate">{service.service_name}</span>
+                          </>
+                        }
+                        body={
+                          <>
+                            <p className="truncate">{description || t("noDescription")}</p>
+                            {mimeType ? (
+                              <p className="truncate font-mono lowercase">{mimeType}</p>
+                            ) : (
+                              <p className="truncate text-muted-foreground/60">&nbsp;</p>
+                            )}
+                          </>
+                        }
+                        footer={
+                          <p className="truncate">
+                            by <span className="text-[#0077c2]">{scopeLabel}</span>
+                          </p>
+                        }
+                      />
+                    )
+                  })}
+                </FluidCardGrid>
+              </ScrollPane>
+            ) : (
+              <PageEmpty title={t("noFound")} />
+            )}
           </TabsContent>
         </Tabs>
       </PanelCard>
+
+      <CatalogDetailDrawer
+        open={catalogOpen}
+        expanded={catalogExpanded}
+        onExpandedChange={setCatalogExpanded}
+        onClose={clearCatalogSelection}
+        title={String(catalogDrawerTitle)}
+      >
+        {renderCatalogDetail()}
+      </CatalogDetailDrawer>
     </>
   )
 }

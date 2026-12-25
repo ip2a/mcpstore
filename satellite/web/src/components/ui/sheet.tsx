@@ -34,13 +34,16 @@ function SheetContent({
   className,
   children,
   side = "right",
+  showOverlay = true,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   side?: "top" | "right" | "bottom" | "left"
+  /** When false, skip the dimmed backdrop (non-modal panel use). */
+  showOverlay?: boolean
 }) {
   return (
     <SheetPortal>
-      <SheetOverlay />
+      {showOverlay ? <SheetOverlay /> : null}
       <DialogPrimitive.Content
         data-slot="sheet-content"
         className={cn(
