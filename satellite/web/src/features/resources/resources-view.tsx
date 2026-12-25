@@ -144,7 +144,6 @@ export function ResourcesView(props: {
               <McpRegistryFilterDialog
                 activeFilterCount={activeFilterCount}
                 agentIds={agentIds}
-                hideServiceFilter
                 instanceId={instanceId}
                 noun={t("navResources")}
                 onInstanceIdChange={setInstanceId}

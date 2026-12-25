@@ -181,7 +181,6 @@ export function ToolsView(props: {
               <ToolsFilterDialog
                 activeFilterCount={activeFilterCount}
                 agentIds={agentIds}
-                hideServiceFilter
                 instanceId={instanceId}
                 noun={t("navTools")}
                 onClearPolicy={
