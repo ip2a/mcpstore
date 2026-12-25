@@ -1,6 +1,16 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { useQueryClient } from "@tanstack/react-query"
-import { ArrowDownIcon, ArrowUpIcon, EyeIcon, LockKeyholeIcon, RotateCwIcon } from "lucide-react"
+import {
+  AlertCircleIcon,
+  ArrowDownIcon,
+  ArrowUpIcon,
+  CircleCheckBigIcon,
+  EyeIcon,
+  Loader2Icon,
+  LockKeyholeIcon,
+  RotateCwIcon,
+  UnlinkIcon,
+} from "lucide-react"
 import { AnimatedTrashIcon } from "@/components/ui/animated-trash-icon"
 
 import { DefaultServiceIcon } from "@/components/shared/default-service-icon"
@@ -46,7 +56,11 @@ import {
   isServiceStarting,
   ServiceConnectionButton,
 } from "@/features/services/service-connection-button"
-import { deriveServiceDisplayStatus } from "@/features/services/service-display-status"
+import {
+  deriveServiceDisplayStatus,
+  explainServiceStatus,
+  type ServiceStatusKind,
+} from "@/features/services/service-display-status"
 import {
   ServiceRestartPolicySelect,
   ServiceStartupPolicySelect,
@@ -100,6 +114,26 @@ function frameChipTitle(frame: FrameRecord, methods: Map<string, string>): strin
   return "—"
 }
 
+const STATUS_KIND_ICON = {
+  ready: CircleCheckBigIcon,
+  syncing: Loader2Icon,
+  connecting: Loader2Icon,
+  retrying: Loader2Icon,
+  auth_required: LockKeyholeIcon,
+  error: AlertCircleIcon,
+  disconnected: UnlinkIcon,
+} as const
+
+const STATUS_KIND_COLOR: Record<ServiceStatusKind, string> = {
+  ready: "text-emerald-500",
+  syncing: "text-amber-500",
+  connecting: "text-amber-500",
+  retrying: "text-amber-500",
+  auth_required: "text-amber-500",
+  error: "text-destructive",
+  disconnected: "text-muted-foreground",
+}
+
 /** Compact frame chip for the card's fixed left rail (~golden-ratio panel). */
 function CardSessionFrameChip({
   frame,
@@ -146,6 +180,94 @@ function CardSessionFrameChip({
         <span className="truncate">{frame.kind}</span>
       </span>
     </button>
+  )
+}
+
+function CardSessionStatusChip({
+  kind,
+  title,
+  summary,
+  selected,
+  onSelect,
+}: {
+  kind: ServiceStatusKind
+  title: string
+  summary: string
+  selected: boolean
+  onSelect: () => void
+}) {
+  const Icon = STATUS_KIND_ICON[kind]
+  const spin = kind === "connecting" || kind === "syncing" || kind === "retrying"
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      onClick={onSelect}
+      className={cn(
+        "flex w-full min-w-0 shrink-0 flex-col gap-0.5 rounded-md border px-2.5 py-2 text-left transition-colors",
+        selected
+          ? "border-border bg-secondary"
+          : "border-border/60 hover:bg-muted/40",
+      )}
+    >
+      <span className="flex min-w-0 items-center gap-1.5">
+        <Icon
+          aria-hidden
+          className={cn("size-3 shrink-0", STATUS_KIND_COLOR[kind], spin && "animate-spin")}
+        />
+        <span className="min-w-0 flex-1 truncate font-mono text-xs font-medium">{title}</span>
+      </span>
+      <span className="truncate pl-[1.125rem] text-[10px] text-muted-foreground" title={summary}>
+        {summary}
+      </span>
+    </button>
+  )
+}
+
+function CardSessionStatusDetail({
+  title,
+  summary,
+  usable,
+  nextStep,
+  rows,
+}: {
+  title: string
+  summary: string
+  usable: boolean
+  nextStep: string | null
+  rows: Array<{ label: string; value: string }>
+}) {
+  const { t } = useI18n()
+  return (
+    <QuietScroll className="min-h-0 p-3">
+      <div className="flex flex-col gap-4">
+        <div>
+          <p className="font-mono text-sm font-semibold">{title}</p>
+          <p className="mt-1 text-sm text-muted-foreground">{summary}</p>
+          <p
+            className={cn(
+              "mt-2 text-xs font-medium",
+              usable ? "text-emerald-600 dark:text-emerald-500" : "text-muted-foreground",
+            )}
+          >
+            {usable ? t("statusUsableYes") : t("statusUsableNo")}
+          </p>
+        </div>
+        <div className="flex flex-col gap-2 border-t pt-3">
+          {rows.map((row) => (
+            <div key={row.label} className="flex min-w-0 items-start justify-between gap-3 text-xs">
+              <span className="shrink-0 text-muted-foreground">{row.label}</span>
+              <span className="min-w-0 break-words text-right font-mono">{row.value}</span>
+            </div>
+          ))}
+        </div>
+        {nextStep ? (
+          <p className="rounded-md border border-border/60 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+            {nextStep}
+          </p>
+        ) : null}
+      </div>
+    </QuietScroll>
   )
 }
 
@@ -230,6 +352,8 @@ function ServiceCardDialogBody({
   const [activeTab, setActiveTab] = useState<DetailAsideTab>(initialTab)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [authSelected, setAuthSelected] = useState(false)
+  /** Sessions rail: status chip selected (vs a frame / auth). Default on so Connect lands here. */
+  const [statusSelected, setStatusSelected] = useState(true)
   const [loginTarget, setLoginTarget] = useState<HTMLDivElement | null>(null)
   const [gatewayBusy, setGatewayBusy] = useState(false)
   /** After Connect, ignore older sessions so the left rail tracks this attempt. */
@@ -240,13 +364,21 @@ function ServiceCardDialogBody({
   const authChallenge = useServiceAuthQuery(service).data?.tool_result_challenge != null
   const isSessionsTab = activeTab === "sessions"
   const connecting = isServiceStarting(service.state, busy, service.instance_id)
+  // Live stream via watermark; do not followLatest — that would steal selection from the status chip.
   const sessionFrames = useServiceCardSessionFrames(service.instance_id, open && isSessionsTab, {
-    followLatest: connecting,
+    followLatest: false,
     notBeforeMs: connectWatchFromMs,
   })
   const sessionMethods = useMemo(
     () => methodByJsonrpcId(sessionFrames.frames),
     [sessionFrames.frames],
+  )
+  const statusView = useMemo(
+    () =>
+      explainServiceStatus(service.state, service.effective_config, {
+        intentConnecting: connecting,
+      }),
+    [connecting, service.effective_config, service.state],
   )
   const {
     configFields,
@@ -348,43 +480,58 @@ function ServiceCardDialogBody({
             >
               {isSessionsTab ? (
                 <div className="flex h-full min-h-0 w-full flex-col gap-1">
-                  {sessionFrames.loading ? (
-                    <PageSkeleton />
-                  ) : sessionFrames.noSession ? (
-                    <p className="m-auto px-2 text-center text-xs text-muted-foreground">
-                      {/* The watch keeps "Connecting" between the click and the
-                      starting phase; a recorded failure means the attempt is
-                      over and the banner above says why. */}
-                      {connecting || (connectWatchFromMs && !service.state?.failure)
-                        ? t("connecting")
-                        : t("gatewayFramesEmptyUpstream")}
-                    </p>
-                  ) : sessionFrames.frames.length === 0 ? (
-                    <p className="m-auto px-2 text-center text-xs text-muted-foreground">
-                      {connecting ? t("connecting") : t("gatewayFramesNoFrames")}
-                    </p>
-                  ) : (
-                    sessionFrames.frames.map((frame) => (
-                      <CardSessionFrameChip
-                        key={frame.id}
-                        frame={frame}
-                        methods={sessionMethods}
-                        selected={
-                          !(authSelected && authPanel) && frame.id === sessionFrames.selectedId
-                        }
-                        onSelect={() => {
-                          setAuthSelected(false)
-                          sessionFrames.setSelectedId(frame.id)
-                        }}
-                      />
-                    ))
-                  )}
+                  <CardSessionStatusChip
+                    kind={statusView.kind}
+                    title={t(statusView.titleKey)}
+                    summary={t(statusView.summaryKey, statusView.summaryParams)}
+                    selected={statusSelected && !(authSelected && authPanel)}
+                    onSelect={() => {
+                      setAuthSelected(false)
+                      setStatusSelected(true)
+                    }}
+                  />
+                  <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                    {sessionFrames.loading ? (
+                      <PageSkeleton />
+                    ) : sessionFrames.noSession ? (
+                      <p className="m-auto px-2 text-center text-xs text-muted-foreground">
+                        {connecting || (connectWatchFromMs && !service.state?.failure)
+                          ? t("connecting")
+                          : t("gatewayFramesEmptyUpstream")}
+                      </p>
+                    ) : sessionFrames.frames.length === 0 ? (
+                      <p className="m-auto px-2 text-center text-xs text-muted-foreground">
+                        {connecting ? t("connecting") : t("gatewayFramesNoFrames")}
+                      </p>
+                    ) : (
+                      sessionFrames.frames.map((frame) => (
+                        <CardSessionFrameChip
+                          key={frame.id}
+                          frame={frame}
+                          methods={sessionMethods}
+                          selected={
+                            !statusSelected &&
+                            !(authSelected && authPanel) &&
+                            frame.id === sessionFrames.selectedId
+                          }
+                          onSelect={() => {
+                            setAuthSelected(false)
+                            setStatusSelected(false)
+                            sessionFrames.setSelectedId(frame.id)
+                          }}
+                        />
+                      ))
+                    )}
+                  </div>
                   {authPanel && (
                     <button
                       type="button"
                       lang="en"
                       aria-pressed={authSelected}
-                      onClick={() => setAuthSelected(true)}
+                      onClick={() => {
+                        setStatusSelected(false)
+                        setAuthSelected(true)
+                      }}
                       className={cn(
                         "flex w-full min-w-0 shrink-0 flex-col gap-0.5 rounded-md border px-2.5 py-2 text-left",
                         authSelected
@@ -557,6 +704,17 @@ function ServiceCardDialogBody({
                 >
                   {authSelected && authPanel ? (
                     <QuietScroll className="min-h-0 p-3">{authPanel}</QuietScroll>
+                  ) : statusSelected ? (
+                    <CardSessionStatusDetail
+                      title={t(statusView.titleKey)}
+                      summary={t(statusView.summaryKey, statusView.summaryParams)}
+                      usable={statusView.usable}
+                      nextStep={statusView.nextStepKey ? t(statusView.nextStepKey) : null}
+                      rows={statusView.rows.map((row) => ({
+                        label: t(row.labelKey),
+                        value: row.value,
+                      }))}
+                    />
                   ) : sessionFrames.loading ? (
                     <PageSkeleton />
                   ) : sessionFrames.selected ? (
@@ -651,6 +809,8 @@ function ServiceCardDialogBody({
                     variant="outline"
                     onConnect={() => {
                       setActiveTab("sessions")
+                      setStatusSelected(true)
+                      setAuthSelected(false)
                       setConnectWatchFromMs(Date.now() - 2_000)
                       void queryClient.invalidateQueries({
                         queryKey: [
@@ -663,6 +823,7 @@ function ServiceCardDialogBody({
                     }}
                     onDisconnect={() => {
                       setConnectWatchFromMs(0)
+                      setStatusSelected(true)
                       onDisconnect(service)
                     }}
                   />

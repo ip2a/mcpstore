@@ -149,7 +149,10 @@ function viewFromPath(pathname: string, search: string): AppView {
       return { name: "plugins", tab }
     }
     // Legacy ?tab=installed bookmarks land on Agents (use Filter → Installed).
-    return { name: "plugins", tab: "agents" }
+    if (tab === "installed") {
+      return { name: "plugins", tab: "agents" }
+    }
+    return { name: "plugins", tab: "services" }
   }
   if (pathname === "/gateway") return { name: "gateway" }
   // Legacy /mcpfs bookmarks land on the store scope's directory.
