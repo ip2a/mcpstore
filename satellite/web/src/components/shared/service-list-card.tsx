@@ -96,16 +96,16 @@ export function ServiceListCard({
         </>
       }
       body={
-        <>
-          <p className="truncate">{description || t("noDescription")}</p>
-          {metaParts.length ? (
+        metaParts.length ? (
+          <>
+            <p className="truncate">{description || t("noDescription")}</p>
             <p className="truncate lowercase" title={metaParts.join(" · ")}>
               {metaParts.join(" · ")}
             </p>
-          ) : (
-            <p className="truncate text-muted-foreground/60">&nbsp;</p>
-          )}
-        </>
+          </>
+        ) : (
+          <p className="line-clamp-2">{description || t("noDescription")}</p>
+        )
       }
       footer={
         <p className="truncate">

@@ -986,7 +986,7 @@ impl SearchState {
         }
     }
 
-    pub(crate) fn rows(&self) -> DiscoveryRows {
+    pub(in crate::gateway) fn rows(&self) -> DiscoveryRows {
         self.rows.lock().unwrap().clone()
     }
 
@@ -1205,7 +1205,7 @@ impl GatewayCatalog {
         self.search_enabled
     }
 
-    pub(crate) fn search_rows(&self) -> DiscoveryRows {
+    pub(in crate::gateway) fn search_rows(&self) -> DiscoveryRows {
         self.search.rows()
     }
 

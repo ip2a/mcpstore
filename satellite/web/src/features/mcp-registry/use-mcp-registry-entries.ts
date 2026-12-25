@@ -65,14 +65,18 @@ export function useMcpRegistryEntries<T extends { instance_id: string }>({
     }
   }
 
-  const selectedInstanceIds = useMemo(
-    () => new Set(scopeState.selectedInstances.map((instance) => instance.instance_id)),
-    [scopeState.selectedInstances],
-  )
+  // Content area follows the active service tab; the tab strip itself stays on
+  // selectedInstances. "all" (or a stale id) shows the whole scope selection.
+  const visibleInstanceIds = useMemo(() => {
+    const selected = new Set(scopeState.selectedInstances.map((instance) => instance.instance_id))
+    if (scopeState.instanceId !== "all" && selected.has(scopeState.instanceId)) {
+      return new Set([scopeState.instanceId])
+    }
+    return selected
+  }, [scopeState.instanceId, scopeState.selectedInstances])
   const visibleEntries = entries.filter(
     ({ instance, entry }) =>
-      selectedInstanceIds.has(instance.instance_id) &&
-      matchQuery(instance, entry, scopeState.query),
+      visibleInstanceIds.has(instance.instance_id) && matchQuery(instance, entry, scopeState.query),
   )
 
   return {

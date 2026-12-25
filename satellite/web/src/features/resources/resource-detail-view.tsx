@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { ClipboardIcon, FileIcon, PanelRightCloseIcon, PanelRightIcon } from "lucide-react"
+import { FileIcon, PanelRightCloseIcon, PanelRightIcon } from "lucide-react"
 import { toast } from "sonner"
 
 import { PageEmpty, PageError, PageSkeleton } from "@/components/shared/page-states"
@@ -20,7 +20,7 @@ import { toolDetailPlaygroundGrid } from "@/components/shared/tool-detail-sectio
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { useInstanceResourcesQueries } from "@/features/resources/queries"
-import { readInstanceResource, type ResourceInfo, type ServiceInstance } from "@/lib/api"
+import { readInstanceResource, type ServiceInstance } from "@/lib/api"
 import { useI18n } from "@/lib/i18n-context"
 import { cn } from "@/lib/utils"
 
@@ -138,12 +138,6 @@ export function ResourceDetailView(props: {
                   {reading ? t("reading") : t("read")}
                 </Button>
               ) : null}
-              {resource ? (
-                <Button size="sm" variant="outline" onClick={() => void copyResource(resource)}>
-                  <ClipboardIcon data-icon="inline-start" />
-                  {t("copy")}
-                </Button>
-              ) : null}
               <Button
                 size="sm"
                 variant="outline"
@@ -218,9 +212,4 @@ export function ResourceDetailView(props: {
       </PanelCard>
     </>
   )
-}
-
-async function copyResource(resource: ResourceInfo) {
-  await navigator.clipboard.writeText(JSON.stringify(resource, null, 2))
-  toast.success("Resource copied")
 }

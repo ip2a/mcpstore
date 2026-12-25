@@ -200,6 +200,8 @@ pub struct EffectiveToolPolicy {
     pub all: Vec<ScopedToolEntry>,
     pub available: Vec<ScopedToolEntry>,
     pub removed: Vec<ScopedToolEntry>,
+    /// Allowlist entries whose tools no longer exist; read by store tests.
+    #[allow(dead_code)]
     pub stale: Vec<String>,
 }
 

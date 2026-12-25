@@ -1,11 +1,17 @@
 {
-  "version": "2.3.7",
+  "version": "2.3.8",
   "zh": [
-    "连接可靠性专项修复：断线恢复更快，恢复后的调用不再受旧连接迟到失败的干扰。",
-    "单个实例的连接故障现在严格隔离在本实例内，不再波及同名其他实例。"
+    "服务卡片新增用量统计面板：网关按服务聚合工具调用数据，支持跳转历史记录。",
+    "服务目录重构为卡片网格布局，详情改为内容区锚定的抽屉视图。",
+    "新增服务状态详情视图：就绪优先的状态分解与失败详情。",
+    "工具结果对话框重做：新增参数标签页；筛选对话框改用复选框组。",
+    "修复桌面任务栏图标显示。"
   ],
   "en": [
-    "Connection reliability fixes: faster reconnects, and late failures from superseded connections no longer taint the new one.",
-    "A single instance's connection fault is now strictly scoped to that instance."
+    "Per-service usage stats: new pane on service cards fed by /gateway/stats/service, with history deep-links.",
+    "Service catalog reworked as a card grid; details open in a drawer anchored to the content pane.",
+    "New service status detail view with readiness-first state breakdown and failure details.",
+    "Tool result dialog reworked with an args tab; filter dialogs now use checkbox groups.",
+    "Fixed the desktop taskbar icon."
   ]
 }

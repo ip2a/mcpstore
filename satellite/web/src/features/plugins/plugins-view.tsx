@@ -50,7 +50,7 @@ function comparePluginsInstalledFirst(a: PluginItem, b: PluginItem): number {
 export function PluginsView({ initialTab }: { initialTab?: PluginTab } = {}) {
   const { t } = useI18n()
   const queryClient = useQueryClient()
-  const [tab, setTab] = useState<PluginTab>(initialTab ?? "agents")
+  const [tab, setTab] = useState<PluginTab>(initialTab ?? "services")
   const [query, setQuery] = useState("")
   const [installedOnly, setInstalledOnly] = useState(false)
   const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null)

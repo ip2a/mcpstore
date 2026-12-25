@@ -19,15 +19,7 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { Field, FieldGroup, FieldLabel } from "@/components/ui/field"
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
+import { FieldGroup } from "@/components/ui/field"
 import {
   DEFAULT_SERVICE_TABS_PREFS,
   type ServiceTabSort,
@@ -43,7 +35,6 @@ export function McpRegistryFilterDialog(props: {
   activeFilterCount: number
   agentIds: string[]
   description?: string
-  hideServiceFilter?: boolean
   instanceId: string
   /** Registry noun shown as the sort-group heading, e.g. Tools / Resources / Prompts. */
   noun: string
@@ -85,7 +76,7 @@ export function McpRegistryFilterDialog(props: {
 
   function confirm() {
     props.onScopeKeysChange(draftScopes)
-    if (!props.hideServiceFilter) props.onInstanceIdChange(draftInstanceId)
+    props.onInstanceIdChange(draftInstanceId)
     if (pendingSort) props.onSort?.(pendingSort)
     props.onServiceTabsPrefsChange?.(draftServiceTabs)
     setOpen(false)
@@ -98,8 +89,7 @@ export function McpRegistryFilterDialog(props: {
     setDraftServiceTabs(DEFAULT_SERVICE_TABS_PREFS)
   }
 
-  const draftFilterCount =
-    (draftScopes !== null ? 1 : 0) + (!props.hideServiceFilter && draftInstanceId !== "all" ? 1 : 0)
+  const draftFilterCount = (draftScopes !== null ? 1 : 0) + (draftInstanceId !== "all" ? 1 : 0)
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -186,28 +176,40 @@ export function McpRegistryFilterDialog(props: {
                         ))}
                       </div>
                     </fieldset>
-                    {props.hideServiceFilter ? null : (
-                      <Field className="col-span-full">
-                        <FieldLabel>{t("service")}</FieldLabel>
-                        <Select value={draftInstanceId} onValueChange={setDraftInstanceId}>
-                          <SelectTrigger className="w-full">
-                            <SelectValue placeholder={t("service")} />
-                          </SelectTrigger>
-                          <SelectContent>
-                            <SelectGroup>
-                              <SelectItem value="all">{t("allServices")}</SelectItem>
-                              {props.scopeInstances.map((service) => (
-                                <SelectItem key={service.instance_id} value={service.instance_id}>
-                                  {service.scope.type === "store"
-                                    ? `${service.service_name} · ${t("store")}`
-                                    : `${service.service_name} · ${t("agent")} ${service.scope.agent_id}`}
-                                </SelectItem>
-                              ))}
-                            </SelectGroup>
-                          </SelectContent>
-                        </Select>
-                      </Field>
-                    )}
+                    <fieldset className="min-w-0 border-t pt-3">
+                      <legend className="mb-2 text-sm font-medium">{t("service")}</legend>
+                      <div className="flex flex-wrap gap-2">
+                        <SketchCheckbox
+                          className="w-auto"
+                          checked={draftInstanceId === "all"}
+                          onCheckedChange={(checked) => {
+                            if (checked) setDraftInstanceId("all")
+                          }}
+                        >
+                          <span title={t("allServices")}>{t("filterAll")}</span>
+                        </SketchCheckbox>
+                        {props.scopeInstances.map((service) => (
+                          <SketchCheckbox
+                            key={service.instance_id}
+                            className="w-auto"
+                            checked={draftInstanceId === service.instance_id}
+                            onCheckedChange={(checked) =>
+                              setDraftInstanceId(checked ? service.instance_id : "all")
+                            }
+                          >
+                            <span
+                              title={
+                                service.scope.type === "store"
+                                  ? `${service.service_name} · ${t("store")}`
+                                  : `${service.service_name} · ${t("agent")} ${service.scope.agent_id}`
+                              }
+                            >
+                              {service.service_name}
+                            </span>
+                          </SketchCheckbox>
+                        ))}
+                      </div>
+                    </fieldset>
                   </div>
                 </FieldGroup>
               </TabsContent>

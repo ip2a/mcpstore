@@ -167,6 +167,15 @@ function AppContent() {
                       onToolDetail={(tool, service, statusReport) =>
                         openServiceToolDetail(service, tool, statusReport)
                       }
+                      onOpenTool={(instanceId, toolName) =>
+                        setView({ name: "tool", instanceId, toolName })
+                      }
+                      onOpenResource={(instanceId, resourceUri) =>
+                        setView({ name: "resource", instanceId, resourceUri })
+                      }
+                      onOpenPrompt={(instanceId, promptName) =>
+                        setView({ name: "prompt", instanceId, promptName })
+                      }
                       onConnect={() => connectServiceEntry(selectedService)}
                       onDisconnect={() => disconnectServiceEntry(selectedService)}
                       onRestart={() => restartServiceEntry(selectedService)}
@@ -320,6 +329,7 @@ function AppContent() {
                   />
                 ) : view.name === "traces" ? (
                   <TracesView
+                    historyFilter={view.historyFilter}
                     initialTab={view.tab}
                     onOpenSession={(session) => {
                       if (
@@ -368,6 +378,9 @@ function AppContent() {
                     onDelete={removeServiceEntry}
                     onDisconnect={disconnectServiceEntry}
                     onOpen={(service) => setView({ name: "instance", addr: service })}
+                    onOpenHistory={(filter) =>
+                      setView({ name: "traces", tab: "history", historyFilter: filter })
+                    }
                     onRefresh={refresh}
                     onRestart={restartServiceEntry}
                     onAdded={handleServiceAdded}

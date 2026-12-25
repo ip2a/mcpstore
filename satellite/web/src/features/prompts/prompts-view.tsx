@@ -144,7 +144,6 @@ export function PromptsView(props: {
               <McpRegistryFilterDialog
                 activeFilterCount={activeFilterCount}
                 agentIds={agentIds}
-                hideServiceFilter
                 instanceId={instanceId}
                 noun={t("navPrompts")}
                 onInstanceIdChange={setInstanceId}

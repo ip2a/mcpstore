@@ -31,6 +31,12 @@ export function computeFluidCardTrackPx(
   return Math.min(maxPx, filled)
 }
 
+/** Drawer / panel width spanning two card tracks plus the gap between them. */
+export function computeTwoCardSpanPx(containerWidth: number, gapPx = FLUID_CARD_GAP_PX): number {
+  const track = computeFluidCardTrackPx(containerWidth, gapPx)
+  return Math.min(containerWidth, track * 2 + gapPx)
+}
+
 /**
  * Card list grid that shrinks tracks within [13rem, 16rem] so a near-miss
  * third column still fits and the row stays edge-to-edge when possible.
@@ -65,6 +71,7 @@ export function FluidCardGrid({
   return (
     <div
       ref={ref}
+      data-fluid-card-grid=""
       className={cn("grid w-full min-w-0", FLUID_CARD_GRID_GAP_CLASSNAME, className)}
       style={style}
     >
