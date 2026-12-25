@@ -34,6 +34,7 @@ export function useToolDialogState() {
         setToolResult({
           tool,
           sourceLabel: buildSourceLabel(service),
+          args,
           result,
         })
       } catch (err) {

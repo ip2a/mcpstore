@@ -1410,6 +1410,7 @@ export const dictionaries = {
     "statusSummaryRetrying": "Retrying automatically",
     "statusSummaryRetryingAttempt": "Attempt {attempt}",
     "statusSummaryStopped": "Service stopped",
+    "statusSummaryStopping": "Stopping",
     "statusSummarySyncingTools": "Synchronizing tools",
     "statusSummaryToolsReady": "{count} tools available",
     "statusSummaryUnhealthy": "Service unhealthy",
