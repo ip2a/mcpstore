@@ -9,7 +9,6 @@ fn downloading() -> State {
         notes_zh: vec![],
         published_at: None,
         manual_url: String::new(),
-        mirror_url: None,
     });
     state.cancel = Some(oneshot::channel().0);
     state.job = 2;

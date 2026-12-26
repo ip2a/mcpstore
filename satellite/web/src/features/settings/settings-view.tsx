@@ -11,7 +11,6 @@ import {
 import { useTheme } from "next-themes"
 import { toast } from "sonner"
 
-import { AsciiOceanBackground } from "@/components/shared/ascii-ocean-background"
 import {
   DIALOG_DETAIL_ASIDE,
   DIALOG_DETAIL_GRID,
@@ -474,8 +473,6 @@ export function SettingsView() {
               value="about"
               className="relative mt-0 flex min-h-0 flex-1 flex-col overflow-hidden bg-transparent"
             >
-              {/* Ocean background effect — kept offline for now for performance reasons */}
-              {/* <AsciiOceanBackground /> */}
               <ScrollPane
                 className="relative z-10 min-h-0 flex-1 bg-transparent"
                 innerClassName="px-4 py-2"

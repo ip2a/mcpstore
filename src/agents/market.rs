@@ -160,12 +160,18 @@ pub fn load_catalog() -> Result<Catalog> {
             ),
         )
     })?;
-    serde_json::from_str(&source).map_err(|error| {
+    let mut catalog: Catalog = serde_json::from_str(&source).map_err(|error| {
         Error::new(
             FailureCode::Internal,
             format!("cached catalog {} is corrupt: {error}", path.display()),
         )
-    })
+    })?;
+    if crate::config::PluginsConfig::retired_market(&catalog.base_url) {
+        catalog.base_url = crate::config::PluginsConfig::default()
+            .market_urls
+            .remove(0);
+    }
+    Ok(catalog)
 }
 
 fn save_catalog(catalog: &Catalog) -> Result<()> {

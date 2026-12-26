@@ -107,7 +107,7 @@ async fn ensure_backend_ready(app: &AppHandle) -> Result<String> {
     ensure_panel_ready(app).await
 }
 
-fn panel_base() -> Result<String> {
+fn configured_panel_port() -> Result<u16> {
     // Same precedence as the panel itself: config.toml [web], default port.
     // run_debug.sh overrides the port via MCPSTORE_PANEL_PORT when it starts
     // the panel itself (desktop dev mode), so honor it here too.
@@ -119,40 +119,83 @@ fn panel_base() -> Result<String> {
         .ok()
         .and_then(|raw| raw.trim().parse::<u16>().ok())
         .unwrap_or(web.port);
-    Ok(format!("http://127.0.0.1:{port}"))
+    Ok(port)
+}
+
+// The Vite entry document names the hashed JS and CSS that will actually run.
+// A healthy API (or even a matching daemon version) cannot identify those files.
+async fn panel_matches(client: &Client, url: &str) -> bool {
+    if !client
+        .get(format!("{url}/api/health"))
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
+    {
+        return false;
+    }
+    if cfg!(debug_assertions)
+        && !cfg!(test)
+        && (std::env::var_os("MCPSTORE_PANEL_PORT").is_some()
+            || std::env::var_os("MCPSTORE_TAURI_DEV_URL").is_some())
+    {
+        return true;
+    }
+    let Ok(response) = client.get(format!("{url}/")).send().await else {
+        return false;
+    };
+    let Some((expected, _)) = mcpstore_cli::commands::web_assets::find("index.html") else {
+        return false;
+    };
+    response.status().is_success()
+        && response
+            .bytes()
+            .await
+            .is_ok_and(|body| body.as_ref() == expected)
 }
 
 async fn ensure_panel_ready(app: &AppHandle) -> Result<String> {
-    let url = panel_base()?;
-    // Health checks are loopback-only; never send them through a user proxy.
+    let children = app.state::<OwnedChildren>();
     let client = Client::builder()
         .timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .build()
-        .map_err(|error| anyhow!("failed to build panel probe client: {error}"))?;
-    if client
-        .get(format!("{url}/api/health"))
-        .send()
-        .await
-        .is_ok_and(|r| r.status().is_success())
-    {
+        .build()?;
+    let configured = configured_panel_port()?;
+    // Reuse the same origin after lightweight mode or a failed installation.
+    let mut port = children.panel_port.lock().unwrap().unwrap_or(configured);
+    let mut url = format!("http://127.0.0.1:{port}");
+    if panel_matches(&client, &url).await {
         return Ok(url);
     }
-    start_panel(app)?;
 
+    // Leave an independently running panel alone. Only the desktop sidecar
+    // moves to a free loopback port, and subsequent window opens reuse it.
+    if active_child(&children.panel)?.is_none() {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+            port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+                .local_addr()?
+                .port();
+            url = format!("http://127.0.0.1:{port}");
+        }
+        let child = spawn_sidecar(
+            app,
+            "web",
+            "desktop-panel.out",
+            Some((port, port != configured)),
+        )?;
+        *children.panel.lock().unwrap() = Some(child);
+        *children.panel_port.lock().unwrap() = Some(port);
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        if client
-            .get(format!("{url}/api/health"))
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success())
-        {
+        if active_child(&children.panel)?.is_none() {
+            return Err(anyhow!("desktop panel exited before becoming ready"));
+        }
+        if panel_matches(&client, &url).await {
             return Ok(url);
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(anyhow!("web panel did not become ready"));
+            return Err(anyhow!("matching web panel did not become ready"));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -180,7 +223,7 @@ fn spawn_sidecar(
     _app: &AppHandle,
     arg: &'static str,
     log_name: &str,
-    current_dir: Option<std::path::PathBuf>,
+    panel: Option<(u16, bool)>,
 ) -> Result<Child> {
     let home = dirs::home_dir().ok_or_else(|| anyhow!("home directory is unavailable"))?;
     let log_path = home.join(".mcpstore").join("logs").join(log_name);
@@ -193,8 +236,14 @@ fn spawn_sidecar(
         .open(log_path)?;
     let mut command = Command::new(sidecar_binary()?);
     command.arg(arg);
-    if let Some(dir) = current_dir {
-        command.current_dir(dir);
+    if let Some((port, fallback)) = panel {
+        if fallback {
+            command.args(["--host", "127.0.0.1"]);
+        }
+        command.arg("--port").arg(port.to_string());
+        if !cfg!(debug_assertions) {
+            command.env_remove("MCPSTORE_WEB_ASSETS_DIR");
+        }
     }
     // Re-assert on the child even though the parent already primed env: some
     // launch paths (Finder vs terminal) inherit different proxy settings.
@@ -230,6 +279,7 @@ struct OwnedChildren {
     lifecycle: tokio::sync::Mutex<()>,
     daemon: Mutex<Option<Child>>,
     panel: Mutex<Option<Child>>,
+    panel_port: Mutex<Option<u16>>,
 }
 
 // A successful spawn is not proof of ownership: a competing start can win.
@@ -255,15 +305,6 @@ fn lightweight_active(app: &AppHandle) -> bool {
         .0
         .lock()
         .expect("lightweight lock")
-}
-
-fn start_panel(app: &AppHandle) -> Result<()> {
-    let children = app.state::<OwnedChildren>();
-    if active_child(&children.panel)?.is_none() {
-        let child = spawn_sidecar(app, "web", "desktop-panel.out", None)?;
-        *children.panel.lock().unwrap() = Some(child);
-    }
-    Ok(())
 }
 
 fn compute_min_inner_size(window: &WebviewWindow) -> MinInnerSize {
@@ -570,14 +611,22 @@ fn reset_default_window_size(app: AppHandle) -> std::result::Result<(), String> 
 /// edits hot-reload inside the app; the panel still runs behind it because Vite
 /// proxies /api to the panel.
 fn window_url(app: &AppHandle, path: &str) -> Result<String> {
-    let panel = panel_url(app)?;
+    desktop_url(app, panel_url(app)?, path)
+}
+
+fn desktop_url(app: &AppHandle, panel: String, path: &str) -> Result<String> {
     let base = match std::env::var("MCPSTORE_TAURI_DEV_URL") {
-        Ok(dev) if !dev.trim().is_empty() => dev.trim().trim_end_matches('/').to_string(),
+        Ok(dev) if cfg!(debug_assertions) && !dev.trim().is_empty() => {
+            dev.trim().trim_end_matches('/').to_string()
+        }
         _ => panel,
     };
     let origin = tauri::Url::parse(&base)?.origin().ascii_serialization();
     *app.state::<UpdateManager>().origin.lock().unwrap() = origin;
-    Ok(format!("{base}{path}"))
+    let mut url = tauri::Url::parse(&format!("{base}{path}"))?;
+    url.query_pairs_mut()
+        .append_pair("desktopVersion", env!("CARGO_PKG_VERSION"));
+    Ok(url.to_string())
 }
 
 fn build_main_window(app: &AppHandle, url: String) -> Result<WebviewWindow> {
@@ -979,6 +1028,32 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::merge_no_proxy_value;
+
+    #[tokio::test]
+    async fn healthy_old_panel_must_not_supply_the_desktop_ui() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for body in [
+                r#"{"status":"ok"}"#,
+                "<script src='/assets/old.js'></script>",
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buffer = [0; 2048];
+                socket.read(&mut buffer).unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert!(!super::panel_matches(&client, &url).await);
+        server.join().unwrap();
+    }
 
     #[test]
     fn merge_no_proxy_adds_loopback_hosts() {

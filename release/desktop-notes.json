@@ -1,17 +1,11 @@
 {
-  "version": "2.3.8",
+  "version": "2.3.9",
   "zh": [
-    "服务卡片新增用量统计面板：网关按服务聚合工具调用数据，支持跳转历史记录。",
-    "服务目录重构为卡片网格布局，详情改为内容区锚定的抽屉视图。",
-    "新增服务状态详情视图：就绪优先的状态分解与失败详情。",
-    "工具结果对话框重做：新增参数标签页；筛选对话框改用复选框组。",
-    "修复桌面任务栏图标显示。"
+    "修复升级或覆盖安装后桌面端仍显示旧界面的问题。",
+    "桌面更新和安装包下载统一使用 GitHub，移除插件市场默认镜像。"
   ],
   "en": [
-    "Per-service usage stats: new pane on service cards fed by /gateway/stats/service, with history deep-links.",
-    "Service catalog reworked as a card grid; details open in a drawer anchored to the content pane.",
-    "New service status detail view with readiness-first state breakdown and failure details.",
-    "Tool result dialog reworked with an args tab; filter dialogs now use checkbox groups.",
-    "Fixed the desktop taskbar icon."
+    "Fixed stale desktop UI after updates or reinstalls.",
+    "Desktop updates and installers now use GitHub exclusively. Removed the default plugin market mirror."
   ]
 }

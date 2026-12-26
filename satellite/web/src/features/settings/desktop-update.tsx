@@ -67,7 +67,6 @@ export type ReleaseInfo = {
   notesEn: string[]
   publishedAt: string | null
   manualUrl?: string | null
-  mirrorUrl?: string | null
 }
 
 export type UpdateSnapshot = {
@@ -86,7 +85,6 @@ export type UpdateSnapshot = {
   panelVersion: string | null
   daemonVersion: string | null
   verifying?: boolean
-  switchedSource?: boolean
   retry?: "download" | "install" | null
 }
 
@@ -516,9 +514,6 @@ export function DesktopUpdateDialog() {
             <p className="text-sm text-muted-foreground" aria-live="polite">
               {updateStatusText(snapshot, t)}
             </p>
-            {snapshot.phase === "downloading" && snapshot.switchedSource ? (
-              <p>{t("updateSwitchedSource")}</p>
-            ) : null}
             {snapshot.phase === "downloading" ? (
               <progress
                 className="h-2 w-full"
@@ -553,7 +548,7 @@ export function DesktopUpdateDialog() {
                 </ul>
               </section>
             ) : null}
-            {officialUrl || release?.manualUrl || release?.mirrorUrl ? (
+            {officialUrl || release?.manualUrl ? (
               <div className="flex flex-wrap gap-x-4 gap-y-1">
                 {officialUrl ? (
                   <a
@@ -575,17 +570,6 @@ export function DesktopUpdateDialog() {
                   >
                     <DownloadIcon className="size-4" aria-hidden="true" />
                     {t("manualDownload")}
-                  </a>
-                ) : null}
-                {allowDirectDownload && release?.mirrorUrl ? (
-                  <a
-                    href={release.mirrorUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-2 text-sm text-primary underline-offset-4 hover:underline"
-                  >
-                    <DownloadIcon className="size-4" aria-hidden="true" />
-                    {t("mirrorDownload")}
                   </a>
                 ) : null}
               </div>

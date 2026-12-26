@@ -81,12 +81,11 @@ struct ReleaseInfo {
     notes_en: Vec<String>,
     published_at: Option<String>,
     manual_url: String,
-    mirror_url: Option<String>,
 }
 
 impl ReleaseInfo {
     fn from_update(update: &Update) -> Self {
-        let (manual_url, mirror_url) = source::manual_links(update);
+        let manual_url = source::manual_link(update);
         let json = &update.raw_json;
         let notes = |lang: &str| {
             json["notes_i18n"][lang]
@@ -102,7 +101,6 @@ impl ReleaseInfo {
         Self {
             version: update.version.clone(),
             manual_url,
-            mirror_url,
             notes_zh: notes("zh"),
             notes_en: notes("en"),
             published_at: json["pub_date"].as_str().map(str::to_owned),
@@ -128,7 +126,6 @@ pub(crate) struct UpdateSnapshot {
     received: u64,
     total: Option<u64>,
     verifying: bool,
-    switched_source: bool,
     panel_version: Option<String>,
     daemon_version: Option<String>,
     #[serde(flatten)]
@@ -182,7 +179,6 @@ impl UpdateSnapshot {
         self.received = 0;
         self.total = None;
         self.verifying = false;
-        self.switched_source = false;
     }
     fn tray_title(&self) -> &'static str {
         let labels = match self.phase {
@@ -536,10 +532,7 @@ fn dispatch(app: &AppHandle, action: UpdateAction, automatic: bool) -> Result<Up
         let manager = app.state::<UpdateManager>();
         match work {
             Work::Check => {
-                let known = manager.snapshot().release;
-                let result =
-                    source::check_release(&app, known.as_ref().map(|info| info.version.as_str()))
-                        .await;
+                let result = source::check_release(&app).await;
                 let snapshot = publish(&app, |s| s.checked(result));
                 if snapshot.automatic_download(automatic) {
                     if let Some(info) = snapshot.release {
@@ -557,7 +550,7 @@ fn dispatch(app: &AppHandle, action: UpdateAction, automatic: bool) -> Result<Up
                 let result = tokio::select! {
                     biased;
                     _ = &mut cancel => Err(Failure::Download),
-                    result = source::fetch(&app, job, &update) => result,
+                    result = download(&app, job, &update) => result,
                 };
                 publish(&app, |s| s.downloaded(job, result));
             }
@@ -626,7 +619,8 @@ async fn download(app: &AppHandle, job: u64, update: &Update) -> Result<Vec<u8>>
 
 pub(crate) fn start_scheduler(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        if let Ok(panel) = crate::panel_base() {
+        let panel = app.state::<UpdateManager>().origin.lock().unwrap().clone();
+        if !panel.is_empty() {
             install::reconcile(&app, &panel).await;
         }
         if cfg!(debug_assertions) {
