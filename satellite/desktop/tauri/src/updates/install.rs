@@ -203,9 +203,10 @@ async fn restore(
         mcpstore_cli::daemon::ensure::wait_daemon_ready(Duration::from_secs(30)).await?;
     }
     if stopped.panel && active_child(&children.panel)?.is_none() {
-        crate::ensure_panel_ready(app).await?;
+        let panel = crate::ensure_panel_ready(app).await?;
         if let Some(window) = app.get_webview_window("main") {
-            window.reload()?;
+            let url = crate::desktop_url(app, panel, "/settings?desktopUpdate=1")?;
+            window.navigate(url.parse()?)?;
         }
     }
     Ok(())

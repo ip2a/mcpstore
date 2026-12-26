@@ -128,7 +128,6 @@ export type SettingsDraft = {
 /** Keep in sync with `src/config/defaults/plugin.rs`. */
 export const DEFAULT_PLUGIN_MARKET_URLS = [
   "https://raw.githubusercontent.com/ip2a/mcpstore-plugin/main/",
-  "https://gitee.com/ip2a/mcpstore-plugin/raw/main/",
 ]
 
 export const sections: Array<{ id: SectionId; labelKey: I18nKey }> = [

@@ -116,7 +116,21 @@ fn mime_for_path(path: &str) -> &'static str {
 /// not just index.html — hashed asset filenames change on each frontend
 /// build, so an old binary's embedded copy can never satisfy them.
 pub async fn serve_react_app(request: axum::extract::Request) -> Response {
-    let path = request.uri().path().trim_start_matches('/');
+    let mut response = serve_asset(request.uri().path());
+    if response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|mime| mime.as_bytes().starts_with(b"text/html"))
+    {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+fn serve_asset(path: &str) -> Response {
+    let path = path.trim_start_matches('/');
     let asset_path = if path.is_empty() { "index.html" } else { path };
 
     if let Some(dir) = override_assets_dir() {

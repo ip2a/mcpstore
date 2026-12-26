@@ -96,13 +96,30 @@ pub struct PluginsConfig {
     /// Official market index base URLs in preference order. Refresh tries the
     /// cached source first, then the remaining entries; the first source whose
     /// index fetches and validates wins and becomes the cache's `base_url`.
-    #[serde(default = "default_market_urls")]
+    #[serde(default = "default_market_urls", deserialize_with = "read_market_urls")]
     pub market_urls: Vec<String>,
     /// Optional HTTP(S)/SOCKS proxy used only for plugin-market index and zip
     /// downloads. Empty or omitted means direct. Never applied to gateway,
     /// MCP upstreams, or the MCP services registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+}
+
+// Older versions persisted the built-in mirror alongside user-defined sources.
+fn read_market_urls<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    let mut urls = Vec::<String>::deserialize(input)?;
+    let original_len = urls.len();
+    urls.retain(|url| !PluginsConfig::retired_market(url));
+    if original_len > 0 && urls.is_empty() {
+        return Ok(default_market_urls());
+    }
+    Ok(urls)
+}
+
+impl PluginsConfig {
+    pub(crate) fn retired_market(url: &str) -> bool {
+        url.trim().trim_end_matches('/') == "https://gitee.com/ip2a/mcpstore-plugin/raw/main"
+    }
 }
 
 impl Default for PluginsConfig {
